@@ -91,6 +91,23 @@ frozen; its notes are archived in [archive/](archive/)). **Plan** [../PLAN.md](.
 - `tests/gui/test_s2_desktop_u01.py`: 3 passed.
 - `tests/gui/test_study_views.py`: 17 passed.
 
+## Handoff state after owner decisions OD-4/OD-5 (deterministic work only)
+
+- **Spending:** no paid live trials are authorized, and spend is unchanged at USD 33.83 of 40.
+- **Report:** `qualification/readiness-report-rev2.md`. Set 3 stays at 9/12, with E02-3-v3 a
+  fail classified as client or infrastructure.
+- **Implemented:**
+  - budget estimation (`study/budget.py`, `estimate_budget`, a recommended envelope);
+  - harness authorization only through the explicit decision;
+  - pre-dispatch requirement validation;
+  - client-turn diagnostics and one safe resume;
+  - reconciliation of interrupted operations;
+  - `propose_vertex_edit` (E09) and polygon/circle shapes;
+  - `continue_run`, `plot_quantity`, and Locate side markers.
+- **Tests:** `tests/spec02/test_s7_*.py`.
+- **Owner:** exploratory human evaluation is under way; engineering acceptance is
+  outstanding. Not merged into `main`.
+
 ## Handoff state after set 3 (owner-authorized)
 
 - **Results:**

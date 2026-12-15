@@ -21,6 +21,7 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import os
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -233,7 +234,7 @@ class StudySession:
             with self.record.update() as data:
                 data["operations"][operation_id] = {
                     "tool": tool, "payload": payload, "time": now(), "actor": self.actor,
-                    "outcome": None,
+                    "outcome": None, "pid": os.getpid(), "marks": _marks(data),
                 }
             try:
                 outcome = run()
@@ -254,6 +255,46 @@ class StudySession:
                 else:
                     data["operations"][operation_id]["outcome"] = outcome
             return outcome
+
+    def reconcile_interrupted(self) -> list[dict[str, Any]]:
+        """Settle operations a crashed or killed process left without an outcome.
+
+        Called by the process that now holds the writer lock. An operation that left any
+        effect in the study (journal entry, proposal, decision, run, report, variant or
+        envelope) is closed as committed, so a client retrying the same operation id gets
+        the replay instead of a second effect; one that left none is cleared so the same id
+        can be retried safely. Every settlement is written to the history.
+        """
+        from .record import _pid_alive
+
+        settled: list[dict[str, Any]] = []
+        with self._lock, self.record.update() as data:
+            for op_id, op in list(data["operations"].items()):
+                if op.get("outcome") is not None:
+                    continue
+                pid = int(op.get("pid") or -1)
+                if pid == os.getpid() or _pid_alive(pid):
+                    continue  # still being executed by a live process
+                before, after = op.get("marks") or {}, _marks(data)
+                grew = sorted(k for k in after if after[k] > int(before.get(k, after[k])))
+                own_runs = [r["run_id"] for r in data["runs"].values()
+                            if r.get("operation_id") == op_id]
+                if grew or own_runs or not before:
+                    op["outcome"] = {
+                        "status": "interrupted_after_commit", "committed": True,
+                        "effects": grew, "runs": own_runs,
+                        "message": "this operation was interrupted after it changed the "
+                                   "study; inspect the study state instead of repeating it"}
+                    action = "closed_as_committed"
+                else:
+                    data["operations"].pop(op_id)
+                    action = "cleared_no_effect"
+                entry = {"operation_id": op_id, "tool": op["tool"], "action": action,
+                         "effects": grew, "runs": own_runs}
+                data["history"].append({"time": now(), "kind": "operation_reconciled",
+                                        **entry})
+                settled.append(entry)
+        return settled
 
     # -------------------------------------------------------------- proposals
     def propose(
@@ -547,3 +588,11 @@ class StudySession:
 
 def _jsonable(value: Any) -> Any:
     return json.loads(json.dumps(value, default=str))
+
+
+_MARKED = ("journal", "proposals", "decisions", "runs", "reports", "variants", "envelopes")
+
+
+def _marks(data: dict[str, Any]) -> dict[str, int]:
+    """Sizes of the study's append-only collections (effects detection on recovery)."""
+    return {k: len(data.get(k) or ()) for k in _MARKED}

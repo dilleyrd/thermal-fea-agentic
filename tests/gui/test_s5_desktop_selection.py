@@ -158,3 +158,21 @@ def test_inspect_replay_and_review_record_from_the_desktop(ctx, tmp_path):
     assert out["status"] in ("complete", "complete_with_differences")
     page = sc.review_record()
     assert page.is_file() and "U05" in page.read_text("utf-8")
+
+
+def test_a10_locate_labels_both_sides_of_a_contact(ctx, tmp_path):
+    sc = ctx.study
+    study = sc.new_study(tmp_path / "sides.tfstudy", "sides", blank=True)
+    study.call("instantiate_template", {"operation_id": "t", "template": "pump_closure"})
+    ctx.geometry.rebuild()
+    seat = next(c for c in study.call("list_contacts", {"between": ["casing", "flange_inner"]})
+                ["contacts"] if abs(c["extent"]["x_m"][0] - SEAT_R[0]) < 1e-6)
+    markers = seat["highlight"]["side_markers"]
+    assert {m["part"] for m in markers} == {"casing", "flange_inner"}
+    ys = {m["part"]: m["y"] for m in markers}
+    assert ys["casing"] * ys["flange_inner"] < 0  # one on each side of the y = 0 seat plane
+    sc.locate(seat["highlight"])
+    texts = sorted(m.text for m in sc.side_overlay)
+    assert texts[0].startswith("casing side") and texts[1].startswith("flange_inner side")
+    sc.show_sides([])
+    assert sc.side_overlay == []

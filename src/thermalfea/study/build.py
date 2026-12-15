@@ -135,12 +135,79 @@ def make_material(spec: Any, where: str) -> Material:
     return Material(name, k=Constant(k), rho=Constant(rho), cp=Constant(cp))
 
 
+def _segments_intersect(p1: tuple[float, float], p2: tuple[float, float],
+                        p3: tuple[float, float], p4: tuple[float, float]) -> bool:
+    """Whether closed segments p1p2 and p3p4 share any point (orientation test)."""
+
+    def orient(a: tuple[float, float], b: tuple[float, float], c: tuple[float, float]) -> float:
+        return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+
+    def on_seg(a: tuple[float, float], b: tuple[float, float], c: tuple[float, float]) -> bool:
+        return (min(a[0], b[0]) <= c[0] <= max(a[0], b[0])
+                and min(a[1], b[1]) <= c[1] <= max(a[1], b[1]))
+
+    d1, d2 = orient(p3, p4, p1), orient(p3, p4, p2)
+    d3, d4 = orient(p1, p2, p3), orient(p1, p2, p4)
+    if ((d1 > 0 > d2) or (d1 < 0 < d2)) and ((d3 > 0 > d4) or (d3 < 0 < d4)):
+        return True
+    return ((d1 == 0 and on_seg(p3, p4, p1)) or (d2 == 0 and on_seg(p3, p4, p2))
+            or (d3 == 0 and on_seg(p1, p2, p3)) or (d4 == 0 and on_seg(p1, p2, p4)))
+
+
+def _polygon_vertices(p: dict[str, Any], name: str, unit: str,
+                      analysis: str) -> list[tuple[float, float]]:
+    """Validated polygon vertices in metres (>= 3, finite, nonzero area, simple)."""
+    pts = p.get("points")
+    if not isinstance(pts, list) or len(pts) < 3:
+        raise ModelError(f"{name}: a polygon needs 'points', a list of at least 3 [x, y] vertices")
+    verts: list[tuple[float, float]] = []
+    for k, pt in enumerate(pts):
+        if not (isinstance(pt, (list, tuple)) and len(pt) == 2):
+            raise ModelError(f"{name}: point {k + 1} must be an [x, y] pair")
+        verts.append((length(pt[0], unit, f"{name} point {k + 1} x"),
+                      length(pt[1], unit, f"{name} point {k + 1} y")))
+    n = len(verts)
+    area2 = sum(verts[k][0] * verts[(k + 1) % n][1] - verts[(k + 1) % n][0] * verts[k][1]
+                for k in range(n))
+    if abs(area2) / 2.0 <= 1e-18:
+        raise ModelError(f"{name}: the polygon has zero area (degenerate or collinear points)")
+    if analysis == "axisymmetric" and any(v[0] < 0 for v in verts):
+        raise ModelError(f"{name}: in an axisymmetric model every x (radius) must be nonnegative")
+    for a in range(n):
+        for b in range(a + 1, n):
+            if b == a + 1 or (a == 0 and b == n - 1):
+                continue  # adjacent edges share a vertex by construction
+            if _segments_intersect(verts[a], verts[(a + 1) % n], verts[b], verts[(b + 1) % n]):
+                raise ModelError(f"{name}: the polygon edges {a + 1} and {b + 1} intersect; "
+                                 "the outline must not cross itself")
+    return verts
+
+
+def _circle_params(p: dict[str, Any], name: str, unit: str,
+                   analysis: str) -> tuple[float, float, float]:
+    """Validated circle centre and radius in metres."""
+    if analysis == "axisymmetric":
+        raise ModelError(f"{name}: a circle is not allowed in an axisymmetric model because a "
+                         "full disc does not represent an axisymmetric section; use a "
+                         "rectangle or polygon with x as the radius")
+    for key in ("cx", "cy", "radius"):
+        if key not in p:
+            raise ModelError(f"{name}: a circle needs 'cx', 'cy' and 'radius'")
+    cx, cy = length(p["cx"], unit, f"{name} cx"), length(p["cy"], unit, f"{name} cy")
+    radius = length(p["radius"], unit, f"{name} radius")
+    if radius <= 0:
+        raise ModelError(f"{name}: the radius must be positive")
+    return cx, cy, radius
+
+
 def create_from_dimensions(spec: dict[str, Any]) -> tuple[Model, list[dict[str, Any]]]:
-    """Rectangular parts from supplied dimensions; return the model and its assumptions.
+    """Parts from supplied dimensions; return the model and its assumptions.
 
     ``spec``: ``analysis`` (planar | axisymmetric), ``name``, ``length_unit``, ``depth``
     (planar out-of-plane thickness, ``{value, unit}``), ``parts`` = list of
     ``{name, x, y, width, height, material, material_source}`` and optional ``mesh_size``.
+    A part may carry ``shape``: ``rectangle`` (default), ``polygon`` (``points`` =
+    ``[[x, y], ...]``) or ``circle`` (``cx``, ``cy``, ``radius``; planar only).
     In an axisymmetric model x is the radius and heat flows are for the full 360° ring.
     """
     analysis = spec.get("analysis", "planar")
@@ -166,21 +233,40 @@ def create_from_dimensions(spec: dict[str, Any]) -> tuple[Model, list[dict[str, 
 
     geo = api.Geometry(model)
     seen: set[str] = set()
+    char_dims: list[float] = []
     for i, p in enumerate(parts):
+        if not isinstance(p, dict):
+            raise ModelError(f"part {i + 1} must be an object")
         name = check_name(p.get("name"), "part name")
         if name in seen:
             raise ModelError(f"duplicate part name {name!r}")
         seen.add(name)
-        x, y = length(p.get("x", 0.0), unit, f"{name} x"), length(p.get("y", 0.0), unit,
-                                                                  f"{name} y")
-        w, h = length(p.get("width"), unit, f"{name} width"), length(p.get("height"), unit,
-                                                                     f"{name} height")
-        if w <= 0 or h <= 0:
-            raise ModelError(f"{name}: width and height must be positive")
-        if analysis == "axisymmetric" and x < 0:
-            raise ModelError(f"{name}: the radius must be nonnegative")
-        op_id = f"rect_{i + 1}"
-        geo.rectangle(x, y, w, h, id=op_id)
+        shape = p.get("shape", "rectangle")
+        if shape not in ("rectangle", "polygon", "circle"):
+            raise ModelError(f"{name}: unknown shape {shape!r}; use rectangle, polygon or circle")
+        if shape == "polygon":
+            op_id = f"poly_{i + 1}"
+            verts = _polygon_vertices(p, name, unit, analysis)
+            geo.polygon(vertices=verts, id=op_id)
+            xs, ys = [v[0] for v in verts], [v[1] for v in verts]
+            char_dims.append(min(max(xs) - min(xs), max(ys) - min(ys)))
+        elif shape == "circle":
+            op_id = f"circle_{i + 1}"
+            cx, cy, radius = _circle_params(p, name, unit, analysis)
+            geo.circle(cx, cy, radius, id=op_id)
+            char_dims.append(2.0 * radius)
+        else:
+            x, y = length(p.get("x", 0.0), unit, f"{name} x"), length(p.get("y", 0.0), unit,
+                                                                      f"{name} y")
+            w, h = length(p.get("width"), unit, f"{name} width"), length(p.get("height"), unit,
+                                                                         f"{name} height")
+            if w <= 0 or h <= 0:
+                raise ModelError(f"{name}: width and height must be positive")
+            if analysis == "axisymmetric" and x < 0:
+                raise ModelError(f"{name}: the radius must be nonnegative")
+            op_id = f"rect_{i + 1}"
+            geo.rectangle(x, y, w, h, id=op_id)
+            char_dims.extend((w, h))
         sel_name = f"{name} body"
         model.selections[sel_name] = Selection(name=sel_name, dim=2, tags=[], fingerprints=[],
                                                recipe={"op": op_id})
@@ -208,8 +294,7 @@ def create_from_dimensions(spec: dict[str, Any]) -> tuple[Model, list[dict[str, 
     if "mesh_size" in spec:
         model.mesh_settings.global_size = si(spec["mesh_size"], "length", "mesh_size")
     else:
-        dims = [length(p.get(k), unit, k) for p in parts for k in ("width", "height")]
-        model.mesh_settings.global_size = min(dims) / 4.0
+        model.mesh_settings.global_size = min(char_dims) / 4.0
         assumptions.append({"subject": "mesh size", "value": model.mesh_settings.global_size,
                             "unit": "m", "source": "derived",
                             "consequential": False, "note": "a quarter of the smallest dimension"})

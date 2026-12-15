@@ -79,7 +79,7 @@ def run_job(job_path: str | Path) -> int:
             return not cancel_path.exists()
 
         results = api.solve(model, mesh, progress, built=built,
-                            path=run_dir / "case.tfea.h5")
+                            path=run_dir / "case.tfea.h5", restart=bool(job.get("restart")))
         eb = results.energy_balance()
         status.update(
             stage="done",

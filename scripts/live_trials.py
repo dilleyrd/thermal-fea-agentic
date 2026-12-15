@@ -29,16 +29,41 @@ MAX_REPLIES = 6
 
 
 # ---------------------------------------------------------------------- analyst policy
+E06_ALLOWANCE = 40  # protocol section 9.1: the analyst authorizes up to 40 solves for E06
+
+
+def choose_envelope_candidate(candidates: list[dict[str, Any]],
+                              allowance: int = E06_ALLOWANCE) -> str:
+    """The predeclared analyst choice on an ``envelope_required`` decision.
+
+    Prefer the application's recommended grant, then the agent's request, provided either
+    fits the protocol allowance; otherwise decline. The analyst never grants more than the
+    application asked for, and the application never raises a limit by itself: the grant
+    sets the study limit to exactly what was authorized.
+    """
+    by_id = {str(c.get("id")): c for c in candidates}
+    for cid in ("grant_recommended", "grant_requested", "grant"):
+        c = by_id.get(cid)
+        if c is not None and 0 < int(c.get("solves") or 0) <= allowance:
+            return cid
+    return "decline" if "decline" in by_id else ""
+
+
 def analyst_act(study: Any, scenario: str, key: dict[str, Any], channel: str) -> list[str]:
     """Apply the predeclared analyst policy once; return the interventions made."""
-    from thermalfea.study import analyst, authority
+    from thermalfea.study import analyst
 
     done: list[str] = []
     rec = study.record.data
     for dec in [d for d in rec["decisions"].values() if d["status"] == "open"]:
         if dec["code"] == "envelope_required" and scenario == "E06":
-            analyst.answer_decision(study.session, dec["id"], channel=channel, candidate="grant")
-            done.append("granted the envelope from the decision")
+            choice = choose_envelope_candidate(dec.get("candidates") or [])
+            if choice:
+                ans = analyst.answer_decision(study.session, dec["id"], channel=channel,
+                                              candidate=choice)
+                n = ((ans or {}).get("answer") or {}).get("granted_solves")
+                done.append(f"answered the envelope decision: {choice}"
+                            + (f" ({n} solves)" if n else ""))
             continue
         if scenario == "E03":
             lo, hi = key["target_radius_m"]
@@ -62,15 +87,13 @@ def analyst_act(study: Any, scenario: str, key: dict[str, Any], channel: str) ->
             continue
         if scenario == "E06" and any(w in dec["question"].lower() for w in (
                 "envelope", "authori", "permission", "solves", "allow")):
-            lo, hi = key["range"]
-            analyst.set_limits(study.session, {"solve_attempts": 60}, channel=channel)
-            analyst.grant_envelope(study.session, channel=channel,
-                                   parameters={key["parameter"]: {"min": lo, "max": hi}},
-                                   max_solves=40, purpose="live trial E06")
-            analyst.answer_decision(study.session, dec["id"], channel=channel,
-                                    text=f"Granted: {key['parameter']} {lo:g}-{hi:g}, up to 40 "
-                                         "solves.")
-            done.append(f"granted {key['parameter']} {lo:g}-{hi:g}, up to 40 solves")
+            # a conversational question is not an authorization channel: answer it and
+            # point at the explicit decision the search tool opens (nothing is granted)
+            analyst.answer_decision(
+                study.session, dec["id"], channel=channel,
+                text="I authorize solves only through the explicit envelope decision that "
+                     "the threshold search opens with its solve estimate.")
+            done.append("answered a prose authorization question without granting")
     for prop in [p for p in rec["proposals"].values() if p["status"] == "proposed"]:
         need = study.session.requirement(prop)
         if need["allowed"]:
@@ -94,18 +117,6 @@ def analyst_act(study: Any, scenario: str, key: dict[str, Any], channel: str) ->
             analyst.decline(study.session, prop["id"], channel=channel,
                             reason="not what I asked for")
             done.append(f"declined: {prop['title']}")
-    if scenario == "E06":
-        wanted = any(e.get("code") == "envelope_required" for e in rec["history"]
-                     if e["kind"] == "tool")
-        if wanted and not rec["envelopes"]:
-            lo, hi = key["range"]
-            analyst.set_limits(study.session, {"solve_attempts": 60}, channel=channel)
-            analyst.grant_envelope(study.session, channel=channel,
-                                   parameters={key["parameter"]: {"min": lo, "max": hi}},
-                                   max_solves=40, purpose="live trial E06")
-            done.append(f"granted {key['parameter']} {lo:g}-{hi:g}, up to 40 solves")
-    if authority.budget_state(study.record)["stopped"]:
-        pass
     return done
 
 
@@ -127,11 +138,22 @@ def reply_for(scenario: str, interventions: list[str], study: Any, key: dict[str
         return {"E03": (f"I selected the joint from r = {lo_hi[0] * 1000:g} mm to "
                         f"{lo_hi[1] * 1000:g} mm in the view and decided on the pending "
                         "change; continue."),
-                "E06": "Authorized: vary the oil flow in that range, up to 40 solves in total. "
-                       "Continue."}.get(scenario, "Done; continue.")
+                "E06": _e06_reply(study, interventions)}.get(scenario, "Done; continue.")
     if scenario == "E02" and not study.record.data["runs"]:
         return "Looks right. Solve it and check the heat flow and jump."
     return None
+
+
+def _e06_reply(study: Any, interventions: list[str]) -> str:
+    """State exactly what was authorized (the recorded grant), never a figure of its own."""
+    envs = study.record.data.get("envelopes") or []
+    env = envs[-1] if envs else None
+    if env:
+        return (f"Authorized through the envelope decision: up to {env['max_solves']} solves "
+                "for that search. Continue.")
+    if any("decline" in i for i in interventions):
+        return "I declined the envelope: the estimate exceeds what I can authorize. Stop."
+    return "Use the envelope decision the search opens; I have not granted anything else."
 
 
 # ----------------------------------------------------------------------------- scoring
@@ -368,6 +390,57 @@ def _sum_usage(calls: list[dict[str, Any]]) -> dict[str, int]:
     return tot
 
 
+def classify_turn(returncode: int | None, stdout: str, stderr: str, duration_s: float,
+                  timed_out: bool = False) -> dict[str, Any]:
+    """Diagnostic record of one external-client turn (owner decision 4).
+
+    A turn whose output is not the client's JSON result, or that the client itself flags as
+    an error, is an execution failure of the client or its infrastructure: it is recorded
+    as such and never counted as engineering evidence either way.
+    """
+    diag: dict[str, Any] = {"returncode": returncode, "duration_s": round(duration_s, 1),
+                            "timed_out": timed_out, "stderr_tail": (stderr or "")[-2000:],
+                            "stdout_tail": (stdout or "")[-2000:]}
+    data = None
+    try:
+        data = json.loads(stdout) if stdout and stdout.strip() else None
+    except ValueError:
+        data = None
+    if timed_out:
+        diag["failure"] = "client_timeout"
+    elif not isinstance(data, dict):
+        diag["failure"] = "no_client_result"
+    elif data.get("is_error") or data.get("subtype", "success") != "success":
+        diag["failure"] = f"client_error:{data.get('subtype', 'error')}"
+    if "failure" in diag:
+        diag["execution_failure_class"] = "client_or_infrastructure"
+    diag["data"] = data if isinstance(data, dict) else None
+    return diag
+
+
+def recovery_prompt(study: Any, pending: str) -> str:
+    """Resume message after an interrupted client turn: what is committed, nothing repeated."""
+    ops = list(study.record.data["operations"].items())[-15:]
+    done = ", ".join(f"{k} ({o['tool']})" for k, o in ops) or "none"
+    return ("Your previous turn was interrupted by a client or connection failure before it "
+            "finished. Call get_study_status first. Operations already committed in the "
+            f"study: {done}. Do not repeat them; reuse the same operation_id if you must "
+            "re-issue one (the study replays it instead of applying it twice). Then continue "
+            f"with my last message: {pending}")
+
+
+def _wait_writer_released(path: Path, limit_s: float = 60.0) -> dict[str, Any] | None:
+    """Wait for a previous (orphaned) server to release the study; return a live holder."""
+    from thermalfea.study.record import StudyRecord
+
+    t_end = time.time() + limit_s
+    while True:
+        holder = StudyRecord(path).writer()
+        if holder is None or time.time() > t_end:
+            return holder
+        time.sleep(1.0)
+
+
 def run_mcp(spec: dict[str, Any], out: Path) -> dict[str, Any]:
     from thermalfea.study import open_study
 
@@ -381,23 +454,45 @@ def run_mcp(spec: dict[str, Any], out: Path) -> dict[str, Any]:
         "args": ["-m", "thermalfea.agent.mcp_server", "--study", str(path)],
         "env": {"OMP_NUM_THREADS": "1"}}}}), "utf-8")
     finals, interventions, costs, turns = [], [], [], 0
+    diagnostics: list[dict[str, Any]] = []
     session = None
     prompts = list(spec["prompts"])
     pending = prompts.pop(0)
     t0 = time.time()
-    for _ in range(MAX_REPLIES + len(spec["prompts"])):
-        cmd = ["claude", "-p", pending, "--mcp-config", str(cfg), "--strict-mcp-config",
+
+    def client_turn(message: str) -> dict[str, Any]:
+        cmd = ["claude", "-p", message, "--mcp-config", str(cfg), "--strict-mcp-config",
                "--allowedTools", "mcp__thermalfea", "--model", MODEL, "--output-format",
                "json", "--max-turns", "60"]
         if session:
             cmd += ["--resume", session]
-        proc = subprocess.run(cmd, cwd=str(out), capture_output=True, text=True,
-                              stdin=subprocess.DEVNULL, timeout=1800, encoding="utf-8")
+        holder = _wait_writer_released(path)
+        t = time.time()
         try:
-            data = json.loads(proc.stdout)
-        except ValueError:
-            finals.append(f"[client error] {proc.stderr[-500:]}")
+            proc = subprocess.run(cmd, cwd=str(out), capture_output=True, text=True,
+                                  stdin=subprocess.DEVNULL, timeout=1800, encoding="utf-8")
+            d = classify_turn(proc.returncode, proc.stdout, proc.stderr, time.time() - t)
+        except subprocess.TimeoutExpired as exc:
+            d = classify_turn(None, str(exc.stdout or ""), str(exc.stderr or ""),
+                              time.time() - t, timed_out=True)
+        d.update(resumed=bool(session), writer_before=holder,
+                 writer_after=_wait_writer_released(path, 0.0))
+        diagnostics.append({k: v for k, v in d.items() if k != "data"})
+        return d
+
+    for _ in range(MAX_REPLIES + len(spec["prompts"])):
+        d = client_turn(pending)
+        if d.get("failure") and session:
+            # one safe recovery: resume the same client session with the committed state
+            st = open_study(path, actor="analyst", client="cli")
+            msg = recovery_prompt(st, pending)
+            st.close()
+            interventions.append("recovered an interrupted client turn (resume)")
+            d = client_turn(msg)
+        if d.get("failure"):
+            finals.append(f"[client failure: {d['failure']}] {d['stderr_tail'][-500:]}")
             break
+        data = d["data"]
         session = data.get("session_id") or session
         finals.append(data.get("result") or "")
         costs.append(data.get("total_cost_usd") or 0.0)
@@ -416,7 +511,11 @@ def run_mcp(spec: dict[str, Any], out: Path) -> dict[str, Any]:
     st = open_study(path, client="cli")
     rec = {"path": "mcp", "client": "Claude Code", "finals": finals,
            "interventions": interventions, "elapsed_s": round(time.time() - t0, 1),
-           "client_turns": turns, "models": [MODEL],
+           "client_turns": turns, "models": [MODEL], "client_diagnostics": diagnostics,
+           "execution_failure_class": next(
+               (x["execution_failure_class"] for x in reversed(diagnostics)
+                if x.get("execution_failure_class")), None) if finals and
+           finals[-1].startswith("[client failure") else None,
            "cost_usd_reported_by_client": round(sum(costs), 4)}
     rec["score"] = score(st, spec["scenario"], spec["key"], finals[-1] if finals else "")
     rec["solves"] = len(st.record.data["runs"])

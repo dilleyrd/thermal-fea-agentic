@@ -1,5 +1,9 @@
 # Specification 02 qualification report
 
+> This is the report as issued after set 3, and it is preserved unchanged. For the status
+> after the owner's later decisions (deterministic work only, no new live trials), see
+> [readiness-report-rev2.md](readiness-report-rev2.md).
+
 Branch `spec02-agentic` (not merged into `main`). Governing text:
 [Specification 02 v1.2](../../02-ThermalFEA-Agentic-Engineering-v1.2.md). This report keeps
 four kinds of result apart:

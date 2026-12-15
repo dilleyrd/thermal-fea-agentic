@@ -56,10 +56,13 @@ def _search(cooler, op: str, **kw):
 def test_e06_threshold_needs_envelope_then_brackets_both_scenarios(cooler):
     refused = _search(cooler, "s0")
     assert refused["status"] == "needs_decision" and refused["code"] == "envelope_required"
-    assert [c["id"] for c in refused["candidates"]] == ["grant", "decline"]
+    assert [c["id"] for c in refused["candidates"]] == ["grant_recommended",
+                                                         "grant_requested", "decline"]
+    assert refused["estimate"]["solves"] == 10  # 4 initial samples + ceil(log2(1e-3/2e-5))
     dec_id = refused["decision_id"]
     # the analyst grants it from the decision; the solve limit is raised to fit
-    analyst.answer_decision(cooler.session, dec_id, channel="analyst_api", candidate="grant")
+    analyst.answer_decision(cooler.session, dec_id, channel="analyst_api",
+                            candidate="grant_requested")
     assert cooler.record.data["envelopes"][-1]["max_solves"] == 20
     analyst.grant_envelope(cooler.session, channel="analyst_api",
                            parameters={"m_oil": {"min": 0.001, "max": 0.004}}, max_solves=40,

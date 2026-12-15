@@ -147,10 +147,34 @@ def target_facts(model: Model, built: Any, selection: str) -> dict[str, Any]:
         "used_by": [str(u) for u in prev.get("uses", [])],
         "issues": prev.get("issues", []),
         "highlight": {"dim": prev["dim"], "tags": list(prev["tags"]),
-                      "build_id": prev.get("build_id")},
+                      "build_id": prev.get("build_id"),
+                      "side_markers": side_markers(facts, entries)},
         "already_assigned": assignments_on(model, prev["dim"], list(prev["tags"]),
                                            exclude=_user_of(model, selection)),
     }
+
+
+def side_markers(facts: dict[str, Any], entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """One labelled point per side of a shared boundary, just inside each owning domain (A10).
+
+    The point lies on the segment from the boundary's midpoint toward the domain's centre, at
+    a fraction of the way that keeps it close to the interface.
+    """
+    centres = {int(d["tag"]): d["center"] for d in facts["domains"]}
+    out: list[dict[str, Any]] = []
+    for b in entries:
+        if len(b.get("domains", [])) < 2:
+            continue
+        mx = 0.5 * (b["bounds"][0] + b["bounds"][3])
+        my = 0.5 * (b["bounds"][1] + b["bounds"][4])
+        for side in b.get("sides", []):
+            c = centres.get(int(side["domain"]))
+            if c is None:
+                continue
+            out.append({"part": side.get("part_name") or "unowned", "curve": int(b["tag"]),
+                        "x": mx + 0.35 * (c[0] - mx), "y": my + 0.35 * (c[1] - my),
+                        "area_m2": side.get("area")})
+    return out
 
 
 def _user_of(model: Model, selection: str) -> str | None:

@@ -23,6 +23,7 @@ import math
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from ..core.errors import ModelError, ThermalFEAError
@@ -214,6 +215,14 @@ def _status(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
         "variants": sorted(rec["variants"]),
         "runs": [{k: r.get(k) for k in ("run_id", "label", "variant", "state")}
                  for r in rec["runs"].values()],
+        # what is already committed, so a resumed or replacement client does not repeat it
+        "recent_operations": [
+            {"operation_id": k, "tool": o["tool"],
+             "status": (o.get("outcome") or {}).get("status", "in_progress")}
+            for k, o in list(rec["operations"].items())[-15:]],
+        "reconciled_after_interruption": [
+            {k: e.get(k) for k in ("operation_id", "tool", "action", "effects")}
+            for e in rec["history"] if e.get("kind") == "operation_reconciled"][-10:],
         "budget": authority.budget_state(ctx.record),
         "permissions": {
             "agent_may": ["inspect", "calculate references", "create a draft from supplied "
@@ -480,9 +489,10 @@ def _proposal_view(ctx: ToolContext, prop: dict[str, Any]) -> dict[str, Any]:
 
 
 @tool("create_model_from_dimensions", "Create a model from dimensions", "propose",
-      "Build rectangular parts from supplied dimensions with explicit units (planar needs "
-      "the out-of-plane depth; axisymmetric uses x as radius). Each part: name, x, y, width, "
-      "height in length_unit, material (library name or {name, k:{value,unit}}) and "
+      "Build parts from supplied dimensions with explicit units (planar needs the "
+      "out-of-plane depth; axisymmetric uses x as radius). Each part: name, shape "
+      "(rectangle: x, y, width, height; polygon: points [[x, y], ...]; circle: cx, cy, radius, "
+      "planar only) in length_unit, material (library name or {name, k:{value,unit}}) and "
       "material_source (supplied|retrieved|assumed). On a draft study it applies directly; "
       "otherwise it needs the analyst because it replaces the baseline.",
       {"name": {"type": "string"},
@@ -1092,6 +1102,47 @@ def _request(model: Model, spec: dict[str, Any]) -> dict[str, Any]:
 
 _QUANTITIES = ["min_temperature", "max_temperature", "mean_temperature", "contact_heat",
                "boundary_heat", "outlet_temperature", "duty", "energy_balance"]
+_UNIT_FAMILY = {"min_temperature": "temperature", "max_temperature": "temperature",
+                "mean_temperature": "temperature", "outlet_temperature": "temperature",
+                "contact_heat": "power", "boundary_heat": "power", "duty": "power"}
+
+
+def validate_measure(model: Model, spec: Any, unit: str | None, where: str) -> None:
+    """Refuse a measurement request that cannot be evaluated, before any solve (owner, E06)."""
+    from ..core.units import units_of
+
+    if not isinstance(spec, dict):
+        raise ModelError(f"{where}: 'quantity' must be an object such as "
+                         "{\"quantity\": \"outlet_temperature\", \"source\": \"Oil\"}")
+    q = spec.get("quantity")
+    if q not in _QUANTITIES:
+        raise ModelError(f"{where}: quantity {q!r} is not one of {', '.join(_QUANTITIES)}")
+    unknown = sorted(set(spec) - {"quantity", "source", "selection", "side", "target", "time",
+                                  "step", "unit", "method", "name"})
+    if unknown:
+        raise ModelError(f"{where}: unknown measurement field(s) {', '.join(unknown)}")
+    src = spec.get("source")
+    sources = {"outlet_temperature": [s.name for s in model.streams],
+               "duty": [s.name for s in model.streams],
+               "contact_heat": [c.name for c in model.contacts],
+               "boundary_heat": [b.name for b in model.bcs]}
+    if q in sources and src not in sources[q]:
+        raise ModelError(f"{where}: {q} needs a source among {', '.join(sources[q]) or 'none'}; "
+                         f"got {src!r}")
+    if q in ("min_temperature", "max_temperature", "mean_temperature") and not (
+            spec.get("selection") or spec.get("target")):
+        raise ModelError(f"{where}: {q} needs a selection (e.g. 'all') or a target")
+    if spec.get("selection") and spec["selection"] not in model.selections \
+            and spec["selection"] != "all":
+        raise ModelError(f"{where}: unknown selection {spec['selection']!r}")
+    if spec.get("side"):
+        build.part_uid(model, spec["side"])
+    if spec.get("target"):
+        build.selector_recipe(model, spec["target"])
+    fam = _UNIT_FAMILY.get(q)
+    if unit is not None and fam is not None and unit not in units_of(fam):
+        raise ModelError(f"{where}: unit {unit!r} is not a {fam} unit; use one of "
+                         f"{', '.join(units_of(fam))}")
 
 
 @tool("measure", "Measure a stored result", "read",
@@ -1301,7 +1352,7 @@ def _get_method(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
        "requirement": {"type": "object"}, "target_width": {"type": "number"},
        "max_attempts": {"type": "integer"}, "interior": {"type": "integer"},
        "uncertainty": {"type": "number"}, "variant": {"type": "string"},
-       "scenario": {"type": "string"}},
+       "scenario": {"type": "string"}, "planned_searches": {"type": "integer"}},
       ["parameter", "unit", "lo", "hi", "requirement", "target_width", "max_attempts"])
 def _threshold(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
     from .. import api
@@ -1317,19 +1368,49 @@ def _threshold(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
         raise ModelError(f"give {name} in its declared unit {spec['unit']!r}")
     lo, hi = float(args["lo"]), float(args["hi"])
     max_attempts = int(args["max_attempts"])
+    req0 = args["requirement"]
+    for key in ("quantity", "operator", "limit"):
+        if key not in req0:
+            raise ModelError(f"the requirement needs {key!r}")
+    if req0["operator"] not in ("<", "<=", ">", ">="):
+        raise ModelError("a threshold requirement needs an inequality (<, <=, >, >=)")
+    if not isinstance(req0["limit"], (int, float)) or not math.isfinite(req0["limit"]):
+        raise ModelError("the requirement limit must be a finite number")
+    validate_measure(model, req0["quantity"], req0.get("unit"), "requirement")
+    from .budget import search_solves
+
+    need = search_solves(lo=lo, hi=hi, target_width=float(args["target_width"]),
+                         include=[float(v) for v in args.get("include", [])],
+                         interior=int(args.get("interior", 2)))
+    planned = max(1, int(args.get("planned_searches", 1)))
+    recommended = math.ceil(need["solves"] * planned * 1.25) + 2
     env = authority.envelope_covers(ctx.record, {name: lo}) if authority.envelope_covers(
         ctx.record, {name: hi}) else None
     if env is None or env["max_solves"] - env["solves_used"] < 1:
+        state = authority.budget_state(ctx.record)
+        note = (f"Estimated need: {need['solves']} solves per search ({need['basis']}) x "
+                f"{planned} planned search(es), plus 25 % contingency and 2 retries = "
+                f"{recommended}. The study now allows {state['remaining']['solve_attempts']:g} "
+                "more solves; granting raises the study limit to fit exactly the solves you "
+                "grant.")
+        cands = [{"id": "grant_recommended", "solves": recommended,
+                  "label": f"Grant {name} {lo:g}-{hi:g} {spec['unit']}, {recommended} solves "
+                           "(recommended)"}]
+        if max_attempts * planned != recommended:
+            cands.append({"id": "grant_requested", "solves": max_attempts * planned,
+                          "label": f"Grant {name} {lo:g}-{hi:g} {spec['unit']}, "
+                                   f"{max_attempts * planned} solves (as requested)"})
+        cands.append({"id": "decline", "label": "Do not grant"})
         out = _open_decision(
             ctx, code="envelope_required",
-            question=(f"May the assistant vary {name} over {lo:g} to {hi:g} {spec['unit']} "
-                      f"using up to {max_attempts} solves for this study?"),
-            candidates=[{"id": "grant", "label": f"Grant {name} {lo:g}-{hi:g} {spec['unit']}, "
-                         f"up to {max_attempts} solves"},
-                        {"id": "decline", "label": "Do not grant"}],
-            tool_name="threshold_search",
-            request={"parameter": name, "range": [lo, hi], "solves": max_attempts,
-                     "unit": spec["unit"]}, variant=variant)
+            question=(f"May the assistant vary {name} over {lo:g} to {hi:g} {spec['unit']}? "
+                      + note),
+            candidates=cands, tool_name="threshold_search",
+            request={"parameter": name, "range": [lo, hi], "solves": recommended,
+                     "unit": spec["unit"], "estimate": need, "planned_searches": planned},
+            variant=variant)
+        out["estimate"] = need
+        out["recommended_solves"] = recommended
         out["code"] = "envelope_required"
         out["next"] = ("the analyst decides in ThermalFEA; after they grant it, call "
                        "threshold_search again")
@@ -1337,10 +1418,7 @@ def _threshold(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
     env_left = env["max_solves"] - env["solves_used"]
     budget_left = int(authority.budget_state(ctx.record)["remaining"]["solve_attempts"])
     allowed = max(0, min(max_attempts, env_left, budget_left))
-    req = args["requirement"]
-    for key in ("quantity", "operator", "limit"):
-        if key not in req:
-            raise ModelError(f"the requirement needs {key!r}")
+    req = req0
     scenario = args.get("scenario") or (variant or "baseline")
     base_json = to_json(model)
     measure_req = dict(req["quantity"])
@@ -1389,6 +1467,10 @@ def _threshold(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
     if allowed < max_attempts:
         result["notes"].append(f"only {allowed} of {max_attempts} requested solves were "
                                "available (envelope or study budget)")
+    if max_attempts < need["solves"]:
+        result["notes"].append(f"max_attempts {max_attempts} is below the {need['solves']} "
+                               "solves estimated for the target width; ask for more")
+    result["estimate"] = need
     with ctx.record.update() as d:
         d["evidence"].setdefault("searches", []).append({"time": now(), **result})
     return {"search": result, "committed": True, "solves": result["attempts"]}
@@ -1701,14 +1783,13 @@ CAPABILITIES = {
         "needs": "a formulation that contains the phenomenon",
     },
     "contact_width_change": {
-        "supported": False,
-        "why": ("changing the width of a seated contact (e.g. the closure's main seat) means "
-                "moving a vertex of a polygon built from tabulated dimensions and re-targeting "
-                "the seat's selection; this build has no typed operation for that"),
-        "can_compute": "conductance changes on the existing seat, or a partition of a "
-                       "rectangular part followed by a narrower contact target",
-        "needs": "a geometry edit in the conventional editor (then the seat recipe updated), "
-                 "or a future vertex-edit operation",
+        "supported": True,
+        "why": "",
+        "can_compute": ("a seated contact's width changed by moving polygon vertices with "
+                        "propose_vertex_edit: the preview lists every target whose area "
+                        "changes, targets that follow the moved boundary, and any newly "
+                        "uncovered boundary; loads, contacts and materials keep their laws"),
+        "needs": "",
     },
     "3d": {"supported": False, "why": "the solver is 2D planar or axisymmetric",
            "can_compute": "2D sections with stated depth or revolution", "needs": "a 3D model"},
@@ -1752,9 +1833,10 @@ def _refinement(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
         raise ModelError("give at least three positive refinement factors (coarse to fine)")
     if any(b >= a for a, b in zip(factors, factors[1:], strict=False)):
         raise ModelError("factors must decrease (each level finer than the previous)")
-    authority.consume(ctx.record, "refinements", len(factors) - 1)
     variant = args.get("variant")
     model, rev = _effective(ctx, variant)
+    validate_measure(model, args["quantity"], args["unit"], "refinement quantity")
+    authority.consume(ctx.record, "refinements", len(factors) - 1)
     basis = physical_digest(to_json(_model(ctx, variant)[0]))
     if args["kind"] == "temporal":
         if model.solution.kind != "transient" or "dt0" not in args:
@@ -1924,3 +2006,283 @@ def _analysis(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
                                reason=reason, variant=variant,
                                targets=[{"analysis": args["kind"]}])
     return _proposal_result(ctx, prop, auto_apply=args.get("apply", True))
+
+
+@tool("estimate_budget", "Estimate the computational budget", "read",
+      "Estimate the solves (and time, when run history exists) an investigation needs: "
+      "threshold searches per scenario (lo, hi, target_width, include, interior, crossings), "
+      "single runs and refinement studies, with contingency. Returns the recommended "
+      "authorization and any limitation of the current study limits. Changes nothing.",
+      {"searches": {"type": "array"}, "single_runs": {"type": "integer"},
+       "refinements": {"type": "array"}, "contingency": {"type": "number"},
+       "retries": {"type": "integer"}})
+def _estimate_budget(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    from .budget import estimate
+
+    return {"estimate": estimate(args, per_solve_s=ctx.jobs.estimate_s(),
+                                 state=authority.budget_state(ctx.record)),
+            "budget": authority.budget_state(ctx.record), "solves": 0}
+
+
+@tool("plot_quantity", "Plot a stored quantity", "report",
+      "Plot one quantity from stored runs without solving: against time for transient runs "
+      "(x='time'), across runs (x='run'), or against a varied parameter (x='parameter' with "
+      "'parameter'). Units, location and time are changed by replotting. Writes a PNG and a "
+      "CSV in which every point carries its run id.",
+      {"run_ids": {"type": "array", "items": {"type": "string"}}, "quantity": {"type": "object"},
+       "unit": {"type": "string"}, "x": {"type": "string", "enum": ["time", "run", "parameter"]},
+       "parameter": {"type": "string"}, "title": {"type": "string"}, "limit": {"type": "number"}},
+      ["run_ids", "quantity", "x"])
+def _plot_quantity(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    from .. import api
+    from .plots import history, plot_series
+
+    series: list[dict[str, Any]] = []
+    flat: list[dict[str, Any]] = []
+    for k, run_id in enumerate(args["run_ids"]):
+        run, results, model = _results(ctx, run_id)
+        validate_measure(model, args["quantity"], args.get("unit"), "plot quantity")
+        req = _request(model, dict(args["quantity"]))
+        req.pop("unit", None)
+        if args["x"] == "time":
+            pts = history(results, req, unit=args.get("unit"))
+            for pt in pts:  # trace to the study run id (the file's own id is kept)
+                pt["results_run_id"], pt["run_id"] = pt["run_id"], run_id
+            series.append({"label": run.get("label") or run_id, "points": pts})
+            continue
+        m = api.measure(results, {**req, **({"unit": args["unit"]} if args.get("unit") else {})},
+                        run_id=results.run_id)
+        if args["x"] == "parameter":
+            pname = args.get("parameter")
+            x = (run.get("sample") or {}).get(pname)
+            if x is None and pname:
+                x = (model.parameters or {}).get(pname, {}).get("default")
+            if x is None:
+                raise ModelError(f"run {run_id} has no value for parameter {pname!r}")
+        else:
+            x = float(k + 1)
+        flat.append({"x": float(x), "y": float(m["value"]), "run_id": run_id,
+                     "time": m.get("time"), "label": run.get("label")})
+    if flat:
+        flat.sort(key=lambda p: p["x"])
+        series.append({"label": args["quantity"].get("quantity", "value"), "points": flat})
+    name = new_id("plot")
+    out = plot_series(ctx.record.root / "reports" / "plots", series, name=name,
+                      title=args.get("title") or str(args["quantity"].get("quantity")),
+                      x_label={"time": "time [s]", "run": "run (order given)",
+                               "parameter": str(args.get("parameter"))}[args["x"]],
+                      y_label=f"{args['quantity'].get('quantity')} [{args.get('unit') or 'SI'}]",
+                      limit=args.get("limit"))
+    with ctx.record.update() as d:
+        d["reports"].append({"id": name, "title": f"Plot: {args.get('title') or name}",
+                             "time": now(), "path": "reports/plots", "kind": "plot",
+                             "files": [Path(out["png"]).name, Path(out["csv"]).name]})
+    return {"solves": 0, "plot": {"png": Path(out["png"]).name, "csv": Path(out["csv"]).name,
+                                  "rows": out["rows"], "n_points": out["n_points"]}}
+
+
+@tool("continue_run", "Continue a transient run", "run",
+      "Extend a completed transient run to a later end time through the solver's supported "
+      "restart checks (same model and mesh). The continuation is a new run that records the "
+      "run it continues; the original results are unchanged. Consumes one solve attempt.",
+      {"run_id": {"type": "string"}, "end_time": _VALUE, "label": {"type": "string"},
+       "wait_s": {"type": "number"}},
+      ["run_id", "end_time"])
+def _continue_run(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    from .. import api
+
+    run, results, model = _results(ctx, args["run_id"])
+    if run["state"] != "complete":
+        raise ModelError(f"run {args['run_id']} is {run['state']}; only a complete run can be "
+                         "continued")
+    if model.solution.kind != "transient":
+        raise ModelError("only a transient run can be continued")
+    end = build.si(args["end_time"], "time", "end time")
+    stored_end = float(results.times[-1])
+    if end <= stored_end * (1 + 1e-12):
+        raise ModelError(f"the new end time must be after the stored end ({stored_end:g} s)")
+    gate = ctx.jobs.admit(run.get("variant"))
+    if not gate["admit"]:
+        return {"status": "refused", "code": "budget_insufficient", "committed": False,
+                "message": gate["reason"], "planner": gate}
+    case = api.load(ctx.record.run_dir(args["run_id"]) / "case.tfea")
+    case.solution.end_time = end
+    new = ctx.jobs.submit(to_json(case), label=args.get("label") or
+                          f"{run.get('label')} continued to {end:g} s",
+                          variant=run.get("variant"), basis_physical=run.get("basis_physical"),
+                          operation_id=args["operation_id"], purpose="continuation",
+                          restart_from=args["run_id"])
+    wait = min(float(args.get("wait_s", 0.0)), 120.0)
+    if wait > 0:
+        ctx.jobs.wait(new["run_id"], timeout=wait)
+    return {"run": _run_view(ctx, new["run_id"]), "continued_from": args["run_id"],
+            "committed": True}
+
+
+@tool("propose_vertex_edit", "Propose moving polygon vertices", "propose",
+      "Move existing vertices of a polygon geometry operation (e.g. narrow a seat by moving "
+      "the casing step). Give the operation id and moves [{from: [x, y], to: [x, y]}] in "
+      "'unit'. The outline must stay simple. The preview rebuilds the geometry and lists every "
+      "target whose members or physical area change, boundaries left uncovered (their law "
+      "needs a decision) and assignments carried over unchanged. Remeshing follows.",
+      {"op": {"type": "string"}, "moves": {"type": "array"}, "unit": {"type": "string"},
+       "variant": {"type": "string"}, "apply": {"type": "boolean"}},
+      ["op", "moves", "unit"])
+def _vertex_edit(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    from .. import api
+    from ..model.geometry_ops import Polygon
+    from ..model.serialize import from_json
+
+    variant = args.get("variant")
+    model, _rev = _model(ctx, variant)
+    op = next((o for o in model.geometry if getattr(o, "id", None) == args["op"]), None)
+    if not isinstance(op, Polygon):
+        polys = [o.id for o in model.geometry if isinstance(o, Polygon)]
+        raise ModelError(f"{args['op']!r} is not a polygon operation; polygons: "
+                         + (", ".join(polys) or "none"))
+    unit = args["unit"]
+    verts = [tuple(v) for v in op.vertices]
+    new = list(verts)
+    tol = 1e-9 * max(1.0, max(abs(c) for v in verts for c in v))
+    moved = []
+    for k, mv in enumerate(args["moves"]):
+        if not (isinstance(mv, dict) and "from" in mv and "to" in mv):
+            raise ModelError(f"move {k + 1} needs 'from' and 'to' points")
+        fx, fy = (build.length(c, unit, f"move {k + 1} from") for c in mv["from"])
+        tx, ty = (build.length(c, unit, f"move {k + 1} to") for c in mv["to"])
+        hits = [i for i, v in enumerate(verts) if abs(v[0] - fx) <= tol and abs(v[1] - fy) <= tol]
+        if len(hits) != 1:
+            raise ModelError(f"move {k + 1}: no single vertex of {op.id} at "
+                             f"({mv['from'][0]}, {mv['from'][1]}) {unit}")
+        new[hits[0]] = (tx, ty)
+        moved.append({"vertex": hits[0], "from_m": [fx, fy], "to_m": [tx, ty]})
+    build._polygon_vertices({"points": [list(v) for v in new]}, op.id, "m",
+                            model.analysis)  # simple, nonzero area, axisymmetric radius
+
+    # refreshed-geometry preview: every used target before and after, and coverage
+    before_m, _ = _effective(ctx, variant)
+    b_built = api.build(before_m)
+    after_m = from_json(copy.deepcopy(to_json(before_m)))
+    next(o for o in after_m.geometry if getattr(o, "id", None) == op.id).vertices = list(new)
+    a_built0 = api.build(after_m)
+    remap, unresolved = _reidentify(before_m, b_built, after_m, a_built0,
+                                    [(tuple(m_["from_m"]), tuple(m_["to_m"])) for m_ in moved])
+    if unresolved:
+        raise ModelError("these geometry-bound targets cannot be followed through the edit: "
+                         + ", ".join(unresolved) + "; define them by role (a recipe) first")
+
+    def mutate(m: Model) -> None:
+        o = next(o for o in m.geometry if getattr(o, "id", None) == op.id)
+        o.vertices = list(new)
+        for name, (tags, fps) in remap.items():
+            if name in m.selections:
+                m.selections[name].tags = list(tags)
+                m.selections[name].fingerprints = list(fps)
+
+    after_m = from_json(copy.deepcopy(to_json(before_m)))
+    mutate(after_m)
+    b_facts = {n: inspect.target_facts(before_m, b_built, n) for n in _used_selections(before_m)}
+    b_cov = api.coverage_audit(before_m, b_built)
+    a_built = api.build(after_m)
+    a_facts = {n: inspect.target_facts(after_m, a_built, n) for n in _used_selections(after_m)}
+    a_cov = api.coverage_audit(after_m, a_built)
+    ctx.session._built_key = None  # the session cache now holds an unrelated build
+    changed = []
+    for n in sorted(set(b_facts) | set(a_facts)):
+        b, a = b_facts.get(n) or {}, a_facts.get(n) or {}
+        ab = (b.get("physical_area") or {}).get("value")
+        aa = (a.get("physical_area") or {}).get("value")
+        if b.get("members") != a.get("members") or (
+                ab is not None and aa is not None and not math.isclose(ab, aa, rel_tol=1e-9)):
+            changed.append({"selection": n, "used_by": a.get("used_by") or b.get("used_by"),
+                            "members": [b.get("members"), a.get("members")],
+                            "physical_area_m2": [ab, aa], "highlight": a.get("highlight")})
+    empty = [n for n, f in a_facts.items() if f.get("members") == 0]
+    gap_before = b_cov["global"].get("implicit_zero_flux_area_m2") or 0.0
+    gap_after = a_cov["global"].get("implicit_zero_flux_area_m2") or 0.0
+    targets = [{"operation": op.id, "moves": moved, "unit": "m",
+                "reidentified": sorted(remap), "changed_targets": changed,
+                "targets_now_empty": empty,
+                "uncovered_exterior_area_m2": [gap_before, gap_after],
+                "carried_over": "every load, contact and material keeps its law and value; "
+                                "targets defined by role and coordinates re-resolve"}]
+    decisions = []
+    if gap_after > gap_before * (1 + 1e-9) + 1e-12:
+        decisions.append({"question": (f"The edit exposes {gap_after - gap_before:.4g} m^2 of "
+                                       "new uncovered boundary (implicitly insulated). Which "
+                                       "law applies there (adiabatic gap, a film, a contact)?")})
+    for c in changed:
+        if c["selection"] in remap and c["physical_area_m2"][0] is not None \
+                and c["physical_area_m2"][1] is not None:
+            a0, a1 = c["physical_area_m2"]
+            decisions.append({"question": (
+                f"Target {c['selection']} (used by {', '.join(c.get('used_by') or []) or 'none'})"
+                f" follows the moved boundary and its area changes from {a0:.4g} to {a1:.4g} "
+                "m^2. Does the same law apply over the changed boundary?")})
+    if empty:
+        raise ModelError("the edit leaves target(s) with no geometry: " + ", ".join(empty)
+                         + "; adjust the move or update those targets first")
+    cls, reason = _draft_or(ctx, model, "consequential", variant)
+    prop = ctx.session.propose(tool="propose_vertex_edit", args=args,
+                               title=f"Move {len(moved)} vertex/vertices of {op.id}",
+                               mutate=mutate, cls=cls, reason=reason, targets=targets,
+                               decisions=decisions, variant=variant)
+    return _proposal_result(ctx, prop, auto_apply=args.get("apply", True))
+
+
+def _reidentify(before: Model, b_built: Any, after: Model, a_built: Any,
+                moves: list[tuple[tuple[float, float], tuple[float, float]]]
+                ) -> tuple[dict[str, tuple[list[int], list[Any]]], list[str]]:
+    """Follow geometry-bound (fingerprint) selections through a vertex edit.
+
+    Domains follow the geometry operations that produce them; boundaries follow their end
+    points mapped through the moves. Recipe-defined selections re-resolve by themselves.
+    """
+    from .. import api
+
+    bf, af = api.inspect_geometry(before, b_built), api.inspect_geometry(after, a_built)
+    tol = 1e-9 * max(1.0, abs(b_built.bbox[3]), abs(b_built.bbox[4]))
+
+    def key(pt: Any) -> tuple[float, float]:
+        return (round(pt[0] / tol) * tol, round(pt[1] / tol) * tol)
+
+    move = {key(f): t for f, t in moves}
+    bv = {int(v["tag"]): v["center"][:2] for v in bf["vertices"]}
+    av = {int(v["tag"]): v["center"][:2] for v in af["vertices"]}
+    a_edges = {}
+    for b in af["boundaries"]:
+        ends = frozenset(key(av[int(t)]) for t in b["vertices"])
+        a_edges[ends] = int(b["tag"])
+    b_edges = {int(b["tag"]): b for b in bf["boundaries"]}
+    a_dom = {}
+    for d in af["domains"]:
+        a_dom.setdefault(frozenset(d["contributors"]), []).append(int(d["tag"]))
+    b_dom = {int(d["tag"]): frozenset(d["contributors"]) for d in bf["domains"]}
+    remap: dict[str, tuple[list[int], list[Any]]] = {}
+    unresolved: list[str] = []
+    for name, sel in before.selections.items():
+        if name == "all" or sel.recipe or not sel.tags:
+            continue
+        new_tags: list[int] = []
+        for t in sel.tags:
+            if sel.dim == 2:
+                hits = a_dom.get(b_dom.get(int(t), frozenset()), [])
+            else:
+                e = b_edges.get(int(t))
+                ends = frozenset(key(move.get(key(bv[int(v)]), bv[int(v)]))
+                                 for v in (e["vertices"] if e else []))
+                hits = [a_edges[ends]] if ends in a_edges else []
+            if len(hits) != 1:
+                unresolved.append(name)
+                break
+            new_tags.append(hits[0])
+        else:
+            store = a_built.surfaces if sel.dim == 2 else a_built.curves
+            remap[name] = (new_tags, [store[t] for t in new_tags])
+    return remap, sorted(set(unresolved))
+
+
+def _used_selections(model: Model) -> list[str]:
+    used = {i.selection for i in [*model.bcs, *model.contacts]}
+    used |= {w for s in model.streams for w in s.walls}
+    return sorted(n for n in used if n in model.selections)

@@ -82,8 +82,11 @@ def answer_decision(
     answer = {"candidate": chosen["id"] if chosen else None, "text": text,
               "picked": picked, "channel": channel, "time": now(),
               "revision": current_rev}
-    if dec["code"] == "envelope_required" and answer["candidate"] == "grant":
-        req = dec["request"]
+    if dec["code"] == "envelope_required" and answer["candidate"] in (
+            "grant", "grant_recommended", "grant_requested"):
+        req = dict(dec["request"])
+        chosen_c = next(c for c in candidates if c["id"] == answer["candidate"])
+        req["solves"] = int(chosen_c.get("solves", req["solves"]))
         state = authority.budget_state(rec)
         if state["remaining"]["solve_attempts"] < req["solves"]:
             authority.set_limits(rec, {"solve_attempts": state["used"]["solve_attempts"]
@@ -94,6 +97,7 @@ def answer_decision(
             max_solves=int(req["solves"]), purpose="granted from a decision",
             base_revision=session.revision())
         answer["envelope_id"] = env["id"]
+        answer["granted_solves"] = req["solves"]
     with rec.update() as data:
         d = data["decisions"][decision_id]
         d.update(status="answered", answer=answer, candidates=candidates)

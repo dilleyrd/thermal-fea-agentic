@@ -34,6 +34,6 @@ def test_u02_parametric_split_keeps_targets_area_reference_and_parameters(study)
     assert base["members"] == 1  # the baseline is untouched
 
 
-def test_e09_seat_width_change_is_reported_as_unavailable(study):
+def test_e09_seat_width_change_is_reported_as_supported(study):
     cap = study.call("check_capability", {"phenomenon": "contact_width_change"})
-    assert cap["supported"] is False and "vertex" in cap["why"]
+    assert cap["supported"] is True and "propose_vertex_edit" in cap["can_compute"]

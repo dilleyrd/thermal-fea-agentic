@@ -78,6 +78,7 @@ class JobQueue:
         purpose: str = "",
         sample: dict[str, Any] | None = None,
         fault: str | None = None,
+        restart_from: str | None = None,
     ) -> dict[str, Any]:
         """Queue one solve; consumes one solve attempt (refused when exhausted or stopped)."""
         with self._lock:
@@ -101,6 +102,15 @@ class JobQueue:
             job = {"run_id": run_id, "label": label, "wall_time_s": float(limit)}
             if fault:
                 job["fault"] = fault
+            if restart_from:
+                # continue a stored transient run in a NEW run folder (the source is unchanged)
+                import shutil
+
+                src = self.record.run_dir(restart_from) / "case.tfea.h5"
+                if not src.is_file():
+                    raise ModelError(f"run {restart_from} has no stored results to continue")
+                shutil.copy2(src, run_dir / "case.tfea.h5")
+                job["restart"] = True
             _atomic_write_text(run_dir / "job.json", json.dumps(job, indent=1))
             run = {
                 "run_id": run_id,
@@ -112,6 +122,7 @@ class JobQueue:
                 "operation_id": operation_id,
                 "purpose": purpose,
                 "sample": sample or {},
+                "continued_from": restart_from,
                 "state": "queued",
                 "submitted": now(),
                 "wall_time_s": float(limit),

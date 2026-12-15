@@ -316,6 +316,9 @@ def build_backend(args: argparse.Namespace) -> tuple[Backend, Any]:
         study.close()
         raise SystemExit("another program (the desktop?) holds this study; use --attach to "
                          "work through it or --copy to work on an isolated copy")
+    for s_ in study.session.reconcile_interrupted():  # a previous server was interrupted
+        log.warning("reconciled interrupted operation %s (%s): %s",
+                    s_["operation_id"], s_["tool"], s_["action"])
     return LocalBackend(study), study
 
 

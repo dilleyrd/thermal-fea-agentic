@@ -293,6 +293,7 @@ class StudyController(QObject):
         self.open_run_command: Callable[[Path], Any] = self._spawn_viewer
         self.build_geometry: Callable[[], None] | None = None
         self.open_url: Callable[[Any], Any] = QDesktopServices.openUrl
+        self.side_overlay: list[Any] = []
         self._wire()
         self._timer = QTimer(self)
         self._timer.setInterval(500)
@@ -687,6 +688,27 @@ class StudyController(QObject):
             self.view.highlight(int(handle.get("dim", 1)), [int(t) for t in handle["tags"]])
         except Exception as exc:  # noqa: BLE001 (a stale handle must not break the window)
             _log.warning("cannot highlight %s: %s", handle, exc)
+        self.show_sides(handle.get("side_markers") or [])
+
+    def show_sides(self, markers: list[dict[str, Any]]) -> None:
+        """Label each side of a highlighted interface in the view (A10); [] clears it."""
+        from thermalfea.gui.scene import OverlayMarker
+
+        items = []
+        seen: set[tuple[str, int]] = set()
+        for m in markers:
+            key = (m["part"], int(m.get("curve", 0)))
+            if key in seen:
+                continue
+            seen.add(key)
+            area = m.get("area_m2")
+            text = f"{m['part']} side" + (f" ({area:.4g} m²)" if area else "")
+            items.append(OverlayMarker(float(m["x"]), float(m["y"]), text=text))
+        try:
+            self.view.set_overlay("study-sides", items)
+        except Exception as exc:  # noqa: BLE001 (presentation only)
+            _log.warning("cannot draw contact sides: %s", exc)
+        self.side_overlay = items
 
     def _on_selection(self, dim: int, tags: list) -> None:
         self.selection = {"dim": int(dim), "tags": [int(t) for t in tags],

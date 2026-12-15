@@ -5,6 +5,9 @@
 - S0–S5 are complete and verified deterministically.
 - S6 delivered E01, the external client, the frozen build, two live sets, the blind
   evaluation and the owner package.
+- S7 (after set 3, deterministic only): budget estimation, authorization paths, pre-dispatch
+  validation, recovery, E09 vertex edit, shapes, continuation, plots and side markers. See
+  [docs/qualification/readiness-report-rev2.md](docs/qualification/readiness-report-rev2.md).
 - **Live qualification below the release threshold** (sets 2 and 3: 9/12 automated). See
   [docs/qualification/live-results.md](docs/qualification/live-results.md) and
   [docs/CONTINUE.md](docs/CONTINUE.md).
