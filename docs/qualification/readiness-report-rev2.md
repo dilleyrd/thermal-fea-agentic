@@ -14,7 +14,7 @@ only.
 
 | Gate | Status |
 |---|---|
-| Foundation and Spec 02 regression | **Met.** The full suite of 3,250 tests passes and `ruff check .` is clean. |
+| Foundation and Spec 02 regression | **Met.** The full suite of 3,265 tests passes (3,263 core/spec02/GUI + 2 packaging) and `ruff check .` is clean. |
 | Deterministic E01–E24 (excluding E18) | **Met.** E09 now passes, including the seat-width change. A05, A10, A13 and A17 are Verified ([traceability](../requirements-traceability.md)). |
 | Live qualification, ≥ 11/12 | **Not met; unchanged.** Automated: set 1 4/12, set 2 9/12, set 3 9/12. Set 3 stays at 9/12 with E02-3-v3 a fail (OD-4). The threshold stays at 11/12 (OD-5). |
 | Blind qualification (E18) | **Not met; unchanged.** Round 3: 2/4 (2/3 valid) |
@@ -55,7 +55,48 @@ decision gives:
 
 For E06 the estimate is 10 solves per search. For two scenarios the recommended grant is 27.
 
-**Tests:** `test_s7_budget.py`, `test_s4_cooler.py`.
+**Tests:** `test_s7_budget.py`, `test_s4_cooler.py`, `test_s7_cr08_cr10.py`.
+
+### 6. Independent review corrections (CR-08, CR-09, CR-10)
+
+Following an independent review of commit `50bbbaf`, three computational authorization defects
+were reproduced deterministically and fixed in commit **`cfbff64`**
+(`cfbff641a9c4dcffaf885aa56b79403d25e019a0`):
+
+- **CR-08 (Recommended authorization vs effective search attempts):** Accepting
+  `grant_recommended` (27 solves for two E06 scenarios) now stores the recommended per-search
+  allocation (`15` solves) on the granted envelope, and `threshold_search` allows omitting
+  `max_attempts` to execute the authorized plan through full precision. Submitting an explicit
+  `max_attempts` below the estimated requirement (`10` solves for `target_width = 2e-5`) is
+  refused *before* any solve is dispatched (0 runs, 0 budget consumed) unless
+  `allow_reduced=true` is explicitly specified. Verified end-to-end through both E06 scenarios
+  (nominal and `0.8 ×` oil film) reaching `status == "bracketed"` within `2e-5 kg/s` inside
+  the 27-solve grant.
+- **CR-09 (Disjoint authorization envelopes & per-sample verification):** `threshold_search`
+  now requires a single active, unexpired, non-exhausted envelope covering the entire proposed
+  interval `[lo, hi]` (`authority.envelope_covers_interval`), rather than checking `lo` and
+  `hi` independently. In addition, each sampled value is verified against the bound envelope
+  before dispatch (`authority.verify_envelope_sample`), stopping immediately if an envelope
+  expires, is exhausted, becomes inactive, or is narrowed mid-search.
+- **CR-10 (Cumulative qualification authorization):** The simulated E06 analyst in
+  `scripts/live_trials.py` now performs cumulative accounting across all envelopes via
+  `authority.envelope_accounting` and `remaining_e06_allowance` so multiple decisions cannot
+  exceed the 40-solve protocol allowance. Replacement grants (`grant_kind="replacement"`,
+  `replaces_envelope_id`) deactivate the superseded envelope and credit back only its unused
+  remainder while retaining all already-used solves, whereas supplemental grants consume
+  allowance cumulatively on top of active and used solves.
+- **Tests:** 15 new deterministic regression tests in `tests/spec02/test_s7_cr08_cr10.py` (no
+  paid live inference).
+
+### 7. Windows executable verification
+
+- **Exact revision represented by `dist\ThermalFEA`:** commit **`cfbff64`**
+  (`cfbff641a9c4dcffaf885aa56b79403d25e019a0`) on branch `spec02-agentic`.
+- **Build:** `scripts/build_exe.ps1` (PyInstaller 6.22.3, Python 3.13.2, `dist\ThermalFEA`
+  392 MB, build time 114 s).
+- **Verification:** `scripts/smoke_exe.py --dist dist\ThermalFEA` passed (`cli: info ok;
+  solve ok, T = 300.000..400.000 K`; `gui: ok, 22 nodes, T = 300.000..400.000 K`) and
+  `tests/packaging/test_frozen.py` passed (2/2).
 
 ### 2. Authorization paths
 
@@ -154,11 +195,13 @@ decisions are appended as OD-4 and OD-5.
 
 ## 5. Delegation
 
-This revision used two Sonnet subagents:
+This revision used three subagents:
 
-- **S02-09:** polygon and circle shapes;
-- **S02-10:** deterministic plots.
+- **S02-09** (Sonnet): polygon and circle shapes;
+- **S02-10** (Sonnet): deterministic plots;
+- **S02-11** (Gemini Flash, Tier `[B]`): deterministic regression suite for CR-08, CR-09, and
+  CR-10 (`tests/spec02/test_s7_cr08_cr10.py`, 15 passed).
 
-The primary agent reviewed both and accepted them without correction
+The primary agent reviewed all three and accepted them without correction
 ([../subagent-log.md](../subagent-log.md)). The primary agent kept the authority, budget,
-recovery, harness and associative-geometry work.
+recovery, harness, CR-08–CR-10 core fixes, and associative-geometry work.

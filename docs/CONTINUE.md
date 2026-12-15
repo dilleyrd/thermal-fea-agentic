@@ -6,12 +6,16 @@ frozen; its notes are archived in [archive/](archive/)). **Plan** [../PLAN.md](.
 **Delegation log** [subagent-log.md](subagent-log.md). **Entry checks**
 [qualification/entry-checks.md](qualification/entry-checks.md).
 
-## START HERE (handoff for a new agent, as of `50bbbaf`, pushed)
+## START HERE (handoff for a new agent, as of `cfbff64`, local on `spec02-agentic`)
 
-**Where things stand.** Spec 02 is implemented. The last work was the owner's decisions after
-set 3, which were deterministic only: budget estimation, authorization paths, pre-dispatch
-validation, recovery, E09 vertex edit, shapes, `continue_run`, `plot_quantity` and Locate side
-markers. Full suite: **3,250 passed**, ruff clean. The current status document is
+**Where things stand.** Spec 02 is implemented. Following the owner's decisions after set 3
+(`50bbbaf`), an independent review identified three computational authorization defects
+(**CR-08**, **CR-09**, **CR-10**), which were reproduced deterministically, fixed in
+**`cfbff64`** (`cfbff641a9c4dcffaf885aa56b79403d25e019a0`), and verified with 15 new
+deterministic regression tests (`tests/spec02/test_s7_cr08_cr10.py`). The Windows executable
+(`dist\ThermalFEA`, 392 MB) was rebuilt and smoke-tested directly against **`cfbff64`**.
+Full suite: **3,265 passed** (3,263 core/spec02/GUI + 2 packaging), `ruff check .` clean.
+The current status document is
 [qualification/readiness-report-rev2.md](qualification/readiness-report-rev2.md).
 
 **Standing owner constraints (latest instructions):**
@@ -26,7 +30,7 @@ markers. Full suite: **3,250 passed**, ruff clean. The current status document i
 - **Commit locally; push only when asked; never merge into `main`.**
 - **Delegate economically.** Use Sonnet subagents for isolated modules with locked contracts.
   The primary agent verifies every result and logs it in [subagent-log.md](subagent-log.md);
-  the next ID is **S02-11**. Write that file with utf-8: a cp1252 write once truncated it. It
+  the next ID is **S02-12**. Write that file with utf-8: a cp1252 write once truncated it. It
   must stay larger than about 30 KB.
 
 **Qualification status (frozen):**
