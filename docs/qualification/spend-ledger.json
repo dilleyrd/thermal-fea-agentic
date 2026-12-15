@@ -20,6 +20,70 @@
   {
    "what": "set 2 (12 trials)",
    "usd": 12.46
+  },
+  {
+   "what": "trial E07-1-v3",
+   "usd": 0.8086
+  },
+  {
+   "what": "trial E02-1-v3",
+   "usd": 0.5967
+  },
+  {
+   "what": "trial E03-1-v3",
+   "usd": 0.9576
+  },
+  {
+   "what": "trial E06-1-v3",
+   "usd": 1.855
+  },
+  {
+   "what": "trial E07-2-v3",
+   "usd": 0.1438
+  },
+  {
+   "what": "trial E02-2-v3",
+   "usd": 1.7044
+  },
+  {
+   "what": "trial E03-2-v3",
+   "usd": 0.3405
+  },
+  {
+   "what": "trial E06-2-v3",
+   "usd": 1.1945
+  },
+  {
+   "what": "trial E03-C1-v3",
+   "usd": 0.5102
+  },
+  {
+   "what": "trial E02-3-v3",
+   "usd": 0.0
+  },
+  {
+   "what": "trial E03-3-v3",
+   "usd": 0.2719
+  },
+  {
+   "what": "trial E06-3-v3",
+   "usd": 1.698
+  },
+  {
+   "what": "trial E07-3-v3",
+   "usd": 0.4951
+  },
+  {
+   "what": "trial E03-C2-v3",
+   "usd": 0.1997
+  },
+  {
+   "what": "correction: trial E02-3-v3 client-reported cost not captured by the runner",
+   "usd": 0.4115
+  },
+  {
+   "what": "note: an aborted first blind launch (S02-07) may have spent an unmeasured amount",
+   "usd": 0.0
   }
  ]
 }

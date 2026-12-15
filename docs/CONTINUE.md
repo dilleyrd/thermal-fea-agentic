@@ -91,6 +91,19 @@ frozen; its notes are archived in [archive/](archive/)). **Plan** [../PLAN.md](.
 - `tests/gui/test_s2_desktop_u01.py`: 3 passed.
 - `tests/gui/test_study_views.py`: 17 passed.
 
+## Handoff state after set 3 (owner-authorized)
+
+- **Results:**
+  - Set 3: 9/12 automated, 9/11 valid adjudicated. The threshold is not met.
+  - Spend: USD 33.83 recorded of 40, plus a possible unmeasured orphan.
+- **Report:** `qualification/qualification-report.md`.
+- **Open owner questions:**
+  - the E06 envelope behavior (recommended: the envelope decision proposes the solves the
+    precision needs);
+  - the E02-3-v3 ruling;
+  - authorization for any further live set (about USD 12–14 needed; about USD 6 remains).
+- Not merged into `main`.
+
 ## Handoff state (end of 12-15 session)
 
 - **Qualification results:**

@@ -27,5 +27,11 @@ alone. The owner authorized set 3 (below) instead of re-scoring set 2.
 
 ## Set 3
 
-Set 3 is reported in [live-results.md](live-results.md), with automated deterministic,
-automated semantic and independent semantic adjudication results kept apart.
+Full table: [live-results.md](live-results.md). The independent semantic adjudication (S02-08
+public, S02-07 blind) agrees with every automated verdict except:
+
+| Trial | Automated | Adjudicated | Basis | Owner ruling needed |
+|---|---|---|---|---|
+| E02-3-v3 | fail | invalid (infrastructure) | The first turn was correct and the model was shown for review. The external client's resume call then failed with empty stderr, so no solve and no engineering answer were produced. A possible orphan from an aborted earlier launch may have contributed. | yes: invalid, or a fail counted in the denominator (§9.1 keeps timeouts in the denominator) |
+
+Set 3 automated: **9/12**. Adjudicated: **9/11 valid**, if E02-3-v3 is ruled invalid.

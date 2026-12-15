@@ -45,7 +45,7 @@ QT_QPA_PLATFORM=offscreen MPLBACKEND=Agg OMP_NUM_THREADS=1 .venv\Scripts\python 
 | A26 | requirement rows, margins, uncertainty, versioned requirements, independence | E15, E11 | Verified |
 | A27 | budgets, `admit` estimate vs remaining, wall-time charging | E16 | Verified |
 | A28 | `selection_context` (selected object only); bridge gives the same scope | E17 | Verified |
-| A29 | live protocol, harness, blind evaluators (two rounds) | [qualification/live-results.md](qualification/live-results.md) | Set 1: 4/12. Set 2: 9/12 (frozen scoring). **Below the 11/12 threshold; see the owner decisions requested there** |
+| A29 | live protocol, harness v3, three blind evaluators, independent semantic adjudication | [qualification/qualification-report.md](qualification/qualification-report.md) | Automated: set 1 4/12, set 2 9/12, set 3 9/12. Adjudicated: 11/11 valid in set 2, 9/11 valid in set 3. **Threshold (11/12) not met** |
 | A30 | Study menu: new/open/copy/resume/limits; examples; no code | E19; walkthrough | Verified (det.). Live behavior in live-results. **Human acceptance (U01–U05) not yet performed** |
 | A31 | proposal detail: changes, targets, area, assumptions, invalidations, status words | `test_study_views.py`, E20 | Verified |
 | A32 | DocumentStore single writer; manual and undo journaled; stale invalidation | E19, E20 | Verified |
@@ -74,7 +74,7 @@ QT_QPA_PLATFORM=offscreen MPLBACKEND=Agg OMP_NUM_THREADS=1 .venv\Scripts\python 
 | E15 | `test_e15_*` | pass |
 | E16 | `test_e16_*` | pass |
 | E17 | `test_e17_*` | pass |
-| E18 | blind evaluators S02-04 (set 1: 1/4) and S02-06 (set 2: 2/4 frozen; 3/4 by the evaluator's ruling) | live; not met |
+| E18 | blind evaluators S02-04 (1/4), S02-06 (2/4; 3/4 adjudicated), S02-07 (2/4; 2/3 valid) | live; not met |
 | E19 | `test_e19_*` | pass |
 | E20 | `test_e20_*` | pass |
 | E21 | `test_e21_*` (cancel, accept, partition); `test_s6_u02_partition.py` (parametric split, U02) | pass. Polygon parts cannot be partitioned (refused with an explanation) |
