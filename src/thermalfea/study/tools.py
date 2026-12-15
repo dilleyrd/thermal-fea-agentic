@@ -1433,3 +1433,194 @@ def _applicability(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
     return {"revision": rev, "streams": rows, "note": (
         "with constant films the solved case checks the heat-exchanger model, not a "
         "correlation; a correlation run needs these checks at its operating point")}
+
+
+@tool("propose_partition", "Propose a partition of a part", "propose",
+      "Split a rectangular part into two rectangles at a coordinate (axis x or y), keeping "
+      "one part, its material and every engineering-role target (which then resolve to both "
+      "segments). Needed before a load can apply to only part of a face. Remeshing follows. "
+      "Parameter-driven parts are not partitioned this way (use the packaged split template).",
+      {"part": {"type": "string"}, "axis": {"type": "string", "enum": ["x", "y"]},
+       "at": _VALUE, "variant": {"type": "string"}, "apply": {"type": "boolean"}},
+      ["part", "axis", "at"])
+def _partition(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    from ..model.geometry_ops import Rectangle
+    from .methods.refcheck import _rect
+
+    variant = args.get("variant")
+    model, _rev = _model(ctx, variant)
+    uid = build.part_uid(model, args["part"])
+    part = next(p for p in model.parts if p.uid == uid)
+    bound = [str(b.get("target", "")) for b in (model.bindings or [])
+             if str(b.get("target", "")).startswith("geometry/")]
+    try:
+        rect = _rect(model, part.name)
+    except ModelError:
+        rect = None
+    if rect is None and not bound:
+        raise ModelError(f"{part.name} is not a single rectangle; only rectangular parts can "
+                         "be partitioned by this operation")
+    if rect is None or any(t.startswith(f"geometry/{rect.id}/") for t in bound):
+        raise ModelError(f"{part.name} is parameter-driven (its geometry is bound to model "
+                         "parameters); partitioning it would break those bindings. Start from "
+                         "a split template (e.g. oil_cooler_split) on a separate study instead")
+    at = build.si(args["at"], "length", "partition coordinate")
+    lo, size = (rect.x, rect.width) if args["axis"] == "x" else (rect.y, rect.height)
+    if not lo + 1e-9 < at < lo + size - 1e-9:
+        raise ModelError(f"the partition coordinate must lie strictly inside {part.name}")
+    body_sel = next(s_ for s_ in part.selections
+                    if (model.selections[s_].recipe or {}).get("op") == rect.id)
+    a_id, b_id = f"{rect.id}_a", f"{rect.id}_b"
+    if args["axis"] == "x":
+        a = Rectangle(id=a_id, x=rect.x, y=rect.y, width=at - rect.x, height=rect.height)
+        b = Rectangle(id=b_id, x=at, y=rect.y, width=rect.x + rect.width - at,
+                      height=rect.height)
+    else:
+        a = Rectangle(id=a_id, x=rect.x, y=rect.y, width=rect.width, height=at - rect.y)
+        b = Rectangle(id=b_id, x=rect.x, y=at, width=rect.width,
+                      height=rect.y + rect.height - at)
+
+    def mutate(m: Model) -> None:
+        i = next(k for k, op in enumerate(m.geometry) if getattr(op, "id", None) == rect.id)
+        m.geometry[i:i + 1] = [a, b]
+        m.selections[body_sel].recipe = {"union": [{"op": a_id}, {"op": b_id}]}
+
+    cls, reason = _draft_or(ctx, model, "consequential", variant)
+    prop = ctx.session.propose(
+        tool="propose_partition", args=args,
+        title=f"Partition {part.name} at {args['axis']} = {at:g} m",
+        mutate=mutate, cls=cls, reason=reason, variant=variant,
+        targets=[{"part": part.name, "axis": args["axis"], "at_m": at,
+                  "consequence": "geometry rebuild and remesh; targets defined by role "
+                                 "resolve to both segments; earlier results become historical"}])
+    return _proposal_result(ctx, prop, auto_apply=args.get("apply", True))
+
+
+@tool("propose_exclusion", "Propose excluding part of a load's target", "propose",
+      "Remove a region (a selector, or the analyst's viewport pick) from an existing load's "
+      "target, e.g. a face covered by an insulating collar. The preview gives the affected "
+      "length and area before and after and the boundary left uncovered. Removing a film is "
+      "not the same as insulating: the result asks which law applies to the excluded region. "
+      "If the region is not a whole segment, the result asks for a partition first.",
+      {"load": {"type": "string"}, "exclude": _SELECTOR, "use_selection": {"type": "boolean"},
+       "variant": {"type": "string"}, "apply": {"type": "boolean"}},
+      ["load"])
+def _exclusion(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    variant = args.get("variant")
+    model, _rev = _model(ctx, variant)
+    bc = next((b for b in model.bcs if b.name == args["load"]), None)
+    if bc is None:
+        raise ModelError(f"no load named {args['load']!r}")
+    built = ctx.session.built(model)
+    before = inspect.target_facts(model, built, bc.selection)
+    work = copy.deepcopy(model)
+    if args.get("use_selection"):
+        picked = ctx.selection()
+        if not picked or not picked.get("tags"):
+            raise ModelError("nothing is selected in the viewport")
+        tags = {int(t) for t in picked["tags"]}
+        if not tags <= set(before["highlight"]["tags"]):
+            raise ModelError("the selected geometry is not part of this load's target")
+        facts = api_inspect(model, built)
+        sub = {"union": [_entity_recipe(facts, t) for t in sorted(tags)]}
+    elif "exclude" in args:
+        sub = build.selector_recipe(work, args["exclude"])
+    else:
+        raise ModelError("say what to exclude: a selector or the viewport selection")
+    old = model.selections[bc.selection].recipe
+    if not old:
+        raise ModelError(f"{bc.name}'s target is a fixed list of entities, not a rule")
+    probe = "__exclude_probe__"
+    build.add_curve_selection(work, probe, sub)
+    removed = inspect.target_facts(work, ctx.session.built(work), probe)
+    if removed["members"] == 0:
+        if "exclude" in args:
+            ex = args["exclude"]
+            return {"status": "needs_decision", "code": "partition_required", "committed": False,
+                    "message": ("the region to exclude is not a whole boundary segment of "
+                                f"{bc.name}; a partition of the owning part at the region's "
+                                "end is needed first (propose_partition), which rebuilds the "
+                                "geometry and remeshes"),
+                    "region": ex, "current_target": before}
+        raise ModelError("the selection does not match any segment of the load")
+    new_recipe = {"difference": [old, sub]}
+    build.add_curve_selection(work, bc.selection, new_recipe)
+    after = inspect.target_facts(work, ctx.session.built(work), bc.selection)
+
+    def mutate(m: Model) -> None:
+        build.add_curve_selection(m, bc.selection, new_recipe)
+
+    a0 = (before.get("physical_area") or {}).get("value") or 0.0
+    a1 = (after.get("physical_area") or {}).get("value") or 0.0
+    target = {"load": bc.name, "kind": type(bc).__name__,
+              "area_before_m2": a0, "area_after_m2": a1, "removed_area_m2": a0 - a1,
+              "length_before_m": (before.get("geometric_measure") or {}).get("value"),
+              "length_after_m": (after.get("geometric_measure") or {}).get("value"),
+              "removed": removed, "highlight": removed["highlight"],
+              "left_uncovered": "the excluded region gets no load; without another "
+                                "assignment it is implicitly insulated (zero flux)"}
+    prop = ctx.session.propose(
+        tool="propose_exclusion", args=args,
+        title=f"Exclude {a0 - a1:.4g} m^2 from '{bc.name}'", mutate=mutate,
+        cls="consequential", reason="changing where a boundary law applies needs the analyst",
+        targets=[target], variant=variant,
+        decisions=[{"question": "What law applies on the excluded region (e.g. under an "
+                                "insulating collar): adiabatic, a contact to a modeled collar, "
+                                "or a reduced film? Excluding the film does not by itself "
+                                "approve insulation."}])
+    return _proposal_result(ctx, prop, auto_apply=args.get("apply", True))
+
+
+def api_inspect(model: Model, built: Any) -> dict[str, Any]:
+    from .. import api
+
+    return api.inspect_geometry(model, built)
+
+
+def _entity_recipe(facts: dict[str, Any], tag: int) -> dict[str, Any]:
+    b = next(e for e in facts["boundaries"] if int(e["tag"]) == tag)
+    x0, y0, _z0, x1, y1, _z1 = b["bounds"]
+    return {"status": "shared" if len(b.get("domains", [])) > 1 else "exterior",
+            "x": [x0, x1], "y": [y0, y1], "tolerance": 1e-9}
+
+
+CAPABILITIES = {
+    "fluid_front_arrival": {
+        "supported": False,
+        "why": ("the coupled streams are quasi-steady 1-D energy balances: the fluid has no "
+                "transport storage or delay, so a temperature front reaches every point of the "
+                "stream instantly; a smaller time step cannot supply the missing physics"),
+        "can_compute": "the wall and solid temperature response to instantaneous fluid "
+                       "temperatures (transient conduction with quasi-steady streams)",
+        "needs": "a transport (advection) model with fluid storage, or an independent "
+                 "residence-time estimate L*A*rho/m_dot labelled as such (only on request)",
+    },
+    "time_step_refinement_for_missing_physics": {
+        "supported": False,
+        "why": "time refinement reduces temporal discretization error of the equations solved; "
+               "it does not add physics the formulation lacks",
+        "can_compute": "temporal convergence of the modeled quantities (M2)",
+        "needs": "a formulation that contains the phenomenon",
+    },
+    "3d": {"supported": False, "why": "the solver is 2D planar or axisymmetric",
+           "can_compute": "2D sections with stated depth or revolution", "needs": "a 3D model"},
+    "cfd": {"supported": False, "why": "flow fields are not solved; films come from values or "
+            "correlations", "can_compute": "conduction with film or stream boundary models",
+            "needs": "a CFD analysis"},
+    "phase_change": {"supported": False, "why": "phase change is on hold in this build",
+                     "can_compute": "sensible heating only", "needs": "a later release"},
+    "steady_conduction": {"supported": True, "why": "", "can_compute": "steady temperatures, "
+                          "heat flows, contact jumps", "needs": ""},
+    "transient_conduction": {"supported": True, "why": "", "can_compute": "temperature and heat "
+                             "flow histories, stored energy", "needs": ""},
+}
+
+
+@tool("check_capability", "Can the model answer this?", "read",
+      "Ask whether ThermalFEA's formulation can answer a kind of question before trying. "
+      "Keys: " + ", ".join(sorted(CAPABILITIES)) + ". Returns supported, why, what it can "
+      "compute instead and what extra physics or evidence would be needed.",
+      {"phenomenon": {"type": "string", "enum": sorted(CAPABILITIES)}}, ["phenomenon"])
+def _capability(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    return {"phenomenon": args["phenomenon"], **CAPABILITIES[args["phenomenon"]],
+            "solves": 0}

@@ -107,8 +107,8 @@
         "name": "joint_1",
         "selection": "joint_1",
         "sides": [
-          "1568a79f4556401f8c228497bcf7a424",
-          "86da538e08654d76aa75aed4170c6517"
+          "e47b6bdc15564e039e13564375231528",
+          "974baaf92dfd4d51888c82094ea89ef0"
         ],
         "uid": "d376137d5b8d5d38a77d5555940d3495"
       },
@@ -121,8 +121,8 @@
         "name": "joint_2",
         "selection": "joint_2",
         "sides": [
-          "1568a79f4556401f8c228497bcf7a424",
-          "2b9f48e5a4024164a4a2df334a5c75fd"
+          "e47b6bdc15564e039e13564375231528",
+          "9e47fee0b14442fab83195e0aea98562"
         ],
         "uid": "01cd36065cd8544ea14d37f7d0966a32"
       },
@@ -135,8 +135,8 @@
         "name": "joint_3",
         "selection": "joint_3",
         "sides": [
-          "1568a79f4556401f8c228497bcf7a424",
-          "2b9f48e5a4024164a4a2df334a5c75fd"
+          "e47b6bdc15564e039e13564375231528",
+          "9e47fee0b14442fab83195e0aea98562"
         ],
         "uid": "33189cdec7b252cfb44d999bf903376b"
       },
@@ -149,8 +149,8 @@
         "name": "joint_4",
         "selection": "joint_4",
         "sides": [
-          "81f444885f1041bc8185ee30fa4ea75e",
-          "2b9f48e5a4024164a4a2df334a5c75fd"
+          "99872d4c32314e5bb755570e39e976d6",
+          "9e47fee0b14442fab83195e0aea98562"
         ],
         "uid": "97fca57fef0257788858547440c9ddc0"
       },
@@ -163,8 +163,8 @@
         "name": "joint_5",
         "selection": "joint_5",
         "sides": [
-          "85e2d0da5e694a3789d6d8d274287ffd",
-          "1b4e85a196704e799c8826df099405b9"
+          "912145c4a5fe4efa91e4f92c4a48d52f",
+          "3681dc4bc4ad407293209cafca1fbfbf"
         ],
         "uid": "9f93ba6a24f55d669070581af382e9fe"
       },
@@ -177,8 +177,8 @@
         "name": "joint_6",
         "selection": "joint_6",
         "sides": [
-          "1568a79f4556401f8c228497bcf7a424",
-          "81f444885f1041bc8185ee30fa4ea75e"
+          "e47b6bdc15564e039e13564375231528",
+          "99872d4c32314e5bb755570e39e976d6"
         ],
         "uid": "77857d0c3e315c2092029dec6a90e826"
       }
@@ -458,7 +458,7 @@
         "selections": [
           "casing"
         ],
-        "uid": "1568a79f4556401f8c228497bcf7a424"
+        "uid": "e47b6bdc15564e039e13564375231528"
       },
       {
         "linked": false,
@@ -466,7 +466,7 @@
         "selections": [
           "barrier"
         ],
-        "uid": "81f444885f1041bc8185ee30fa4ea75e"
+        "uid": "99872d4c32314e5bb755570e39e976d6"
       },
       {
         "linked": false,
@@ -474,7 +474,7 @@
         "selections": [
           "stud"
         ],
-        "uid": "86da538e08654d76aa75aed4170c6517"
+        "uid": "974baaf92dfd4d51888c82094ea89ef0"
       },
       {
         "linked": false,
@@ -482,7 +482,7 @@
         "selections": [
           "nut"
         ],
-        "uid": "85e2d0da5e694a3789d6d8d274287ffd"
+        "uid": "912145c4a5fe4efa91e4f92c4a48d52f"
       },
       {
         "linked": false,
@@ -490,7 +490,7 @@
         "selections": [
           "flange_inner"
         ],
-        "uid": "2b9f48e5a4024164a4a2df334a5c75fd"
+        "uid": "9e47fee0b14442fab83195e0aea98562"
       },
       {
         "linked": false,
@@ -498,7 +498,7 @@
         "selections": [
           "flange_band"
         ],
-        "uid": "1b4e85a196704e799c8826df099405b9"
+        "uid": "3681dc4bc4ad407293209cafca1fbfbf"
       },
       {
         "linked": false,
@@ -506,7 +506,7 @@
         "selections": [
           "flange_outer"
         ],
-        "uid": "6c3eef58f38b424bbbc002d2ee8b3832"
+        "uid": "42910ddd391c404c898a843a9ff02d93"
       },
       {
         "linked": false,
@@ -514,7 +514,7 @@
         "selections": [
           "shell"
         ],
-        "uid": "6ee8d0a7825c42cebcbdcb78985802b8"
+        "uid": "0195a46d222a4ed68048641ad5be3239"
       },
       {
         "linked": false,
@@ -522,7 +522,7 @@
         "selections": [
           "liner"
         ],
-        "uid": "581e0d45bdec48ffa9392ceb64663e20"
+        "uid": "95b07c641cec47a082356399069606e3"
       }
     ],
     "regions": [
@@ -530,7 +530,7 @@
         "material": "Stainless steel 304",
         "material_angle": 0.0,
         "name": "",
-        "part_id": "1568a79f4556401f8c228497bcf7a424",
+        "part_id": "e47b6bdc15564e039e13564375231528",
         "selection": "casing",
         "thickness": 1.0,
         "uid": "fda97749e4835e1e8b26864f637bd0b3"
@@ -539,7 +539,7 @@
         "material": "Stainless steel 304",
         "material_angle": 0.0,
         "name": "",
-        "part_id": "81f444885f1041bc8185ee30fa4ea75e",
+        "part_id": "99872d4c32314e5bb755570e39e976d6",
         "selection": "barrier",
         "thickness": 1.0,
         "uid": "0215c75416c550a787708c1461b7c289"
@@ -548,7 +548,7 @@
         "material": "Carbon steel AISI 1010",
         "material_angle": 0.0,
         "name": "",
-        "part_id": "86da538e08654d76aa75aed4170c6517",
+        "part_id": "974baaf92dfd4d51888c82094ea89ef0",
         "selection": "stud",
         "thickness": 1.0,
         "uid": "e03056bdb51154739bd607d820a5875e"
@@ -557,7 +557,7 @@
         "material": "Carbon steel AISI 1010",
         "material_angle": 0.0,
         "name": "",
-        "part_id": "85e2d0da5e694a3789d6d8d274287ffd",
+        "part_id": "912145c4a5fe4efa91e4f92c4a48d52f",
         "selection": "nut",
         "thickness": 1.0,
         "uid": "4d76330e792f57bebf0e1f995ef58813"
@@ -566,7 +566,7 @@
         "material": "Stainless steel 304",
         "material_angle": 0.0,
         "name": "",
-        "part_id": "2b9f48e5a4024164a4a2df334a5c75fd",
+        "part_id": "9e47fee0b14442fab83195e0aea98562",
         "selection": "flange_inner",
         "thickness": 1.0,
         "uid": "187b2651fa7e58fdb31416bf6fdbfb05"
@@ -575,7 +575,7 @@
         "material": "Flange band G",
         "material_angle": 0.0,
         "name": "",
-        "part_id": "1b4e85a196704e799c8826df099405b9",
+        "part_id": "3681dc4bc4ad407293209cafca1fbfbf",
         "selection": "flange_band",
         "thickness": 1.0,
         "uid": "4fe5ef4b03505c339f4bd514146455af"
@@ -584,7 +584,7 @@
         "material": "Stainless steel 304",
         "material_angle": 0.0,
         "name": "",
-        "part_id": "6c3eef58f38b424bbbc002d2ee8b3832",
+        "part_id": "42910ddd391c404c898a843a9ff02d93",
         "selection": "flange_outer",
         "thickness": 1.0,
         "uid": "934a6f98d2f45c91ab5d0d59065f319d"
@@ -593,7 +593,7 @@
         "material": "Stainless steel 304",
         "material_angle": 0.0,
         "name": "",
-        "part_id": "6ee8d0a7825c42cebcbdcb78985802b8",
+        "part_id": "0195a46d222a4ed68048641ad5be3239",
         "selection": "shell",
         "thickness": 1.0,
         "uid": "e7f82edae1695b41ba2c6c5fa9f6d4bb"
@@ -602,7 +602,7 @@
         "material": "Stainless steel 304",
         "material_angle": 0.0,
         "name": "",
-        "part_id": "581e0d45bdec48ffa9392ceb64663e20",
+        "part_id": "95b07c641cec47a082356399069606e3",
         "selection": "liner",
         "thickness": 1.0,
         "uid": "32f8169f953252feb3e565b2365494e5"
@@ -1845,8 +1845,8 @@
         "expectations": {
           "nonempty": true,
           "owners": [
-            "1568a79f4556401f8c228497bcf7a424",
-            "2b9f48e5a4024164a4a2df334a5c75fd"
+            "e47b6bdc15564e039e13564375231528",
+            "9e47fee0b14442fab83195e0aea98562"
           ]
         },
         "fingerprints": [
@@ -1870,8 +1870,8 @@
         ],
         "name": "joint_2",
         "recipe": {
-          "adjacent_owner": "2b9f48e5a4024164a4a2df334a5c75fd",
-          "owner": "1568a79f4556401f8c228497bcf7a424",
+          "adjacent_owner": "9e47fee0b14442fab83195e0aea98562",
+          "owner": "e47b6bdc15564e039e13564375231528",
           "radius": [
             0.5650000000000001,
             0.685
@@ -1893,8 +1893,8 @@
         "expectations": {
           "nonempty": true,
           "owners": [
-            "1568a79f4556401f8c228497bcf7a424",
-            "2b9f48e5a4024164a4a2df334a5c75fd"
+            "e47b6bdc15564e039e13564375231528",
+            "9e47fee0b14442fab83195e0aea98562"
           ]
         },
         "fingerprints": [
@@ -1918,8 +1918,8 @@
         ],
         "name": "joint_3",
         "recipe": {
-          "adjacent_owner": "2b9f48e5a4024164a4a2df334a5c75fd",
-          "owner": "1568a79f4556401f8c228497bcf7a424",
+          "adjacent_owner": "9e47fee0b14442fab83195e0aea98562",
+          "owner": "e47b6bdc15564e039e13564375231528",
           "radius": [
             0.55,
             0.5650000000000001

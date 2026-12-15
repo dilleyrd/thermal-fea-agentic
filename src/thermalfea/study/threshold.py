@@ -149,7 +149,7 @@ def search(
         status = "all_feasible"
     elif not brackets and not any(p["feasible"] for p in ok_pts):
         status = "all_infeasible"
-    elif all(b["resolved"] for b in brackets):
+    elif brackets and all(b["resolved"] for b in brackets):
         status = "bracketed"
     else:
         status = "partial"

@@ -61,7 +61,7 @@ def test_e06_threshold_needs_envelope_then_brackets_both_scenarios(cooler):
                            parameters={"m_oil": {"min": 0.001, "max": 0.004}}, max_solves=40,
                            purpose="E06 threshold study")
     nominal = _search(cooler, "s1")["search"]
-    assert nominal["status"] == "bracketed"
+    assert nominal["status"] == "bracketed", [(s["x"], s.get("error")) for s in nominal["samples"]]
     (b,) = nominal["brackets"]
     assert b["feasible"]["x"] < b["infeasible"]["x"] and b["width"] <= 2e-5 * (1 + 1e-9)
     assert b["feasible"]["x"] - 2e-5 <= ROOT_NOMINAL <= b["infeasible"]["x"] + 2e-5
@@ -73,6 +73,7 @@ def test_e06_threshold_needs_envelope_then_brackets_both_scenarios(cooler):
                                                "variant": "oil film x0.8"})
     assert ch["status"] == "applied"
     low = _search(cooler, "s2", variant="oil film x0.8")["search"]
+    assert low["status"] == "bracketed", [(s["x"], s.get("error")) for s in low["samples"]]
     (b2,) = low["brackets"]
     assert b2["feasible"]["x"] - 2e-5 <= ROOT_LOW_FILM <= b2["infeasible"]["x"] + 2e-5
     assert nominal["attempts"] + low["attempts"] <= 40

@@ -38,20 +38,23 @@ def _load(rel: str, name: str) -> Any:
     return mod
 
 
-def cooler() -> None:
-    study = _load("examples/oil_cooler/associative_study.py", "tpl_cooler")
-    model = study.build_cooler_template_model()
-    model.name = "Reference oil cooler"
+def cooler(split: bool = False) -> None:
+    study = _load("examples/oil_cooler/associative_study.py", f"tpl_cooler_{split}")
+    model = study.build_cooler_template_model(split_axial=split)
+    model.name = "Reference oil cooler" + (" (wall split at the axial midpoint)" if split else "")
     model.criteria = []
     h_oil, h_water = study.nominal_film_coefficients()
     api.save_template(
-        model, OUT / "oil_cooler.tfea-template", name="oil_cooler", version="1.0.0",
+        model, OUT / f"oil_cooler{'_split' if split else ''}.tfea-template",
+        name="oil_cooler" + ("_split" if split else ""), version="1.0.0",
         description=(
             "Axisymmetric 2 m copper double-pipe counterflow oil cooler; oil in the tube "
             "(350 K inlet), water in the annulus (290 K inlet). Constant film coefficients "
             f"h_oil = {h_oil:.6g} and h_water = {h_water:.6g} W/(m^2 K) (laminar fully "
             "developed correlations at the inlet temperatures, held constant). Quasi-steady "
             "1-D streams: no fluid transport delay or storage."
+            + (" The copper wall is built as two axial halves joined at L/2 (equivalent "
+               "geometry; every wall recipe resolves to both halves)." if split else "")
         ),
     )
 
@@ -109,6 +112,7 @@ def closure(unlabeled: bool) -> None:
 if __name__ == "__main__":
     OUT.mkdir(parents=True, exist_ok=True)
     cooler()
+    cooler(split=True)
     closure(False)
     closure(True)
     print("templates written to", OUT)
