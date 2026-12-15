@@ -5,7 +5,7 @@
 - S0–S5 are complete and verified deterministically.
 - S6 delivered E01, the external client, the frozen build, two live sets, the blind
   evaluation and the owner package.
-- **Live qualification below the release threshold** (set 2: 9/12). See
+- **Live qualification below the release threshold** (sets 2 and 3: 9/12 automated). See
   [docs/qualification/live-results.md](docs/qualification/live-results.md) and
   [docs/CONTINUE.md](docs/CONTINUE.md).
 
