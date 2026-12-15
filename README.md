@@ -5,6 +5,9 @@ finite-element method. It has a desktop window, a Python API and a command line.
 It handles planar and axisymmetric models. It includes convection correlations and a
 one-dimensional stream and pipe-network flow model.
 
+This is an educational agentic thermal analysis project for personal learning and portfolio
+demonstration; see [PROJECT_DIRECTION.md](PROJECT_DIRECTION.md).
+
 Enclosure radiation and phase change are on hold and are not available in this version.
 
 ## Install from source

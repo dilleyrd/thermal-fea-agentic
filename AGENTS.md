@@ -1,72 +1,35 @@
-# Agentic ThermalFEA — Shared Coding Agent Guidelines
+# Working on ThermalFEA
 
-> **Canonical agent instructions** for **OpenAI Codex** (`AGENTS.md`), **Claude Code**
-> (`CLAUDE.md`), and **Gemini Antigravity** (`GEMINI.md`).
+Read [PROJECT_DIRECTION.md](PROJECT_DIRECTION.md) and [the short handoff](docs/CONTINUE.md) before planning work. Use the owner's latest request to determine the current increment. Older specifications, logs and plans supply technical context. They do not assign work.
 
-## Design Intent & Development Guidelines
+## Keep the change teachable
 
-1. **Personal learning and portfolio project:** Optimize for clarity, maintainability,
-   demonstrability, and ease of understanding.
-2. **Simplicity and reuse:** Prefer straightforward implementations with minimal dependencies
-   and abstractions. Reuse existing functionality wherever practical.
-3. **Scope discipline:** Avoid speculative extensibility, enterprise infrastructure,
-   comprehensive qualification systems, and functionality outside the requested increment.
-4. **Non-negotiable safeguards:** Preserve numerical correctness, human control of
-   consequential changes, credential protection, and inference spending limits.
-5. **Delivery and learning handoff:** When implementing an increment, provide a concise
-   explanation of:
-   - the architecture, files modified, principal functions, and execution flow;
-   - the specific code the owner should read to understand the implementation;
-   - a short exercise demonstrating the new capability.
-6. **Selective delegation:** Use subagents selectively for isolated tasks when economical.
-   The primary agent remains responsible for reviewing all subagent work and verifying tests.
-   Record delegated tasks briefly in `docs/subagent-log.md`.
-7. **Stop at increment completion:** Stop when the requested increment is complete. Record
-   additional ideas or follow-up opportunities in the **Backlog** section of
-   `docs/CONTINUE.md` rather than implementing them unprompted.
+- For a substantial change, briefly describe the problem, the smallest useful implementation, what can be reused and the cost of any new dependency. Proceed within the request.
+- Prefer the existing desktop controller, tool registry and solver. Introduce abstractions only when they solve a current problem. Preserve offline operation, numerical checks, analyst authority, data consent, secrets and spending controls.
+- Complete one requested increment. Leave unrelated opportunities in a short backlog note when useful. Do not start them automatically.
+- Use economical subagents only for isolated work when permitted and worthwhile. The primary agent inspects every delegated change, independently verifies it and remains responsible. Append one UTF-8 row per assignment to [the existing log](docs/subagent-log.md) under a compact table with columns **Task | Model | Outcome and primary check | Lesson**. Preserve earlier entries. Skip logging when no work was delegated.
 
-## Non-Negotiable Engineering & Safety Rules
+## Verify proportionately
 
-- **Numerical correctness:** Never derive or guess physics, invent material properties or
-  correlation constants, or weaken/delete verification tests (`docs/theory.md`,
-  `docs/verification.md`). Internal units are always SI with temperature in kelvin (K);
-  convert display units only at GUI/CLI/MCP/reporting boundaries (`thermalfea.core.units`).
-- **Human control:** Never bypass approval, envelope, or decision gates. Consequential model
-  edits, envelope grants, and budget changes remain explicit analyst actions
-  (`thermalfea.study.analyst`).
-- **Credentials & spend:** Never print, log, or commit API keys or secrets. Never initiate
-  paid live inference or exceed stated spending limits without explicit owner authorization.
-- **Layer boundaries (`tests/unit/test_layers.py`):**
-  - `core`, `materials`, `physics`, `convection`, `flow`, `solver`, and `post` never import
-    `gmsh`, `PySide6`, or `thermalfea.gui`.
-  - Only `geometry/` and `meshing/` import `gmsh` (via `GmshSession`).
-  - `gui/` contains no numerics, talks to the viewport via `SceneView`, mutates models via
-    `Document.edit()`, and follows `docs/gui-conventions.md`.
-- **Style & conventions:** Python 3.11+ type hints, NumPy-style docstrings stating SI units,
-  no `print()` in `src/` (use `logging`), line length ≤ 100, `ruff` clean (`E`, `F`, `W`, `I`,
-  `UP`, `B`), American spelling `"color"` in `src/`, `guide/`, and `examples/`.
-- **Features on hold:** Do not start enclosure radiation (M9) or phase change (M10.2) unless
-  explicitly requested.
+- Run focused offline tests for changed behavior and meaningful failures. Retain the existing suite. Run it at functional milestones or when changes affect shared numerical or authorization behavior. For documentation, check links and the diff.
+- Investigate invalid verified results, unauthorized changes, exposed credentials or uncontrolled spending immediately. Stop affected work if needed. Fix in-scope blockers to the primary demonstration. Record minor quirks separately. Do not turn rare edge cases into new projects.
+- No paid inference experiments without explicit owner authorization for that purpose and amount. Historical unspent allowances confer no permission. Do not push or merge without an explicit request.
+- Use GUI and plain-language textbook exercises for human evaluation. Automate low-level checks yourself.
 
-## Environment, Verification & Git Hygiene
+## Finish the increment
 
-- Use the project virtual environment only: `.venv\Scripts\python.exe`,
-  `.venv\Scripts\pytest.exe`, and `.venv\Scripts\ruff.exe`.
-- Run lint and tests before finishing code changes:
+Summarize the change, verification and known limits. For code changes, trace one request through the principal files and functions in reading order. Include a short exercise with an expected observation. Distinguish what was tested from what was inferred. Stop after the requested work.
+
+## Environment and engineering invariants
+
+- **Virtual environment (Windows):** Use `.venv\Scripts\python.exe`, `.venv\Scripts\pytest.exe` and `.venv\Scripts\ruff.exe` only.
+- **Offscreen test command:**
   ```powershell
   .\.venv\Scripts\ruff.exe check .
   $env:QT_QPA_PLATFORM="offscreen"; $env:MPLBACKEND="Agg"; $env:OMP_NUM_THREADS="1"
   .\.venv\Scripts\python.exe -m pytest -p no:faulthandler -p no:cacheprovider -q
   ```
-- Keep GUI tests offscreen (`QT_QPA_PLATFORM=offscreen`, Matplotlib `Agg` backend, never
-  `pyplot`).
-- Commit locally when appropriate; push only when asked; never force-push; never merge
-  `spec02-agentic` into `main` without owner authorization.
-
-## Key Reference Documents
-
-Read only what is relevant to the current increment:
-- `docs/CONTINUE.md` — Current branch status, handoff notes, and **Backlog**.
-- `docs/subagent-log.md` — Brief delegation log (Task, Model, Outcome, Lesson Learned).
-- `docs/ARCHITECTURE.md` — System scope, stack, and layer boundaries.
-- `docs/data-model.md`, `docs/theory.md`, `docs/verification.md`, `docs/gui-conventions.md`.
+- **Units & physics:** Internal units are SI with temperature in kelvin (K); convert display units only at GUI/CLI/MCP/reporting boundaries (`thermalfea.core.units`). Never guess physics or weaken verification tests.
+- **Layer boundaries (`tests/unit/test_layers.py`):** `core`, `materials`, `physics`, `convection`, `flow`, `solver` and `post` never import `gmsh`, `PySide6` or `thermalfea.gui`; only `geometry/` and `meshing/` import `gmsh` (via `GmshSession`); `gui/` contains no numerics, talks to the viewport via `SceneView`, mutates models via `Document.edit()`, and keeps Matplotlib on `Agg` (never `pyplot`).
+- **Code style:** Python 3.11+ type hints, NumPy-style docstrings stating SI units, no `print()` in `src/` (use `logging`), line length ≤ 100, `ruff` clean (`E`, `F`, `W`, `I`, `UP`, `B`), American spelling `"color"` in `src/`, `guide/` and `examples/`.
+- **Features on hold:** Do not start enclosure radiation (M9) or phase change (M10.2) unless explicitly requested.
