@@ -100,7 +100,9 @@ th{background:var(--band)}
 <ul>
 <li>The study title in bold, with the model status beside it, <span class="ui">Draft model</span> or <span class="ui">Confirmed model</span>, and the current <span class="ui">Revision</span>. In a draft, a <span class="ui">Confirm model</span> button (Proposals tab) appears, with the note “Confirming the model means later changes need your approval.”</li>
 <li>An Assistant line, such as “Assistant: <em>model name</em> · remote use authorized for this study”, “remote use not authorized”, or “Assistant not configured — the study works without it”.</li>
-<li>Your remaining limits, for example “Solves left 3 of 5”, along with refinements, turns and tool calls where they apply.</li>
+<li>Your remaining limits, for example “Solves left 3 of 5”, along with refinements, turns, tool calls and solver time left.</li>
+<li>A line saying what is waiting for you (decisions and proposals) and the latest run with whether it is current or historical.</li>
+<li>To see or change the limits before you start, use <span class="ui">Study</span> &gt; <span class="ui">Study limits…</span>. It shows each limit with what has been used, and only you can change it.</li>
 <li>The <span class="ui">Stop</span> button. After a stop it reads <span class="ui">Resume</span>, with “Stopped” and the reason beside it.</li>
 </ul>
 
@@ -222,10 +224,10 @@ th{background:var(--band)}
 <p class="ex">Find the highest demonstrated oil flow that meets 325 K at the oil outlet between 0.001 and 0.004 kg/s. Hold cooling water at 0.003 kg/s. How sensitive is your answer to a 20% lower oil film coefficient?</p>
 <p><span class="tag">Steps.</span></p>
 <ol>
-<li>Send the request. In Plan &amp; decisions and Proposals, check the assumptions, constraints and the solve limits. Authorize the investigation once.</li>
+<li>Send the request. In Plan &amp; decisions and Proposals, check the assumptions, constraints and the solve limits. When the assistant needs to vary the flow, a decision appears asking you to grant that range and number of solves. Choose “Grant” once to authorize the investigation.</li>
 <li>Watch Runs and the header limits. Inspect a limiting run with Open in new window.</li>
 <li>Compare the two film scenarios. Add a minimum heat-duty requirement and ask which existing cases satisfy both. Stored evidence should be re-evaluated first, and new computation authorized separately.</li>
-<li>On a copy, ask for a limit of two solve attempts. Press Stop mid-investigation, or let the limit run out. Ask what remains unknown, then recover the baseline.</li>
+<li>On a copy, set the solve attempts to two in <span class="ui">Study limits…</span>, or ask for it. Press Stop mid-investigation, or let the limit run out. Ask what remains unknown, then recover the baseline.</li>
 </ol>
 <p><span class="tag">Observe.</span></p>
 <ul>

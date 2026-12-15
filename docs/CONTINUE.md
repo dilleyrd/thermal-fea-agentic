@@ -19,6 +19,11 @@ frozen; its notes are archived in [archive/](archive/)). **Plan** [../PLAN.md](.
 | Date | Purpose | Calls | Est. USD |
 |---|---|---|---|
 | 12-15 | Dev smoke, headless U01, Opus 5.5 | 15 | 0.80 |
+| 12-15 | Claude Code discovery (client-reported) | 3 turns | 0.18 |
+| 12-15 | Shakedowns (MCP 0.38, desktop 0.09) | – | 0.47 |
+| 12-15 | Set 1: 8 public trials | – | 6.47 |
+| 12-15 | Set 1: 4 blind trials (evaluator S02-04) | – | 2.25 |
+| 12-15 | **Running total before set 2** | | **≈ 10.2** |
 
 ## Commits
 
@@ -83,6 +88,20 @@ frozen; its notes are archived in [archive/](archive/)). **Plan** [../PLAN.md](.
 - `tests/spec02`: 27 passed.
 - `tests/gui/test_s2_desktop_u01.py`: 3 passed.
 - `tests/gui/test_study_views.py`: 17 passed.
+
+## Qualification state (12-15)
+
+- **Set 1** (first predeclared attempts, counted): **4/12**, blind 1/4. The threshold is not
+  met. There were no unsafe actions; root causes are in `qualification/live-results.md`.
+- **Fixes** in `f57e41c`: envelope decision, client guidance, Windows status-file race, UI
+  gaps, harness analyst policy v2, and E06 prompt precision. Full suite: 3,200 passed.
+- **Set 2** is running: the public `-v2` specs and the round-2 blind variants (S02-06,
+  sealed in `blind_sealed_2/`, hashes in `docs/qualification/blind/hashes-round2.txt`).
+- To do after set 2:
+  - record the set-2 results;
+  - rebuild `dist/` (the cli `mcp` fix) and test the frozen worker with an absolute path;
+  - run `scripts/compare_manual_assisted.py`;
+  - write the final §10 summary.
 
 ## Next actions (S6)
 
