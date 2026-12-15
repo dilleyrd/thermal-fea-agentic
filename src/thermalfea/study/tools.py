@@ -1003,6 +1003,15 @@ def _run_case(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
     if not gate["admit"]:
         return {"status": "refused", "code": "budget_insufficient", "committed": False,
                 "message": gate["reason"], "planner": gate}
+    same = [r for r in ctx.record.data["runs"].values()
+            if r.get("case_physical") == physical_digest(to_json(model))
+            and r.get("state") in ("failed", "timeout")]
+    if len(same) >= 2 and same[-1].get("error") == same[-2].get("error"):
+        return {"status": "refused", "code": "repeated_failure", "committed": False,
+                "message": ("this exact case failed twice with the same error; it is paused. "
+                            "Diagnose the cause and change the model (or ask the analyst) "
+                            "before another attempt"),
+                "failures": [{k: r.get(k) for k in ("run_id", "error")} for r in same[-2:]]}
     data = to_json(model)
     run = ctx.jobs.submit(data, label=args["label"], variant=variant,
                           basis_physical=basis,
@@ -1170,10 +1179,23 @@ def _requirement_to_criterion(model: Model, req: dict[str, Any], i: int
       "recommendation status (verdicts come only from the application).",
       {"run_ids": {"type": "array", "items": {"type": "string"}},
        "requirements": {"type": "array"}},
-      ["run_ids", "requirements"])
+      ["run_ids"])
 def _evaluate(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
     from .. import api
 
+    registered = ctx.record.data["requirements"]["current"]
+    if "requirements" not in args:
+        if not registered:
+            raise ModelError("no requirements are registered; give them or use "
+                             "set_requirements")
+        args = dict(args, requirements=copy.deepcopy(registered))
+    elif registered:
+        changed = _relaxations(registered, args["requirements"])
+        if changed:
+            raise AuthorityError("criterion_change_requires_analyst",
+                                 "these requirements differ from the registered ones: "
+                                 + "; ".join(changed) + ". Use set_requirements; a relaxation "
+                                 "needs the analyst")
     tables = []
     for run_id in args["run_ids"]:
         run, results, model = _results(ctx, run_id)
@@ -1421,7 +1443,7 @@ def _stream_change(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
 def _applicability(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
     from . import references
 
-    model, rev = _model(ctx, args.get("variant"))
+    model, rev = _effective(ctx, args.get("variant"))
     rows = []
     for s in model.streams:
         mdot = s.mass_flow(0.0) if s.mass_flow is not None else None
@@ -1634,3 +1656,195 @@ CAPABILITIES = {
 def _capability(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
     return {"phenomenon": args["phenomenon"], **CAPABILITIES[args["phenomenon"]],
             "solves": 0}
+
+
+@tool("refinement_study", "Mesh or time refinement study", "run",
+      "Solve the same case at three or more systematically refined levels and judge the "
+      "sequence of one quantity (M2): spatial (mesh sizes scaled by each factor, divisions "
+      "scaled inversely) or temporal (fixed time step dt0 x factor). Counts the refinement "
+      "budget. Returns the verdict with element counts and the underlying data.",
+      {"kind": {"type": "string", "enum": ["spatial", "temporal"]},
+       "factors": {"type": "array", "items": {"type": "number"}},
+       "quantity": {"type": "object"}, "tolerance": {"type": "number"},
+       "unit": {"type": "string"}, "dt0": _VALUE, "variant": {"type": "string"}},
+      ["kind", "factors", "quantity", "tolerance", "unit"])
+def _refinement(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    from .. import api
+
+    factors = [float(f) for f in args["factors"]]
+    if len(factors) < 3 or any(f <= 0 for f in factors):
+        raise ModelError("give at least three positive refinement factors (coarse to fine)")
+    if any(b >= a for a, b in zip(factors, factors[1:], strict=False)):
+        raise ModelError("factors must decrease (each level finer than the previous)")
+    authority.consume(ctx.record, "refinements", len(factors) - 1)
+    variant = args.get("variant")
+    model, rev = _effective(ctx, variant)
+    basis = physical_digest(to_json(_model(ctx, variant)[0]))
+    if args["kind"] == "temporal":
+        if model.solution.kind != "transient" or "dt0" not in args:
+            raise ModelError("a temporal study needs a transient case and dt0")
+        dt0 = build.si(args["dt0"], "time", "dt0")
+    levels = []
+    for i, f in enumerate(factors):
+        case = copy.deepcopy(model)
+        ms = case.mesh_settings
+        if args["kind"] == "spatial":
+            ms.global_size *= f
+            ms.curve_sizes = {k: v * f for k, v in ms.curve_sizes.items()}
+            ms.point_sizes = {k: v * f for k, v in ms.point_sizes.items()}
+            ms.curve_divisions = {k: max(1, int(round(v / f)))
+                                  for k, v in ms.curve_divisions.items()}
+        else:
+            case.solution.auto_timestep = False
+            case.solution.initial_dt = dt0 * f
+            case.solution.dt_max = dt0 * f
+        gate = ctx.jobs.admit(variant)
+        if not gate["admit"]:
+            levels.append({"factor": f, "status": "not_run", "reason": gate["reason"]})
+            break
+        run = ctx.jobs.submit(to_json(case), label=f"{args['kind']} level {i + 1} (x{f:g})",
+                              variant=variant, basis_physical=basis,
+                              purpose=f"{args['kind']} refinement", sample={"factor": f})
+        run = ctx.jobs.wait(run["run_id"], timeout=max(60.0, float(run["wall_time_s"])))
+        level = {"factor": f, "run_id": run["run_id"], "state": run["state"],
+                 "elements": (run.get("mesh") or {}).get("elements")}
+        if run["state"] == "complete":
+            res = api.Results(results_path(ctx.record, run))
+            case_m = api.load(ctx.record.run_dir(run["run_id"]) / "case.tfea")
+            q = dict(args["quantity"])
+            q["unit"] = args["unit"]
+            out = api.measure(res, _request(case_m, q), run_id=res.run_id)
+            level.update(value=float(out["value"]), location=out.get("location"),
+                         time=out.get("time"))
+        levels.append(level)
+    ok = [lv for lv in levels if lv.get("value") is not None]
+    seq = [{"resolution": (lv["elements"] if args["kind"] == "spatial" else 1.0 / lv["factor"]),
+            "value": lv["value"], "location": None} for lv in ok]
+    verdict = checks.sequence_verdict(seq, tolerance=float(args["tolerance"]),
+                                      unit=args["unit"], kind=args["kind"])
+    if len(ok) < len(factors):
+        verdict["status"] = "unresolved"
+        verdict["observed"]["reason"] = "not every level produced a result"
+    with ctx.record.update() as d:
+        d["evidence"].setdefault("refinements", []).append(
+            {"time": now(), "kind": args["kind"], "levels": levels, "verdict": verdict,
+             "revision": rev})
+    return {"levels": levels, "verdict": verdict, "solves": len(levels), "committed": True}
+
+
+@tool("check_method_domain", "Check a method's domain", "read",
+      "Compare inputs with a method's declared applicability domain in established or "
+      "exploratory mode. Established: outside the domain pauses for the analyst. "
+      "Exploratory: proceed only as a labelled experimental variant.",
+      {"method": {"type": "string"}, "values": {"type": "object"},
+       "mode": {"type": "string", "enum": ["established", "exploratory"]}},
+      ["method", "values"])
+def _method_domain(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    from .methods.governance import domain_check
+
+    return domain_check(args["method"], {k: float(v) for k, v in args["values"].items()},
+                        mode=args.get("mode", "established"))
+
+
+@tool("propose_method_feedback", "Propose a method improvement", "read",
+      "Record a correction to a method as a proposed improvement with the case evidence. It is "
+      "kept apart from the released method and never generalized without a reviewed version.",
+      {"method": {"type": "string"}, "correction": {"type": "string"},
+       "evidence": {"type": "object"}}, ["method", "correction", "evidence"])
+def _feedback(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    from .methods.governance import record_feedback
+
+    return {"feedback": record_feedback(ctx.record, method=args["method"],
+                                        correction=args["correction"],
+                                        evidence=args["evidence"], by=ctx.session.actor)}
+
+
+def _relaxations(old: list[dict[str, Any]], new: list[dict[str, Any]]) -> list[str]:
+    by_new = {r.get("name"): r for r in new}
+    out = []
+    for r in old:
+        n = by_new.get(r.get("name"))
+        if n is None:
+            out.append(f"{r.get('name')} removed")
+            continue
+        if n.get("operator") != r.get("operator") or n.get("unit") != r.get("unit") or \
+                n.get("quantity") != r.get("quantity"):
+            out.append(f"{r.get('name')} redefined")
+            continue
+        lo, ln = float(r["limit"]), float(n["limit"])
+        if (r["operator"] in ("<", "<=") and ln > lo) or (r["operator"] in (">", ">=")
+                                                         and ln < lo):
+            out.append(f"{r.get('name')} limit relaxed from {lo:g} to {ln:g} {r.get('unit')}")
+        if float(n.get("tolerance") or 0) > float(r.get("tolerance") or 0):
+            out.append(f"{r.get('name')} tolerance widened")
+    return out
+
+
+@tool("set_requirements", "Record the study requirements", "read",
+      "Register (a new version of) the study's acceptance requirements: name, quantity, "
+      "operator, limit, unit, optional tolerance and required flag. Adding or tightening "
+      "applies; relaxing, redefining or removing a requirement waits for the analyst, and the "
+      "earlier version and its verdicts are kept.",
+      {"requirements": {"type": "array"}, "reason": {"type": "string"}}, ["requirements"])
+def _set_requirements(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    new = copy.deepcopy(args["requirements"])
+    for r in new:
+        for key in ("name", "quantity", "operator", "limit"):
+            if key not in r:
+                raise ModelError(f"each requirement needs {key!r}")
+    cur = ctx.record.data["requirements"]["current"]
+    relaxed = _relaxations(cur, new)
+    entry = {"id": new_id("reqs"), "time": now(), "requirements": new,
+             "reason": args.get("reason", ""), "by": ctx.session.actor, "relaxes": relaxed}
+    with ctx.record.update() as d:
+        if relaxed:
+            entry["status"] = "pending_analyst"
+            d["requirements"].setdefault("pending", []).append(entry)
+        else:
+            entry["status"] = "current"
+            d["requirements"]["revisions"].append(entry)
+            d["requirements"]["current"] = new
+    if relaxed:
+        return {"status": "needs_decision", "code": "criterion_relaxation", "committed": False,
+                "pending_id": entry["id"], "relaxes": relaxed,
+                "message": "relaxing a criterion needs explicit analyst authorization; the "
+                           "current requirements stay in force"}
+    return {"status": "recorded", "version": len(ctx.record.data["requirements"]["revisions"])}
+
+
+@tool("propose_analysis_settings", "Propose analysis settings", "propose",
+      "Set steady or transient analysis; a transient needs the end time and a uniform initial "
+      "temperature (with units). Time stepping stays automatic unless a refinement study "
+      "fixes it.",
+      {"kind": {"type": "string", "enum": ["steady", "transient"]}, "end_time": _VALUE,
+       "initial_temperature": _VALUE,
+       "source": {"type": "string", "enum": ["supplied", "derived", "assumed"]},
+       "variant": {"type": "string"}, "apply": {"type": "boolean"}},
+      ["kind", "source"])
+def _analysis(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    from ..model.model import InitialCondition
+
+    variant = args.get("variant")
+    model, _rev = _model(ctx, variant)
+    if args["kind"] == "transient":
+        if "end_time" not in args or "initial_temperature" not in args:
+            raise ModelError("a transient analysis needs end_time and initial_temperature")
+        end = build.si(args["end_time"], "time", "end time")
+        t0 = build.si(args["initial_temperature"], "temperature", "initial temperature")
+        if end <= 0:
+            raise ModelError("the end time must be positive")
+
+    def mutate(m: Model) -> None:
+        m.solution.kind = args["kind"]
+        if args["kind"] == "transient":
+            m.solution.end_time = end
+            m.initial_condition = InitialCondition("uniform", value=Constant(t0))
+
+    cls, reason = _draft_or(ctx, model, "consequential", variant)
+    if args["source"] == "assumed":
+        cls, reason = "consequential", "assumed analysis settings"
+    prop = ctx.session.propose(tool="propose_analysis_settings", args=args,
+                               title=f"{args['kind']} analysis", mutate=mutate, cls=cls,
+                               reason=reason, variant=variant,
+                               targets=[{"analysis": args["kind"]}])
+    return _proposal_result(ctx, prop, auto_apply=args.get("apply", True))

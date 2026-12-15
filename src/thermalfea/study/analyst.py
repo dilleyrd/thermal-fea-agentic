@@ -141,3 +141,24 @@ def stop(session: StudySession, jobs: Any, *, channel: str, reason: str = "analy
 def resume(session: StudySession, *, channel: str) -> None:
     authority.resume(session.record, channel=channel)
     session._notify("resumed")
+
+
+def approve_requirement_change(session: StudySession, pending_id: str, *, channel: str,
+                               note: str = "") -> dict[str, Any]:
+    """Authorize a relaxed or redefined requirement set; the earlier version stays on record."""
+    if channel not in authority.ANALYST_CHANNELS:
+        raise AuthorityError("approval_channel_invalid", "only the analyst relaxes a criterion")
+    with session.record.update() as data:
+        reqs = data["requirements"]
+        entry = next((e for e in reqs.get("pending", []) if e["id"] == pending_id), None)
+        if entry is None or entry["status"] != "pending_analyst":
+            raise ModelError(f"no pending requirement change {pending_id!r}")
+        entry.update(status="current", approved_by=channel, approval_note=note, time=now())
+        reqs["revisions"].append(entry)
+        reqs["current"] = entry["requirements"]
+        data["history"].append({"time": now(), "kind": "criterion_change_approved",
+                                "id": pending_id, "relaxes": entry["relaxes"],
+                                "channel": channel})
+    session._notify("requirements")
+    return {"status": "approved", "version": len(session.record.data["requirements"][
+        "revisions"])}
