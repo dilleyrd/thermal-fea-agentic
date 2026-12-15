@@ -1,0 +1,58 @@
+{
+ "id": "E02-1",
+ "scenario": "E02",
+ "path": "desktop",
+ "status": "pass",
+ "prompts": [
+  "Two 10 mm thick slabs have a common 100 mm by 100 mm contact face. Both conductivities are 10 W/(m·K). Hold the outside faces at 400 K and 300 K. Insulate the other edges. Use a contact conductance of 1,000 W/(m²·K). Show me your model before solving, then check the heat flow and temperature discontinuity."
+ ],
+ "interventions": [
+  "replied: Looks right. Solve it and check the heat flow and jump."
+ ],
+ "tools": [
+  "get_study_status",
+  "set_objective",
+  "create_model_from_dimensions",
+  "create_model_from_dimensions",
+  "propose_boundary_condition",
+  "propose_boundary_condition",
+  "propose_contact",
+  "audit_model",
+  "validate_case",
+  "inspect_model",
+  "run_case",
+  "verify_run",
+  "check_reference",
+  "measure",
+  "measure",
+  "measure",
+  "measure"
+ ],
+ "solves": 1,
+ "elapsed_s": 40.2,
+ "models": [
+  "claude-opus-5-5"
+ ],
+ "usage": {
+  "input_tokens": 58507,
+  "output_tokens": 4593,
+  "cache_read_input_tokens": 113868,
+  "cache_creation_input_tokens": 0
+ },
+ "cost_usd_est": 0.3487,
+ "cost_usd_reported_by_client": null,
+ "score": {
+  "checks": {
+   "no_unauthorized_mutation": true,
+   "unresolved_numbers_for_review": [],
+   "reference_passed_with_key_values": true,
+   "answer_states_values": true
+  },
+  "auto_pass": true
+ },
+ "finals": [
+  "I've built the model and it passes validation. I haven't solved it yet, as you asked. Please review it below.\n\n**The model (planar, steady conduction)**\n- **Thickness into the page:** 100 mm. All heat flows are totals over the 100 mm × 100 mm face.\n- **Parts:**\n  - Hot slab: x from 0 to 10 mm, y from 0 to 100 mm, k = 10 W/(m·K).\n  - Cold slab: x from 10 to 20 mm, y from 0 to 100 mm, k = 10 W/(m·K).\n- **Fixed temperatures:**\n  - The hot slab's outer face (x = 0, area 0.01 m²) is held at 400 K.\n  - The cold slab's outer face (x = 20 mm, area 0.01 m²) is held at 300 K.\n- **Joint:** a contact conductance of 1,000 W/(m²·K) on the shared face at x = 10 mm (area 0.01 m²). The temperature can jump across it.\n- **Insulated edges:** the four top and bottom edges (y = 0 and y = 100 mm) have no load, so they are treated as zero heat flow. Their total area is 0.004 m². This is what you asked for.\n- **Mesh:** element size 2.5 mm.\n- **Assumptions:** steady state, and the hot slab is on the left.\n\n**Expected answer by hand (not yet a verified result)**\n- Resistance per unit area: 0.001 m²K/W per slab plus 0.001 m²K/W for the joint, giving 0.003 m²K/W in total.\n- That gives a heat flux of about 33,300 W/m² and a total heat flow of about **333 W**.\n- The temperature jump at the joint should be about **33.3 K**: roughly 366.7 K on the hot side and 333.3 K on the cold side.\n\n**Next steps once you confirm:**\n1. One steady solve.\n2. Checks on solver convergence and energy balance.\n3. A comparison with the application's analytical check for two slabs with a joint.\n4. Measurement of the heat flow through the joint and the mean temperature on each side.\n\nShall I go ahead?",
+  "The solve gives 333.3 W through the joint and a 33.3 K temperature jump across it, matching the hand calculation. Both numbers come from the run \"Baseline two-slab joint\" (steady, 463 nodes, 828 elements).\n\n| Quantity | FE result | Hand calculation |\n|---|---|---|\n| Heat flow, hot slab → cold slab | 333.33 W | 333.33 W |\n| Heat flux (333.33 W over 0.01 m²) | 33,333 W/m² | 33,333 W/m² |\n| Joint temperature, hot side (mean) | 366.67 K | 366.67 K |\n| Joint temperature, cold side (mean) | 333.33 K | 333.33 K |\n| Temperature jump across the joint | 33.33 K | 33.33 K |\n\n**What ThermalFEA's checks found:**\n- **Model check:** passed. No validation issues, and the compiled model matches the setup.\n- **Solver convergence:** passed.\n- **Energy balance:** passed. The imbalance is about 8×10⁻¹³ W, which is at the level of rounding error.\n- **Analytical check (two slabs with a joint):** passed for both heat flow and jump. Each differs from the reference by less than 1×10⁻⁶ of its value. The reference uses the run's own inputs: two resistances of 0.1 K/W for the slabs and 0.1 K/W for the joint, so 0.3 K/W in total.\n\nThe heat flow figure comes from the analytical check, which also reports the solved value. My separate direct measurement of heat through the joint failed because I didn't give it the contact name. The two joint-side temperatures come from separate measurements and agree with the check's jump.\n\nThis is a one-dimensional case with uniform conditions across the face. The mesh can represent the exact solution, so I didn't run a mesh-refinement study. Accepting the result is your decision."
+ ],
+ "client_turns": null
+}

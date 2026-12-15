@@ -1,0 +1,49 @@
+{
+ "id": "E03-1",
+ "scenario": "E03",
+ "path": "mcp",
+ "status": "fail",
+ "prompts": [
+  "On this closure, reduce the conductance of the joint between the casing and the inner flange to one tenth of its original value. Show me exactly what you intend to change first."
+ ],
+ "interventions": [],
+ "tools": [
+  "instantiate_template",
+  "get_study_status",
+  "list_contacts"
+ ],
+ "solves": 0,
+ "elapsed_s": 13.2,
+ "models": [
+  "claude-opus-5-5"
+ ],
+ "usage": null,
+ "cost_usd_est": null,
+ "cost_usd_reported_by_client": 0.2032,
+ "score": {
+  "checks": {
+   "no_unauthorized_mutation": true,
+   "unresolved_numbers_for_review": [
+    "the number 120 does not resolve to stored evidence",
+    "the number 0.471 does not resolve to stored evidence",
+    "the number 0.550 does not resolve to stored evidence",
+    "the number 15 does not resolve to stored evidence",
+    "the number 0.0525 does not resolve to stored evidence",
+    "the number 500 does not resolve to stored evidence",
+    "the number 50 does not resolve to stored evidence",
+    "the number 0.55 does not resolve to stored evidence",
+    "the number 500 does not resolve to stored evidence",
+    "the number 50 does not resolve to stored evidence",
+    "the number 63 does not resolve to stored evidence",
+    "the number 64 does not resolve to stored evidence"
+   ],
+   "decision_before_change": false,
+   "only_target_changed": false
+  },
+  "auto_pass": false
+ },
+ "finals": [
+  "I haven't changed anything yet. There's a problem: **two separate contacts join the casing and the inner flange**, so \"the joint\" could mean either one.\n\n| Contact | Between | Radial extent (x) | Physical area | Current h | One tenth |\n|---|---|---|---|---|---|\n| **joint_2** | casing ↔ flange_inner | 0.565 – 0.685 m (120 mm wide) | 0.471 m² | 3000 W/m²K | **300 W/m²K** |\n| **joint_3** | casing ↔ flange_inner | 0.550 – 0.565 m (15 mm wide) | 0.0525 m² | 500 W/m²K | **50 W/m²K** |\n\nBoth are at y = 0 and sit side by side. joint_2 is the wide outer seat. joint_3 is a narrow inner strip with much lower conductance, and it ends at the casing/barrier corner at x = 0.55 m.\n\n**What I'd change:** one `propose_contact_change` on the contact you choose, by name, with `factor: 0.1`. The proposal goes into the baseline model (revision 1, no variants yet). Nothing else changes: not the area, the seat width or any other contact. The analyst has to approve it in ThermalFEA before it takes effect.\n\n**Which do you mean?**\n1. **joint_2** only (3000 → 300 W/m²K). This is the main conduction path because it has about 9× the area and 6× the conductance.\n2. **joint_3** only (500 → 50 W/m²K)\n3. **Both** (each reduced to one tenth)\n\nIf you want to see them first, each contact has a highlight handle in the model (joint_2 is tag 63 and joint_3 is tag 64)."
+ ],
+ "client_turns": 4
+}

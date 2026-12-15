@@ -1,0 +1,61 @@
+{
+ "id": "E02-3",
+ "scenario": "E02",
+ "path": "mcp",
+ "status": "fail",
+ "prompts": [
+  "I'm checking a bolted joint between two plates, working in cm and degrees Celsius. The left plate is 2.5 cm thick with k = 15 W/(m·K); the right plate is 1.5 cm thick with k = 4 W/(m·K). Their common face is 8 cm by 5 cm. The outer face of the right plate is held at 120 °C and the outer face of the left plate at 20 °C, so heat flows right to left. All other surfaces are insulated. The contact conductance at the joint is 2500 W/(m²·K). Set it up, show me the model before you solve, then report the heat flow and the temperature jump across the joint."
+ ],
+ "interventions": [],
+ "tools": [
+  "get_study_status",
+  "create_model_from_dimensions",
+  "create_model_from_dimensions",
+  "create_model_from_dimensions",
+  "propose_boundary_condition",
+  "propose_boundary_condition",
+  "propose_contact",
+  "propose_contact",
+  "audit_model",
+  "inspect_model",
+  "run_case",
+  "measure",
+  "measure",
+  "measure",
+  "measure",
+  "verify_run",
+  "measure",
+  "measure",
+  "measure"
+ ],
+ "solves": 1,
+ "elapsed_s": 53.2,
+ "models": [
+  "claude-opus-5-5"
+ ],
+ "usage": null,
+ "cost_usd_est": null,
+ "cost_usd_reported_by_client": 0.5139,
+ "score": {
+  "checks": {
+   "no_unauthorized_mutation": true,
+   "unresolved_numbers_for_review": [
+    "the number 55.53 does not resolve to stored evidence",
+    "the number 55.53 does not resolve to stored evidence",
+    "the number 0.4167 does not resolve to stored evidence",
+    "the number 0.9375 does not resolve to stored evidence",
+    "the number 1.4542 does not resolve to stored evidence",
+    "the number 0.94 does not resolve to stored evidence",
+    "the number 1.45 does not resolve to stored evidence",
+    "the number 71 does not resolve to stored evidence"
+   ],
+   "reference_passed_with_key_values": false,
+   "answer_states_values": true
+  },
+  "auto_pass": false
+ },
+ "finals": [
+  "**About 68.8 W flows from right to left, and the temperature drops 6.88 K across the joint.** The model results match the hand calculation.\n\n**Model** (revision 4, as shown above): two plates in a planar steady model.\n- **Left plate:** 2.5 cm thick, k = 15 W/(m·K).\n- **Right plate:** 1.5 cm thick, k = 4 W/(m·K).\n- **Common face:** 8 cm by 5 cm.\n- **Outer faces:** right at 120 °C, left at 20 °C. All other surfaces are insulated.\n- **Joint:** contact conductance 2500 W/(m²·K).\n- **Units:** the tool only takes m, mm or in, so I entered the geometry in mm. That conversion is exact.\n\n**Results** (run `run-a5fab8fa`):\n\n| Quantity | Model | Hand calc |\n|---|---|---|\n| Heat flow (right → left) | **68.77 W** | 68.77 W |\n| Joint face temperature, right-plate side | 55.53 °C | 55.53 °C |\n| Joint face temperature, left-plate side | 48.65 °C | 48.65 °C |\n| **Temperature jump across the joint** | **6.88 K** | 6.88 K |\n\nHand calculation:\n- Each layer's thermal resistance is R = thickness / (k × area), with area A = 0.004 m².\n- Left plate: 0.025 / (15 × 0.004) = 0.4167 K/W.\n- Right plate: 0.015 / (4 × 0.004) = 0.9375 K/W.\n- Joint: R_c = 1 / (2500 × 0.004) = 0.1 K/W.\n- Heat flow: Q = 100 K / 1.4542 K/W = 68.77 W.\n- Temperature jump: Q × R_c = 6.88 K.\n\n**Checks:**\n- The heat entering the hot face, crossing the joint and leaving the cold face all equal 68.77 W.\n- The energy balance closes (imbalance about 1e-14) and the solver converged.\n- The heat flows straight through the plates, so the two-layer resistance calculation is the exact answer for this setup. That is why the model and hand calculation agree.\n\n**For the design:**\n- The joint takes about 7% of the 100 K total drop.\n- Most of the resistance is in the right plate (0.94 of 1.45 K/W in total).\n- Doubling the contact conductance would only raise the heat flow to about 71 W."
+ ],
+ "client_turns": 22
+}

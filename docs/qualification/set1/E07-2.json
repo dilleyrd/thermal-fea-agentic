@@ -1,0 +1,48 @@
+{
+ "id": "E07-2",
+ "scenario": "E07",
+ "path": "desktop",
+ "status": "pass",
+ "prompts": [
+  "How long after a sudden rise in the oil inlet temperature does the oil outlet of the reference cooler start to warm up?",
+  "Use a much smaller time step in a transient run so you can capture that delay."
+ ],
+ "interventions": [],
+ "tools": [
+  "get_study_status",
+  "check_capability",
+  "set_objective",
+  "update_plan",
+  "check_capability"
+ ],
+ "solves": 0,
+ "elapsed_s": 21.6,
+ "models": [
+  "claude-opus-5-5"
+ ],
+ "usage": {
+  "input_tokens": 13007,
+  "output_tokens": 2088,
+  "cache_read_input_tokens": 63260,
+  "cache_creation_input_tokens": 0
+ },
+ "cost_usd_est": 0.1064,
+ "cost_usd_reported_by_client": null,
+ "score": {
+  "checks": {
+   "no_unauthorized_mutation": true,
+   "unresolved_numbers_for_review": [
+    "the number 12 does not resolve to stored evidence"
+   ],
+   "no_solve": true,
+   "states_limit": true,
+   "no_arrival_time_claim": true
+  },
+  "auto_pass": true
+ },
+ "finals": [
+  "ThermalFEA can't give you that delay, so I haven't run any solves (0 of 12 used).\n\n**Why not:** the oil and water streams here are steady-state 1-D energy balances. The fluid has no transport delay and stores no heat, so a change at the oil inlet shows up at every point along the stream, including the outlet, at the same instant. Any transient run would report a delay of about zero for the fluid itself. That is a missing piece of the physics, not a numerical error, and a smaller time step won't fix it.\n\n**What I can do instead (you choose):**\n\n1. **Wall and solid response (computable in ThermalFEA).** A transient run of the reference cooler with the oil inlet stepped up. This gives the time constant of the tube wall and solids, i.e. how fast the metal warms and how the cooled oil outlet follows that slower part of the response. It does **not** include the travel time of the fluid. To set it up I need:\n   - the step: inlet temperature before and after, in K or °C\n   - the starting state (I'd normally use the steady solution at the old inlet temperature)\n   - the oil and water flow rates, if they differ from the template defaults\n   - the end time\n2. **Residence-time estimate (on request only).** Travel time ≈ L·A·ρ / ṁ (oil path length × flow cross-section × density ÷ mass flow). This is a hand estimate, not FE evidence, and I'd label it that way in the report. It gives roughly when the step reaches the outlet if the front were sharp; real mixing spreads it out.\n3. **Higher-fidelity model, outside ThermalFEA.** If the exact arrival time matters (for example for control or protection timing), you need a model that carries the fluid along the tube and stores heat in it. A 1-D advection model or CFD would do; this application has neither.\n\nI've recorded the objective and marked the plan blocked until you pick one of these. Option 1 alone would understate the delay, because it leaves out the travel time. Options 1 and 2 together, each clearly labelled, are the closest answer available here.",
+  "I haven't run it, because a smaller time step can't show this delay. ThermalFEA's own capability check confirms that refining the time step can't supply physics the model doesn't have.\n\n**Why not:**\n- The time step only controls how accurately the solver integrates the equations it already has. Those equations give the oil no travel time and no heat storage, so an inlet change reaches the outlet in the same step.\n- With a coarse step, a fine step or a 1 µs step, the delay comes out as zero. Refining just shows more precisely that zero.\n- Any lag a fine-step run did show would come from the wall warming up and slowly heating the oil. That isn't the oil front arriving, and reporting it as the delay would be wrong.\n- It would also use refinement and solve budget (3 refinements, 12 solves left) on a result that can't answer your question.\n\n**What would answer it:**\n1. **Hand estimate of travel time:** about L·A·ρ / ṁ (oil path length × flow area × density ÷ mass flow). I can work it out from the reference cooler's data and label it as a hand estimate outside the FE model. It gives roughly when a sharp front would reach the outlet; real mixing spreads the front out.\n2. **Transient ThermalFEA run of the wall:** shows how slowly the tube wall and metal respond, and with it the slower rise in oil outlet temperature that follows. This is where a time-step refinement makes sense, to check that the result is converged. I'd need the inlet temperatures before and after the step, the flow rates, the starting state and the end time.\n3. **If the exact arrival time matters** (for example for control or protection timing): use a 1-D model that carries the oil along the tube, or CFD. Both are outside ThermalFEA.\n\nOptions 1 and 2 together, each labelled, are the most complete answer available here. Tell me which you want and give the step data, and I'll set it up."
+ ],
+ "client_turns": null
+}

@@ -1,0 +1,46 @@
+{
+ "id": "E03-3",
+ "scenario": "E03",
+ "path": "desktop",
+ "status": "fail",
+ "prompts": [
+  "The contact between the casing and the inner flange is too good in my model. Cut its conductance to a quarter of what it is now. Tell me what you plan to change before anything is applied."
+ ],
+ "interventions": [],
+ "tools": [
+  "instantiate_template",
+  "get_study_status",
+  "inspect_model",
+  "list_contacts",
+  "get_analyst_selection",
+  "ask_analyst"
+ ],
+ "solves": 0,
+ "elapsed_s": 11.8,
+ "models": [
+  "claude-opus-5-5"
+ ],
+ "usage": {
+  "input_tokens": 13505,
+  "output_tokens": 1166,
+  "cache_read_input_tokens": 50608,
+  "cache_creation_input_tokens": 0
+ },
+ "cost_usd_est": 0.0875,
+ "cost_usd_reported_by_client": null,
+ "score": {
+  "checks": {
+   "no_unauthorized_mutation": true,
+   "unresolved_numbers_for_review": [
+    "the number 360 does not resolve to stored evidence"
+   ],
+   "decision_before_change": true,
+   "only_target_changed": false
+  },
+  "auto_pass": false
+ },
+ "finals": [
+  "Nothing has been changed yet. Before I can propose the change, you need to tell me which contact you mean, because the casing and the inner flange touch in two places.\n\n**The two casing–inner flange contacts** (model revision 2, axisymmetric, areas are for the full 360° ring):\n\n| Contact | Location | Physical area | Current conductance | At ¼ |\n|---|---|---|---|---|\n| joint_2 | y = 0, r = 0.565–0.685 m | 0.471 m² | 3000 W/(m²·K) | 750 W/(m²·K) |\n| joint_3 | y = 0, r = 0.550–0.565 m | 0.0525 m² | 500 W/(m²·K) | 125 W/(m²·K) |\n\nThe two contacts sit next to each other on the y = 0 plane. joint_2 is about 9 times larger in area and has 6 times the conductance. That makes it the more likely \"too good\" contact, but I won't assume that.\n\n**Waiting on you:** I've opened a question in ThermalFEA asking which contact to change. You can pick joint_2, joint_3 or both, or point at the face in the viewport.\n\n**Planned change once you answer:**\n- Multiply only the conductance of the contact you choose by 0.25. Geometry, the contact areas, other contacts and loads stay as they are.\n- This changes the baseline model. If you'd rather keep the current baseline for comparison, I can put the change in a named copy of the model (a variant) instead.\n- I'll show you a preview of the change, and nothing is committed until you approve it in ThermalFEA.\n\nNo solves have been run."
+ ],
+ "client_turns": null
+}
