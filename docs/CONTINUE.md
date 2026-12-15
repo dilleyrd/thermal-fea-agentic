@@ -6,32 +6,45 @@ frozen; its notes are archived in [archive/](archive/)). **Plan** [../PLAN.md](.
 **Delegation log** [subagent-log.md](subagent-log.md). **Entry checks**
 [qualification/entry-checks.md](qualification/entry-checks.md).
 
-## START HERE (handoff for a new agent, as of `cfbff64`, local on `spec02-agentic`)
+## START HERE (handoff for a new agent, as of `cfbff64`, pushed on `spec02-agentic`)
 
-**Where things stand.** Spec 02 is implemented. Following the owner's decisions after set 3
-(`50bbbaf`), an independent review identified three computational authorization defects
-(**CR-08**, **CR-09**, **CR-10**), which were reproduced deterministically, fixed in
-**`cfbff64`** (`cfbff641a9c4dcffaf885aa56b79403d25e019a0`), and verified with 15 new
-deterministic regression tests (`tests/spec02/test_s7_cr08_cr10.py`). The Windows executable
-(`dist\ThermalFEA`, 392 MB) was rebuilt and smoke-tested directly against **`cfbff64`**.
-Full suite: **3,265 passed** (3,263 core/spec02/GUI + 2 packaging), `ruff check .` clean.
-The current status document is
+**Design intent.** Agentic ThermalFEA is a **personal learning and portfolio project**.
+Read **`AGENTS.md`** (canonical guide for OpenAI Codex, Claude Code via `CLAUDE.md`, and
+Gemini Antigravity via `GEMINI.md`) before making changes. Optimize for clarity,
+maintainability, demonstrability, and ease of understanding; avoid speculative extensibility,
+enterprise infrastructure, or work outside the requested increment.
+
+**Where things stand.** Spec 02 is implemented, including CR-08, CR-09, and CR-10
+computational authorization fixes in **`cfbff64`** (`cfbff641a9c4dcffaf885aa56b79403d25e019a0`)
+with 15 new deterministic regression tests (`tests/spec02/test_s7_cr08_cr10.py`). The Windows
+executable (`dist\ThermalFEA`, 392 MB) was rebuilt and smoke-tested directly against
+**`cfbff64`**. Full suite: **3,265 passed** (3,263 core/spec02/GUI + 2 packaging),
+`ruff check .` clean. Historical qualification status is preserved in
 [qualification/readiness-report-rev2.md](qualification/readiness-report-rev2.md).
 
-**Standing owner constraints (latest instructions):**
+**Standing owner constraints:**
 
-- **Do not run paid live inference trials, and do not increase spending.** USD 33.83 of 40 is
-  recorded in [qualification/spend-ledger.json](qualification/spend-ledger.json).
-- **Never modify recorded qualification results or adjudications.** Append new owner rulings
-  as OD-n in [qualification/adjudications.md](qualification/adjudications.md). The release
-  threshold stays at 11/12.
-- **Leave engineering acceptance and the U01–U05 record blank.** The owner is doing
-  exploratory human evaluation.
+- **Do not run paid live inference trials, and do not increase spending** without explicit
+  authorization (USD 33.83 of 40 recorded in
+  [qualification/spend-ledger.json](qualification/spend-ledger.json)).
+- **Never modify recorded historical qualification results or adjudications.**
+- **Preserve numerical correctness, human control of consequential changes, and credential
+  protection.**
 - **Commit locally; push only when asked; never merge into `main`.**
-- **Delegate economically.** Use Sonnet subagents for isolated modules with locked contracts.
-  The primary agent verifies every result and logs it in [subagent-log.md](subagent-log.md);
-  the next ID is **S02-12**. Write that file with utf-8: a cp1252 write once truncated it. It
-  must stay larger than about 30 KB.
+- **Use subagents selectively** for isolated tasks when economical, review all subagent work
+  directly, and add a brief row to [subagent-log.md](subagent-log.md) (next ID: **S02-12**).
+- **Stop at increment completion** and record follow-up ideas in the **Backlog** below.
+
+## Backlog
+
+Record additional opportunities here rather than implementing them outside the requested
+increment:
+
+- Polygon parts cannot yet be partitioned into sub-regions.
+- Study dock has no embedded interactive plot panel (plots export deterministic PNG/CSV).
+- Contact sides are marked with labelled point markers rather than area-shaded.
+- Optional Python journal export (J01) is not implemented.
+- Optional live trial confirmation if explicitly authorized by the owner.
 
 **Qualification status (frozen):**
 
