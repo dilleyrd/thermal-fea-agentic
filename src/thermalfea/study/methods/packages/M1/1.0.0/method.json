@@ -9,7 +9,7 @@
     "excluded": ["3D", "CFD", "fluid transport delay or storage", "phase change", "enclosure radiation"]
   },
   "required_inputs": ["idealization (planar depth or axisymmetric)", "dimensions with units", "materials", "operating conditions"],
-  "approved_tools": ["get_study_status", "set_objective", "update_plan", "inspect_model", "inspect_target", "list_boundaries", "list_contacts", "audit_model", "get_analyst_selection", "create_model_from_dimensions", "instantiate_template", "propose_boundary_condition", "propose_contact", "propose_contact_change", "propose_parameter_change", "create_variant", "apply_proposal", "ask_analyst", "validate_case"],
+  "approved_tools": ["get_study_status", "set_objective", "update_plan", "inspect_model", "inspect_target", "list_boundaries", "list_contacts", "audit_model", "get_analyst_selection", "create_model_from_dimensions", "instantiate_template", "propose_boundary_condition", "propose_contact", "propose_contact_change", "propose_load_change", "propose_parameter_change", "create_variant", "apply_proposal", "ask_analyst", "validate_case"],
   "reference_checks": ["series_slabs for two-slab joints"],
   "limits": ["a sketch alone cannot establish undocumented dimensions", "an uncovered exterior is implicitly insulated and must be confirmed"],
   "regression_cases": ["tests/spec02/test_s1_headless_u01.py"]

@@ -76,12 +76,12 @@ def run_job(job_path: str | Path) -> int:
             return not cancel_path.exists()
 
         results = api.solve(model, mesh, progress, built=built,
-                            path=run_dir / "results.tfea.h5")
+                            path=run_dir / "case.tfea.h5")
         eb = results.energy_balance()
         status.update(
             stage="done",
             state="cancelled" if cancel_path.exists() else "complete",
-            results="results.tfea.h5",
+            results="case.tfea.h5",
             results_run_id=results.run_id,
             n_steps=int(results.n_steps) if hasattr(results, "n_steps") else None,
             run_status=results.meta.get("status"),

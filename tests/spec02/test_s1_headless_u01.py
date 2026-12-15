@@ -153,3 +153,26 @@ def test_assumed_value_needs_the_analyst_even_on_a_draft(study):
     model, _ = study.session.snapshot()
     assert model.contacts == []
     assert isinstance(Constant(1.0), Constant)
+
+
+def test_overlapping_load_is_reported_and_correctable(study):
+    """Live-trial finding: a part-wide 'exterior' selector also caught a fixed-T face."""
+    two_slab_text(study, joint=False)
+    over = study.call("propose_boundary_condition", {
+        "operation_id": "ov-1", "name": "Insulated hot edges", "kind": "adiabatic",
+        "target": {"part": "HotSlab", "status": "exterior"}, "source": "supplied"})
+    assert over["status"] == "proposed" and over["committed"] is False
+    issues = over["proposal"]["issues"]
+    assert any(i["code"] == "overlapping-assignment" and "Hot face" in i["message"]
+               for i in issues)
+    # correct an existing load instead of rebuilding the model
+    chg = study.call("propose_load_change", {
+        "operation_id": "ov-2", "load": "Hot face", "value": {"value": 410, "unit": "K"},
+        "source": "supplied"})
+    assert chg["status"] == "applied"
+    model, _ = study.session.snapshot()
+    assert next(b for b in model.bcs if b.name == "Hot face").T(0.0) == pytest.approx(410.0)
+    rem = study.call("propose_load_change", {"operation_id": "ov-3", "load": "Insulated edge 1",
+                                             "remove": True, "source": "supplied"})
+    assert rem["status"] == "proposed"  # removing a boundary law needs the analyst
+    assert study.call("audit_model")["overlapping_loads"] == []

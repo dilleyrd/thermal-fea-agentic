@@ -32,6 +32,7 @@ from thermalfea.gui.part_colors import attach_part_colors
 from thermalfea.gui.path_tools import attach_paths
 from thermalfea.gui.results_tools import ResultController, attach_results
 from thermalfea.gui.solve_tools import SolveController, attach_solve
+from thermalfea.gui.study_tools import StudyController, attach_study
 from thermalfea.gui.tree import ModelTree
 from thermalfea.gui.tree_issues import attach_tree_issues
 from thermalfea.gui.units_tools import UnitsController, attach_units
@@ -146,6 +147,8 @@ class AppContext:
         The Tools > Units... entry and dialog.
     engineering : EngineeringController or None
         The associative Engineering dock and controller.
+    study : StudyController or None
+        The Study workspace (conversation, proposals, runs, evidence) and its menu.
     """
 
     window: MainWindow
@@ -166,6 +169,7 @@ class AppContext:
     restore_hook: Callable[[], None] | None = None
     units: UnitsController | None = None
     engineering: EngineeringController | None = None
+    study: StudyController | None = None
 
     def shutdown(self, timeout_ms: int = JOIN_TIMEOUT_MS) -> bool:
         """Stop the worker threads (bounded waits) and restore the exception hook.
@@ -183,6 +187,8 @@ class AppContext:
         bool
             ``True`` if no thread of the application is running afterwards.
         """
+        if self.study is not None:
+            self.study.shutdown()
         ended = self.solve.shutdown(timeout_ms)
         if self.gmsh_worker is not None:
             ended = self.gmsh_worker.shutdown(timeout_ms) and ended
@@ -253,6 +259,9 @@ def build_application(
         gmsh_worker = SerialWorker(window, "gmsh-worker")
         geometry.worker = gmsh_worker
         mesh_tools.worker = gmsh_worker
+    study = attach_study(window, document, view, gmsh_worker=lambda: gmsh_worker,
+                         settings=settings)
+    study.build_geometry = geometry.rebuild
     window.restore_state()  # docks created after the window was constructed
     restore_hook = install_exception_hook(window) if install_hook else None
     return AppContext(
@@ -274,6 +283,7 @@ def build_application(
         restore_hook=restore_hook,
         units=units,
         engineering=engineering,
+        study=study,
     )
 
 
@@ -299,12 +309,15 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="thermalfea-gui", add_help=False)
     parser.add_argument("--smoke-test", metavar="MODEL", default=None)
     parser.add_argument("--smoke-out", metavar="PATH", default=None)
+    parser.add_argument("model", nargs="?", default=None)
     options, qt_args = parser.parse_known_args(args[1:])
     app = create_app([args[0], *qt_args])
     context = build_application()
     app.aboutToQuit.connect(context.shutdown)
     context.window.show()
     if options.smoke_test is None:
+        if options.model:
+            context.files.open(options.model)
         return int(app.exec())
     from thermalfea.gui.smoke import run_smoke_test, write_status
 

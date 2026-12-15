@@ -102,6 +102,23 @@ def _extent(entries: list[dict[str, Any]]) -> dict[str, Any] | None:
     return {"x_m": [min(xs), max(xs)], "y_m": [min(ys), max(ys)]}
 
 
+def assignments_on(model: Model, dim: int, tags: list[int], *, exclude: str | None = None
+                   ) -> list[dict[str, Any]]:
+    """Loads and contacts already assigned to any of these entities (overlap detection)."""
+    out = []
+    for item in [*model.bcs, *model.contacts]:
+        if item.name == exclude or not getattr(item, "active", True):
+            continue
+        sel = model.selections.get(item.selection)
+        if sel is None or sel.dim != dim:
+            continue
+        shared = sorted(set(sel.tags) & set(tags))
+        if shared:
+            out.append({"name": item.name, "kind": type(item).__name__,
+                        "shared_members": len(shared)})
+    return out
+
+
 def target_facts(model: Model, built: Any, selection: str) -> dict[str, Any]:
     """Members, owners, physical area, extent, checks and uses of one selection."""
     from .. import api
@@ -131,7 +148,16 @@ def target_facts(model: Model, built: Any, selection: str) -> dict[str, Any]:
         "issues": prev.get("issues", []),
         "highlight": {"dim": prev["dim"], "tags": list(prev["tags"]),
                       "build_id": prev.get("build_id")},
+        "already_assigned": assignments_on(model, prev["dim"], list(prev["tags"]),
+                                           exclude=_user_of(model, selection)),
     }
+
+
+def _user_of(model: Model, selection: str) -> str | None:
+    for item in [*model.bcs, *model.contacts]:
+        if item.selection == selection:
+            return item.name
+    return None
 
 
 def boundary_inventory(

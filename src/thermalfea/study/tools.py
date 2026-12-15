@@ -378,9 +378,24 @@ def _audit(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
             for u in cov.get("uncovered_exteriors", [])
         ],
         "implicit_zero_flux_area_m2": cov["global"].get("implicit_zero_flux_area_m2"),
+        "overlapping_loads": _overlaps(model),
         "note": "an uncovered exterior is implicitly insulated (zero flux); confirm whether "
                 "that is intended",
     }
+
+
+def _overlaps(model: Model) -> list[dict[str, Any]]:
+    out = []
+    bcs_ = [b for b in model.bcs if b.active]
+    for i, a in enumerate(bcs_):
+        sa = model.selections.get(a.selection)
+        for b in bcs_[i + 1:]:
+            sb = model.selections.get(b.selection)
+            if sa and sb and sa.dim == sb.dim and set(sa.tags) & set(sb.tags):
+                out.append({"loads": [a.name, b.name],
+                            "kinds": [type(a).__name__, type(b).__name__],
+                            "shared_members": len(set(sa.tags) & set(sb.tags))})
+    return out
 
 
 @tool("get_analyst_selection", "Analyst's current selection", "read",
@@ -566,6 +581,12 @@ def _propose_bc(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
     bc = build.make_bc(name, args["kind"], sel, args.get("value"), args.get("ambient"))
     facts = _preview_target(ctx, work, sel)
     target = {"load": name, **facts}
+    overlap_issues = [
+        {"severity": "warning", "code": "overlapping-assignment",
+         "message": f"{name} shares {o['shared_members']} boundary member(s) with existing "
+                    f"{o['kind']} '{o['name']}'; one of them will not act as intended there. "
+                    "Narrow the target (coordinates) or change the other load."}
+        for o in facts.get("already_assigned", [])]
     area = (facts.get("physical_area") or {}).get("value")
     if args["kind"] == "heat_flow" and area:
         target["effective_flux_W_m2"] = float(bc.P.value) / area
@@ -583,10 +604,85 @@ def _propose_bc(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
         cls, reason = "consequential", "the value is an assumption, not a supplied fact"
     assumptions = [{"subject": f"value of {name}", "source": args["source"],
                     "consequential": args["source"] == "assumed"}]
+    if overlap_issues:
+        cls, reason = "consequential", "the target overlaps an existing assignment"
     prop = ctx.session.propose(tool="propose_boundary_condition", args=args,
                                title=f"{args['kind'].replace('_', ' ')} '{name}'",
                                mutate=mutate, cls=cls, reason=reason, targets=[target],
                                assumptions=assumptions, variant=variant)
+    if overlap_issues:
+        with ctx.record.update() as d:
+            d["proposals"][prop["id"]]["issues"] += overlap_issues
+        prop = ctx.record.data["proposals"][prop["id"]]
+    return _proposal_result(ctx, prop, auto_apply=args.get("apply", True))
+
+
+@tool("propose_load_change", "Propose a load change or removal", "propose",
+      "Change the value or the target of an existing load (boundary condition), or remove "
+      "it. The preview shows the old and new target (owners, physical area) and any overlap "
+      "with other loads. Removing a load leaves that boundary implicitly insulated unless "
+      "another load covers it.",
+      {"load": {"type": "string"}, "value": _VALUE, "ambient": _VALUE,
+       "target": _SELECTOR, "selection": {"type": "string"}, "remove": {"type": "boolean"},
+       "source": {"type": "string", "enum": ["supplied", "derived", "assumed"]},
+       "variant": {"type": "string"}, "apply": {"type": "boolean"}},
+      ["load", "source"])
+def _load_change(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    variant = args.get("variant")
+    model, _rev = _model(ctx, variant)
+    bc = next((b for b in model.bcs if b.name == args["load"]), None)
+    if bc is None:
+        raise ModelError(f"no load named {args['load']!r}; loads: "
+                         + ", ".join(b.name for b in model.bcs))
+    kind = {v: k for k, v in {
+        "fixed_temperature": "FixedTemperature", "heat_flux": "HeatFlux",
+        "heat_flow": "HeatFlow", "convection": "Convection", "adiabatic": "Adiabatic",
+    }.items()}.get(type(bc).__name__)
+    if kind is None:
+        raise ModelError(f"{bc.name} is a {type(bc).__name__}; change it in the desktop editor")
+    built = ctx.session.built(model)
+    before = inspect.target_facts(model, built, bc.selection)
+    work = copy.deepcopy(model)
+    remove = bool(args.get("remove"))
+    sel = bc.selection
+    if not remove and ("target" in args or "selection" in args):
+        sel = _target_selection(work, args, f"{bc.name} surface")
+    after = None if remove else _preview_target(ctx, work, sel)
+    recipe = None if remove or sel not in work.selections else work.selections[sel].recipe
+
+    def current(attr: str) -> Any:
+        fn = getattr(bc, attr, None)
+        return None if fn is None else {"value": float(fn(0.0)), "unit": {
+            "T": "K", "T_inf": "K", "q": "W/m^2", "P": "W", "h": "W/(m^2 K)"}[attr]}
+
+    attr = {"fixed_temperature": "T", "heat_flux": "q", "heat_flow": "P",
+            "convection": "h"}.get(kind)
+    value = args.get("value") or (current(attr) if attr else None)
+    ambient = args.get("ambient") or (current("T_inf") if kind == "convection" else None)
+    build.make_bc(bc.name, kind, sel, value, ambient)  # validates units before proposing
+
+    def mutate(m: Model) -> None:
+        if remove:
+            m.bcs = [b for b in m.bcs if b.name != bc.name]
+            return
+        if recipe is not None and sel != bc.selection:
+            build.add_curve_selection(m, sel, recipe)
+        m.bcs = [build.make_bc(bc.name, kind, sel, value, ambient) if b.name == bc.name else b
+                 for b in m.bcs]
+
+    targets = [{"load": bc.name, "before": before, "after": after or "removed"}]
+    issues_note = []
+    if after and after.get("already_assigned"):
+        issues_note = after["already_assigned"]
+    cls, reason = _draft_or(ctx, model, "consequential")
+    if args["source"] == "assumed" or remove:
+        cls, reason = "consequential", ("removing a load changes the boundary law"
+                                        if remove else "the new value is assumed")
+    prop = ctx.session.propose(
+        tool="propose_load_change", args=args,
+        title=(f"Remove load '{bc.name}'" if remove else f"Change load '{bc.name}'"),
+        mutate=mutate, cls=cls, reason=reason, targets=targets, variant=variant,
+        decisions=[{"overlaps": issues_note}] if issues_note else [])
     return _proposal_result(ctx, prop, auto_apply=args.get("apply", True))
 
 

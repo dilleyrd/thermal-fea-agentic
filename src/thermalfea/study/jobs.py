@@ -196,8 +196,8 @@ class JobQueue:
             elif not alive and run["state"] == "running":
                 self._set(run_id, state="interrupted", ended=now(),
                           reason="worker ended without a final status",
-                          results="results.tfea.h5" if (
-                              self.record.run_dir(run_id) / "results.tfea.h5").exists() else None)
+                          results="case.tfea.h5" if (
+                              self.record.run_dir(run_id) / "case.tfea.h5").exists() else None)
                 self._dispatch()
             elif st:
                 self._set(run_id, progress=st.get("progress"), stage=st.get("stage"))

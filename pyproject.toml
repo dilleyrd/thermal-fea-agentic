@@ -30,6 +30,8 @@ agent = ["anthropic>=2.21,<3"]
 
 [project.scripts]
 thermalfea = "thermalfea.cli:main"
+thermalfea-mcp = "thermalfea.agent.mcp_server:main"
+thermalfea-study = "thermalfea.study.cli:main"
 
 [project.gui-scripts]
 thermalfea-gui = "thermalfea.gui.app:main"
