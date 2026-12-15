@@ -266,9 +266,15 @@ class Server:
             return {"status": "refused", "code": "no_human_answer", "committed": False}
         res = reply["result"]
         content = res.get("content") or {}
+        if res.get("action") == "accept" and content.get("approve") is False:
+            return {"status": "declined_by_analyst", "committed": False, "action": "accept",
+                    "message": "the analyst answered the form and did not approve"}
         if res.get("action") != "accept" or content.get("approve") is not True:
-            return {"status": "declined_by_analyst", "committed": False,
-                    "action": res.get("action")}
+            return {"status": "not_approved_in_client", "committed": False,
+                    "action": res.get("action"),
+                    "message": ("the client did not return an approval (declined, cancelled or "
+                                "not interactive); the proposal is still pending and the "
+                                "analyst can approve it in ThermalFEA")}
         return self.backend.approve_via_elicitation(str(pid), str(content.get("note", "")))
 
 

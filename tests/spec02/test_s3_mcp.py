@@ -132,8 +132,11 @@ def test_elicitation_human_approval_only(tmp_path: Path) -> None:
 
         c.on_server_request = decline
         out = c.tool("request_analyst_approval", {"proposal_id": pid})
-        assert out["status"] == "declined_by_analyst" and seen
+        assert out["status"] == "not_approved_in_client" and seen
         assert "Joint" in seen[0] and "0.01" in seen[0]
+        c.on_server_request = lambda m: {"action": "accept", "content": {"approve": False}}
+        assert c.tool("request_analyst_approval", {"proposal_id": pid})["status"] == \
+            "declined_by_analyst"
         c.on_server_request = lambda m: {"action": "accept", "content": {"approve": True}}
         out = c.tool("request_analyst_approval", {"proposal_id": pid})
         assert out["status"] == "applied"

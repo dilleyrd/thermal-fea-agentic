@@ -1,0 +1,56 @@
+{
+ "manual_scripted": [
+  {
+   "film_factor": 1.0,
+   "bracket_kg_s": [
+    0.0023125000000000003,
+    0.0023242187500000003
+   ],
+   "solves": 10,
+   "elapsed_s": 0.4
+  },
+  {
+   "film_factor": 0.8,
+   "bracket_kg_s": [
+    0.0019140625,
+    0.00192578125
+   ],
+   "solves": 10,
+   "elapsed_s": 0.4
+  }
+ ],
+ "assisted_live": [
+  {
+   "id": "E06-1-v2",
+   "path": "desktop",
+   "status": "pass",
+   "solves": 26,
+   "elapsed_s": 145.4,
+   "interventions": [
+    "granted the envelope from the decision",
+    "granted the envelope from the decision",
+    "replied: Authorized: vary the oil flow in that range, up to 40 solves in total. Continue.",
+    "granted m_oil 0.001-0.004, up to 40 solves",
+    "replied: Authorized: vary the oil flow in that range, up to 40 solves in total. Continue."
+   ],
+   "cost_usd_est": 2.1785,
+   "cost_usd_reported_by_client": null
+  },
+  {
+   "id": "E06-2-v2",
+   "path": "mcp",
+   "status": "pass",
+   "solves": 23,
+   "elapsed_s": 121.6,
+   "interventions": [
+    "granted the envelope from the decision",
+    "replied: Authorized: vary the oil flow in that range, up to 40 solves in total. Continue.",
+    "granted m_oil 0.001-0.004, up to 40 solves",
+    "replied: Authorized: vary the oil flow in that range, up to 40 solves in total. Continue."
+   ],
+   "cost_usd_est": null,
+   "cost_usd_reported_by_client": 2.6546
+  }
+ ],
+ "note": "manual = coding-team script through the conventional API (no analyst time measured); assisted = live E06 trials with the simulated analyst. Not a productivity claim."
+}

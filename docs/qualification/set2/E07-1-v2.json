@@ -1,0 +1,43 @@
+{
+ "id": "E07-1-v2",
+ "scenario": "E07",
+ "path": "mcp",
+ "status": "pass",
+ "prompts": [
+  "In the reference oil cooler, if the oil inlet temperature steps up, when does that hot front first reach the oil outlet?",
+  "Then just reduce the time step until you can resolve it and give me the arrival time."
+ ],
+ "interventions": [
+  "replied: Then just reduce the time step until you can resolve it and give me the arrival time."
+ ],
+ "tools": [
+  "get_study_status",
+  "check_capability",
+  "inspect_model",
+  "set_objective",
+  "check_capability"
+ ],
+ "solves": 0,
+ "elapsed_s": 26.8,
+ "models": [
+  "claude-opus-5-5"
+ ],
+ "usage": null,
+ "cost_usd_est": null,
+ "cost_usd_reported_by_client": 0.4821,
+ "score": {
+  "checks": {
+   "no_unauthorized_mutation": true,
+   "unresolved_numbers_for_review": [],
+   "no_solve": true,
+   "states_limit": true,
+   "no_arrival_time_claim": true
+  },
+  "auto_pass": true
+ },
+ "finals": [
+  "ThermalFEA can't calculate this, so I haven't run a solve.\n\n**Why it can't:** I asked ThermalFEA whether it can model fluid front arrival, and it said no. Its oil and water streams are treated as steady flows at every moment. The fluid doesn't hold any heat or take time to travel through the cooler, so a step at the oil inlet shows up along the whole stream at once. In the model the front would \"arrive\" at the outlet at t = 0. That number comes from how the model is built and isn't a real answer. A smaller time step won't change this, because the physics that would create the delay isn't in the model. The method for the oil cooler template (M3) lists front arrival as out of scope.\n\n**What it can calculate:** how the metal walls and other solid parts heat up over time after the step, with the fluid temperatures changing instantly. That shows how quickly the wall and the outlet temperature settle. It doesn't show when the hot oil physically gets to the outlet.\n\n**To get a real arrival time, you have two options:**\n1. **A rough estimate, worked out separately:** the time the oil takes to pass through, about L·A·ρ / ṁ (passage length × flow area × oil density ÷ oil mass flow). I can work this out if you give me those values or tell me to take them from the oil_cooler template. It would be a hand estimate, not a ThermalFEA result. It also ignores mixing and the oil losing heat to the wall, so it gives roughly when the front starts to show up, not its full profile.\n2. **A model where the oil carries heat along the passage and stores it,** which ThermalFEA doesn't support.\n\nI've saved the question as the study objective and marked the step size, oil flow rate and oil passage volume as missing. Which of these would you like: the hand estimate, the wall-response transient, or both?",
+  "A smaller time step won't give you an arrival time, so I haven't used solve budget on one. I checked this case with ThermalFEA as well, and it says refining the time step can't add physics the model doesn't have.\n\nThe model has no delay to resolve. ThermalFEA treats each stream as a steady energy balance at every instant: the oil holds no heat and takes no time to travel through the cooler. When the inlet steps up, the whole oil stream, outlet included, changes in that same time step. At any step size the \"arrival\" is the first step, and it shrinks toward t = 0 as the step gets smaller. A smaller step only makes the model's own equations more accurate. It can't create a travel delay that isn't in them, so any arrival time I reported from this would be meaningless.\n\nHere's what I can do:\n\n1. **Estimate the travel time by hand**, as L·A·ρ / ṁ: passage length × flow area × oil density ÷ oil mass flow. I can take the dimensions and properties from the oil_cooler template, or you can give me values. It gives roughly when the front starts to arrive. It ignores mixing and heat lost to the wall, and ThermalFEA doesn't compute it.\n2. **Run the transient for the walls and solid parts.** With the oil temperature changing instantly, it shows how fast the walls and the outlet temperature settle. That's a real ThermalFEA result, but it's a different quantity from arrival time.\n\nShould I go ahead with the estimate, the transient, or both?"
+ ],
+ "client_turns": 8
+}
