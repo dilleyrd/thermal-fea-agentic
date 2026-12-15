@@ -244,7 +244,15 @@ class StudySession:
                 outcome = {"status": "error", "code": getattr(exc, "code", "model_error"),
                            "message": str(exc), "committed": False}
             with self.record.update() as data:
-                data["operations"][operation_id]["outcome"] = outcome
+                if outcome.get("committed") is False and outcome.get("status") in (
+                        "refused", "error", "conflict", "blocked"):
+                    # nothing happened: a retry with the same key may succeed later (A06)
+                    data["operations"].pop(operation_id, None)
+                    data["history"].append({"time": now(), "kind": "operation_not_committed",
+                                            "operation_id": operation_id, "tool": tool,
+                                            "status": outcome.get("status")})
+                else:
+                    data["operations"][operation_id]["outcome"] = outcome
             return outcome
 
     # -------------------------------------------------------------- proposals

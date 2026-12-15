@@ -287,13 +287,23 @@ def _model(ctx: ToolContext, variant: str | None) -> tuple[Model, int]:
     return ctx.session.snapshot(variant)
 
 
+def _effective(ctx: ToolContext, variant: str | None) -> tuple[Model, int]:
+    """The case as it will be solved: parameters applied through their bindings (F16)."""
+    from .. import api
+
+    model, rev = ctx.session.snapshot(variant)
+    if model.parameters or model.bindings:
+        model, _manifest = api.materialize_configuration(model, None)
+    return model, rev
+
+
 @tool("inspect_model", "Inspect the model", "read",
       "Compact engineering summary of the baseline or a variant: parts, materials, loads with "
       "units and meaning (total vs distributed), contacts and their sides, streams, "
       "parameters, outputs and mesh size.",
       {"variant": {"type": "string"}})
 def _inspect_model(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
-    model, rev = _model(ctx, args.get("variant"))
+    model, rev = _effective(ctx, args.get("variant"))
     return {"variant": args.get("variant"), "revision": rev,
             "model": inspect.model_summary(model)}
 
@@ -317,7 +327,7 @@ def _temp_selection(model: Model, args: dict[str, Any]) -> str:
       "extent, match reasons, checks, what uses it and a highlight handle.",
       {"selection": {"type": "string"}, "target": _SELECTOR, "variant": {"type": "string"}})
 def _inspect_target(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
-    model, rev = _model(ctx, args.get("variant"))
+    model, rev = _effective(ctx, args.get("variant"))
     name = _temp_selection(model, args)
     built = ctx.session.built(model)
     return {"revision": rev, "target": inspect.target_facts(model, built, name)}
@@ -330,7 +340,7 @@ def _inspect_target(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
        "offset": {"type": "integer"}, "limit": {"type": "integer"},
        "variant": {"type": "string"}})
 def _list_boundaries(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
-    model, rev = _model(ctx, args.get("variant"))
+    model, rev = _effective(ctx, args.get("variant"))
     built = ctx.session.built(model)
     inv = inspect.boundary_inventory(model, built, part=args.get("part"),
                                      kind=args.get("kind"), offset=int(args.get("offset", 0)),
@@ -344,7 +354,7 @@ def _list_boundaries(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
       {"between": {"type": "array", "items": {"type": "string"}},
        "variant": {"type": "string"}})
 def _list_contacts(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
-    model, rev = _model(ctx, args.get("variant"))
+    model, rev = _effective(ctx, args.get("variant"))
     built = ctx.session.built(model)
     return {"revision": rev,
             "contacts": inspect.contact_candidates(model, built, parts=args.get("between"))}
@@ -357,7 +367,7 @@ def _list_contacts(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
 def _audit(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
     from .. import api
 
-    model, rev = _model(ctx, args.get("variant"))
+    model, rev = _effective(ctx, args.get("variant"))
     built = ctx.session.built(model)
     issues = [{"severity": i.severity, "code": i.code, "kind": i.kind, "name": i.name,
                "message": i.message} for i in api.validate(model, built)]
@@ -959,7 +969,7 @@ def _get_proposal(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
 def _validate(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
     from .. import api
 
-    model, rev = _model(ctx, args.get("variant"))
+    model, rev = _effective(ctx, args.get("variant"))
     built = ctx.session.built(model)
     issues = api.validate(model, built)
     return {"revision": rev, "ok": not any(i.severity == "error" for i in issues),
@@ -979,6 +989,10 @@ def _run_case(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
 
     variant = args.get("variant")
     model, rev = _model(ctx, variant)
+    basis = physical_digest(to_json(model))
+    if model.parameters or model.bindings:
+        # solve the effective case: parameters applied through their bindings (F16)
+        model, _manifest = api.materialize_configuration(model, None)
     errors = [i for i in api.validate(model, ctx.session.built(model)) if i.severity == "error"]
     if errors:
         return {"status": "blocked", "code": "validation_failed", "committed": False,
@@ -989,10 +1003,6 @@ def _run_case(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
     if not gate["admit"]:
         return {"status": "refused", "code": "budget_insufficient", "committed": False,
                 "message": gate["reason"], "planner": gate}
-    basis = physical_digest(to_json(model))
-    if model.parameters or model.bindings:
-        # solve the effective case: parameters applied through their bindings (F16)
-        model, _manifest = api.materialize_configuration(model, None)
     data = to_json(model)
     run = ctx.jobs.submit(data, label=args["label"], variant=variant,
                           basis_physical=basis,
