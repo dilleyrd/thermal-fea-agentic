@@ -1,64 +1,101 @@
-# Continue Specification 01
+# Continue — Specification 01 (FROZEN)
 
-**14 December 2026 · M1–M8 COMPLETE — READY FOR §9 OWNER REVIEW.**
+**Status: FROZEN FOR OWNER ACCEPTANCE TESTING (14 December 2026).**  
+**Frozen Specification 01 Commit:** `f4fc756` (on `origin/main`, built on baseline `4481d198245f3a71bfb699f45eb390b0cc214752`).
 
-All milestones M1–M8 of [PLAN.md](../PLAN.md) for Specification 01
-([01-ThermalFEA-Associative-Engineering-v1.1.md](../01-ThermalFEA-Associative-Engineering-v1.1.md),
-preserved untracked) are implemented, independently verified, and packaged. **Execution is
-stopped at the §9 owner review gate** — do not begin Specification 02 without explicit owner
-approval.
+All milestones **M0–M8** of [PLAN.md](../PLAN.md), all 26 capabilities (**F01–F26**), all 12
+acceptance scenarios (**T01–T12**), and all 7 code review findings (**CR-01–CR-07** including the
+CR-03 readback hardening follow-up) are complete, verified, and frozen. **Do not modify
+Specification 01 behavior or begin Specification 02 without explicit owner authorization.**
 
-## Verified Release Snapshot
+## Interactive Owner Acceptance Guide
 
-- **Reviewed commit:** `b464734894f86131581a0640c870c06ea2fcff9d` (CR-01–CR-07 fixes ready in
-  working tree for owner review & commit; Specification 02 still on hold).
-- **Lint & guide sync:** `ruff check .` passed (0 issues); `scripts/build_guide.py --check` passed
-  (`generated pages are up to date`).
-- **Full test suite:** **3,125 passed, 0 failed, 0 errors, 0 skipped in `162.39 s`** (+16 new
-  CR-01–CR-07 regression & widget tests over `b464734`; +79 over baseline `4481d19`).
-  - 100,000-node, 100-step linear transient performance gate: **`11.58 s`** (budget `60 s`).
-  - Selection resolution + mesh mapping scaling: `0.0006 s` (13 curves) to `0.0053 s` (97 curves / 1,408 elements).
-- **Windows frozen executable (`dist/ThermalFEA`):** Rebuilt from the post-review tree in `80 s`
-  (`374 MB`); both `thermalfea-cli.exe` (`info` + `solve`) and `ThermalFEA.exe` (offscreen GUI
-  smoke test) passed in `scripts/build_exe.ps1` and `tests/packaging/test_frozen.py`.
-- **Documentation & traceability:**
-  - [requirements-traceability.md](requirements-traceability.md) — F01–F26, T01–T12, and CR-01–CR-07 closeout verified.
-  - [subagent-log.md](subagent-log.md) — Complete subagent review log (`S01-01`–`S01-09`) and Gemini calibration matrix.
-  - [associative-engineering-guide.md](associative-engineering-guide.md) — Desktop & Python workflows, visible Engineering dock controls, saved formats, and §9 owner review walkthroughs.
+Open [docs/spec01-owner-acceptance-guide.html](spec01-owner-acceptance-guide.html) in any browser
+(works 100% offline) for the complete interactive walkthrough covering all 26 capabilities
+(`F01`–`F26`), 6 step-by-step illustrative sample problems, copy-paste Python/CLI/GUI procedures,
+and a persistent acceptance sign-off checklist.
 
-## Running handoff log · newest first
+---
 
-### 2026-12-14 · Code review CR-01–CR-07 closed (Ready for §9 Owner Review)
+## Frozen Commit Trail (`origin/main`)
 
-- Reproduced and fixed all 7 findings from the code review of `b464734`:
-  - **CR-01:** Added `mesh_coverage_audit` fallback in `model/audit.py` + `model/validate.py` so `api.solve(model, mesh)` (without `built=`) enforces unequal-thickness contacts, legacy warnings, strict unclassified exteriors, and actionable `strict-requires-build` guidance consistently with `built=`.
-  - **CR-02:** Added cycle-safe `_transitive_mesh_dependencies` in `model/invalidation.py` following nested selection `ref`/set-op chains, `$param` refs, `owner`/`adjacent_owner` parts, and `attribute` predicates across both old and new states.
-  - **CR-03:** Upgraded `check_readback` + added `evaluate_readback` in `model/audit.py` with explicit schema/key validation (`readback-invalid-expectation`), quantity-specific tolerances (`1e-12 m^2` area default), exclusive-by-default owner checks (`owner_mode`), and `readback-unavailable` vs mismatch distinction.
-  - **CR-04:** Enforced strict scope matching in `is_reviewed` (missing caller context never satisfies a declared `build_id`/`revision`/`fingerprint`), added `review_fingerprint(model)` so engineering edits automatically expire obsolete approvals while preserving self-validity and save/reopen, and threaded `revision` through `validate`/`coverage_audit`/`interface_inventory`.
-  - **CR-05 (`S01-09`, `flash` Tier `[B]`, Neon-reviewed):** Added 9 modal `QDialog` forms and 10 visible authoring buttons across Tabs 1–4 of `gui/engineering_tools.py`, visible review scope/reason display, and 6 real widget-driven `qtbot.mouseClick` tests in `tests/gui/test_m7_desktop_workflows.py`.
-  - **CR-06:** Stored per-segment `associations`/`readback` in `ResultsWriter._prior_segment`, guarded `set_status` against zero-step restarts (`_model_pending`), and resolved historical step `model_hash`, `model`, and `associations` per segment in `post/measurements.py` (never substituting a later model).
-  - **CR-07:** Switched `ContactTerm` physical bounds in `readback_assignments` from `b.geom.xgp` to compiled facet node coordinates `mesh.nodes[b.conn.ravel()]`, retaining `quadrature_bounds` separately.
-- Rebuilt `dist/ThermalFEA`, re-ran oil-cooler batch study, and verified **3,125/3,125** pytest passes + `ruff` + `build_guide.py --check`.
-- **Next action:** Await owner acceptance of CR-01–CR-07 closeout and instructions on committing/pushing or starting Specification 02.
+| Commit | Summary |
+|---|---|
+| `4481d19` | Baseline before Specification 01 (`3,046 passed`, schema 1). |
+| `b464734` | Spec 01 implementation M1–M8 (`F01`–`F26`, `T01`–`T12`, `3,109 passed`). |
+| `ed387be` | Code review closeout (`CR-01`–`CR-07`, 16 new regression & widget tests, `3,125 passed`). |
+| `f4fc756` | CR-03 follow-up hardening (`evaluate_readback` strict tolerance, null-check & range validation, +25 malformed expectation cases, `3,125 passed`). |
 
-### 2026-12-14 · M7 & M8 complete (Ready for §9 Owner Review)
+---
 
-- Completed M7:
-  - Verified `examples/oil_cooler/associative_study.py` (F19) and added transient `$param` resolution in `model/recipes.py::resolve_case` so parameterized recipes remain symbolic on saved models.
-  - Reviewed and integrated `S01-08` (`src/thermalfea/gui/engineering_tools.py` + `tests/gui/test_m7_desktop_workflows.py`), added `"directed_heat"` unit mapping, and wired `attach_engineering` in `src/thermalfea/gui/app.py`.
-  - Added and passed `tests/verification/test_spec01_acceptance.py` covering T01 (CLI on materialized case), T05 (§8 cooler study + remesh parity), T06/T07 (§8 pump closure seat study + strict coverage), and T08 (§4 call-count matrix).
-- Completed M8:
-  - Fixed full-suite regressions caught during final verification: re-exported `_comparable` in `gui/document.py`, cleared `uid` on duplicated/copied items in `gui/tree.py`, guarded `ConvectionTerm` subclasses (`CorrelationConvectionTerm`, `ThroughPlaneStreamTerm`) in `model/audit.py::readback_assignments`, and regenerated `guide/tutorials/models/*.tfea` for schema 2.
-  - Rebuilt `dist/ThermalFEA` via `scripts/build_exe.ps1` (passed CLI & GUI smoke tests).
-  - Passed full 3,109-test suite, `ruff check .`, `build_guide.py --check`, and scaling benchmark.
-  - Authored `docs/associative-engineering-guide.md` and updated all continuity documents.
-- **Next action:** Await owner review and acceptance under Specification 01 §9 (and explicit decision on committing/pushing or starting Specification 02).
+## New-Agent Pickup Reference (Architecture & Contracts)
 
-### 2026-12-14 · M1–M6 complete
+A new agent resuming development after owner sign-off should read this map before touching code:
 
-- M1: Schema 1→2 migration, deterministic durable UIDs, flat parts, atomic save, Qt-free `model/invalidation.py`, grouped edit previews (`Document.preview_edit`/`commit_preview`), and atomic staged Gmsh model rollback (`GmshSession.next_model_name`).
-- M2: `geometry/topology.py` read-only topology snapshots, physical planar/axisymmetric measures, coincidence/unexpected-merge diagnostics, 3D readiness, and `BuildContext.reidentify` ambiguity refusal.
-- M3 (`S01-06`): `model/cases.py` dimensioned parameters, expressions, bindings, isolated configurations, and versioned templates.
-- M4: `model/recipes.py` typed attributes, declarative selection recipes & expectations, dependency cycle detection, FE mesh mapping, and ordered stream path verification.
-- M5: Directed contact (`directed_heat:<name>`), `model/audit.py` interface inventory, coverage audit, Owner Decisions 1–3, strict mode, scoped reviews, and F25 independent compiled readback.
-- M6 (`S01-07` + primary): `post/measurements.py` measurements & criteria with provenance, HDF5 `run_manifest` + restart history + `archive_results`, and worker-safe staging/generation checks in `gui/solve_tools.py`.
+### 1. New & Extended Modules (Spec 01)
+- **Model & Identity (`src/thermalfea/model/`):**
+  - `model.py` (`SCHEMA_VERSION = 2`, `Part`, `RegionAssignment.part_id`, `Model` associative fields: `parts`, `attributes`, `parameters`, `bindings`, `configurations`, `template`, `requests`, `criteria`, `expectations`, `reviews`, `strict`).
+  - `bcs.py` (`uid` on `BoundaryCondition`, `Contact`, `Stream`; `sides` & `legacy` on `Contact`).
+  - `migrations.py` (pure non-destructive `1 -> 2` migration marking legacy contacts `legacy=True`).
+  - `identity.py` (`stable_id`, `ensure_ids`, `create_part`, `rename_part`, `set_part_selections`, `assign_region_to_part`, `reorder_parts`, `part_users`, `delete_part`, `duplicate_part`, `duplicate`).
+  - `invalidation.py` (Qt-free `classify_change`, `classify_impact`, `stage_signatures`, cycle-safe `_transitive_mesh_dependencies`, `preview_edit`, `commit_preview`).
+  - `cases.py` (dimensioned parameter arithmetic with `pi`/`π`, integer powers, temperature-difference enforcement, typed bindings, `define_configuration`, `clone_configuration`, `compare_configurations`, `materialize_configuration`, `save_template`, `load_template`, `instantiate_template`).
+  - `recipes.py` (`set_attribute`, topological dependency planner with cycle paths, declarative selection predicate & set-algebra resolver with transient `$param` evaluation, expectations, FE mesh mapping, ordered `Stream` checks).
+  - `audit.py` (`review_fingerprint`, `record_review`, `is_reviewed`, `interface_inventory`, `coverage_audit`, `mesh_coverage_audit`, `readback_assignments`, `evaluate_readback`, `check_readback`).
+  - `validate.py` (extended `Issue`, Owner Decisions 1–3, strict policy enforcement, mesh-backed fallback when `built is None`, `revision` threading).
+  - `compare.py` (`normalised()` ignoring internal UIDs/legacy/presentation fields).
+- **Geometry (`src/thermalfea/geometry/`):**
+  - `topology.py` (read-only 3D-ready `Topology`, `EntityFacts`, `Side`, planar/axisymmetric measures, pre-fragment `coincident_disconnected` & `unexpected_merges`, `inspect_geometry`).
+  - `builder.py` (`BuiltGeometry.build_id`, `topology`, `pre_fragment`, `fragment_map`, `boolean_maps`, `reidentifications`, ambiguity refusal).
+  - `gmsh_session.py` (`next_model_name`, atomic staged rollback on failed geometry builds).
+- **Physics, Solver & Post (`src/thermalfea/`):**
+  - `physics/contact.py` (per-oriented-facet-group `directed_heat:<name>`, legacy `contact_heat:<name>` preserved, `association()`).
+  - `solver/compile.py` (unified recipe resolution).
+  - `solver/results_writer.py` & `solver/run.py` (`run_id`, `case_id`, `status`, `associations`, `readback`, `run_manifest` with per-segment restart `history`, zero-step restart guard, `archive_results`).
+  - `post/results.py` & `post/measurements.py` (`measure`, `evaluate_criteria`, `record_verdict`, `_segment_context` per-segment historical provenance, legacy schema-1 HDF5 fallback).
+- **Desktop GUI (`src/thermalfea/gui/`):**
+  - `document.py` (`revision`, `result_history`, `preview_edit`, `commit_preview`, `_comparable`).
+  - `solve_tools.py` (unique staging paths + generation check preventing late worker overwrite).
+  - `tree.py` (UID reset on tree duplicate / stream copy).
+  - `engineering_tools.py` (5-tab **Engineering** dock, 9 modal `QDialog` authoring forms, 10 visible authoring buttons, live status badges, `Document.edit` + `SceneView.highlight` compliance).
+  - `app.py` (`attach_engineering`, `AppContext.engineering`).
+- **Public Facade & Examples:**
+  - `src/thermalfea/api.py` (atomic `save`, re-exports all Spec 01 public services, pre-solve F25 `evaluate_readback` gate).
+  - `examples/oil_cooler/associative_study.py` (F19 isolated batch study script).
+
+### 2. Frozen Engineering Invariants & Policies (Do Not Break)
+1. **Owner Decision 1 (Unequal planar thickness):** Show both side areas; warn on continuity (`unequal-thickness-continuity`); block new or strict finite contacts (`unequal-thickness-contact`); allow migrated `legacy=True` contacts in ordinary mode with `legacy-unequal-thickness-contact` warning reproducing baseline `400 W` / `500 W`.
+2. **Owner Decision 2 (Coincident geometry):** Preserve conformal fragmentation default; expose pre-fragment entities, `coincident_disconnected`, and `unexpected_merges`; never infer a thermal link from proximity; warn in ordinary mode / block in strict mode.
+3. **Owner Decision 3 (Conflicting fixed temperatures):** Preserve `double-fixed-temperature` on same curve and ordinary precedence on intersecting curves; report conflicting DOF/vertex, time, contributors, values, and winner; warn in ordinary mode / block in strict mode.
+4. **Frozen schema-1 fixtures:** Never modify `examples/oil_cooler/models/oil-cooler.tfea`, `examples/pump_closure/out/closure_steady.tfea`, `examples/pump_closure/out/closure_steady.tfea.h5`, or `src/thermalfea/gui/examples/v35_thermal_contact.tfea`.
+5. **Layer & style rules:** `tests/unit/test_layers.py` (no `gmsh`/`PySide6`/`print()` in core/solver; no Matplotlib outside viewport/charts allow-list), `tests/unit/test_spelling_color.py` (American `"color"`), `ruff` clean (`E`, `F`, `W`, `I`, `UP`, `B`, line length ≤ 100), internal SI units (kelvin).
+
+### 3. Verified Commands & Environment Snapshot
+- **Environment:** Windows 11 build 26300, Python 3.13.2 (`.venv`), Gmsh 4.15.2, NumPy 2.5.4, SciPy 1.18.1, PySide6 6.12.0, Matplotlib 3.11.2, h5py 3.16.0, pytest 9.2.0, pytest-qt 4.5.0, Ruff 0.17.5, PyInstaller 6.22.3.
+- **Full verification (native shell):** `.\scripts\check.ps1` and `.\.venv\Scripts\python.exe scripts\build_guide.py --check`.
+- **Full verification (restricted Windows agent sandbox):**
+  ```powershell
+  $env:QT_QPA_PLATFORM = "offscreen"
+  $env:MPLBACKEND = "Agg"
+  $env:OMP_NUM_THREADS = "1"
+  .\.venv\Scripts\ruff.exe check .
+  .\.venv\Scripts\python.exe -m pytest -p no:faulthandler -q --basetemp="<writable>\pytest-tmp" -o cache_dir="<writable>\pytest-cache"
+  ```
+- **Frozen test counts at `f4fc756`:** **3,125 passed, 0 failed, 0 errors, 0 skipped** (100,000-node gate `11.58 s` vs `60 s` budget; `ruff` clean; `build_guide.py --check` clean).
+- **Windows frozen executable (`dist/ThermalFEA`):** Last built at `ed387be` (`374 MB`, `80 s`, CLI & offscreen GUI smoke tests passed); rebuild with `.\scripts\build_exe.ps1` before cutting a binary distribution if `f4fc756` (`audit.py`) must be bundled into the `.exe`.
+
+---
+
+## Running Handoff Log · Newest First
+
+### 2026-12-14 · Specification 01 Frozen at `f4fc756` + Owner Acceptance HTML Guide
+- Froze Specification 01 implementation state across `docs/CONTINUE.md`, `PLAN.md`, and `docs/requirements-traceability.md`.
+- Added self-contained interactive HTML acceptance guide: [docs/spec01-owner-acceptance-guide.html](spec01-owner-acceptance-guide.html) covering all 26 capabilities (`F01`–`F26`) and 6 realistic step-by-step sample problems with persistent owner sign-off checkboxes.
+- **Next action:** Owner executes acceptance testing using `docs/spec01-owner-acceptance-guide.html` and authorizes next phase (e.g., Specification 02).
+
+### 2026-12-14 · `f4fc756` (CR-03 follow-up) & `ed387be` (CR-01–CR-07 closeout)
+- Closed all 7 code review findings (`CR-01`–`CR-07`) plus the CR-03 readback tolerance/null/range hardening follow-up.
+- Full suite verified: **3,125 passed, 0 failed, 0 errors, 0 skipped**; `ruff` clean.
+
+### 2026-12-14 · `b464734` (Spec 01 M1–M8 complete)
+- Implemented M1–M8 (`F01`–`F26`, `T01`–`T12`), desktop Engineering dock, oil-cooler batch study, regenerated schema-2 tutorial guide models, and rebuilt Windows frozen executables (`3,109 passed`).

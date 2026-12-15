@@ -1,10 +1,11 @@
-# Specification 01 · requirements and verification
+# Specification 01 · requirements and verification (FROZEN at `f4fc756`)
 
 [Specification v1.1](../01-ThermalFEA-Associative-Engineering-v1.1.md) governs acceptance.
 [PLAN.md](../PLAN.md) defines milestones M0–M8. Every capability (F01–F26), acceptance
-scenario (T01–T12), and code review finding (CR-01–CR-07 against `b464734`) has been
-implemented and verified against the live test suite (`3,125 passed, 0 failed, 0 skipped` in
-`162.39 s`, `ruff` clean, guide pages in sync, freshly rebuilt Windows package smoke-tested).
+scenario (T01–T12), and code review finding (CR-01–CR-07 plus CR-03 follow-up hardening at
+commit `f4fc756`) has been implemented, verified (`3,125 passed, 0 failed, 0 skipped`, `ruff`
+clean, guide pages in sync), and frozen for owner acceptance testing via
+[docs/spec01-owner-acceptance-guide.html](spec01-owner-acceptance-guide.html).
 
 | ID | Capability | Implementation | Component and stage | Acceptance | Verification | Residual notes / limitations |
 |---|---|---|---|---|---|---|

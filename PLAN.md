@@ -1,13 +1,16 @@
 # Specification 01 implementation plan
 
-**Completed 14 December 2026 · M0–M8 complete (ready for §9 owner review).** All approved
-milestones M1–M8 for Specification 01 have been implemented, verified (`3,109 passed`, `ruff`
-clean, rebuilt Windows package smoke-tested), and documented in
+**FROZEN 14 December 2026 · M0–M8 + CR-01–CR-07 complete (awaiting §9 owner acceptance).**
+All approved milestones M1–M8 and code-review closeout fixes (`b464734` → `ed387be` → `f4fc756`)
+are implemented, verified (`3,125 passed, 0 failed, 0 skipped`, `ruff` clean, guide in sync),
+and frozen for independent owner acceptance testing via
+[docs/spec01-owner-acceptance-guide.html](docs/spec01-owner-acceptance-guide.html). Full
+traceability, desktop documentation, subagent logs, and new-agent pickup contracts live in
 [docs/requirements-traceability.md](docs/requirements-traceability.md),
 [docs/associative-engineering-guide.md](docs/associative-engineering-guide.md),
 [docs/subagent-log.md](docs/subagent-log.md), and [docs/CONTINUE.md](docs/CONTINUE.md).
 The governing [v1.1 specification](01-ThermalFEA-Associative-Engineering-v1.1.md) is preserved
-locally and untracked. Base commit remains `4481d198245f3a71bfb699f45eb390b0cc214752`.
+in the repository. Baseline commit before Spec 01: `4481d198245f3a71bfb699f45eb390b0cc214752`.
 
 Deliver an offline desktop and Python application. Preserve the CLI, planar and
 axisymmetric steady and transient analyses, all four elements, current materials, loads,
