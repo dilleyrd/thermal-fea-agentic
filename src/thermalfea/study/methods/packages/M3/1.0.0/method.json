@@ -1,0 +1,17 @@
+{
+  "id": "M3",
+  "version": "1.0.0",
+  "status": "released",
+  "title": "Counterflow cooler and threshold study",
+  "applicability": {
+    "template": "oil_cooler",
+    "physics": ["steady, constant films", "laminar fully developed correlations (applicability-checked)"],
+    "domain": {"m_oil_kg_s": [0.0001, 0.5], "m_water_kg_s": [0.0001, 0.5]},
+    "excluded": ["fluid temperature front arrival (streams are quasi-steady: no transport delay or storage)"]
+  },
+  "required_inputs": ["decision limit with unit", "search interval and baseline", "fixed inputs", "attempt budget"],
+  "approved_tools": ["instantiate_template", "propose_parameter_change", "create_variant", "run_case", "check_reference", "threshold_search", "evaluate_requirements", "compare_runs", "write_report"],
+  "reference_checks": ["counterflow_entu: outlets < 0.01 K, duty < 0.05 %, stream duty magnitudes equal to 1e-8 relative (n_axial = 50)"],
+  "limits": ["the analytical reference neglects axial wall conduction; the FE model retains it", "a constant-film benchmark does not validate a correlation outside its domain", "never claim a global optimum from sparse sampling"],
+  "regression_cases": ["tests/spec02/test_s4_cooler.py"]
+}

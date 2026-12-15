@@ -1,0 +1,12 @@
+{
+  "id": "M4",
+  "version": "1.0.0",
+  "status": "released",
+  "title": "Contact sensitivity and model limitations",
+  "applicability": {"templates": ["pump_closure", "pump_closure_unlabeled"], "fixtures": ["two-slab joint"]},
+  "required_inputs": ["which joint (by location and both sides)", "conductance with units or factor"],
+  "approved_tools": ["list_contacts", "inspect_target", "get_analyst_selection", "propose_contact_change", "propose_contact", "create_variant", "run_case", "measure", "compare_runs", "check_reference", "evaluate_requirements"],
+  "reference_checks": ["series_slabs for the two-slab joint (heat flow and jump)", "part balances for the closure: contact heat vs part boundary heat"],
+  "limits": ["a change of conductance and a change of seat width are distinct investigations", "quasi-steady streams cannot predict fluid front arrival; a smaller time step cannot restore missing physics"],
+  "regression_cases": ["tests/spec02/test_s4_closure.py"]
+}

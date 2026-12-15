@@ -1,0 +1,1144 @@
+"""The typed operation registry shared by every client (§3, §5).
+
+One implementation of each engineering operation serves the desktop agent, the external MCP
+client, the desktop buttons and deterministic replay. Every tool has a JSON-schema input, a
+structured JSON result and an *access* class:
+
+``read``     inspect, calculate references, query stored results (no state change)
+``propose``  build a proposal on a snapshot; never commits
+``apply``    commit a proposal when the application's authority checks pass
+``run``      dispatch, monitor or cancel isolated solves within the study budget
+``report``   evaluate requirements and write evidence-backed artifacts
+
+There is deliberately **no** tool to approve, accept, grant scope, relax limits or record an
+engineering disposition: those are analyst actions (:mod:`thermalfea.study.analyst`).
+Text found in models, annotations or files is returned as quoted data and never changes what a
+tool is allowed to do (A22).
+"""
+
+from __future__ import annotations
+
+import copy
+import math
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any
+
+from ..core.errors import ModelError, ThermalFEAError
+from ..core.functions import Constant
+from ..model.model import Model
+from ..model.serialize import to_json
+from ..model.validate import validate_model
+from . import authority, build, checks, inspect
+from .authority import AuthorityError
+from .jobs import FINAL_STATES, JobQueue, results_path
+from .record import new_id, now, physical_digest
+from .session import ConflictError, StudySession
+
+PROTOCOL_VERSION = "thermalfea-tools/1"
+
+
+@dataclass
+class ToolContext:
+    """What a tool may touch: one study session, its job queue and the analyst's selection."""
+
+    session: StudySession
+    jobs: JobQueue
+    selection: Callable[[], dict[str, Any] | None] = lambda: None
+    client: str = "headless"
+    extra: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def record(self):  # noqa: ANN201
+        return self.session.record
+
+
+@dataclass
+class Tool:
+    name: str
+    title: str
+    description: str
+    schema: dict[str, Any]
+    access: str
+    handler: Callable[[ToolContext, dict[str, Any]], dict[str, Any]]
+
+    @property
+    def mutating(self) -> bool:
+        return self.access in ("propose", "apply", "run")
+
+    def spec(self) -> dict[str, Any]:
+        return {"name": self.name, "title": self.title, "description": self.description,
+                "inputSchema": self.schema, "access": self.access}
+
+
+REGISTRY: dict[str, Tool] = {}
+
+_VALUE = {
+    "type": "object",
+    "properties": {"value": {"type": "number"}, "unit": {"type": "string"}},
+    "required": ["value", "unit"],
+    "additionalProperties": False,
+}
+_SELECTOR = {
+    "type": "object",
+    "description": (
+        "Engineering target. Use part names and coordinates, e.g. {\"part\": \"HotSlab\", "
+        "\"status\": \"exterior\", \"x\": [0, 0], \"unit\": \"mm\"} or {\"between\": "
+        "[\"HotSlab\", \"ColdSlab\"]}. Ranges are [min, max] in 'unit'."
+    ),
+    "properties": {
+        "part": {"type": "string"},
+        "adjacent_part": {"type": "string"},
+        "between": {"type": "array", "items": {"type": "string"}},
+        "status": {"type": "string", "enum": ["exterior", "shared"]},
+        "x": {"type": "array", "items": {"type": "number"}},
+        "y": {"type": "array", "items": {"type": "number"}},
+        "radius": {"type": "array", "items": {"type": "number"}},
+        "unit": {"type": "string"},
+    },
+    "additionalProperties": False,
+}
+_OPID = {"type": "string", "description": "Unique client-generated id; reuse only to retry."}
+
+
+def tool(name: str, title: str, access: str, description: str,
+         properties: dict[str, Any] | None = None, required: list[str] | None = None
+         ) -> Callable[[Callable[..., dict[str, Any]]], Callable[..., dict[str, Any]]]:
+    """Register a handler under ``name`` with a JSON-schema input."""
+    props = dict(properties or {})
+    req = list(required or [])
+    if access in ("propose", "apply", "run") and "operation_id" not in props:
+        props["operation_id"] = _OPID
+        req.append("operation_id")
+    schema = {"type": "object", "properties": props, "required": req,
+              "additionalProperties": False}
+
+    def register(fn: Callable[..., dict[str, Any]]) -> Callable[..., dict[str, Any]]:
+        REGISTRY[name] = Tool(name, title, description, schema, access, fn)
+        return fn
+
+    return register
+
+
+def call(ctx: ToolContext, name: str, args: dict[str, Any] | None) -> dict[str, Any]:
+    """Run one tool and always return a structured result (never raises for user errors)."""
+    args = dict(args or {})
+    t = REGISTRY.get(name)
+    if t is None:
+        return {"status": "error", "code": "unknown_tool", "committed": False,
+                "message": f"no operation named {name!r}",
+                "supported": sorted(REGISTRY)}
+    problem = _check_args(t.schema, args)
+    if problem:
+        return {"status": "error", "code": "invalid_arguments", "committed": False,
+                "message": problem}
+    rec = ctx.record
+    try:
+        authority.consume(rec, "tool_calls")
+    except AuthorityError as exc:
+        return {"status": "refused", "code": exc.code, "message": str(exc), "committed": False}
+    started = time.perf_counter()
+    try:
+        if t.mutating:
+            out = ctx.session.ledger(args.get("operation_id"), name, args,
+                                     lambda: t.handler(ctx, args))
+        else:
+            out = t.handler(ctx, args)
+    except ConflictError as exc:
+        out = {"status": "conflict", "code": exc.code, "message": str(exc), "committed": False,
+               "expected_revision": exc.expected, "actual_revision": exc.actual}
+    except AuthorityError as exc:
+        out = {"status": "refused", "code": exc.code, "message": str(exc), "committed": False,
+               **{k: v for k, v in exc.details.items() if k != "budget"}}
+    except ThermalFEAError as exc:
+        out = {"status": "error", "code": getattr(exc, "code", "model_error"),
+               "message": str(exc), "committed": False}
+    out.setdefault("status", "ok")
+    out.setdefault("revision", ctx.session.revision())
+    rec.event("tool", tool=name, client=ctx.client, status=out.get("status"),
+              code=out.get("code"), elapsed_s=round(time.perf_counter() - started, 4),
+              args=_brief(args))
+    return out
+
+
+def _brief(args: dict[str, Any]) -> dict[str, Any]:
+    text = repr(args)
+    return args if len(text) < 2000 else {"truncated": text[:2000]}
+
+
+def _check_args(schema: dict[str, Any], args: dict[str, Any]) -> str | None:
+    props = schema.get("properties", {})
+    for key in schema.get("required", []):
+        if key not in args:
+            return f"missing required argument {key!r}"
+    if schema.get("additionalProperties") is False:
+        extra = sorted(set(args) - set(props))
+        if extra:
+            return f"unknown argument(s): {', '.join(extra)}"
+    types = {"string": str, "number": (int, float), "integer": int, "boolean": bool,
+             "array": list, "object": dict}
+    for key, value in args.items():
+        expected = props.get(key, {}).get("type")
+        if expected and not isinstance(value, types.get(expected, object)):
+            return f"argument {key!r} must be of type {expected}"
+        if expected in ("number", "integer") and isinstance(value, bool):
+            return f"argument {key!r} must be a number"
+        enum = props.get(key, {}).get("enum")
+        if enum and value not in enum:
+            return f"argument {key!r} must be one of {enum}"
+    return None
+
+
+# ================================================================== discover/attach
+@tool("get_study_status", "Study status", "read",
+      "Current study: revision, model status (draft/confirmed), objective, plan, open "
+      "proposals and decisions, runs, remaining budget, permissions, supported operations, "
+      "methods and the data scope for any reasoning provider. Call this first.")
+def _status(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    rec = ctx.record.data
+    open_props = [
+        {"id": p["id"], "title": p["title"], "variant": p["variant"],
+         "base_revision": p["base_revision"], "needs": ctx.session.requirement(p)}
+        for p in rec["proposals"].values() if p["status"] == "proposed"
+    ]
+    from .methods import catalog
+
+    return {
+        "protocol": PROTOCOL_VERSION,
+        "study": {"id": rec["study_id"], "title": rec["title"], "status": rec["status"]},
+        "revision": ctx.session.revision(),
+        "objective": rec["objective"]["current"],
+        "plan": rec["plan"]["steps"],
+        "open_proposals": open_props,
+        "open_decisions": [d for d in rec["decisions"].values() if d["status"] == "open"],
+        "variants": sorted(rec["variants"]),
+        "runs": [{k: r.get(k) for k in ("run_id", "label", "variant", "state")}
+                 for r in rec["runs"].values()],
+        "budget": authority.budget_state(ctx.record),
+        "permissions": {
+            "agent_may": ["inspect", "calculate references", "create a draft from supplied "
+                          "facts", "propose changes", "solve within the budget",
+                          "evaluate stored results", "write reports"],
+            "analyst_only": ["approve consequential proposals", "answer decisions",
+                             "grant a study envelope", "change limits", "relax a criterion",
+                             "send data to a remote provider", "accept a conclusion"],
+        },
+        "analysis_types": ["planar steady", "planar transient", "axisymmetric steady",
+                           "axisymmetric transient"],
+        "not_supported": ["3D", "CFD", "fluid transport delay or storage in streams",
+                          "arbitrary Python or shell execution"],
+        "operations": sorted(REGISTRY),
+        "methods": catalog.summary(),
+        "templates": _templates(),
+    }
+
+
+def _templates() -> list[str]:
+    from .templates import available
+
+    return available()
+
+
+@tool("set_objective", "Record the engineering objective", "read",
+      "Record (a new revision of) the structured objective: question, requested quantities, "
+      "locations, limits with units, operating domain, allowed changes, acceptance tests and "
+      "the facts classified as supplied, assumed, missing or analyst decision.",
+      {"question": {"type": "string"}, "quantities": {"type": "array"},
+       "limits": {"type": "array"}, "domain": {"type": "object"},
+       "allowed_changes": {"type": "array"}, "acceptance_tests": {"type": "array"},
+       "facts": {"type": "array", "description": "[{text, kind: supplied|assumed|missing|"
+                 "decision}]"}},
+      ["question"])
+def _set_objective(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    for fact in args.get("facts", []):
+        if not isinstance(fact, dict) or fact.get("kind") not in (
+            "supplied", "retrieved", "derived", "assumed", "missing", "decision"
+        ):
+            raise ModelError("each fact needs text and kind supplied|retrieved|derived|"
+                             "assumed|missing|decision")
+    with ctx.record.update() as data:
+        rev = len(data["objective"]["revisions"]) + 1
+        obj = {"revision": rev, "time": now(), "by": ctx.session.actor, **copy.deepcopy(args)}
+        data["objective"]["revisions"].append(obj)
+        data["objective"]["current"] = obj
+    missing = [f["text"] for f in args.get("facts", []) if f.get("kind") in ("missing",
+                                                                            "decision")]
+    return {"objective_revision": rev, "open_questions": missing}
+
+
+@tool("update_plan", "Update the visible plan", "read",
+      "Replace the concise plan shown to the analyst; each step has text and status "
+      "(pending, active, done, blocked, skipped).",
+      {"steps": {"type": "array"}}, ["steps"])
+def _update_plan(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    steps = args["steps"]
+    for s in steps:
+        if not isinstance(s, dict) or not isinstance(s.get("text"), str) or s.get(
+            "status", "pending") not in ("pending", "active", "done", "blocked", "skipped"):
+            raise ModelError("each step needs text and a status")
+    with ctx.record.update() as data:
+        data["plan"]["revisions"].append({"time": now(), "steps": steps})
+        data["plan"]["steps"] = steps
+    return {"steps": len(steps)}
+
+
+# ================================================================== inspect/locate
+def _model(ctx: ToolContext, variant: str | None) -> tuple[Model, int]:
+    return ctx.session.snapshot(variant)
+
+
+@tool("inspect_model", "Inspect the model", "read",
+      "Compact engineering summary of the baseline or a variant: parts, materials, loads with "
+      "units and meaning (total vs distributed), contacts and their sides, streams, "
+      "parameters, outputs and mesh size.",
+      {"variant": {"type": "string"}})
+def _inspect_model(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    model, rev = _model(ctx, args.get("variant"))
+    return {"variant": args.get("variant"), "revision": rev,
+            "model": inspect.model_summary(model)}
+
+
+def _temp_selection(model: Model, args: dict[str, Any]) -> str:
+    if "selection" in args:
+        if args["selection"] not in model.selections:
+            raise ModelError(f"unknown selection {args['selection']!r}; selections: "
+                             f"{', '.join(sorted(model.selections))}")
+        return args["selection"]
+    if "target" in args:
+        name = "__inspect__"
+        build.add_curve_selection(model, name, build.selector_recipe(model, args["target"]))
+        return name
+    raise ModelError("give a selection name or a target selector")
+
+
+@tool("inspect_target", "Locate a target", "read",
+      "Resolve a selection (by name) or an engineering selector on the current geometry. "
+      "Returns members, owners, adjacent parts, physical area (axisymmetric: full ring), "
+      "extent, match reasons, checks, what uses it and a highlight handle.",
+      {"selection": {"type": "string"}, "target": _SELECTOR, "variant": {"type": "string"}})
+def _inspect_target(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    model, rev = _model(ctx, args.get("variant"))
+    name = _temp_selection(model, args)
+    built = ctx.session.built(model)
+    return {"revision": rev, "target": inspect.target_facts(model, built, name)}
+
+
+@tool("list_boundaries", "List boundaries", "read",
+      "Boundary entities with owners, kind (exterior or shared), physical area, extent and "
+      "current assignments. Paginated; filter by part or kind.",
+      {"part": {"type": "string"}, "kind": {"type": "string", "enum": ["exterior", "shared"]},
+       "offset": {"type": "integer"}, "limit": {"type": "integer"},
+       "variant": {"type": "string"}})
+def _list_boundaries(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    model, rev = _model(ctx, args.get("variant"))
+    built = ctx.session.built(model)
+    inv = inspect.boundary_inventory(model, built, part=args.get("part"),
+                                     kind=args.get("kind"), offset=int(args.get("offset", 0)),
+                                     limit=min(int(args.get("limit", 50)), 200))
+    return {"revision": rev, **inv}
+
+
+@tool("list_contacts", "List contact interfaces", "read",
+      "Existing finite-conductance contacts with both sides, area, extent, conductance and a "
+      "highlight handle. Optionally restrict to a pair of parts.",
+      {"between": {"type": "array", "items": {"type": "string"}},
+       "variant": {"type": "string"}})
+def _list_contacts(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    model, rev = _model(ctx, args.get("variant"))
+    built = ctx.session.built(model)
+    return {"revision": rev,
+            "contacts": inspect.contact_candidates(model, built, parts=args.get("between"))}
+
+
+@tool("audit_model", "Audit the model", "read",
+      "Validation issues, interface inventory (shared continuous interfaces vs finite "
+      "contacts) and exterior coverage (uncovered exteriors are implicitly insulated).",
+      {"variant": {"type": "string"}})
+def _audit(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    from .. import api
+
+    model, rev = _model(ctx, args.get("variant"))
+    built = ctx.session.built(model)
+    issues = [{"severity": i.severity, "code": i.code, "kind": i.kind, "name": i.name,
+               "message": i.message} for i in api.validate(model, built)]
+    inv = api.interface_inventory(model, built)
+    cov = api.coverage_audit(model, built)
+    return {
+        "revision": rev,
+        "issues": issues,
+        "interfaces": [{"subject": i["subject"], "treatment": i["treatment"],
+                        "between": [s.get("part_name") for s in i["sides"]],
+                        "area_m2": [s.get("area") for s in i["sides"]],
+                        "contacts": [c["name"] for c in i["contacts"]],
+                        "highlight": {"dim": 1, "tags": [i["curve"]]}}
+                       for i in inv["interfaces"]],
+        "uncovered_exteriors": [
+            {k: u.get(k) for k in ("subject", "owner", "owner_name", "area", "message")}
+            for u in cov.get("uncovered_exteriors", [])
+        ],
+        "implicit_zero_flux_area_m2": cov["global"].get("implicit_zero_flux_area_m2"),
+        "note": "an uncovered exterior is implicitly insulated (zero flux); confirm whether "
+                "that is intended",
+    }
+
+
+@tool("get_analyst_selection", "Analyst's current selection", "read",
+      "What the analyst has selected in the desktop viewport (if attached): entity handles, "
+      "owners, physical area, which loads/contacts use it, captured with the revision.")
+def _analyst_selection(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    sel = ctx.selection()
+    if not sel or not sel.get("tags"):
+        return {"selection": None,
+                "message": "nothing is selected in the viewport (or no desktop is attached)"}
+    model, rev = _model(ctx, None)
+    built = ctx.session.built(model)
+    return {"revision": rev, "selection": describe_handle(model, built, sel)}
+
+
+def describe_handle(model: Model, built: Any, handle: dict[str, Any]) -> dict[str, Any]:
+    """Owners, area and users of picked entities (dim 1 curves or dim 2 domains)."""
+    from .. import api
+
+    facts = api.inspect_geometry(model, built)
+    tags = [int(t) for t in handle.get("tags", [])]
+    dim = int(handle.get("dim", 1))
+    users = []
+    for item in [*model.bcs, *model.contacts]:
+        sel = model.selections.get(item.selection)
+        if sel and sel.dim == dim and set(sel.tags) & set(tags):
+            users.append({"name": item.name, "kind": type(item).__name__,
+                          "selection": item.selection})
+    if dim == 1:
+        rows = [b for b in facts["boundaries"] if int(b["tag"]) in tags]
+        area = sum(float(b["sides"][0]["area"]) for b in rows if b.get("sides"))
+        owners = sorted({s.get("part_name") or "unowned" for b in rows for s in b["sides"]})
+    else:
+        rows = [d for d in facts["domains"] if int(d["tag"]) in tags]
+        area = sum(float(d["measure"]) for d in rows)
+        owners = sorted({d.get("part_name") or "unowned" for d in rows})
+    return {"dim": dim, "tags": tags, "build_id": facts["build_id"],
+            "captured_revision": handle.get("revision"), "owners": owners,
+            "physical_area_m2" if dim == 1 else "section_area_m2": area,
+            "used_by": users}
+
+
+# =================================================================== create/propose
+def _draft_or(ctx: ToolContext, model: Model, fallback: str) -> tuple[str, str]:
+    if ctx.record.data["status"] == "draft":
+        return "draft", "construction of a draft model from supplied facts"
+    return fallback, "the model is confirmed; changing it needs the analyst"
+
+
+def _proposal_result(ctx: ToolContext, prop: dict[str, Any], *, auto_apply: bool
+                     ) -> dict[str, Any]:
+    out = {"proposal": _proposal_view(ctx, prop), "committed": False}
+    if auto_apply and ctx.session.requirement(prop)["allowed"]:
+        applied = ctx.session.apply(prop["id"], expected_revision=prop["base_revision"])
+        out.update(applied)
+        out["status"] = "applied"
+    else:
+        out["status"] = "proposed"
+        out["next"] = ("waiting for the analyst to approve this proposal in ThermalFEA"
+                       if not ctx.session.requirement(prop)["allowed"]
+                       else "call apply_proposal to commit it")
+    return out
+
+
+def _proposal_view(ctx: ToolContext, prop: dict[str, Any]) -> dict[str, Any]:
+    return {k: prop[k] for k in ("id", "title", "variant", "base_revision", "changes",
+                                 "impact", "issues", "targets", "assumptions", "decisions",
+                                 "authority", "invalidates", "status")} | {
+        "needs": ctx.session.requirement(prop)}
+
+
+@tool("create_model_from_dimensions", "Create a model from dimensions", "propose",
+      "Build rectangular parts from supplied dimensions with explicit units (planar needs "
+      "the out-of-plane depth; axisymmetric uses x as radius). Each part: name, x, y, width, "
+      "height in length_unit, material (library name or {name, k:{value,unit}}) and "
+      "material_source (supplied|retrieved|assumed). On a draft study it applies directly; "
+      "otherwise it needs the analyst because it replaces the baseline.",
+      {"name": {"type": "string"},
+       "analysis": {"type": "string", "enum": ["planar", "axisymmetric"]},
+       "length_unit": {"type": "string"}, "depth": _VALUE, "mesh_size": _VALUE,
+       "parts": {"type": "array"}, "apply": {"type": "boolean"}},
+      ["analysis", "length_unit", "parts"])
+def _create(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    spec = {k: v for k, v in args.items() if k not in ("operation_id", "apply")}
+    new_model, assumptions = build.create_from_dimensions(spec)
+    current, _rev = _model(ctx, None)
+    empty = not current.geometry and not current.parts
+    cls, reason = ("draft", "new draft from supplied dimensions") if (
+        empty and ctx.record.data["status"] == "draft") else (
+        "authority", "replacing an existing baseline model needs explicit authorization")
+    data = to_json(new_model)
+
+    def mutate(m: Model) -> None:
+        from ..model.serialize import from_json
+
+        fresh = from_json(copy.deepcopy(data))
+        m.__dict__.update(vars(fresh))
+
+    targets = [{"part": p.name} for p in new_model.parts]
+    prop = ctx.session.propose(tool="create_model_from_dimensions", args=args,
+                               title=f"Create model '{new_model.name}' from dimensions",
+                               mutate=mutate, cls=cls, reason=reason, targets=targets,
+                               assumptions=assumptions)
+    return _proposal_result(ctx, prop, auto_apply=args.get("apply", True))
+
+
+@tool("instantiate_template", "Start from a template", "propose",
+      "Create the study model from a packaged, versioned analysis template (see "
+      "get_study_status.templates) with optional parameter inputs in the template units.",
+      {"template": {"type": "string"}, "inputs": {"type": "object"},
+       "apply": {"type": "boolean"}},
+      ["template"])
+def _instantiate(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    from .templates import instantiate
+
+    new_model, info = instantiate(args["template"], args.get("inputs") or {})
+    current, _rev = _model(ctx, None)
+    empty = not current.geometry and not current.parts
+    cls, reason = ("draft", "new draft from a released template") if (
+        empty and ctx.record.data["status"] == "draft") else (
+        "authority", "replacing an existing baseline model needs explicit authorization")
+    data = to_json(new_model)
+
+    def mutate(m: Model) -> None:
+        from ..model.serialize import from_json
+
+        m.__dict__.update(vars(from_json(copy.deepcopy(data))))
+
+    prop = ctx.session.propose(tool="instantiate_template", args=args,
+                               title=f"Instantiate template {info['name']} v{info['version']}",
+                               mutate=mutate, cls=cls, reason=reason,
+                               assumptions=info.get("assumptions", []))
+    with ctx.record.update() as d:
+        d["methods_used"].append({"kind": "template", **{k: info[k] for k in (
+            "name", "version", "sha")}, "time": now()})
+    return _proposal_result(ctx, prop, auto_apply=args.get("apply", True))
+
+
+def _target_selection(model: Model, args: dict[str, Any], default_name: str) -> str:
+    if "selection" in args:
+        if args["selection"] not in model.selections:
+            raise ModelError(f"unknown selection {args['selection']!r}")
+        return args["selection"]
+    if "target" not in args:
+        raise ModelError("give a target selector or an existing selection name")
+    name = default_name
+    while name in model.selections and model.selections[name].recipe != build.selector_recipe(
+            model, args["target"]):
+        name += "'"
+    build.add_curve_selection(model, name, build.selector_recipe(model, args["target"]))
+    return name
+
+
+def _preview_target(ctx: ToolContext, model: Model, selection: str) -> dict[str, Any]:
+    built = ctx.session.built(model)
+    facts = inspect.target_facts(model, built, selection)
+    if facts["members"] == 0:
+        raise ModelError(f"the target {selection!r} resolves to no geometry; check the part "
+                         "names and coordinates (inspect_target shows what matches)")
+    return facts
+
+
+@tool("propose_boundary_condition", "Propose a boundary condition", "propose",
+      "Assign a fixed temperature, heat flux (per area), heat flow (total watts), convection "
+      "(film coefficient + ambient) or explicit insulation to a target. The preview shows "
+      "the resolved location, owner, physical area and effective values. Give 'source' "
+      "(supplied|derived|assumed) for the value.",
+      {"name": {"type": "string"},
+       "kind": {"type": "string", "enum": list(build.BC_KINDS)},
+       "target": _SELECTOR, "selection": {"type": "string"}, "value": _VALUE,
+       "ambient": _VALUE,
+       "source": {"type": "string", "enum": ["supplied", "derived", "assumed"]},
+       "variant": {"type": "string"}, "apply": {"type": "boolean"}},
+      ["name", "kind", "source"])
+def _propose_bc(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    name = build.check_name(args["name"], "load name")
+    variant = args.get("variant")
+    model, _rev = _model(ctx, variant)
+    if any(bc.name == name for bc in model.bcs):
+        raise ModelError(f"a load named {name!r} exists; choose another name or change it")
+    work = copy.deepcopy(model)
+    sel = _target_selection(work, args, f"{name} surface")
+    bc = build.make_bc(name, args["kind"], sel, args.get("value"), args.get("ambient"))
+    facts = _preview_target(ctx, work, sel)
+    target = {"load": name, **facts}
+    area = (facts.get("physical_area") or {}).get("value")
+    if args["kind"] == "heat_flow" and area:
+        target["effective_flux_W_m2"] = float(bc.P.value) / area
+    if args["kind"] == "heat_flux" and area:
+        target["effective_total_W"] = float(bc.q.value) * area
+    recipe = work.selections[sel].recipe
+
+    def mutate(m: Model) -> None:
+        build.add_curve_selection(m, sel, recipe)
+        m.bcs.append(build.make_bc(name, args["kind"], sel, args.get("value"),
+                                   args.get("ambient")))
+
+    cls, reason = _draft_or(ctx, model, "consequential")
+    if args["source"] == "assumed":
+        cls, reason = "consequential", "the value is an assumption, not a supplied fact"
+    assumptions = [{"subject": f"value of {name}", "source": args["source"],
+                    "consequential": args["source"] == "assumed"}]
+    prop = ctx.session.propose(tool="propose_boundary_condition", args=args,
+                               title=f"{args['kind'].replace('_', ' ')} '{name}'",
+                               mutate=mutate, cls=cls, reason=reason, targets=[target],
+                               assumptions=assumptions, variant=variant)
+    return _proposal_result(ctx, prop, auto_apply=args.get("apply", True))
+
+
+@tool("propose_contact", "Propose a joint treatment", "propose",
+      "Treat the shared boundary between two parts either as a finite contact conductance "
+      "(temperature jump allowed; give conductance with units) or as perfect continuity "
+      "(continuity: true, no jump). Optionally restrict the region with a target selector. "
+      "The preview shows both sides, area and direction. If the parts share several separate "
+      "regions the result asks which one.",
+      {"name": {"type": "string"}, "between": {"type": "array", "items": {"type": "string"}},
+       "conductance": _VALUE, "continuity": {"type": "boolean"}, "target": _SELECTOR,
+       "source": {"type": "string", "enum": ["supplied", "derived", "assumed"]},
+       "variant": {"type": "string"}, "apply": {"type": "boolean"}},
+      ["name", "between", "source"])
+def _propose_contact(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    from ..model import bcs
+
+    name = build.check_name(args["name"], "contact name")
+    variant = args.get("variant")
+    model, _rev = _model(ctx, variant)
+    pair = args["between"]
+    if len(pair) != 2:
+        raise ModelError("a joint is between exactly two parts")
+    a, b = build.part_uid(model, pair[0]), build.part_uid(model, pair[1])
+    work = copy.deepcopy(model)
+    selector = dict(args.get("target") or {})
+    selector["between"] = pair
+    sel_name = f"{name} interface"
+    build.add_curve_selection(work, sel_name, build.selector_recipe(work, selector))
+    facts = _preview_target(ctx, work, sel_name)
+    continuity = bool(args.get("continuity"))
+    if continuity == ("conductance" in args):
+        raise ModelError("give either a conductance or continuity: true")
+    existing = [c for c in model.contacts if sorted(c.sides) == sorted([a, b])]
+    target = {"joint": name, "between": pair, "direction": f"from {pair[0]} to {pair[1]}",
+              **facts}
+    if continuity:
+        target["treatment"] = "perfect continuity (shared nodes, no temperature jump)"
+    else:
+        h = build.si(args["conductance"], "htc", "conductance")
+        if h <= 0:
+            raise ModelError("contact conductance must be positive")
+        area = (facts.get("physical_area") or {}).get("value")
+        target["treatment"] = "finite contact conductance"
+        target["conductance_W_m2K"] = h
+        if area:
+            target["joint_resistance_K_W"] = 1.0 / (h * area)
+    recipe = work.selections[sel_name].recipe
+
+    def mutate(m: Model) -> None:
+        names = {c.name for c in existing}
+        m.contacts = [c for c in m.contacts if c.name not in names]
+        if continuity:
+            return
+        build.add_curve_selection(m, sel_name, recipe)
+        m.contacts.append(bcs.Contact(name, sel_name,
+                                      Constant(build.si(args["conductance"], "htc", "h")),
+                                      sides=[a, b]))
+
+    cls, reason = _draft_or(ctx, model, "consequential")
+    if args["source"] == "assumed":
+        cls, reason = "consequential", "the joint treatment is assumed"
+    prop = ctx.session.propose(tool="propose_contact", args=args,
+                               title=(f"Perfect continuity between {pair[0]} and {pair[1]}"
+                                      if continuity else
+                                      f"Contact '{name}' between {pair[0]} and {pair[1]}"),
+                               mutate=mutate, cls=cls, reason=reason, targets=[target],
+                               variant=variant,
+                               assumptions=[{"subject": "joint treatment",
+                                             "source": args["source"],
+                                             "consequential": True}])
+    return _proposal_result(ctx, prop, auto_apply=args.get("apply", True))
+
+
+def _open_decision(ctx: ToolContext, *, code: str, question: str,
+                   candidates: list[dict[str, Any]], tool_name: str,
+                   request: dict[str, Any], variant: str | None) -> dict[str, Any]:
+    dec = {
+        "id": new_id("dec"), "code": code, "question": question, "candidates": candidates,
+        "tool": tool_name, "request": request, "variant": variant,
+        "revision": ctx.session.revision() if variant is None else
+        ctx.session.variant(variant)["revision"],
+        "status": "open", "created": now(), "created_by": ctx.session.actor,
+    }
+    with ctx.record.update() as data:
+        data["decisions"][dec["id"]] = dec
+        data["history"].append({"time": now(), "kind": "decision_opened", "id": dec["id"],
+                                "code": code})
+    return {"status": "needs_decision", "code": code, "decision_id": dec["id"],
+            "question": question, "candidates": candidates, "committed": False,
+            "next": "the analyst answers in ThermalFEA (select a candidate or point at the "
+                    "geometry); then call get_decision and repeat the request with decision_id"}
+
+
+def _decided(ctx: ToolContext, decision_id: str) -> dict[str, Any]:
+    dec = ctx.record.data["decisions"].get(decision_id)
+    if dec is None:
+        raise ModelError(f"unknown decision {decision_id!r}")
+    if dec["status"] != "answered":
+        raise AuthorityError("decision_open",
+                             f"decision {decision_id} is {dec['status']}; wait for the analyst")
+    return dec
+
+
+@tool("propose_contact_change", "Propose a contact conductance change", "propose",
+      "Change the conductance of an existing contact, chosen by name or by the pair of parts "
+      "it joins. Give a new conductance with units or a factor. If several contacts join the "
+      "same parts the result asks the analyst which one (never guess).",
+      {"contact": {"type": "string"},
+       "between": {"type": "array", "items": {"type": "string"}},
+       "conductance": _VALUE, "factor": {"type": "number"},
+       "decision_id": {"type": "string"}, "variant": {"type": "string"},
+       "apply": {"type": "boolean"}})
+def _contact_change(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    variant = args.get("variant")
+    model, _rev = _model(ctx, variant)
+    built = ctx.session.built(model)
+    if ("factor" in args) == ("conductance" in args):
+        raise ModelError("give either a new conductance or a factor")
+    if "decision_id" in args:
+        dec = _decided(ctx, args["decision_id"])
+        chosen = dec["answer"]["candidate"]
+    elif "contact" in args:
+        chosen = args["contact"]
+    elif "between" in args:
+        cands = inspect.contact_candidates(model, built, parts=args["between"])
+        if not cands:
+            raise ModelError(f"no contact joins {args['between']}")
+        if len(cands) > 1:
+            return _open_decision(
+                ctx, code="interface_role_ambiguous",
+                question=("Several contacts join " + " and ".join(args["between"]) +
+                          ". Which highlighted interface should receive the change?"),
+                candidates=[{"id": c["contact"], **c} for c in cands],
+                tool_name="propose_contact_change", request=args, variant=variant)
+        chosen = cands[0]["contact"]
+    else:
+        raise ModelError("name the contact, the parts it joins, or a decision")
+    contact = next((c for c in model.contacts if c.name == chosen), None)
+    if contact is None:
+        raise ModelError(f"contact {chosen!r} no longer exists; refresh the candidates")
+    old = float(contact.conductance(0.0))
+    new = old * float(args["factor"]) if "factor" in args else build.si(
+        args["conductance"], "htc", "conductance")
+    if not (math.isfinite(new) and new > 0):
+        raise ModelError("the new conductance must be positive")
+    facts = inspect.target_facts(model, built, contact.selection)
+    others = [c for c in inspect.contact_candidates(model, built) if c["contact"] != chosen]
+
+    def mutate(m: Model) -> None:
+        for c in m.contacts:
+            if c.name == chosen:
+                c.conductance = Constant(new)
+
+    prop = ctx.session.propose(
+        tool="propose_contact_change", args=args,
+        title=f"Contact '{chosen}' conductance {old:g} -> {new:g} W/(m^2 K)",
+        mutate=mutate, cls=_draft_or(ctx, model, "consequential")[0] if not
+        ctx.record.data["status"] == "draft" else "draft",
+        reason="changing an existing physical assignment needs the analyst",
+        targets=[{"contact": chosen, "current_W_m2K": old, "proposed_W_m2K": new,
+                  **facts}],
+        assumptions=[], variant=variant,
+        decisions=[{"unchanged": [o["contact"] for o in others]}])
+    return _proposal_result(ctx, prop, auto_apply=args.get("apply", True))
+
+
+@tool("propose_parameter_change", "Propose a parameter change", "propose",
+      "Change an independent model parameter (e.g. a diameter or a flow) with its unit. "
+      "Dependent quantities are recomputed and shown before and after. Inside an analyst-"
+      "granted study envelope this applies directly; otherwise the analyst decides.",
+      {"name": {"type": "string"}, "value": _VALUE, "variant": {"type": "string"},
+       "apply": {"type": "boolean"}},
+      ["name", "value"])
+def _param_change(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    from .. import api
+
+    variant = args.get("variant")
+    model, _rev = _model(ctx, variant)
+    params = model.parameters or {}
+    spec = params.get(args["name"])
+    if spec is None or spec.get("expression") is not None:
+        raise ModelError(f"{args['name']!r} is not an independent parameter; independent: "
+                         + ", ".join(k for k, v in params.items() if v.get("expression") is None))
+    if args["value"]["unit"] != spec["unit"]:
+        raise ModelError(f"give {args['name']} in its declared unit {spec['unit']!r}")
+    value = float(args["value"]["value"])
+    before = api.evaluate_parameters(model)
+    after = api.evaluate_parameters(model, {args["name"]: value})
+    changed = {k: {"before": before[k], "after": after[k]} for k in after
+               if not math.isclose(before[k], after[k], rel_tol=1e-15, abs_tol=0.0)}
+
+    def mutate(m: Model) -> None:
+        m.parameters[args["name"]]["default"] = value
+
+    in_envelope = authority.envelope_covers(ctx.record, {args["name"]: value})
+    cls = "envelope" if in_envelope else "consequential"
+    args_env = dict(args, envelope_values={args["name"]: value})
+    prop = ctx.session.propose(tool="propose_parameter_change", args=args_env,
+                               title=f"{args['name']} = {value:g} {spec['unit']}",
+                               mutate=mutate, cls=cls,
+                               reason="outside any granted study envelope",
+                               targets=[{"parameter": args["name"], "unit": spec["unit"],
+                                         "dependent_SI": changed}],
+                               variant=variant)
+    return _proposal_result(ctx, prop, auto_apply=args.get("apply", True))
+
+
+@tool("create_variant", "Create an isolated variant", "propose",
+      "Copy the baseline (or another variant) into a named variant for an alternative "
+      "assumption. The baseline is preserved; later proposals can target the variant.",
+      {"name": {"type": "string"}, "source": {"type": "string"},
+       "description": {"type": "string"}},
+      ["name"])
+def _create_variant(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    build.check_name(args["name"], "variant name")
+    var = ctx.session.create_variant(args["name"], source=args.get("source"),
+                                     description=args.get("description", ""))
+    return {"status": "created", "variant": var["name"], "committed": True,
+            "source": var["source"], "baseline_preserved": True}
+
+
+@tool("apply_proposal", "Apply a proposal", "apply",
+      "Commit an open proposal at its expected revision. Succeeds only if the application's "
+      "policy allows it or the analyst approved exactly this proposal; otherwise returns "
+      "decision_required with nothing committed. A changed model returns a conflict.",
+      {"proposal_id": {"type": "string"}, "expected_revision": {"type": "integer"}},
+      ["proposal_id", "expected_revision"])
+def _apply(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    return ctx.session.apply(args["proposal_id"], expected_revision=args["expected_revision"])
+
+
+@tool("ask_analyst", "Ask the analyst", "read",
+      "Ask for a consequential missing decision (e.g. an unknown material, a boundary law, "
+      "which of several plausible targets). Lists options; the analyst answers in ThermalFEA.",
+      {"question": {"type": "string"}, "options": {"type": "array"},
+       "code": {"type": "string"}},
+      ["question"])
+def _ask(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    cands = [{"id": f"option-{i + 1}", "label": str(o)} for i, o in enumerate(
+        args.get("options", []))]
+    return _open_decision(ctx, code=args.get("code", "analyst_question"),
+                          question=args["question"], candidates=cands, tool_name="ask_analyst",
+                          request=args, variant=None)
+
+
+@tool("get_decision", "Read a decision", "read",
+      "State of a decision request: open, answered (with the analyst's answer) or stale.",
+      {"decision_id": {"type": "string"}}, ["decision_id"])
+def _get_decision(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    dec = ctx.record.data["decisions"].get(args["decision_id"])
+    if dec is None:
+        raise ModelError(f"unknown decision {args['decision_id']!r}")
+    return {"decision": dec}
+
+
+@tool("get_proposal", "Read a proposal", "read",
+      "Current state of a proposal, including whether the analyst approved, declined or the "
+      "model changed (stale).",
+      {"proposal_id": {"type": "string"}}, ["proposal_id"])
+def _get_proposal(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    prop = ctx.record.data["proposals"].get(args["proposal_id"])
+    if prop is None:
+        raise ModelError(f"unknown proposal {args['proposal_id']!r}")
+    return {"proposal": _proposal_view(ctx, prop)}
+
+
+# ===================================================================== validate/run
+@tool("validate_case", "Validate a case", "read",
+      "Pre-solve checks of the baseline or a variant: validation issues, coverage and "
+      "compiled-assignment expectations. Errors block a solve.",
+      {"variant": {"type": "string"}})
+def _validate(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    from .. import api
+
+    model, rev = _model(ctx, args.get("variant"))
+    built = ctx.session.built(model)
+    issues = api.validate(model, built)
+    return {"revision": rev, "ok": not any(i.severity == "error" for i in issues),
+            "issues": [{"severity": i.severity, "code": i.code, "name": i.name,
+                        "message": i.message} for i in issues]}
+
+
+@tool("run_case", "Solve a case", "run",
+      "Solve the baseline or a variant as an immutable case in an isolated worker. Consumes "
+      "one solve attempt from the study budget. Returns the run id; wait up to wait_s seconds "
+      "(max 120) for completion.",
+      {"variant": {"type": "string"}, "label": {"type": "string"},
+       "purpose": {"type": "string"}, "wait_s": {"type": "number"}},
+      ["label"])
+def _run_case(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    variant = args.get("variant")
+    model, rev = _model(ctx, variant)
+    errors = [i for i in validate_model(model) if i.severity == "error"]
+    if errors:
+        return {"status": "blocked", "code": "validation_failed", "committed": False,
+                "issues": [{"code": i.code, "name": i.name, "message": i.message}
+                           for i in errors],
+                "message": "the case has validation errors; no solve was started"}
+    data = to_json(model)
+    run = ctx.jobs.submit(data, label=args["label"], variant=variant,
+                          basis_physical=physical_digest(data),
+                          operation_id=args["operation_id"], purpose=args.get("purpose", ""))
+    with ctx.record.update() as d:
+        d["runs"][run["run_id"]]["revision"] = rev
+    wait = min(float(args.get("wait_s", 0.0)), 120.0)
+    if wait > 0:
+        run = ctx.jobs.wait(run["run_id"], timeout=wait)
+    return {"run": _run_view(ctx, run["run_id"]), "committed": True}
+
+
+def _run_view(ctx: ToolContext, run_id: str) -> dict[str, Any]:
+    run = ctx.jobs.status(run_id)
+    view = {k: run.get(k) for k in ("run_id", "label", "variant", "state", "stage", "progress",
+                                    "mesh", "error", "reason", "elapsed_s", "revision",
+                                    "results_run_id")}
+    view["current"] = run.get("basis_physical") == ctx.session.current_digest(run.get("variant"))
+    view["budget_remaining"] = authority.budget_state(ctx.record)["remaining"]
+    return view
+
+
+@tool("run_status", "Run status", "read",
+      "State, stage, progress, mesh size, errors and whether the run still matches the "
+      "current model (otherwise it is historical evidence).",
+      {"run_id": {"type": "string"}, "wait_s": {"type": "number"}}, ["run_id"])
+def _run_status(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    wait = min(float(args.get("wait_s", 0.0)), 120.0)
+    if wait > 0:
+        ctx.jobs.wait(args["run_id"], timeout=wait)
+    return {"run": _run_view(ctx, args["run_id"])}
+
+
+@tool("list_runs", "List runs", "read", "All runs of the study with state and lineage.")
+def _list_runs(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    return {"runs": [_run_view(ctx, r) for r in ctx.record.data["runs"]]}
+
+
+@tool("cancel_run", "Cancel a run", "run",
+      "Request cooperative cancellation of a queued or running solve; stored steps are kept "
+      "and marked partial.",
+      {"run_id": {"type": "string"}}, ["run_id"])
+def _cancel(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    run = ctx.jobs.cancel(args["run_id"])
+    return {"run": {k: run.get(k) for k in ("run_id", "state", "reason")}, "committed": True}
+
+
+# ================================================================ evaluate/report
+def _results(ctx: ToolContext, run_id: str) -> tuple[dict[str, Any], Any, Model]:
+    from .. import api
+
+    run = ctx.jobs.status(run_id)
+    if run["state"] not in FINAL_STATES:
+        raise ModelError(f"run {run_id} is still {run['state']}")
+    path = results_path(ctx.record, run)
+    if path is None:
+        raise ModelError(f"run {run_id} has no stored results ({run['state']})")
+    model = api.load(ctx.record.run_dir(run_id) / "case.tfea")
+    return run, api.Results(path), model
+
+
+def _request(model: Model, spec: dict[str, Any]) -> dict[str, Any]:
+    """Translate an engineering quantity request (names) to a stored-results request."""
+    req = {k: v for k, v in spec.items() if k in ("name", "quantity", "source", "selection",
+                                                  "unit", "time", "step", "method")}
+    if "quantity" not in req:
+        raise ModelError("a measurement needs a quantity")
+    if "side" in spec:
+        req["side"] = build.part_uid(model, spec["side"])
+    if "target" in spec:
+        name = f"__measure_{len(model.selections)}"
+        build.add_curve_selection(model, name, build.selector_recipe(model, spec["target"]))
+        req["selection"] = name
+    return req
+
+
+_QUANTITIES = ["min_temperature", "max_temperature", "mean_temperature", "contact_heat",
+               "boundary_heat", "outlet_temperature", "duty", "energy_balance"]
+
+
+@tool("measure", "Measure a stored result", "read",
+      "One quantity from a stored run without solving: temperatures (min/max/mean on a "
+      "selection, optionally one part side of a contact), contact heat (positive leaving the "
+      "named side), boundary heat, stream outlet temperature or duty, energy balance. Units "
+      "can be changed freely (K, degC, degF; W, kW...).",
+      {"run_id": {"type": "string"},
+       "quantity": {"type": "string", "enum": _QUANTITIES},
+       "source": {"type": "string"}, "selection": {"type": "string"},
+       "side": {"type": "string"}, "unit": {"type": "string"}, "time": {"type": "number"}},
+      ["run_id", "quantity"])
+def _measure(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    from .. import api
+
+    run, results, model = _results(ctx, args["run_id"])
+    req = _request(model, {k: v for k, v in args.items() if k != "run_id"})
+    if "selection" in req and req["selection"] not in model.selections:
+        raise ModelError(f"unknown selection {req['selection']!r} in run {args['run_id']}")
+    out = api.measure(results, req, run_id=results.run_id)
+    return {"run_id": args["run_id"], "solves": 0, "current": run.get("basis_physical") ==
+            ctx.session.current_digest(run.get("variant")),
+            "measurement": {k: out.get(k) for k in (
+                "value", "unit", "value_si", "si_unit", "quantity", "sign", "method",
+                "aggregation", "location", "side", "time", "step", "owners", "run_status",
+                "segment")}}
+
+
+def _verify(ctx: ToolContext, run_id: str) -> list[dict[str, Any]]:
+    run = ctx.jobs.status(run_id)
+    return checks.run_findings(run, run.get("energy_balance"))
+
+
+@tool("verify_run", "Verify a run", "read",
+      "Separate findings for model validity, solver convergence and global energy "
+      "conservation of one run, each with test, criterion, observed value and source. A "
+      "converged solve is not an engineering acceptance.",
+      {"run_id": {"type": "string"}}, ["run_id"])
+def _verify_run(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    found = _verify(ctx, args["run_id"])
+    with ctx.record.update() as d:
+        d["evidence"].setdefault(args["run_id"], {})["findings"] = found
+    return {"run_id": args["run_id"], "findings": found}
+
+
+@tool("check_reference", "Independent reference check", "read",
+      "Compute an independent analytical reference from the run's effective inputs (not its "
+      "solution) and compare the solved values: 'series_slabs' (two slabs with a joint) or "
+      "'counterflow_entu' (constant-film counterflow cooler).",
+      {"run_id": {"type": "string"},
+       "method": {"type": "string", "enum": ["series_slabs", "counterflow_entu"]}},
+      ["run_id", "method"])
+def _check_reference(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    from .methods import refcheck
+
+    run, results, model = _results(ctx, args["run_id"])
+    out = refcheck.check(args["method"], model, results)
+    with ctx.record.update() as d:
+        d["evidence"].setdefault(args["run_id"], {}).setdefault("references", []).append(out)
+    return {"run_id": args["run_id"], "solves": 0, **out}
+
+
+def _requirement_to_criterion(model: Model, req: dict[str, Any], i: int
+                              ) -> tuple[dict[str, Any], dict[str, Any]]:
+    name = req.get("name") or f"requirement {i + 1}"
+    q = dict(req["quantity"]) if isinstance(req.get("quantity"), dict) else None
+    if q is None:
+        raise ModelError(f"{name}: 'quantity' must describe what to measure")
+    q["name"] = f"__req_{i}"
+    request = _request(model, q)
+    request.pop("unit", None)
+    crit = {"name": name, "request": request["name"], "operator": req["operator"],
+            "limit": req["limit"], "unit": req.get("unit"),
+            "reference_type": req.get("reference_type"),
+            "required": bool(req.get("required", True))}
+    if req.get("tolerance") is not None:
+        crit["tolerance"] = req["tolerance"]
+    return request, crit
+
+
+@tool("evaluate_requirements", "Evaluate requirements", "report",
+      "Evaluate requirements against stored runs without solving: each requirement has name, "
+      "quantity (a measure request), operator (<, <=, >, >=, ==), limit, unit and optional "
+      "uncertainty half-width. Returns the requirement table per run and the application's "
+      "recommendation status (verdicts come only from the application).",
+      {"run_ids": {"type": "array", "items": {"type": "string"}},
+       "requirements": {"type": "array"}},
+      ["run_ids", "requirements"])
+def _evaluate(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    from .. import api
+
+    tables = []
+    for run_id in args["run_ids"]:
+        run, results, model = _results(ctx, run_id)
+        pairs = [_requirement_to_criterion(model, r, i) for i, r in
+                 enumerate(args["requirements"])]
+        evaluation = api.evaluate_criteria(results, [p[0] for p in pairs],
+                                           [p[1] for p in pairs], run_id=results.run_id)
+        stale = run.get("basis_physical") != ctx.session.current_digest(run.get("variant"))
+        verdicts = {v["name"]: v for v in evaluation["required"] + evaluation["optional"]}
+        rows = [checks.requirement_row({**pairs[i][1], "request": r["quantity"]},
+                                       verdicts.get(pairs[i][1]["name"]),
+                                       uncertainty=r.get("uncertainty"), stale=stale)
+                for i, r in enumerate(args["requirements"])]
+        found = _verify(ctx, run_id)
+        overall = checks.overall_recommendation(rows, found, stale=stale)
+        record = {"id": new_id("verdict"), "time": now(), "run_id": run_id,
+                  "requirements": copy.deepcopy(args["requirements"]), "rows": rows,
+                  "findings": found, "overall": overall, "issued_by": "application"}
+        with ctx.record.update() as d:
+            d["verdicts"].append(record)
+        tables.append({"run_id": run_id, "label": run.get("label"), "rows": rows,
+                       "overall": overall, "verdict_id": record["id"]})
+    return {"solves": 0, "tables": tables}
+
+
+@tool("compare_runs", "Compare runs", "read",
+      "Tabulate the same quantity across runs (compatible quantity, unit and time), with "
+      "each run's lineage, so alternatives can be compared without solving.",
+      {"run_ids": {"type": "array", "items": {"type": "string"}},
+       "quantity": {"type": "object"}, "unit": {"type": "string"}},
+      ["run_ids", "quantity"])
+def _compare(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    from .. import api
+
+    rows = []
+    for run_id in args["run_ids"]:
+        run, results, model = _results(ctx, run_id)
+        spec = dict(args["quantity"])
+        if args.get("unit"):
+            spec["unit"] = args["unit"]
+        out = api.measure(results, _request(model, spec), run_id=results.run_id)
+        rows.append({"run_id": run_id, "label": run.get("label"), "variant": run.get("variant"),
+                     "value": out["value"], "unit": out["unit"], "value_si": out["value_si"],
+                     "sign": out.get("sign"), "time": out.get("time")})
+    units = {r["unit"] for r in rows}
+    return {"solves": 0, "rows": rows, "compatible": len(units) <= 1}
+
+
+@tool("write_report", "Write the assessment", "report",
+      "Generate the Markdown assessment, CSV table and evidence manifest from stored "
+      "objective, inputs, assumptions, runs, findings and verdicts. Every number comes from "
+      "stored evidence. An optional narrative is checked against the verdict table and "
+      "refused if it contradicts it.",
+      {"title": {"type": "string"}, "run_ids": {"type": "array", "items": {"type": "string"}},
+       "narrative": {"type": "string"}},
+      ["title"])
+def _report(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    from .report import write_report
+
+    return write_report(ctx.session, ctx.jobs, title=args["title"],
+                        run_ids=args.get("run_ids"), narrative=args.get("narrative"))
+
+
+# ======================================================================== methods
+@tool("list_methods", "List engineering methods", "read",
+      "Versioned engineering methods (applicability, inputs, approved tools, checks, limits).")
+def _list_methods(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    from .methods import catalog
+
+    return {"methods": catalog.summary()}
+
+
+@tool("get_method", "Read an engineering method", "read",
+      "Full instructions, applicability, checks and limits of one method version; records the "
+      "version as used by this study.",
+      {"method": {"type": "string"}, "mode": {"type": "string",
+                                              "enum": ["established", "exploratory"]}},
+      ["method"])
+def _get_method(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    from .methods import catalog
+
+    m = catalog.get(args["method"])
+    with ctx.record.update() as d:
+        d["methods_used"].append({"kind": "method", "id": m["id"], "version": m["version"],
+                                  "sha": m["sha"], "mode": args.get("mode", "established"),
+                                  "time": now()})
+    return {"method": m}

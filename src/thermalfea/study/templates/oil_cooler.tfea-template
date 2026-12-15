@@ -1,0 +1,660 @@
+{
+  "constraints": {},
+  "description": "Axisymmetric 2 m copper double-pipe counterflow oil cooler; oil in the tube (350 K inlet), water in the annulus (290 K inlet). Constant film coefficients h_oil = 49.4653 and h_water = 446.446 W/(m^2 K) (laminar fully developed correlations at the inlet temperatures, held constant). Quasi-steady 1-D streams: no fluid transport delay or storage.",
+  "model": {
+    "analysis": "axisymmetric",
+    "attributes": [
+      {
+        "kind": "text",
+        "name": "component",
+        "owner": "eae9d5d03c874f87bd72fd4385a7434e",
+        "review_status": "unreviewed",
+        "scope": "part",
+        "source": "template",
+        "uid": "26a06d9a2cd15b72b4c9071c525efc86",
+        "value": "tube"
+      }
+    ],
+    "bcs": [
+      {
+        "active": true,
+        "name": "insulated_ends",
+        "selection": "tube_ends",
+        "type": "adiabatic",
+        "uid": "657524b7697750b583ae6fac317708e6"
+      }
+    ],
+    "bindings": [
+      {
+        "parameter": "r_in",
+        "target": "geometry/tube_sec/x"
+      },
+      {
+        "parameter": "wall_t",
+        "target": "geometry/tube_sec/width"
+      },
+      {
+        "parameter": "L",
+        "target": "geometry/tube_sec/height"
+      },
+      {
+        "parameter": "A_oil",
+        "target": "streams/Oil/flow_area"
+      },
+      {
+        "parameter": "P_oil",
+        "target": "streams/Oil/wetted_perimeter"
+      },
+      {
+        "parameter": "m_oil",
+        "target": "streams/Oil/mass_flow"
+      },
+      {
+        "parameter": "r_in",
+        "target": "streams/Oil/path/0/0"
+      },
+      {
+        "parameter": "r_in",
+        "target": "streams/Oil/path/1/0"
+      },
+      {
+        "parameter": "L",
+        "target": "streams/Oil/path/1/1"
+      },
+      {
+        "parameter": "A_ann",
+        "target": "streams/Water/flow_area"
+      },
+      {
+        "parameter": "P_ann",
+        "target": "streams/Water/wetted_perimeter"
+      },
+      {
+        "parameter": "ratio_ann",
+        "target": "streams/Water/diameter_ratio"
+      },
+      {
+        "parameter": "m_water",
+        "target": "streams/Water/mass_flow"
+      },
+      {
+        "parameter": "r_out",
+        "target": "streams/Water/path/0/0"
+      },
+      {
+        "parameter": "L",
+        "target": "streams/Water/path/0/1"
+      },
+      {
+        "parameter": "r_out",
+        "target": "streams/Water/path/1/0"
+      }
+    ],
+    "configurations": {},
+    "contacts": [],
+    "criteria": [],
+    "display_units": {
+      "angle": "rad",
+      "area": "m^2",
+      "conductivity": "W/(m K)",
+      "density": "kg/m^3",
+      "heat_flux": "W/m^2",
+      "heat_gen": "W/m^3",
+      "htc": "W/(m^2 K)",
+      "length": "m",
+      "mass_flow": "kg/s",
+      "power": "W",
+      "pressure": "Pa",
+      "specific_heat": "J/(kg K)",
+      "temperature": "K",
+      "time": "s",
+      "velocity": "m/s"
+    },
+    "enclosures": [],
+    "expectations": [],
+    "geometry": [
+      {
+        "corner_radius": 0.0,
+        "height": 2.0,
+        "id": "tube_sec",
+        "type": "rectangle",
+        "width": 0.0012446,
+        "x": 0.0051053999999999995,
+        "y": 0.0
+      }
+    ],
+    "initial_condition": {
+      "kind": "uniform",
+      "per_region": null,
+      "results_path": null,
+      "value": {
+        "type": "constant",
+        "value": 293.15
+      }
+    },
+    "materials": {
+      "Copper (pure)": {
+        "cp": {
+          "type": "constant",
+          "value": 385.0
+        },
+        "k": {
+          "type": "constant",
+          "value": 401.0
+        },
+        "k2": null,
+        "name": "Copper (pure)",
+        "phase_change": null,
+        "rho": {
+          "type": "constant",
+          "value": 8933.0
+        },
+        "source": null
+      }
+    },
+    "mesh_settings": {
+      "algorithm": "frontal",
+      "curve_divisions": {
+        "oil_wall": 50,
+        "tube_ends": 4,
+        "water_wall": 50
+      },
+      "curve_sizes": {},
+      "element_shape": "quad",
+      "global_size": 0.04,
+      "order": 1,
+      "point_sizes": {},
+      "refinements": [],
+      "smoothing_passes": 3,
+      "structured_surfaces": [
+        "all"
+      ]
+    },
+    "name": "Reference oil cooler",
+    "network": null,
+    "parameters": {
+      "A_ann": {
+        "expression": "pi * (D_shell**2 - D_o**2) / 4",
+        "min": 1e-09,
+        "uid": "585d2ad509fb5f9c9d65652d45c8e8ab",
+        "unit": "m^2"
+      },
+      "A_oil": {
+        "expression": "pi * D_i**2 / 4",
+        "min": 1e-09,
+        "uid": "2c28066407b15908bcce747ea2ce0377",
+        "unit": "m^2"
+      },
+      "D_h_ann": {
+        "expression": "4 * A_ann / P_ann",
+        "min": 1e-05,
+        "uid": "54f4780ebdc05550a96b584b341195f5",
+        "unit": "m"
+      },
+      "D_i": {
+        "expression": "D_o - 2 * wall_t",
+        "min": 0.0001,
+        "uid": "a7d42dab708d5ca9a95812b8815f3034",
+        "unit": "m"
+      },
+      "D_o": {
+        "default": 12.7,
+        "max": 25.0,
+        "min": 4.0,
+        "uid": "a5d3c0645eb05afb8e9d073238ea0122",
+        "unit": "mm"
+      },
+      "D_shell": {
+        "default": 20.0,
+        "max": 50.0,
+        "min": 10.0,
+        "uid": "4bba865c07b15197b112a98a6ac5c0dd",
+        "unit": "mm"
+      },
+      "L": {
+        "default": 2.0,
+        "max": 10.0,
+        "min": 0.1,
+        "uid": "4c316c39528e51b6958236680f0b33fc",
+        "unit": "m"
+      },
+      "L_half": {
+        "expression": "L / 2",
+        "uid": "260058fd3fa3562285dcf323f5967a51",
+        "unit": "m"
+      },
+      "P_ann": {
+        "expression": "pi * (D_shell + D_o)",
+        "min": 1e-05,
+        "uid": "0d36b70224915983b9106e3326fce785",
+        "unit": "m"
+      },
+      "P_oil": {
+        "expression": "pi * D_i",
+        "min": 1e-05,
+        "uid": "bb95577624ec5180b22219bed8428cff",
+        "unit": "m"
+      },
+      "area_inner": {
+        "expression": "pi * D_i * L",
+        "uid": "dd708d4c8d755b2a9081e90e8616f269",
+        "unit": "m^2"
+      },
+      "area_outer": {
+        "expression": "pi * D_o * L",
+        "uid": "d648d5167c275135841c02f3daf36e64",
+        "unit": "m^2"
+      },
+      "m_oil": {
+        "default": 0.002,
+        "max": 0.5,
+        "min": 0.0001,
+        "uid": "1451401d1e5c5c5da14ac5f20c0c3158",
+        "unit": "kg/s"
+      },
+      "m_water": {
+        "default": 0.003,
+        "max": 0.5,
+        "min": 0.0001,
+        "uid": "ffb8257bb9ea50a4a116ba154ff77b39",
+        "unit": "kg/s"
+      },
+      "r_in": {
+        "expression": "D_i / 2",
+        "uid": "5d7d7401f54759fb8c511a279b50aef6",
+        "unit": "m"
+      },
+      "r_out": {
+        "expression": "D_o / 2",
+        "uid": "c9830b129505517490b012f505960549",
+        "unit": "m"
+      },
+      "ratio_ann": {
+        "expression": "D_o / D_shell",
+        "max": 0.999,
+        "min": 0.05,
+        "uid": "7efd033ddb0d5ac185882dfca429451e",
+        "unit": "1"
+      },
+      "wall_t": {
+        "default": 1.2446,
+        "max": 5.0,
+        "min": 0.2,
+        "uid": "fee1f45e55415e07899a5038542683d1",
+        "unit": "mm"
+      }
+    },
+    "parts": [
+      {
+        "linked": false,
+        "name": "Copper Tube",
+        "selections": [
+          "all"
+        ],
+        "uid": "eae9d5d03c874f87bd72fd4385a7434e"
+      }
+    ],
+    "regions": [
+      {
+        "material": "Copper (pure)",
+        "material_angle": 0.0,
+        "name": "",
+        "part_id": "eae9d5d03c874f87bd72fd4385a7434e",
+        "selection": "all",
+        "thickness": 1.0,
+        "uid": "527a406640b75b8099f96e416ecec784"
+      }
+    ],
+    "requests": [
+      {
+        "name": "oil_outlet",
+        "quantity": "outlet_temperature",
+        "source": "Oil",
+        "uid": "3bac65fb0de7564f8f6d73f55f33585f"
+      },
+      {
+        "name": "water_outlet",
+        "quantity": "outlet_temperature",
+        "source": "Water",
+        "uid": "a9c16cd3f98f572e896a160e9da39617"
+      },
+      {
+        "name": "oil_duty",
+        "quantity": "duty",
+        "source": "Oil",
+        "uid": "59ea71aa3ed85924a2f983b383f237b0"
+      },
+      {
+        "name": "water_duty",
+        "quantity": "duty",
+        "source": "Water",
+        "uid": "8bebd96b67d856f9ad45a9a571e0311d"
+      },
+      {
+        "method": "physical_area_weighted",
+        "name": "outer_wall_mean_T",
+        "quantity": "mean_temperature",
+        "selection": "water_wall",
+        "uid": "aedc043c9384512c90a8928468fc3de1"
+      }
+    ],
+    "result_items": [],
+    "reviews": [],
+    "schema_version": 2,
+    "selections": {
+      "all": {
+        "dim": 2,
+        "expectations": {},
+        "fingerprints": [
+          {
+            "bbox": [
+              0.005105299999999999,
+              -1e-07,
+              -1e-07,
+              0.0063501,
+              2.0000001,
+              1e-07
+            ],
+            "center": [
+              0.0057277,
+              1.0,
+              0.0
+            ],
+            "dim": 2,
+            "measure": 0.0024892
+          }
+        ],
+        "name": "all",
+        "recipe": {},
+        "tags": [
+          1
+        ],
+        "uid": "479154ae137452c6bcbaa62effd168db"
+      },
+      "oil_wall": {
+        "dim": 1,
+        "expectations": {
+          "area": "$area_inner",
+          "connected": true,
+          "nonempty": true,
+          "owners": [
+            "eae9d5d03c874f87bd72fd4385a7434e"
+          ],
+          "span": {
+            "axis": "z",
+            "range": [
+              0.0,
+              "$L"
+            ]
+          },
+          "tolerance": 1e-06
+        },
+        "fingerprints": [
+          {
+            "bbox": [
+              0.005105299999999999,
+              -1e-07,
+              -1e-07,
+              0.0051055,
+              2.0000001,
+              1e-07
+            ],
+            "center": [
+              0.0051053999999999995,
+              1.0,
+              0.0
+            ],
+            "dim": 1,
+            "measure": 2.0
+          }
+        ],
+        "name": "oil_wall",
+        "recipe": {
+          "owner": "eae9d5d03c874f87bd72fd4385a7434e",
+          "radius": [
+            "$r_in",
+            "$r_in"
+          ],
+          "status": "exterior",
+          "tolerance": 1e-06
+        },
+        "tags": [
+          4
+        ],
+        "uid": "400d33757dbc5644a036c7eb85a70bdc"
+      },
+      "tube_ends": {
+        "dim": 1,
+        "expectations": {
+          "count": 2,
+          "nonempty": true,
+          "owners": [
+            "eae9d5d03c874f87bd72fd4385a7434e"
+          ]
+        },
+        "fingerprints": [
+          {
+            "bbox": [
+              0.005105299999999999,
+              -1e-07,
+              -1e-07,
+              0.0063501,
+              1e-07,
+              1e-07
+            ],
+            "center": [
+              0.0057277,
+              0.0,
+              0.0
+            ],
+            "dim": 1,
+            "measure": 0.0012446000000000002
+          },
+          {
+            "bbox": [
+              0.005105299999999999,
+              1.9999999,
+              -1e-07,
+              0.0063501,
+              2.0000001,
+              1e-07
+            ],
+            "center": [
+              0.0057277,
+              2.0,
+              0.0
+            ],
+            "dim": 1,
+            "measure": 0.0012446000000000002
+          }
+        ],
+        "name": "tube_ends",
+        "recipe": {
+          "union": [
+            {
+              "owner": "eae9d5d03c874f87bd72fd4385a7434e",
+              "status": "exterior",
+              "tolerance": 1e-06,
+              "y": [
+                0.0,
+                0.0
+              ]
+            },
+            {
+              "owner": "eae9d5d03c874f87bd72fd4385a7434e",
+              "status": "exterior",
+              "tolerance": 1e-06,
+              "y": [
+                "$L",
+                "$L"
+              ]
+            }
+          ]
+        },
+        "tags": [
+          1,
+          3
+        ],
+        "uid": "ccda7a8ece555d3ba4eab9f89f256c15"
+      },
+      "water_wall": {
+        "dim": 1,
+        "expectations": {
+          "area": "$area_outer",
+          "connected": true,
+          "nonempty": true,
+          "owners": [
+            "eae9d5d03c874f87bd72fd4385a7434e"
+          ],
+          "span": {
+            "axis": "z",
+            "range": [
+              0.0,
+              "$L"
+            ]
+          },
+          "tolerance": 1e-06
+        },
+        "fingerprints": [
+          {
+            "bbox": [
+              0.0063498999999999995,
+              -1e-07,
+              -1e-07,
+              0.0063501,
+              2.0000001,
+              1e-07
+            ],
+            "center": [
+              0.00635,
+              1.0,
+              0.0
+            ],
+            "dim": 1,
+            "measure": 2.0
+          }
+        ],
+        "name": "water_wall",
+        "recipe": {
+          "owner": "eae9d5d03c874f87bd72fd4385a7434e",
+          "radius": [
+            "$r_out",
+            "$r_out"
+          ],
+          "status": "exterior",
+          "tolerance": 1e-06
+        },
+        "tags": [
+          2
+        ],
+        "uid": "5c2db9ad52a753589bf8b725b6494d8a"
+      }
+    },
+    "solution": {
+      "auto_timestep": true,
+      "dt_max": null,
+      "dt_min": 1e-09,
+      "end_time": 1.0,
+      "initial_dt": null,
+      "kind": "steady",
+      "line_search": true,
+      "lumped_capacitance": false,
+      "max_dT_per_step": null,
+      "max_iterations": 30,
+      "output": "all",
+      "output_every": 1,
+      "output_times": [],
+      "rtol": 1e-06,
+      "theta": 1.0,
+      "time_tol": 0.02,
+      "ttol": 0.0001
+    },
+    "streams": [
+      {
+        "T_inlet": {
+          "type": "constant",
+          "value": 350.0
+        },
+        "cross_section": "circular",
+        "diameter_ratio": null,
+        "flow_area": 8.1885955452072e-05,
+        "fluid": "Engine Oil (Unused)",
+        "h_multiplier": 1.0,
+        "h_override": {
+          "type": "constant",
+          "value": 49.4652720648725
+        },
+        "mass_flow": {
+          "type": "constant",
+          "value": 0.002
+        },
+        "mode": "in_plane",
+        "n_cells": null,
+        "name": "Oil",
+        "nu_option": "auto",
+        "path": [
+          [
+            0.0051053999999999995,
+            0.0
+          ],
+          [
+            0.0051053999999999995,
+            2.0
+          ]
+        ],
+        "roughness": 0.0,
+        "uid": "151bf947a02a5c67a7833027c128bffc",
+        "walls": [
+          "oil_wall"
+        ],
+        "wetted_perimeter": 0.032078174267274655
+      },
+      {
+        "T_inlet": {
+          "type": "constant",
+          "value": 290.0
+        },
+        "cross_section": "annulus_inner",
+        "diameter_ratio": 0.635,
+        "flow_area": 0.0001874823955846049,
+        "fluid": "Water",
+        "h_multiplier": 1.0,
+        "h_override": {
+          "type": "constant",
+          "value": 446.4458921643835
+        },
+        "mass_flow": {
+          "type": "constant",
+          "value": 0.003
+        },
+        "mode": "in_plane",
+        "n_cells": null,
+        "name": "Water",
+        "nu_option": "auto",
+        "path": [
+          [
+            0.00635,
+            2.0
+          ],
+          [
+            0.00635,
+            0.0
+          ]
+        ],
+        "roughness": 0.0,
+        "uid": "7b0dfb8275c657f19471a46324e97a25",
+        "walls": [
+          "water_wall"
+        ],
+        "wetted_perimeter": 0.10273007977238624
+      }
+    ],
+    "strict": true,
+    "template": {}
+  },
+  "name": "oil_cooler",
+  "required_inputs": [],
+  "template_format": 1,
+  "version": "1.0.0",
+  "vocabulary": {}
+}

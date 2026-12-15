@@ -1,0 +1,143 @@
+"""Analyst actions. These are never exposed as agent tools (§6, A11, A25, A35).
+
+The desktop calls them from buttons (channel ``desktop``), an MCP client from an elicitation
+the human answered (``elicitation``), a terminal user through ``thermalfea study``
+(``cli``) and tests through ``analyst_api``. Each action is recorded with its channel.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from ..core.errors import ModelError
+from . import authority
+from .authority import AuthorityError
+from .record import new_id, now
+from .session import StudySession
+
+
+def approve(session: StudySession, proposal_id: str, *, channel: str, note: str = "",
+            apply: bool = True) -> dict[str, Any]:
+    """Approve exactly this proposal at its revision and (by default) commit it."""
+    authority.grant_approval(session.record, proposal_id, channel=channel, note=note)
+    if not apply:
+        return {"status": "approved", "proposal_id": proposal_id}
+    return session.apply(proposal_id)
+
+
+def decline(session: StudySession, proposal_id: str, *, channel: str, reason: str = ""
+            ) -> dict[str, Any]:
+    return session.reject(proposal_id, channel=channel, reason=reason)
+
+
+def answer_decision(
+    session: StudySession,
+    decision_id: str,
+    *,
+    channel: str,
+    candidate: str | None = None,
+    picked: dict[str, Any] | None = None,
+    text: str | None = None,
+) -> dict[str, Any]:
+    """Resolve one decision by choosing a candidate, pointing at geometry or typing a reply.
+
+    A pick is matched against the candidates' highlight handles at the *current* revision; if
+    the model changed since the question was asked, the candidates are refreshed first and an
+    answer that no longer matches is refused.
+    """
+    if channel not in authority.ANALYST_CHANNELS:
+        raise AuthorityError("approval_channel_invalid", "only the analyst answers a decision")
+    rec = session.record
+    dec = rec.data["decisions"].get(decision_id)
+    if dec is None:
+        raise ModelError(f"unknown decision {decision_id!r}")
+    if dec["status"] != "open":
+        raise AuthorityError("decision_closed", f"decision {decision_id} is {dec['status']}")
+    candidates = dec["candidates"]
+    current_rev = session.revision() if dec["variant"] is None else \
+        session.variant(dec["variant"])["revision"]
+    if current_rev != dec["revision"] and dec["tool"] == "propose_contact_change":
+        from . import inspect
+
+        model, _ = session.snapshot(dec["variant"])
+        built = session.built(model)
+        parts = dec["request"].get("between")
+        candidates = [{"id": c["contact"], **c}
+                      for c in inspect.contact_candidates(model, built, parts=parts)]
+    chosen = None
+    if candidate is not None:
+        chosen = next((c for c in candidates if c["id"] == candidate), None)
+        if chosen is None:
+            raise ModelError(f"{candidate!r} is not one of the current candidates")
+    elif picked is not None:
+        tags = {int(t) for t in picked.get("tags", [])}
+        hits = [c for c in candidates
+                if tags and tags <= set(c.get("highlight", {}).get("tags", []))]
+        if len(hits) != 1:
+            raise ModelError("the selected geometry does not identify exactly one candidate; "
+                             "select an entity of one highlighted interface")
+        chosen = hits[0]
+    elif text is None:
+        raise ModelError("answer with a candidate, a geometry pick or text")
+    answer = {"candidate": chosen["id"] if chosen else None, "text": text,
+              "picked": picked, "channel": channel, "time": now(),
+              "revision": current_rev}
+    with rec.update() as data:
+        d = data["decisions"][decision_id]
+        d.update(status="answered", answer=answer, candidates=candidates)
+        data["history"].append({"time": now(), "kind": "decision_answered",
+                                "id": decision_id, "answer": answer})
+    session._notify("decision")
+    return {"status": "answered", "decision_id": decision_id, "answer": answer}
+
+
+def grant_envelope(session: StudySession, **kwargs: Any) -> dict[str, Any]:
+    env = authority.grant_envelope(session.record, base_revision=session.revision(), **kwargs)
+    session._notify("envelope")
+    return env
+
+
+def set_limits(session: StudySession, limits: dict[str, float], *, channel: str
+               ) -> dict[str, Any]:
+    out = authority.set_limits(session.record, limits, channel=channel)
+    session._notify("budget")
+    return out
+
+
+def confirm_model(session: StudySession, *, channel: str) -> None:
+    session.confirm_model(channel=channel)
+
+
+def record_disposition(
+    session: StudySession, *, channel: str, analyst: str, subject: str, decision: str,
+    rationale: str, verdict_id: str | None = None,
+) -> dict[str, Any]:
+    """Attributed engineering judgment; the original failed checks stay visible (A25)."""
+    if channel not in authority.ANALYST_CHANNELS:
+        raise AuthorityError("approval_channel_invalid", "dispositions are analyst actions")
+    if decision not in ("accepted", "accepted_with_deviation", "rejected", "needs_more_work"):
+        raise ModelError("decision must be accepted, accepted_with_deviation, rejected or "
+                         "needs_more_work")
+    disp = {"id": new_id("disp"), "time": now(), "channel": channel, "analyst": analyst,
+            "subject": subject, "decision": decision, "rationale": rationale,
+            "verdict_id": verdict_id}
+    with session.record.update() as data:
+        data["dispositions"].append(disp)
+        data["history"].append({"time": now(), "kind": "disposition", **disp})
+    session._notify("disposition")
+    return disp
+
+
+def stop(session: StudySession, jobs: Any, *, channel: str, reason: str = "analyst stop"
+         ) -> list[str]:
+    """Stop new dispatch and cancel running work (the visible Stop control)."""
+    if channel not in authority.ANALYST_CHANNELS:
+        raise AuthorityError("approval_channel_invalid", "stop is an analyst control here")
+    ids = jobs.cancel_all(reason)
+    session._notify("stopped")
+    return ids
+
+
+def resume(session: StudySession, *, channel: str) -> None:
+    authority.resume(session.record, channel=channel)
+    session._notify("resumed")

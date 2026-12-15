@@ -1,0 +1,280 @@
+"""Bounded queue of isolated solve workers (A13, A16, A27, §6 stopping rules).
+
+Each run solves an immutable copy of one case revision in its own process with its own
+output folder, so the desktop gmsh session is never shared and a crash cannot corrupt the
+study. Every attempt (including failures, cancellations and timeouts) is counted against the
+study budget *before* dispatch and kept in the record. A run is identified by its run id,
+which is also how a client reconnects after losing its connection; a reconnect never starts
+a second job for the same operation.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from ..core.errors import ModelError
+from . import authority
+from .authority import AuthorityError
+from .record import StudyRecord, _atomic_write_text, _pid_alive, new_id, now, physical_digest
+
+FINAL_STATES = ("complete", "failed", "cancelled", "timeout", "interrupted")
+
+
+def worker_command(job_path: Path) -> list[str]:
+    """The command line of a worker process (source checkout or frozen program)."""
+    if getattr(sys, "frozen", False):
+        exe = Path(sys.executable)
+        cli = exe.with_name("thermalfea-cli.exe") if exe.name.lower() != "thermalfea-cli.exe" \
+            else exe
+        return [str(cli), "study-worker", str(job_path)]
+    return [sys.executable, "-m", "thermalfea.study.worker", str(job_path)]
+
+
+class JobQueue:
+    """Dispatch, monitor, cancel and reconnect solve workers for one study.
+
+    Parameters
+    ----------
+    record : StudyRecord
+    max_parallel : int
+        Workers allowed to run at once (the rest wait in order).
+    clock : callable
+        Monotonic clock [s]; tests pass a controlled clock (E16).
+    """
+
+    def __init__(
+        self,
+        record: StudyRecord,
+        *,
+        max_parallel: int = 2,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.record = record
+        self.max_parallel = max(1, int(max_parallel))
+        self.clock = clock
+        self._procs: dict[str, subprocess.Popen[bytes]] = {}
+        self._started: dict[str, float] = {}
+        self._lock = threading.RLock()
+        self.on_update: list[Callable[[str, dict[str, Any]], None]] = []
+
+    # -------------------------------------------------------------- submit
+    def submit(
+        self,
+        model_json: dict[str, Any],
+        *,
+        label: str,
+        variant: str | None = None,
+        basis_physical: str | None = None,
+        operation_id: str | None = None,
+        wall_time_s: float | None = None,
+        purpose: str = "",
+        sample: dict[str, Any] | None = None,
+        fault: str | None = None,
+    ) -> dict[str, Any]:
+        """Queue one solve; consumes one solve attempt (refused when exhausted or stopped)."""
+        with self._lock:
+            if operation_id:
+                for run in self.record.data["runs"].values():
+                    if run.get("operation_id") == operation_id:
+                        return run  # reconnect by operation id: no duplicate job
+            state = authority.budget_state(self.record)
+            if state["stopped"]:
+                raise AuthorityError("study_stopped",
+                                     f"new dispatch is stopped: {state['stopped']['reason']}",
+                                     budget=state)
+            authority.consume(self.record, "solve_attempts")
+            run_id = new_id("run")
+            run_dir = self.record.run_dir(run_id)
+            run_dir.mkdir(parents=True)
+            text = json.dumps(model_json, indent=1, sort_keys=True)
+            _atomic_write_text(run_dir / "case.tfea", text)
+            case_hash = self.record.put_model(model_json)
+            limit = wall_time_s if wall_time_s is not None else state["remaining"]["wall_time_s"]
+            job = {"run_id": run_id, "label": label, "wall_time_s": float(limit)}
+            if fault:
+                job["fault"] = fault
+            _atomic_write_text(run_dir / "job.json", json.dumps(job, indent=1))
+            run = {
+                "run_id": run_id,
+                "label": label,
+                "variant": variant,
+                "case_hash": case_hash,
+                "case_physical": physical_digest(model_json),
+                "basis_physical": basis_physical or physical_digest(model_json),
+                "operation_id": operation_id,
+                "purpose": purpose,
+                "sample": sample or {},
+                "state": "queued",
+                "submitted": now(),
+                "wall_time_s": float(limit),
+                "results": None,
+            }
+            with self.record.update() as data:
+                data["runs"][run_id] = run
+                data["history"].append({"time": now(), "kind": "run_submitted",
+                                        "run_id": run_id, "label": label})
+            self._dispatch()
+            return dict(self.record.data["runs"][run_id])
+
+    def _dispatch(self) -> None:
+        running = [r for r, p in self._procs.items() if p.poll() is None]
+        slots = self.max_parallel - len(running)
+        if slots <= 0:
+            return
+        queued = sorted(
+            (r for r in self.record.data["runs"].values() if r["state"] == "queued"),
+            key=lambda r: r["submitted"],
+        )
+        for run in queued[:slots]:
+            run_dir = self.record.run_dir(run["run_id"])
+            log = open(run_dir / "worker.stdout", "wb")  # noqa: SIM115 (owned by the process)
+            flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+            env = dict(os.environ, OMP_NUM_THREADS=os.environ.get("OMP_NUM_THREADS", "1"))
+            proc = subprocess.Popen(
+                worker_command(run_dir / "job.json"), stdout=log, stderr=subprocess.STDOUT,
+                cwd=str(run_dir), creationflags=flags, env=env,
+            )
+            log.close()
+            self._procs[run["run_id"]] = proc
+            self._started[run["run_id"]] = self.clock()
+            self._set(run["run_id"], state="running", pid=proc.pid, started=now())
+
+    def _set(self, run_id: str, **fields: Any) -> None:
+        with self.record.update() as data:
+            data["runs"][run_id].update(fields)
+        for cb in list(self.on_update):
+            try:
+                cb(run_id, dict(self.record.data["runs"][run_id]))
+            except Exception:
+                pass
+
+    # -------------------------------------------------------------- monitor
+    def status(self, run_id: str) -> dict[str, Any]:
+        """Refresh and return one run's state from its worker status file."""
+        with self._lock:
+            run = self.record.data["runs"].get(run_id)
+            if run is None:
+                raise ModelError(f"unknown run {run_id!r}")
+            if run["state"] in FINAL_STATES:
+                return dict(run)
+            path = self.record.run_dir(run_id) / "status.json"
+            st: dict[str, Any] = {}
+            if path.is_file():
+                try:
+                    st = json.loads(path.read_text("utf-8"))
+                except (OSError, ValueError):
+                    st = {}
+            proc = self._procs.get(run_id)
+            alive = proc.poll() is None if proc is not None else _pid_alive(
+                int(run.get("pid") or -1))
+            elapsed = self.clock() - self._started.get(run_id, self.clock())
+            if alive and run["state"] == "running" and elapsed > run["wall_time_s"]:
+                self._terminate(run_id)
+                self._set(run_id, state="timeout", ended=now(),
+                          reason=f"wall time {run['wall_time_s']:g} s exceeded",
+                          progress=st.get("progress"), stage=st.get("stage"))
+                self._dispatch()
+                return dict(self.record.data["runs"][run_id])
+            if st.get("state") in ("complete", "failed", "cancelled") and not alive:
+                fields = {k: st.get(k) for k in (
+                    "stage", "progress", "mesh", "results_run_id", "run_status",
+                    "energy_balance", "elapsed_s", "error", "error_type", "n_steps")}
+                fields["state"] = st["state"]
+                fields["results"] = st.get("results")
+                fields["ended"] = now()
+                self._set(run_id, **fields)
+                self._procs.pop(run_id, None)
+                self._dispatch()
+            elif not alive and run["state"] == "running":
+                self._set(run_id, state="interrupted", ended=now(),
+                          reason="worker ended without a final status",
+                          results="results.tfea.h5" if (
+                              self.record.run_dir(run_id) / "results.tfea.h5").exists() else None)
+                self._dispatch()
+            elif st:
+                self._set(run_id, progress=st.get("progress"), stage=st.get("stage"))
+            return dict(self.record.data["runs"][run_id])
+
+    def wait(self, run_id: str, timeout: float | None = None, poll: float = 0.1) -> dict[str, Any]:
+        """Block until the run reaches a final state (or ``timeout`` real seconds pass)."""
+        t_end = None if timeout is None else time.monotonic() + timeout
+        while True:
+            run = self.status(run_id)
+            if run["state"] in FINAL_STATES:
+                return run
+            if t_end is not None and time.monotonic() > t_end:
+                return run
+            time.sleep(poll)
+
+    def active(self) -> list[str]:
+        return [r["run_id"] for r in self.record.data["runs"].values()
+                if r["state"] in ("queued", "running")]
+
+    # -------------------------------------------------------------- control
+    def cancel(self, run_id: str, *, grace_s: float = 10.0) -> dict[str, Any]:
+        """Request cooperative cancellation; queued runs are cancelled immediately."""
+        with self._lock:
+            run = self.record.data["runs"].get(run_id)
+            if run is None:
+                raise ModelError(f"unknown run {run_id!r}")
+            if run["state"] == "queued":
+                self._set(run_id, state="cancelled", ended=now(), reason="cancelled before start")
+                return dict(self.record.data["runs"][run_id])
+            if run["state"] != "running":
+                return dict(run)
+            (self.record.run_dir(run_id) / "cancel").write_text("cancel", "utf-8")
+        deadline = time.monotonic() + grace_s
+        while time.monotonic() < deadline:
+            run = self.status(run_id)
+            if run["state"] in FINAL_STATES:
+                return run
+            time.sleep(0.1)
+        with self._lock:
+            self._terminate(run_id)
+            self._set(run_id, state="cancelled", ended=now(),
+                      reason="terminated after the cancellation grace period")
+            return dict(self.record.data["runs"][run_id])
+
+    def cancel_all(self, reason: str) -> list[str]:
+        """Stop new dispatch and cancel every queued or running job."""
+        authority.stop(self.record, reason)
+        ids = self.active()
+        for run_id in ids:
+            self.cancel(run_id, grace_s=5.0)
+        return ids
+
+    def _terminate(self, run_id: str) -> None:
+        proc = self._procs.pop(run_id, None)
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+
+    def reconnect(self) -> list[dict[str, Any]]:
+        """After a restart: reattach to live workers and settle orphaned runs."""
+        out = []
+        for run_id in list(self.active()):
+            out.append(self.status(run_id))
+        return out
+
+    def shutdown(self) -> None:
+        for run_id in list(self._procs):
+            self._terminate(run_id)
+
+
+def results_path(record: StudyRecord, run: dict[str, Any]) -> Path | None:
+    """Absolute path of a run's results file, or ``None`` if it has none."""
+    if not run.get("results"):
+        return None
+    path = record.run_dir(run["run_id"]) / run["results"]
+    return path if path.is_file() else None

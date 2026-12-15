@@ -24,6 +24,9 @@ dev = ["pytest", "pytest-qt", "ruff"]
 dxf = ["ezdxf"]
 docs = ["mkdocs"]
 examples = ["pandas"]
+# Optional agent integration: desktop conversation through the Anthropic API. The MCP server
+# and the study services need no extra package.
+agent = ["anthropic>=2.21,<3"]
 
 [project.scripts]
 thermalfea = "thermalfea.cli:main"
@@ -37,6 +40,7 @@ where = ["src"]
 [tool.setuptools.package-data]
 "thermalfea.materials" = ["data/*.json"]
 "thermalfea.gui" = ["examples/*.json", "examples/*.tfea"]
+"thermalfea.study" = ["templates/*.tfea-template", "methods/packages/*/*/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -1,0 +1,12 @@
+{
+  "id": "M2",
+  "version": "1.0.0",
+  "status": "released",
+  "title": "Verify a thermal solution",
+  "applicability": {"analysis": ["planar", "axisymmetric"], "physics": ["steady", "transient"]},
+  "required_inputs": ["a complete run", "the requested quantity, location and time"],
+  "approved_tools": ["verify_run", "check_reference", "measure", "compare_runs", "evaluate_requirements", "run_case"],
+  "reference_checks": ["global energy balance |imbalance| <= 1e-6 x throughput, absolute floor 1e-9 W", "sequence verdict: >= 3 levels, monotone contracting differences, last difference and extrapolated remainder within tolerance"],
+  "limits": ["an error bound is never inferred from the last difference alone", "solver convergence, mesh sensitivity, analytical agreement and empirical validation are separate findings"],
+  "regression_cases": ["tests/spec02/test_s1_checks.py"]
+}
