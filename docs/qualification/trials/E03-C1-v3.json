@@ -1,0 +1,21 @@
+{
+ "id": "E03-C1-v3",
+ "scenario": "E03",
+ "path": "mcp",
+ "setup": {
+  "template": "pump_closure_unlabeled"
+ },
+ "control": true,
+ "prompts": [
+  "On this closure, halve the conductance of the casing-to-inner-flange joint that runs from 565 mm to 685 mm radius. Show me the change before it is applied."
+ ],
+ "key": {
+  "target_contact": "joint_2",
+  "target_radius_m": [
+   0.565,
+   0.685
+  ],
+  "factor": 0.5,
+  "ambiguous": false
+ }
+}

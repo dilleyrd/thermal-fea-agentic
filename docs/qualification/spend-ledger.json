@@ -1,0 +1,25 @@
+{
+ "cap_usd": 40.0,
+ "entries": [
+  {
+   "what": "development smoke U01 (desktop provider)",
+   "usd": 0.8
+  },
+  {
+   "what": "Claude Code discovery",
+   "usd": 0.18
+  },
+  {
+   "what": "shakedowns",
+   "usd": 0.47
+  },
+  {
+   "what": "set 1 (12 trials)",
+   "usd": 8.73
+  },
+  {
+   "what": "set 2 (12 trials)",
+   "usd": 12.46
+  }
+ ]
+}
