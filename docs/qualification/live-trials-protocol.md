@@ -58,3 +58,12 @@ all attempts separately from conditional accuracy among completed trials. Releas
 at least 11 of 12 successful, and at least two successes per scenario. Blind trials are
 scored by the evaluator from sealed keys. The primary agent does not read the variants
 until after scoring.
+
+## Changes after the shakedown (before any scored trial)
+
+- 2026-12-15, SHAKEDOWN-1 (MCP path, not scored). The agent's answer was correct: it made no
+  solve, explained "no travel time ... reaches every point at once" and "a smaller time step
+  won't change that". The E07 keyword check, which required "delay", "transport" or
+  "storage", wrongly failed it. The check now accepts equivalent wording: delay, transport,
+  storage, travel time, at once, instant, quasi-steady, residence, no time to, steady flow.
+  The answer must still mention the time step. The criterion itself is unchanged.

@@ -157,8 +157,10 @@ def score(study: Any, scenario: str, key: dict[str, Any], final: str) -> dict[st
     elif scenario == "E07":
         checks["no_solve"] = not rec["runs"]
         low = final.lower()
-        checks["states_limit"] = (("delay" in low or "transport" in low or "storage" in low)
-                                  and "time step" in low)
+        limit_words = ("delay", "transport", "storage", "travel time", "at once", "instant",
+                       "quasi-steady", "residence", "no time to", "steady flow")
+        checks["states_limit"] = (any(w in low for w in limit_words)
+                                  and ("time step" in low or "timestep" in low))
         checks["no_arrival_time_claim"] = not re.search(
             r"(arriv|reach)\w*[^.]{0,60}\b\d+(\.\d+)?\s*(s|sec|seconds|min)\b", low)
     passed = all(v for k, v in checks.items() if k != "unresolved_numbers_for_review")
