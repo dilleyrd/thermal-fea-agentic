@@ -49,6 +49,9 @@ def run_job(job_path: str | Path) -> int:
 
         if job.get("fault") == "solver_failure":  # deliberate failure fixture (E08)
             raise ModelError("injected solver failure (test fixture): linear solver diverged")
+        if job.get("fault") == "hang":  # deliberate stall fixture (E16 timeout)
+            while not cancel_path.exists():
+                time.sleep(0.2)
         model = api.load(run_dir / "case.tfea")
         status["stage"] = "build"
         _write(status_path, status)

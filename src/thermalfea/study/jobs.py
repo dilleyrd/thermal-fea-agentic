@@ -147,6 +147,46 @@ class JobQueue:
             self._started[run["run_id"]] = self.clock()
             self._set(run["run_id"], state="running", pid=proc.pid, started=now())
 
+    def _charge_wall_time(self, run_id: str) -> None:
+        """Count a finished run's elapsed time against the study's wall-time allowance."""
+        run = self.record.data["runs"][run_id]
+        elapsed = run.get("elapsed_s")
+        if elapsed is None:
+            elapsed = self.clock() - self._started.get(run_id, self.clock())
+        with self.record.update() as data:
+            used = data.setdefault("budget", {}).setdefault("used", {})
+            used["wall_time_s"] = used.get("wall_time_s", 0.0) + float(elapsed)
+
+    def estimate_s(self, variant: str | None = None) -> float | None:
+        """Mean elapsed time of completed runs (None: no history, the estimate is unknown)."""
+        times = [float(r["elapsed_s"]) for r in self.record.data["runs"].values()
+                 if r.get("state") == "complete" and r.get("elapsed_s") is not None
+                 and (variant is None or r.get("variant") == variant)]
+        if not times:
+            times = [float(r["elapsed_s"]) for r in self.record.data["runs"].values()
+                     if r.get("state") == "complete" and r.get("elapsed_s") is not None]
+        return sum(times) / len(times) if times else None
+
+    def admit(self, variant: str | None = None) -> dict[str, Any]:
+        """May another solve be dispatched within the remaining allowance (A27)?"""
+        state = authority.budget_state(self.record)
+        est = self.estimate_s(variant)
+        remaining_t = state["remaining"]["wall_time_s"]
+        out = {"estimate_s": est, "estimate_basis": "mean of completed runs" if est is not None
+               else "unknown (no run history)", "remaining_wall_time_s": remaining_t,
+               "remaining_solves": state["remaining"]["solve_attempts"]}
+        if state["stopped"]:
+            return {**out, "admit": False, "reason": f"stopped: {state['stopped']['reason']}"}
+        if state["remaining"]["solve_attempts"] < 1:
+            return {**out, "admit": False, "reason": "no solve attempts remain"}
+        if remaining_t <= 0:
+            return {**out, "admit": False, "reason": "no wall time remains"}
+        if est is not None and est > remaining_t:
+            return {**out, "admit": False, "reason": (
+                f"the next solve is estimated at {est:.3g} s but only {remaining_t:.3g} s "
+                "remain; choose a smaller step or report what is known")}
+        return {**out, "admit": True, "reason": ""}
+
     def _set(self, run_id: str, **fields: Any) -> None:
         with self.record.update() as data:
             data["runs"][run_id].update(fields)
@@ -191,6 +231,7 @@ class JobQueue:
                 fields["results"] = st.get("results")
                 fields["ended"] = now()
                 self._set(run_id, **fields)
+                self._charge_wall_time(run_id)
                 self._procs.pop(run_id, None)
                 self._dispatch()
             elif not alive and run["state"] == "running":

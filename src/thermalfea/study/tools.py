@@ -29,7 +29,6 @@ from ..core.errors import ModelError, ThermalFEAError
 from ..core.functions import Constant
 from ..model.model import Model
 from ..model.serialize import to_json
-from ..model.validate import validate_model
 from . import authority, build, checks, inspect
 from .authority import AuthorityError
 from .jobs import FINAL_STATES, JobQueue, results_path
@@ -439,7 +438,10 @@ def describe_handle(model: Model, built: Any, handle: dict[str, Any]) -> dict[st
 
 
 # =================================================================== create/propose
-def _draft_or(ctx: ToolContext, model: Model, fallback: str) -> tuple[str, str]:
+def _draft_or(ctx: ToolContext, model: Model, fallback: str, variant: str | None = None
+              ) -> tuple[str, str]:
+    if variant is not None:
+        return "draft", "isolated labeled variant from supplied facts; the baseline is unchanged"
     if ctx.record.data["status"] == "draft":
         return "draft", "construction of a draft model from supplied facts"
     return fallback, "the model is confirmed; changing it needs the analyst"
@@ -599,7 +601,7 @@ def _propose_bc(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
         m.bcs.append(build.make_bc(name, args["kind"], sel, args.get("value"),
                                    args.get("ambient")))
 
-    cls, reason = _draft_or(ctx, model, "consequential")
+    cls, reason = _draft_or(ctx, model, "consequential", variant)
     if args["source"] == "assumed":
         cls, reason = "consequential", "the value is an assumption, not a supplied fact"
     assumptions = [{"subject": f"value of {name}", "source": args["source"],
@@ -674,7 +676,7 @@ def _load_change(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
     issues_note = []
     if after and after.get("already_assigned"):
         issues_note = after["already_assigned"]
-    cls, reason = _draft_or(ctx, model, "consequential")
+    cls, reason = _draft_or(ctx, model, "consequential", variant)
     if args["source"] == "assumed" or remove:
         cls, reason = "consequential", ("removing a load changes the boundary law"
                                         if remove else "the new value is assumed")
@@ -742,7 +744,7 @@ def _propose_contact(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
                                       Constant(build.si(args["conductance"], "htc", "h")),
                                       sides=[a, b]))
 
-    cls, reason = _draft_or(ctx, model, "consequential")
+    cls, reason = _draft_or(ctx, model, "consequential", variant)
     if args["source"] == "assumed":
         cls, reason = "consequential", "the joint treatment is assumed"
     prop = ctx.session.propose(tool="propose_contact", args=args,
@@ -840,8 +842,7 @@ def _contact_change(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
     prop = ctx.session.propose(
         tool="propose_contact_change", args=args,
         title=f"Contact '{chosen}' conductance {old:g} -> {new:g} W/(m^2 K)",
-        mutate=mutate, cls=_draft_or(ctx, model, "consequential")[0] if not
-        ctx.record.data["status"] == "draft" else "draft",
+        mutate=mutate, cls=_draft_or(ctx, model, "consequential", variant)[0],
         reason="changing an existing physical assignment needs the analyst",
         targets=[{"contact": chosen, "current_W_m2K": old, "proposed_W_m2K": new,
                   **facts}],
@@ -974,18 +975,29 @@ def _validate(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
        "purpose": {"type": "string"}, "wait_s": {"type": "number"}},
       ["label"])
 def _run_case(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    from .. import api
+
     variant = args.get("variant")
     model, rev = _model(ctx, variant)
-    errors = [i for i in validate_model(model) if i.severity == "error"]
+    errors = [i for i in api.validate(model, ctx.session.built(model)) if i.severity == "error"]
     if errors:
         return {"status": "blocked", "code": "validation_failed", "committed": False,
                 "issues": [{"code": i.code, "name": i.name, "message": i.message}
                            for i in errors],
                 "message": "the case has validation errors; no solve was started"}
+    gate = ctx.jobs.admit(variant)
+    if not gate["admit"]:
+        return {"status": "refused", "code": "budget_insufficient", "committed": False,
+                "message": gate["reason"], "planner": gate}
+    basis = physical_digest(to_json(model))
+    if model.parameters or model.bindings:
+        # solve the effective case: parameters applied through their bindings (F16)
+        model, _manifest = api.materialize_configuration(model, None)
     data = to_json(model)
     run = ctx.jobs.submit(data, label=args["label"], variant=variant,
-                          basis_physical=physical_digest(data),
-                          operation_id=args["operation_id"], purpose=args.get("purpose", ""))
+                          basis_physical=basis,
+                          operation_id=args["operation_id"], purpose=args.get("purpose", ""),
+                          fault=ctx.extra.get("run_fault"))  # test fixture hook
     with ctx.record.update() as d:
         d["runs"][run["run_id"]]["revision"] = rev
     wait = min(float(args.get("wait_s", 0.0)), 120.0)
@@ -1001,6 +1013,7 @@ def _run_view(ctx: ToolContext, run_id: str) -> dict[str, Any]:
                                     "results_run_id")}
     view["current"] = run.get("basis_physical") == ctx.session.current_digest(run.get("variant"))
     view["budget_remaining"] = authority.budget_state(ctx.record)["remaining"]
+    view["planner"] = ctx.jobs.admit(run.get("variant"))
     return view
 
 
@@ -1238,3 +1251,185 @@ def _get_method(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
                                   "sha": m["sha"], "mode": args.get("mode", "established"),
                                   "time": now()})
     return {"method": m}
+
+
+@tool("threshold_search", "Search a parameter threshold", "run",
+      "Find where a requirement (e.g. oil outlet <= 325 K) changes from met to not met as one "
+      "independent parameter varies over [lo, hi]. Evaluates both ends, the baseline and "
+      "interior samples, then bisects each crossing on solved points to target_width within "
+      "max_attempts solves. Failed samples are kept and never bridged. Needs an analyst-"
+      "granted study envelope covering the range and solves (ask the analyst once).",
+      {"parameter": {"type": "string"}, "unit": {"type": "string"},
+       "lo": {"type": "number"}, "hi": {"type": "number"},
+       "include": {"type": "array", "items": {"type": "number"}},
+       "requirement": {"type": "object"}, "target_width": {"type": "number"},
+       "max_attempts": {"type": "integer"}, "interior": {"type": "integer"},
+       "uncertainty": {"type": "number"}, "variant": {"type": "string"},
+       "scenario": {"type": "string"}},
+      ["parameter", "unit", "lo", "hi", "requirement", "target_width", "max_attempts"])
+def _threshold(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    from .. import api
+    from .threshold import search
+
+    variant = args.get("variant")
+    model, rev = _model(ctx, variant)
+    name = args["parameter"]
+    spec = (model.parameters or {}).get(name)
+    if spec is None or spec.get("expression") is not None:
+        raise ModelError(f"{name!r} is not an independent parameter of this model")
+    if args["unit"] != spec["unit"]:
+        raise ModelError(f"give {name} in its declared unit {spec['unit']!r}")
+    lo, hi = float(args["lo"]), float(args["hi"])
+    max_attempts = int(args["max_attempts"])
+    env = authority.envelope_covers(ctx.record, {name: lo}) if authority.envelope_covers(
+        ctx.record, {name: hi}) else None
+    if env is None or env["max_solves"] - env["solves_used"] < 1:
+        raise AuthorityError(
+            "envelope_required",
+            f"varying {name} over [{lo:g}, {hi:g}] {spec['unit']} needs the analyst to grant a "
+            f"study envelope for that range and up to {max_attempts} solves",
+            parameter=name, range=[lo, hi], solves=max_attempts)
+    env_left = env["max_solves"] - env["solves_used"]
+    budget_left = int(authority.budget_state(ctx.record)["remaining"]["solve_attempts"])
+    allowed = max(0, min(max_attempts, env_left, budget_left))
+    req = args["requirement"]
+    for key in ("quantity", "operator", "limit"):
+        if key not in req:
+            raise ModelError(f"the requirement needs {key!r}")
+    scenario = args.get("scenario") or (variant or "baseline")
+    base_json = to_json(model)
+    measure_req = dict(req["quantity"])
+    if req.get("unit"):
+        measure_req["unit"] = req["unit"]
+
+    def evaluate(x: float, purpose: str) -> dict[str, Any]:
+        gate = ctx.jobs.admit(variant)
+        if not gate["admit"]:
+            return {"ok": False, "error": gate["reason"], "skipped": True}
+        try:
+            case, _manifest = api.materialize_configuration(model, None, overrides={name: x})
+        except ThermalFEAError as exc:
+            return {"ok": False, "error": f"invalid combination: {exc}"}
+        faults = ctx.extra.get("fault_samples", ())  # test fixture hook, not agent-reachable
+        run = ctx.jobs.submit(to_json(case), label=f"{scenario}: {name} = {x:.6g}",
+                              variant=variant, basis_physical=physical_digest(base_json),
+                              purpose=f"threshold {purpose}", sample={name: x},
+                              fault="solver_failure" if any(
+                                  math.isclose(x, f, rel_tol=1e-9) for f in faults) else None)
+        with ctx.record.update() as d:
+            d["runs"][run["run_id"]]["revision"] = rev
+            for e in d["envelopes"]:
+                if e["id"] == env["id"]:
+                    e["solves_used"] += 1
+        run = ctx.jobs.wait(run["run_id"], timeout=max(60.0, float(run["wall_time_s"])))
+        if run["state"] != "complete":
+            return {"ok": False, "run_id": run["run_id"],
+                    "error": run.get("error") or run.get("reason") or run["state"]}
+        results = api.Results(results_path(ctx.record, run))
+        case_model = api.load(ctx.record.run_dir(run["run_id"]) / "case.tfea")
+        out = api.measure(results, _request(case_model, measure_req), run_id=results.run_id)
+        return {"ok": True, "observed": float(out["value"]), "run_id": run["run_id"]}
+
+    result = search(
+        evaluate, lo=lo, hi=hi, include=[float(v) for v in args.get("include", [])],
+        operator=req["operator"], limit=float(req["limit"]),
+        target_width=float(args["target_width"]), max_attempts=allowed,
+        interior=int(args.get("interior", 2)), uncertainty=float(args.get("uncertainty", 0.0)),
+        should_stop=lambda: bool(authority.budget_state(ctx.record)["stopped"]),
+    )
+    result.update(parameter=name, unit=spec["unit"], scenario=scenario, variant=variant,
+                  requested_attempts=max_attempts, granted_attempts=allowed,
+                  envelope_id=env["id"], observed_unit=req.get("unit"),
+                  revision=rev, fixed_inputs="all other model inputs as in the case")
+    if allowed < max_attempts:
+        result["notes"].append(f"only {allowed} of {max_attempts} requested solves were "
+                               "available (envelope or study budget)")
+    with ctx.record.update() as d:
+        d["evidence"].setdefault("searches", []).append({"time": now(), **result})
+    return {"search": result, "committed": True, "solves": result["attempts"]}
+
+
+@tool("propose_stream_change", "Propose a stream change", "propose",
+      "Change a coupled stream's constant film coefficient (value with units, or a factor on "
+      "the current one) or its inlet temperature. Mass flows bound to a parameter are changed "
+      "with propose_parameter_change instead. Usually applied to a named variant to keep the "
+      "baseline.",
+      {"stream": {"type": "string"}, "film": _VALUE, "film_factor": {"type": "number"},
+       "inlet": _VALUE, "source": {"type": "string", "enum": ["supplied", "derived", "assumed"]},
+       "variant": {"type": "string"}, "apply": {"type": "boolean"}},
+      ["stream", "source"])
+def _stream_change(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    variant = args.get("variant")
+    model, _rev = _model(ctx, variant)
+    stream = next((s for s in model.streams if s.name == args["stream"]), None)
+    if stream is None:
+        raise ModelError(f"no stream named {args['stream']!r}; streams: "
+                         + ", ".join(s.name for s in model.streams))
+    changes: dict[str, Any] = {}
+    if "film" in args or "film_factor" in args:
+        if stream.h_override is None or not isinstance(stream.h_override, Constant):
+            raise ModelError(f"{stream.name} uses a correlation, not a constant film; changing "
+                             "the film law is a separate, consequential decision")
+        old = float(stream.h_override.value)
+        new = (old * float(args["film_factor"]) if "film_factor" in args
+               else build.si(args["film"], "htc", "film"))
+        if not (math.isfinite(new) and new > 0):
+            raise ModelError("the film coefficient must be positive")
+        changes["film_W_m2K"] = {"before": old, "after": new}
+    if "inlet" in args:
+        changes["inlet_K"] = {"before": float(stream.T_inlet(0.0)),
+                              "after": build.si(args["inlet"], "temperature", "inlet")}
+    if not changes:
+        raise ModelError("give a film, a film factor or an inlet temperature")
+
+    def mutate(m: Model) -> None:
+        s = next(x for x in m.streams if x.name == stream.name)
+        if "film_W_m2K" in changes:
+            s.h_override = Constant(changes["film_W_m2K"]["after"])
+        if "inlet_K" in changes:
+            s.T_inlet = Constant(changes["inlet_K"]["after"])
+
+    cls, reason = _draft_or(ctx, model, "consequential", variant)
+    if args["source"] == "assumed":
+        cls, reason = "consequential", "the new value is assumed"
+    prop = ctx.session.propose(tool="propose_stream_change", args=args,
+                               title=f"Stream {stream.name}: " + ", ".join(
+                                   f"{k} {v['before']:.6g} -> {v['after']:.6g}"
+                                   for k, v in changes.items()),
+                               mutate=mutate, cls=cls, reason=reason,
+                               targets=[{"stream": stream.name, "walls": list(stream.walls),
+                                         **changes}], variant=variant)
+    return _proposal_result(ctx, prop, auto_apply=args.get("apply", True))
+
+
+@tool("check_applicability", "Check correlation applicability", "read",
+      "For each coupled stream of the baseline or a variant: Reynolds and Prandtl numbers at "
+      "the inlet, flow regime, annulus diameter ratio and the documented laminar fully "
+      "developed correlation ranges. A constant-film case is flagged as not validating any "
+      "correlation outside its range.",
+      {"variant": {"type": "string"}})
+def _applicability(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    from . import references
+
+    model, rev = _model(ctx, args.get("variant"))
+    rows = []
+    for s in model.streams:
+        mdot = s.mass_flow(0.0) if s.mass_flow is not None else None
+        info = references.stream_reynolds(m_dot=float(mdot), fluid=s.fluid,
+                                          temperature=float(s.T_inlet(0.0)),
+                                          area=s.flow_area, perimeter=s.wetted_perimeter)
+        findings = [checks.finding(
+            "physical_applicability", "passed" if info["Re"] < 2300 else "failed",
+            test=f"{s.name} laminar regime", criterion="Re < 2300 for the laminar correlations",
+            observed=info["Re"], unit="1")]
+        if s.cross_section == "annulus_inner" and s.diameter_ratio is not None:
+            ok = 0.05 <= float(s.diameter_ratio) <= 1.0
+            findings.append(checks.finding(
+                "physical_applicability", "passed" if ok else "failed",
+                test=f"{s.name} annulus diameter ratio", criterion="0.05 <= D_i/D_o <= 1.0 "
+                "(range of the tabulated Nu)", observed=float(s.diameter_ratio), unit="1"))
+        rows.append({"stream": s.name, "film": "constant (override)" if s.h_override is not
+                     None else "correlation", **info, "findings": findings})
+    return {"revision": rev, "streams": rows, "note": (
+        "with constant films the solved case checks the heat-exchanger model, not a "
+        "correlation; a correlation run needs these checks at its operating point")}

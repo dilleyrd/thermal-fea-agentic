@@ -272,7 +272,7 @@ class StudySession:
         mutate(working)
         ensure_ids(working)
         after = to_json(working)
-        if self.record.data["status"] != "draft" and cls == "draft":
+        if self.record.data["status"] != "draft" and cls == "draft" and variant is None:
             cls, reason = "consequential", reason + "; the model is no longer a draft"
         impact = classify_impact(before, after)
         changes = model_changes(before, after, working.display_units)
