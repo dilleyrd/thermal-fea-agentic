@@ -2,19 +2,35 @@
 
 from __future__ import annotations
 
+import json
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import pytest
-from PySide6.QtCore import QObject, Qt, Signal
+from PySide6.QtCore import QObject, Qt, QTimer, Signal
+from PySide6.QtWidgets import QDialogButtonBox
 
 from thermalfea import api
 from thermalfea.core.errors import ModelError
 from thermalfea.core.functions import Constant
 from thermalfea.gui.document import Document
-from thermalfea.gui.engineering_tools import EngineeringController, attach_engineering
+from thermalfea.gui.engineering_tools import (
+    AttributeDialog,
+    ConfigurationDialog,
+    DeletePartDialog,
+    EngineeringController,
+    InstantiateTemplateDialog,
+    MaterializeDialog,
+    PartDialog,
+    RecipeDialog,
+    ReviewDialog,
+    SaveTemplateDialog,
+    attach_engineering,
+)
 from thermalfea.model import bcs
 from thermalfea.model.model import InitialCondition
+from thermalfea.model.serialize import from_json, to_json
 from thermalfea.model.settings import SolutionSettings
 from thermalfea.post.results import Results
 
@@ -551,3 +567,435 @@ def test_t09_gui_vs_python_si_parity_history_and_criteria_without_solve(
     )
     verdict_unavail = ctrl.evaluate_criteria()
     assert verdict_unavail["status"] == "unavailable"
+
+
+# ------------------------------------------------------------------ CR-05 widget-driven tests
+
+
+def _drive_modal(
+    qtbot: Any,
+    ctrl: EngineeringController,
+    dialog_cls: type[Any],
+    handler: Callable[[Any], None],
+) -> None:
+    """Schedule a one-shot modal dialog driver that populates widgets and clicks OK."""
+
+    def _step() -> None:
+        dlg = ctrl._active_dialog
+        assert isinstance(dlg, dialog_cls)
+        handler(dlg)
+        ok_btn = dlg.button_box.button(QDialogButtonBox.StandardButton.Ok)
+        assert ok_btn is not None
+        qtbot.mouseClick(ok_btn, Qt.MouseButton.LeftButton)
+
+    QTimer.singleShot(0, _step)
+
+
+def test_widget_parts_crud_dependency_refusal_reassignment_and_undo(
+    qtbot, window, dialogs
+) -> None:
+    """CR-05 Workflow 1: drive parts CRUD, refusal, reassignment, and undo via Qt buttons."""
+    doc, view = _two_slab_doc()
+    ctrl = attach_engineering(window, doc, view)
+    window.show()
+    ctrl.show_dock()
+    ctrl.panel.tabs.setCurrentIndex(0)
+
+    def fill_assembly(dlg: PartDialog) -> None:
+        dlg.name_edit.setText("WidgetAssembly")
+        for idx in range(dlg.selections_list.count()):
+            item = dlg.selections_list.item(idx)
+            if item.data(Qt.ItemDataRole.UserRole) in ("left_dom", "right_dom"):
+                item.setSelected(True)
+
+    _drive_modal(qtbot, ctrl, PartDialog, fill_assembly)
+    qtbot.mouseClick(ctrl.panel.new_part_button, Qt.MouseButton.LeftButton)
+    assert ctrl._active_dialog is None
+    assert len(doc.model.parts) == 1
+    assembly_uid = doc.model.parts[0].uid
+    assert doc.model.parts[0].selections == ["left_dom", "right_dom"]
+
+    # Create empty draft target part via New part button.
+    def fill_draft(dlg: PartDialog) -> None:
+        dlg.name_edit.setText("SpareTarget")
+
+    _drive_modal(qtbot, ctrl, PartDialog, fill_draft)
+    qtbot.mouseClick(ctrl.panel.new_part_button, Qt.MouseButton.LeftButton)
+    assert len(doc.model.parts) == 2
+    spare_uid = doc.model.parts[1].uid
+    assert doc.model.parts[1].selections == []
+
+    # Assign regions to WidgetAssembly so deleting it exposes dependencies.
+    doc.edit(
+        "Assign slab regions",
+        lambda m: (
+            api.assign_region(m, "left_dom", material="Copper (pure)", thickness=0.01),
+            api.assign_region(m, "right_dom", material="Copper (pure)", thickness=0.01),
+        ),
+    )
+
+    # Select WidgetAssembly in parts_list and rename via Rename button.
+    ctrl.panel.parts_list.setCurrentRow(0)
+
+    def rename_handler(dlg: PartDialog) -> None:
+        assert dlg.name_edit.text() == "WidgetAssembly"
+        dlg.name_edit.setText("RenamedAssembly")
+
+    _drive_modal(qtbot, ctrl, PartDialog, rename_handler)
+    qtbot.mouseClick(ctrl.panel.rename_part_button, Qt.MouseButton.LeftButton)
+    assert any(p.uid == assembly_uid and p.name == "RenamedAssembly" for p in doc.model.parts)
+
+    # Duplicate RenamedAssembly via Duplicate button.
+    ctrl.panel.parts_list.setCurrentRow(0)
+
+    def duplicate_handler(dlg: PartDialog) -> None:
+        assert dlg.name_edit.text() == "RenamedAssembly copy"
+        dlg.name_edit.setText("ClonedAssembly")
+
+    _drive_modal(qtbot, ctrl, PartDialog, duplicate_handler)
+    qtbot.mouseClick(ctrl.panel.duplicate_part_button, Qt.MouseButton.LeftButton)
+    assert any(
+        p.name == "ClonedAssembly" and p.selections == ["left_dom", "right_dom"]
+        for p in doc.model.parts
+    )
+
+    # Attempt delete without reassignment -> visible dependency list & error refusal.
+    ctrl.panel.parts_list.setCurrentRow(0)
+    dialogs.calls.clear()
+
+    def refuse_delete_handler(dlg: DeletePartDialog) -> None:
+        deps = dlg.dependencies_text.toPlainText()
+        assert "regions/0" in deps
+        assert "regions/1" in deps
+        assert dlg.reassign_combo.currentData() is None
+
+    _drive_modal(qtbot, ctrl, DeletePartDialog, refuse_delete_handler)
+    qtbot.mouseClick(ctrl.panel.delete_part_button, Qt.MouseButton.LeftButton)
+    assert dialogs.calls
+    assert dialogs.calls[-1][0] == "Delete part"
+    assert "Reassign or cancel" in dialogs.calls[-1][1]
+    assert any(p.uid == assembly_uid for p in doc.model.parts)
+
+    # Delete with explicit reassignment to SpareTarget -> succeeds & undoable.
+    dialogs.calls.clear()
+    ctrl.panel.parts_list.setCurrentRow(0)
+
+    def reassign_delete_handler(dlg: DeletePartDialog) -> None:
+        idx = dlg.reassign_combo.findData(spare_uid)
+        assert idx >= 0
+        dlg.reassign_combo.setCurrentIndex(idx)
+
+    _drive_modal(qtbot, ctrl, DeletePartDialog, reassign_delete_handler)
+    qtbot.mouseClick(ctrl.panel.delete_part_button, Qt.MouseButton.LeftButton)
+    assert not dialogs.calls
+    assert not any(p.uid == assembly_uid for p in doc.model.parts)
+    assert sum(1 for r in doc.model.regions if r.part_id == spare_uid) == 2
+
+    doc.undo_stack.undo()
+    assert any(p.uid == assembly_uid for p in doc.model.parts)
+    assert sum(1 for r in doc.model.regions if r.part_id == assembly_uid) == 2
+
+
+def test_widget_add_attribute_persists_through_save_reload(
+    qtbot, window, tmp_path: Path
+) -> None:
+    """CR-05 Workflow 2: add typed number attribute with unit via button & verify persistence."""
+    doc, view = _two_slab_doc()
+    ctrl = attach_engineering(window, doc, view)
+    window.show()
+    ctrl.show_dock()
+    ctrl.panel.tabs.setCurrentIndex(0)
+
+    def create_heater(dlg: PartDialog) -> None:
+        dlg.name_edit.setText("Heater")
+        for idx in range(dlg.selections_list.count()):
+            item = dlg.selections_list.item(idx)
+            if item.data(Qt.ItemDataRole.UserRole) == "left_dom":
+                item.setSelected(True)
+
+    _drive_modal(qtbot, ctrl, PartDialog, create_heater)
+    qtbot.mouseClick(ctrl.panel.new_part_button, Qt.MouseButton.LeftButton)
+    heater_uid = doc.model.parts[0].uid
+
+    ctrl.panel.parts_list.setCurrentRow(0)
+
+    def fill_attr(dlg: AttributeDialog) -> None:
+        dlg.name_edit.setText("gap_clearance")
+        dlg.kind_combo.setCurrentText("number")
+        dlg.value_edit.setText("1.5")
+        dlg.unit_edit.setText("mm")
+        dlg.quantity_edit.setText("length")
+        assert dlg.target_combo.currentData() == ("owner", heater_uid)
+        dlg.source_combo.setCurrentText("measured")
+
+    _drive_modal(qtbot, ctrl, AttributeDialog, fill_attr)
+    qtbot.mouseClick(ctrl.panel.add_attribute_button, Qt.MouseButton.LeftButton)
+
+    assert ctrl.panel.attributes_list.count() == 1
+    attr_row_text = ctrl.panel.attributes_list.item(0).text()
+    assert "gap_clearance = 1.5 mm (number)" in attr_row_text
+    assert "part:Heater" in attr_row_text
+
+    # Verify JSON & file save/reload round-trip persistence.
+    reloaded_json = from_json(to_json(doc.model))
+    save_path = tmp_path / "attr_roundtrip.tfea"
+    api.save(doc.model, save_path)
+    reloaded_file = api.load(save_path)
+    for reloaded in (reloaded_json, reloaded_file):
+        assert len(reloaded.attributes) == 1
+        rec = reloaded.attributes[0]
+        assert rec["name"] == "gap_clearance"
+        assert rec["kind"] == "number"
+        assert rec["value"] == pytest.approx(1.5)
+        assert rec["unit"] == "mm"
+        assert rec["quantity"] == "length"
+        assert rec["source"] == "measured"
+        assert rec["owner"] == heater_uid
+
+
+def test_widget_recipe_dialog_and_preview_button_highlights_exact_tags(
+    qtbot, window
+) -> None:
+    """CR-05 Workflow 3: author selection recipe and trigger preview via Qt buttons."""
+    doc, view = _two_slab_doc()
+    ctrl = attach_engineering(window, doc, view)
+    window.show()
+    ctrl.show_dock()
+    doc.edit(
+        "Assign body",
+        lambda m: api.assign_region(m, "all", material="Copper (pure)", thickness=0.01),
+    )
+    ctrl.panel.tabs.setCurrentIndex(1)
+    view.highlights.clear()
+
+    def fill_recipe(dlg: RecipeDialog) -> None:
+        dlg.name_edit.setText("top_edge")
+        idx = dlg.dim_combo.findData(1)
+        assert idx >= 0
+        dlg.dim_combo.setCurrentIndex(idx)
+        dlg.recipe_edit.setPlainText(json.dumps({"status": "exterior", "y": [0.05, 0.05]}))
+        dlg.expectations_edit.setPlainText(
+            json.dumps({
+                "nonempty": True,
+                "count": 2,
+                "connected": True,
+                "area": 0.002,
+                "rel_tol": 1e-8,
+            })
+        )
+
+    _drive_modal(qtbot, ctrl, RecipeDialog, fill_recipe)
+    qtbot.mouseClick(ctrl.panel.define_recipe_button, Qt.MouseButton.LeftButton)
+
+    assert "top_edge" in doc.model.selections
+    assert view.highlights
+    dim, highlighted_tags = view.highlights[-1]
+    assert dim == 1
+    assert len(highlighted_tags) == 2
+
+    view.highlights.clear()
+    qtbot.mouseClick(ctrl.panel.preview_button, Qt.MouseButton.LeftButton)
+    assert view.highlights[-1] == (1, highlighted_tags)
+
+    preview_txt = ctrl.panel.preview_text.toPlainText()
+    assert "top_edge" in preview_txt
+    assert str(highlighted_tags) in preview_txt
+    assert "Physical area: 0.002 m^2" in preview_txt
+    assert "Checks:" in preview_txt
+    assert "[PASS]" in preview_txt
+
+
+def test_widget_audit_record_review_dialog_updates_status_and_displays_scope(
+    qtbot, window
+) -> None:
+    """CR-05 Workflow 4: select audit items, record reviews via dialog, verify scope & status."""
+    doc, view = _two_slab_doc()
+    ctrl = attach_engineering(window, doc, view)
+    window.show()
+    ctrl.show_dock()
+    doc.edit(
+        "Create two slabs",
+        lambda m: (
+            api.create_part(m, "HotSlab", ["left_dom"]),
+            api.create_part(m, "ColdSlab", ["right_dom"]),
+            api.assign_region(m, "left_dom", material="Copper (pure)", thickness=0.01),
+            api.assign_region(m, "right_dom", material="Copper (pure)", thickness=0.02),
+        ),
+    )
+    ctrl.panel.tabs.setCurrentIndex(2)
+    assert ctrl.panel.interfaces_list.count() == 1
+    assert "unreviewed" in ctrl.panel.interfaces_list.item(0).text()
+
+    ctrl.panel.interfaces_list.setCurrentRow(0)
+    expected_build = doc.built.build_id
+
+    def fill_iface_review(dlg: ReviewDialog) -> None:
+        assert dlg.code_edit.text() == "unreviewed-continuity"
+        assert dlg.subject_edit.text().startswith("interface:")
+        assert expected_build in dlg.scope_label.text()
+        assert f"revision={doc.revision}" in dlg.scope_label.text()
+        dlg.reason_edit.setPlainText("Brazed joint modeled as continuous interface")
+
+    _drive_modal(qtbot, ctrl, ReviewDialog, fill_iface_review)
+    qtbot.mouseClick(ctrl.panel.record_review_button, Qt.MouseButton.LeftButton)
+
+    iface_item_txt = ctrl.panel.interfaces_list.item(0).text()
+    assert "reviewed" in iface_item_txt
+    assert "unreviewed" not in iface_item_txt
+    summary_txt = ctrl.panel.audit_summary.toPlainText()
+    assert "Brazed joint modeled as continuous interface" in summary_txt
+    assert "unreviewed-continuity" in summary_txt
+    assert expected_build in summary_txt
+
+    # Also review an uncovered exterior boundary via uncovered_list selection.
+    assert ctrl.panel.uncovered_list.count() > 0
+    ctrl.panel.uncovered_list.setCurrentRow(0)
+    uncov_subject = ctrl.panel.uncovered_list.item(0).data(Qt.ItemDataRole.UserRole)["subject"]
+
+    def fill_uncov_review(dlg: ReviewDialog) -> None:
+        assert dlg.code_edit.text() == "uncovered-exterior"
+        assert dlg.subject_edit.text() == uncov_subject
+        dlg.reason_edit.setPlainText("Insulated exterior face verified")
+
+    _drive_modal(qtbot, ctrl, ReviewDialog, fill_uncov_review)
+    qtbot.mouseClick(ctrl.panel.record_review_button, Qt.MouseButton.LeftButton)
+
+    assert "reviewed" in ctrl.panel.uncovered_list.item(0).text()
+    assert "unreviewed" not in ctrl.panel.uncovered_list.item(0).text()
+    assert "Insulated exterior face verified" in ctrl.panel.audit_summary.toPlainText()
+
+
+def test_widget_configurations_new_compare_materialize_and_undo(
+    qtbot, window, tmp_path: Path
+) -> None:
+    """CR-05 Workflow 5: new config, compare, standalone export, and apply-with-undo."""
+    doc, view = _two_slab_doc()
+    ctrl = attach_engineering(window, doc, view)
+    window.show()
+    ctrl.show_dock()
+    doc.edit(
+        "Setup base regions and params",
+        lambda m: (
+            api.assign_region(m, "left_dom", material="Copper (pure)", thickness=0.01),
+            api.assign_region(m, "right_dom", material="Copper (pure)", thickness=0.01),
+            m.parameters.update({
+                "T_hot": {"unit": "degC", "default": 100.0, "min": 0.0, "max": 300.0},
+            }),
+        ),
+    )
+    ctrl.panel.tabs.setCurrentIndex(3)
+
+    def fill_config(dlg: ConfigurationDialog) -> None:
+        dlg.name_edit.setText("alu_hot")
+        dlg.description_edit.setText("Hot aluminum variant")
+        dlg.parameters_edit.setPlainText(json.dumps({"T_hot": 150.0}))
+        dlg.materials_edit.setPlainText(json.dumps({"left_dom": "Aluminum, Pure"}))
+
+    _drive_modal(qtbot, ctrl, ConfigurationDialog, fill_config)
+    qtbot.mouseClick(ctrl.panel.new_config_button, Qt.MouseButton.LeftButton)
+    assert "alu_hot" in doc.model.configurations
+    assert ctrl.panel.configs_list.count() == 1
+
+    # Compare Base model vs alu_hot using combos and Compare button.
+    left_idx = ctrl.panel.compare_left_combo.findData(None)
+    right_idx = ctrl.panel.compare_right_combo.findData("alu_hot")
+    assert left_idx >= 0 and right_idx >= 0
+    ctrl.panel.compare_left_combo.setCurrentIndex(left_idx)
+    ctrl.panel.compare_right_combo.setCurrentIndex(right_idx)
+    qtbot.mouseClick(ctrl.panel.compare_button, Qt.MouseButton.LeftButton)
+
+    cmp_txt = ctrl.panel.compare_text.toPlainText()
+    assert "alu_hot" in cmp_txt
+    assert "T_hot" in cmp_txt
+    assert "Aluminum, Pure" in cmp_txt
+
+    # Materialize standalone .tfea file preserving baseline document.
+    standalone_path = tmp_path / "alu_hot_standalone.tfea"
+
+    def materialize_standalone(dlg: MaterializeDialog) -> None:
+        idx = dlg.config_combo.findData("alu_hot")
+        assert idx >= 0
+        dlg.config_combo.setCurrentIndex(idx)
+        assert not dlg.apply_checkbox.isChecked()
+        dlg.path_edit.setText(str(standalone_path))
+
+    _drive_modal(qtbot, ctrl, MaterializeDialog, materialize_standalone)
+    qtbot.mouseClick(ctrl.panel.materialize_config_button, Qt.MouseButton.LeftButton)
+
+    assert standalone_path.is_file()
+    loaded_standalone = api.load(standalone_path)
+    assert loaded_standalone.regions[0].material == "Aluminum, Pure"
+    assert doc.model.regions[0].material == "Copper (pure)"
+
+    # Materialize & apply to current document with undo.
+    undo_before = doc.undo_stack.count()
+
+    def materialize_apply(dlg: MaterializeDialog) -> None:
+        idx = dlg.config_combo.findData("alu_hot")
+        assert idx >= 0
+        dlg.config_combo.setCurrentIndex(idx)
+        dlg.apply_checkbox.setChecked(True)
+
+    _drive_modal(qtbot, ctrl, MaterializeDialog, materialize_apply)
+    qtbot.mouseClick(ctrl.panel.materialize_config_button, Qt.MouseButton.LeftButton)
+
+    assert doc.undo_stack.count() == undo_before + 1
+    assert doc.model.regions[0].material == "Aluminum, Pure"
+    doc.undo_stack.undo()
+    assert doc.model.regions[0].material == "Copper (pure)"
+
+
+def test_widget_template_save_and_instantiate_roundtrip(
+    qtbot, window, tmp_path: Path
+) -> None:
+    """CR-05 Workflow 6: save and instantiate analysis template through Qt buttons."""
+    doc, view = _two_slab_doc()
+    ctrl = attach_engineering(window, doc, view)
+    window.show()
+    ctrl.show_dock()
+    doc.edit(
+        "Setup template source model",
+        lambda m: (
+            api.create_part(m, "SlabPart", ["left_dom", "right_dom"]),
+            api.assign_region(m, "left_dom", material="Copper (pure)", thickness=0.01),
+            api.assign_region(m, "right_dom", material="Copper (pure)", thickness=0.01),
+            m.parameters.update({
+                "T_hot": {"unit": "degC", "default": 100.0, "min": 0.0, "max": 300.0},
+            }),
+        ),
+    )
+    ctrl.panel.tabs.setCurrentIndex(3)
+    tmpl_path = tmp_path / "widget_slab_template.json"
+
+    def fill_save_template(dlg: SaveTemplateDialog) -> None:
+        dlg.path_edit.setText(str(tmpl_path))
+        dlg.name_edit.setText("WidgetSlabTemplate")
+        dlg.version_edit.setText("2.1.0")
+        dlg.required_inputs_edit.setText("T_hot")
+        dlg.description_edit.setText("Guided slab template")
+
+    _drive_modal(qtbot, ctrl, SaveTemplateDialog, fill_save_template)
+    qtbot.mouseClick(ctrl.panel.save_template_button, Qt.MouseButton.LeftButton)
+
+    assert tmpl_path.is_file()
+    saved_payload = json.loads(tmpl_path.read_text(encoding="utf-8"))
+    assert saved_payload["required_inputs"] == ["T_hot"]
+    assert saved_payload["name"] == "WidgetSlabTemplate"
+
+    def fill_instantiate(dlg: InstantiateTemplateDialog) -> None:
+        dlg.path_edit.setText(str(tmpl_path))
+        dlg.case_name_edit.setText("WidgetCase140")
+        dlg.inputs_edit.setPlainText(json.dumps({"T_hot": 140.0}))
+        assert dlg.load_checkbox.isChecked()
+
+    _drive_modal(qtbot, ctrl, InstantiateTemplateDialog, fill_instantiate)
+    qtbot.mouseClick(ctrl.panel.instantiate_template_button, Qt.MouseButton.LeftButton)
+
+    assert doc.model.name == "WidgetCase140"
+    assert doc.model.template["name"] == "WidgetSlabTemplate"
+    assert doc.model.template["version"] == "2.1.0"
+    assert doc.model.parameters["T_hot"]["default"] == pytest.approx(140.0)
+    assert len(doc.model.parts) == 1
+    assert doc.model.parts[0].name == "SlabPart"
+    assert doc.model.parts[0].selections == ["left_dom", "right_dom"]
+    assert len(doc.model.regions) == 2

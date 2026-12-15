@@ -20,6 +20,7 @@ from ..core.units import UnitSettings, from_si, to_si, units_of
 from ..model.bcs import BoundaryCondition, Contact, Stream
 from ..model.model import Model
 from ..model.selections import Selection
+from ..model.serialize import from_json
 from ..physics.batches import element_thickness
 from ..physics.evaluate import interpolate
 from ..physics.kernel import facet_geometry, gfactor
@@ -46,7 +47,7 @@ _REFERENCE_TYPES = ("analytical", "published", "measured", "calibrated", "regres
 _REGRESSION_WARNING = (
     "a regression against an earlier solve cannot establish agreement with physical measurements"
 )
-_OPTIONAL_META_KEYS = ("run_id", "case_id", "status", "associations")
+_OPTIONAL_META_KEYS = ("run_id", "case_id", "status", "associations", "run_manifest")
 _Source = TypeVar("_Source", BoundaryCondition, Contact, Stream)
 
 
@@ -160,8 +161,66 @@ def _scope(model: Model | None, expected: str | None, requested: Any) -> Selecti
     return actual
 
 
-def _owner_regions(results: Results) -> dict[str, set[int]]:
-    model = results.model
+def _segment_context(
+    results: Results, meta: dict[str, Any], step: int
+) -> tuple[str | None, Model | None, Any, bool, str | None]:
+    """Return ``(model_hash, model, raw_associations, is_historical, warning)`` for ``step``.
+
+    When ``step`` belongs to an earlier restart segment recorded in ``run_manifest["history"]``,
+    resolves that segment's own model hash, model snapshot, and associations without
+    substituting the later file-level model (CR-06).
+    """
+    raw_manifest = meta.get("run_manifest")
+    if isinstance(raw_manifest, str) and raw_manifest:
+        try:
+            manifest = json.loads(raw_manifest)
+        except ValueError:
+            manifest = {}
+    elif isinstance(raw_manifest, dict):
+        manifest = raw_manifest
+    else:
+        manifest = {}
+
+    history = manifest.get("history") if isinstance(manifest, dict) else None
+    if isinstance(history, list):
+        for seg in history:
+            if not isinstance(seg, dict):
+                continue
+            rng = seg.get("step_range")
+            if isinstance(rng, list) and len(rng) == 2 and int(rng[0]) <= step < int(rng[1]):
+                seg_hash = seg.get("model_hash") or None
+                seg_model_text = seg.get("model") or ""
+                seg_model: Model | None = None
+                warning: str | None = None
+                if seg_model_text:
+                    try:
+                        seg_model = from_json(json.loads(seg_model_text))
+                    except (ValueError, KeyError, ModelError):
+                        seg_model = None
+                        warning = (
+                            "historical restart segment model snapshot could not be parsed; "
+                            "later model was not substituted"
+                        )
+                else:
+                    warning = (
+                        "historical restart segment has no stored model snapshot; "
+                        "later model was not substituted"
+                    )
+                raw_assoc = seg.get("associations")
+                if not raw_assoc:
+                    raw_assoc = None
+                    if warning is None:
+                        warning = (
+                            "historical restart segment has no stored associations; "
+                            "later associations were not substituted"
+                        )
+                return seg_hash, seg_model, raw_assoc, True, warning
+
+    return meta.get("model_hash"), results.model, meta.get("associations"), False, None
+
+
+def _owner_regions(results: Results, model: Model | None = None) -> dict[str, set[int]]:
+    model = results.model if model is None else model
     if model is None or not model.parts:
         return {}
     by_selection = {}
@@ -243,8 +302,16 @@ def _owners_for_regions(owners: dict[str, set[int]], ids: Any) -> list[str]:
     return sorted(uid for uid, regions in owners.items() if regions & wanted)
 
 
-def _temperature(results: Results, key: str, request: dict, step: int, evidence: dict) -> float:
-    mesh, model = results.mesh, results.model
+def _temperature(
+    results: Results,
+    key: str,
+    request: dict,
+    step: int,
+    evidence: dict,
+    *,
+    model: Model | None,
+) -> float:
+    mesh = results.mesh
     selected, side = request.get("selection"), request.get("side")
     selection = _selection(model, selected) if selected is not None else None
     if request.get("source") is not None:
@@ -252,7 +319,7 @@ def _temperature(results: Results, key: str, request: dict, step: int, evidence:
     mean = key == "mean_temperature"
     if mean and (selection is None or selection.dim != mesh.dim - 1):
         raise ModelError("an area-weighted temperature needs a wall selection")
-    owners = _owner_regions(results)
+    owners = _owner_regions(results, model)
     if side is not None and side not in owners:
         raise ModelError(f"unknown stored part side {side!r}")
     regions = owners.get(side, set())
@@ -337,8 +404,14 @@ def _set_owners(evidence: dict, owners: list[str]) -> None:
     evidence.update(owners=owners, owner=owners[0] if len(owners) == 1 else None)
 
 
-def _boundary(results: Results, request: dict, step: int, evidence: dict) -> float:
-    model = results.model
+def _boundary(
+    results: Results,
+    request: dict,
+    step: int,
+    evidence: dict,
+    *,
+    model: Model | None,
+) -> float:
     name, bc = _source(model.bcs if model else [], request.get("source"), "boundary condition")
     if model is not None and (bc is None or not bc.active):
         raise ModelError(f"no active boundary condition {name!r} in the stored model")
@@ -346,7 +419,7 @@ def _boundary(results: Results, request: dict, step: int, evidence: dict) -> flo
     evidence.update(source=name, source_uid=bc.uid or None if bc else None)
     _set_selection(evidence, selection)
     side = request.get("side")
-    owners = _owner_regions(results)
+    owners = _owner_regions(results, model)
     if side is not None and side not in owners:
         raise ModelError(f"unknown stored part side {side!r}")
     ids: set[int] = set()
@@ -367,9 +440,14 @@ def _boundary(results: Results, request: dict, step: int, evidence: dict) -> flo
 
 
 def _contact(
-    results: Results, meta: dict[str, Any], request: dict, step: int, evidence: dict
+    results: Results,
+    raw_assoc: Any,
+    request: dict,
+    step: int,
+    evidence: dict,
+    *,
+    model: Model | None,
 ) -> float:
-    model = results.model
     name, contact = _source(model.contacts if model else [], request.get("source"), "contact")
     if model is not None and contact is None:
         raise ModelError(f"no contact {name!r} in the stored model")
@@ -377,7 +455,6 @@ def _contact(
     _set_selection(
         evidence, _scope(model, contact.selection if contact else None, request.get("selection"))
     )
-    raw_assoc = meta.get("associations")
     if raw_assoc is None:
         associations: dict[str, Any] = {}
     elif isinstance(raw_assoc, str):
@@ -435,13 +512,15 @@ def _measure(
     actual_run = _run(meta, run_id)
     _run(meta, request.get("run_id"))
     step, time = _step(results, meta, request, criterion=criterion)
+    seg_hash, seg_model, seg_assoc, is_hist, prov_warn = _segment_context(results, meta, step)
     key = request["quantity"] if "quantity" in request else request.get("kind")
     evidence = {
         "status": "available",
         "run_id": actual_run,
         "case_id": meta.get("case_id"),
         "run_status": meta.get("status"),
-        "model_hash": meta["model_hash"],
+        "model_hash": seg_hash,
+        "segment": "historical" if is_hist else "current",
         "request": request.get("uid") or request.get("name"),
         "quantity": key,
         "step": step,
@@ -457,18 +536,20 @@ def _measure(
         "owner": None,
         "owners": [],
     }
+    if prov_warn is not None:
+        evidence["provenance_warning"] = prov_warn
     quantity = "power"
     if key in _TEMPERATURE:
         method, aggregation = _TEMPERATURE[key]
         quantity = "temperature"
-        value = _temperature(results, key, request, step, evidence)
+        value = _temperature(results, key, request, step, evidence, model=seg_model)
     elif key == "boundary_heat":
         method, aggregation = "stored_reaction", "whole_load"
-        value = _boundary(results, request, step, evidence)
+        value = _boundary(results, request, step, evidence, model=seg_model)
         evidence["sign"] = "positive into the solid"
     elif key == "contact_heat":
         method, aggregation = "stored_contact_heat", "whole_contact"
-        value = _contact(results, meta, request, step, evidence)
+        value = _contact(results, seg_assoc, request, step, evidence, model=seg_model)
     elif key in ("outlet_temperature", "duty", "energy_balance"):
         if request.get("selection") is not None or request.get("side") is not None:
             raise ModelError(f"{key} has no supported selection subset or part side")
@@ -484,9 +565,10 @@ def _measure(
             value = columns[name][step]
         else:
             method = "stored_stream"
-            model = results.model
-            name, stream = _source(model.streams if model else [], request.get("source"), "stream")
-            if model is not None and stream is None:
+            name, stream = _source(
+                seg_model.streams if seg_model else [], request.get("source"), "stream"
+            )
+            if seg_model is not None and stream is None:
                 raise ModelError(f"no stream {name!r} in the stored model")
             evidence.update(source=name, source_uid=stream.uid or None if stream else None)
             data = results.stream(name)

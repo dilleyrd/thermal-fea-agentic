@@ -30,6 +30,9 @@ from .model.audit import (
     coverage_audit as coverage_audit,
 )
 from .model.audit import (
+    evaluate_readback as evaluate_readback,
+)
+from .model.audit import (
     interface_inventory as interface_inventory,
 )
 from .model.audit import (
@@ -37,6 +40,9 @@ from .model.audit import (
 )
 from .model.audit import (
     record_review as record_review,
+)
+from .model.audit import (
+    review_fingerprint as review_fingerprint,
 )
 from .model.cases import (
     apply_parameters as apply_parameters,
@@ -689,7 +695,9 @@ def solve(
     rb = readback_assignments(problem)
     problem.cache["readback"] = rb
     if model.expectations:
-        rb_findings = check_readback(rb, model.expectations, strict=model.strict)
+        rb_report = evaluate_readback(rb, model.expectations, strict=model.strict)
+        rb_findings = rb_report["findings"]
+        problem.cache["readback_report"] = rb_report
         problem.cache["readback_findings"] = rb_findings
         rb_errors = [f for f in rb_findings if f.get("severity") == "error"]
         if rb_errors:

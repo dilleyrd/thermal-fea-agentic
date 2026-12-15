@@ -7,6 +7,8 @@ compiled terms and constraints) rather than echoing authored model inputs.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 from collections import defaultdict, deque
 from typing import TYPE_CHECKING, Any
@@ -17,6 +19,7 @@ from ..core.errors import ModelError
 from ..core.mesh import Mesh
 from ..physics.body_loads import HeatGenerationTerm, HeatPowerTerm, _BodyLoadTerm
 from ..physics.contact import ContactTerm
+from ..physics.kernel import facet_geometry, gfactor
 from ..physics.prescribed import FixedTemperatureConstraint
 from ..physics.radiation_ambient import RadiationAmbientTerm
 from ..physics.surface_loads import (
@@ -35,6 +38,7 @@ from .bcs import (
 )
 from .identity import ensure_ids
 from .model import Model
+from .serialize import to_json
 
 if TYPE_CHECKING:
     from ..geometry.builder import BuiltGeometry
@@ -44,7 +48,37 @@ CURVE_DIM, SURFACE_DIM = 1, 2
 _TEMP_REFERENCE_BCS = (FixedTemperature, Convection, CorrelationConvection, RadiationAmbient)
 
 
-# ------------------------------------------------------------------ scoped reviews (F15)
+# ------------------------------------------------------------------ scoped reviews (F15, CR-04)
+
+_REVIEW_IGNORED_TOP_KEYS = frozenset({
+    "reviews",
+    "requests",
+    "criteria",
+    "result_items",
+    "display_units",
+    "name",
+    "template",
+})
+
+
+def review_fingerprint(model: Model) -> str:
+    """Deterministic digest of engineering model state excluding review/presentation fields.
+
+    Recording a review or changing display units, output requests, or labels does not
+    change this fingerprint, whereas modifying geometry, materials, regions, thicknesses,
+    BCs, contacts, streams, parameters, or part membership changes it so obsolete
+    approvals automatically expire even on an unchanged ``build_id``.
+    """
+    payload = to_json(model)
+    filtered = {k: v for k, v in payload.items() if k not in _REVIEW_IGNORED_TOP_KEYS}
+    # Ignore pure display labels on parts while retaining part UIDs and domain selections.
+    if isinstance(filtered.get("parts"), list):
+        filtered["parts"] = [
+            {k: v for k, v in p.items() if k != "name"} if isinstance(p, dict) else p
+            for p in filtered["parts"]
+        ]
+    raw = json.dumps(filtered, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:16]
 
 
 def record_review(
@@ -55,16 +89,39 @@ def record_review(
     *,
     build_id: str | None = None,
     revision: int | None = None,
+    fingerprint: str | None = None,
+    unscoped: bool = False,
 ) -> dict[str, Any]:
-    """Record a scoped engineering review/exception against a specific issue and revision."""
+    """Record a scoped engineering review/exception against a specific issue and state.
+
+    By default (``unscoped=False``), when no explicit integer ``revision`` or
+    ``fingerprint`` is provided, the current :func:`review_fingerprint` of ``model``
+    is stored so the approval survives save/reopen and unrelated display edits while
+    expiring automatically after relevant engineering edits. Pass ``unscoped=True`` to
+    explicitly record an unscoped review (which must also omit ``build_id`` and
+    ``revision``).
+    """
     if not code.strip() or not reason.strip():
         raise ModelError("a review exception requires both an issue code and a written reason")
+    if unscoped:
+        eff_build = None
+        eff_rev = None
+        eff_fp = None
+    else:
+        eff_build = build_id
+        eff_rev = revision
+        eff_fp = (
+            fingerprint
+            if fingerprint is not None
+            else (None if revision is not None else review_fingerprint(model))
+        )
     record = {
         "code": code.strip(),
         "subject": subject,
         "reason": reason.strip(),
-        "build_id": build_id,
-        "revision": revision,
+        "build_id": eff_build,
+        "revision": eff_rev,
+        "fingerprint": eff_fp,
     }
     model.reviews.append(record)
     ensure_ids(model)
@@ -72,23 +129,37 @@ def record_review(
 
 
 def is_reviewed(
-    model: Model,
+    model: Any,
     code: str,
     subject: str,
     *,
     build_id: str | None = None,
     revision: int | None = None,
+    fingerprint: str | None = None,
 ) -> bool:
-    """Return True if a matching scoped review covers ``(code, subject)`` on this build/revision."""
-    for rev in model.reviews:
+    """Return True if a matching review covers ``(code, subject)`` and satisfies every scope.
+
+    Every non-``None`` scope stored on a review (``build_id``, ``revision``, ``fingerprint``)
+    must match the caller-supplied evidence; missing context never satisfies a declared
+    scope restriction. Wildcard ``subject == "*"`` matches any subject for the same code.
+    """
+    eff_fp: str | None = fingerprint
+    fp_computed = fingerprint is not None
+    for rev in getattr(model, "reviews", ()) or ():
         if rev.get("code") != code:
             continue
         if rev.get("subject") not in (subject, "*"):
             continue
-        if rev.get("build_id") is not None and build_id is not None and rev["build_id"] != build_id:
+        if rev.get("build_id") is not None and rev["build_id"] != build_id:
             continue
-        if rev.get("revision") is not None and revision is not None and rev["revision"] != revision:
+        if rev.get("revision") is not None and rev["revision"] != revision:
             continue
+        if rev.get("fingerprint") is not None:
+            if not fp_computed:
+                eff_fp = review_fingerprint(model) if isinstance(model, Model) else None
+                fp_computed = True
+            if rev["fingerprint"] != eff_fp:
+                continue
         return True
     return False
 
@@ -150,9 +221,12 @@ def _curve_area_for_domain(
 # ------------------------------------------------------------------ F11 interface inventory
 
 
-def interface_inventory(model: Model, built: BuiltGeometry) -> dict[str, Any]:
+def interface_inventory(
+    model: Model, built: BuiltGeometry, *, revision: int | None = None
+) -> dict[str, Any]:
     """Derive the shared-boundary interface inventory from actual topology adjacency (F11, F12)."""
     ensure_ids(model)
+    fp = review_fingerprint(model)
     owners = _domain_owners(model, built)
     contacts_by_curve: dict[int, list[Any]] = defaultdict(list)
     for contact in model.contacts:
@@ -209,9 +283,19 @@ def interface_inventory(model: Model, built: BuiltGeometry) -> dict[str, Any]:
             else f"curve:{edge.tag}"
         )
         reviewed = is_reviewed(
-            model, "unreviewed-continuity", pair_key, build_id=built.build_id
+            model,
+            "unreviewed-continuity",
+            pair_key,
+            build_id=built.build_id,
+            revision=revision,
+            fingerprint=fp,
         ) or is_reviewed(
-            model, "unreviewed-continuity", f"curve:{edge.tag}", build_id=built.build_id
+            model,
+            "unreviewed-continuity",
+            f"curve:{edge.tag}",
+            build_id=built.build_id,
+            revision=revision,
+            fingerprint=fp,
         )
         interfaces.append({
             "curve": edge.tag,
@@ -385,10 +469,15 @@ def _fixed_temp_conflicts(
 
 
 def coverage_audit(
-    model: Model, built: BuiltGeometry, mesh: Mesh | None = None
+    model: Model,
+    built: BuiltGeometry,
+    mesh: Mesh | None = None,
+    *,
+    revision: int | None = None,
 ) -> dict[str, Any]:
     """Per-part and global audit of regions, exteriors, overlaps, conflicts & components (F14)."""
     ensure_ids(model)
+    fp = review_fingerprint(model)
     owners = _domain_owners(model, built)
     curve_bcs: dict[int, list[Any]] = defaultdict(list)
     curve_streams: dict[int, list[str]] = defaultdict(list)
@@ -473,7 +562,12 @@ def coverage_audit(
             classification = "implicit_zero_flux"
 
         reviewed = is_reviewed(
-            model, "uncovered-exterior", f"curve:{edge.tag}", build_id=built.build_id
+            model,
+            "uncovered-exterior",
+            f"curve:{edge.tag}",
+            build_id=built.build_id,
+            revision=revision,
+            fingerprint=fp,
         )
         entry = {
             "curve": edge.tag,
@@ -543,7 +637,7 @@ def coverage_audit(
             unanchored_components.append(rep)
 
     conflicts = _fixed_temp_conflicts(model, built, mesh)
-    interfaces = interface_inventory(model, built)
+    interfaces = interface_inventory(model, built, revision=revision)
     return {
         "build_id": built.build_id,
         "global": {
@@ -560,6 +654,302 @@ def coverage_audit(
         "components": component_reports,
         "unanchored_components": unanchored_components,
         "interfaces": interfaces,
+    }
+
+
+def mesh_coverage_audit(
+    model: Model, mesh: Mesh, *, revision: int | None = None
+) -> dict[str, Any]:
+    """Mesh-backed interface and exterior audit when ``built`` is unavailable (CR-01).
+
+    Derives boundary adjacency, planar/axisymmetric side areas, contact treatments,
+    exterior coverage, and connected thermal components directly from ``mesh`` blocks
+    and facets without touching the geometry kernel.
+    """
+    ensure_ids(model)
+    fp = review_fingerprint(model)
+
+    # Map region id -> owner info using stored selection tags.
+    all_regions = sorted({int(r) for block in mesh.blocks for r in np.unique(block.region)})
+    owners: dict[int, dict[str, Any]] = {
+        rid: {"part_id": None, "part_name": None, "region_uid": None, "thickness": None}
+        for rid in all_regions
+    }
+    for part in model.parts:
+        for sname in part.selections:
+            tags = all_regions if sname == "all" else list(
+                getattr(model.selections.get(sname), "tags", ())
+            )
+            for t in tags:
+                if int(t) in owners:
+                    owners[int(t)]["part_id"] = part.uid
+                    owners[int(t)]["part_name"] = part.name
+    for reg in model.regions:
+        tags = all_regions if reg.selection == "all" else list(
+            getattr(model.selections.get(reg.selection), "tags", ())
+        )
+        for t in tags:
+            if int(t) in owners:
+                owners[int(t)]["region_uid"] = reg.uid
+                owners[int(t)]["thickness"] = float(reg.thickness)
+                if owners[int(t)]["part_id"] is None and reg.part_id:
+                    owners[int(t)]["part_id"] = reg.part_id
+                    p = next((pt for pt in model.parts if pt.uid == reg.part_id), None)
+                    owners[int(t)]["part_name"] = p.name if p is not None else reg.selection
+
+    node_regs = _node_region_lookup(mesh)
+    entity_regions: dict[int, set[int]] = defaultdict(set)
+    entity_geom_len: dict[int, float] = defaultdict(float)
+    entity_axis_area: dict[int, float] = defaultdict(float)
+    entity_zero_axis: dict[int, bool] = {}
+
+    for fb in mesh.facets:
+        coords = mesh.nodes[fb.conn]
+        fg = facet_geometry(fb, mesh.nodes)
+        dS = fg.dS
+        g_axis = (
+            gfactor(fg.xgp, True, 1.0, mesh.dim) if mesh.axisymmetric else None
+        )
+        for i, ent in enumerate(fb.entity):
+            etag = int(ent)
+            row = fb.conn[i]
+            shared = set.intersection(*(node_regs.get(int(n), set()) for n in row))
+            entity_regions[etag].update(shared)
+            entity_geom_len[etag] += float(dS[i].sum())
+            if g_axis is not None:
+                entity_axis_area[etag] += float((g_axis[i] * dS[i]).sum())
+            r_vals = coords[i, :, 0]
+            is_zero = bool(mesh.axisymmetric and np.all(np.abs(r_vals) <= 1e-12))
+            entity_zero_axis[etag] = entity_zero_axis.get(etag, True) and is_zero
+
+    contacts_by_curve: dict[int, list[Any]] = defaultdict(list)
+    for contact in model.contacts:
+        sel = model.selections.get(contact.selection)
+        if sel is not None:
+            for tag in sel.tags:
+                contacts_by_curve[int(tag)].append(contact)
+
+    curve_bcs: dict[int, list[Any]] = defaultdict(list)
+    curve_streams: dict[int, list[str]] = defaultdict(list)
+    domain_temp_refs: dict[int, list[str]] = defaultdict(list)
+    for bc in model.bcs:
+        if not bc.active:
+            continue
+        sel = model.selections.get(bc.selection)
+        if sel is None:
+            continue
+        if sel.dim == CURVE_DIM:
+            for t in sel.tags:
+                curve_bcs[int(t)].append(bc)
+                if isinstance(bc, _TEMP_REFERENCE_BCS):
+                    for rid in entity_regions.get(int(t), ()):
+                        domain_temp_refs[rid].append(bc.name)
+        elif sel.dim == 0 and isinstance(bc, FixedTemperature):
+            for n in mesh.point_nodes.values():
+                for rid in node_regs.get(int(n), ()):
+                    domain_temp_refs[rid].append(bc.name)
+    for stream in model.streams:
+        for wname in stream.walls:
+            sel = model.selections.get(wname)
+            if sel is None:
+                continue
+            for t in sel.tags:
+                curve_streams[int(t)].append(stream.name)
+                for rid in entity_regions.get(int(t), ()):
+                    domain_temp_refs[rid].append(f"stream:{stream.name}")
+
+    interfaces_list: list[dict[str, Any]] = []
+    exteriors: list[dict[str, Any]] = []
+    uncovered_exteriors: list[dict[str, Any]] = []
+    total_ext = total_loaded = total_insul = total_implicit = 0.0
+
+    for etag in sorted(entity_regions):
+        parents = sorted(entity_regions[etag])
+        length = entity_geom_len[etag]
+        if len(parents) >= 2:
+            sides = []
+            for dom in parents:
+                dinfo = owners.get(dom, {})
+                thick = dinfo.get("thickness")
+                area = (
+                    entity_axis_area[etag]
+                    if mesh.axisymmetric
+                    else (length * float(thick) if thick is not None else None)
+                )
+                sides.append({
+                    "domain": dom,
+                    "part_id": dinfo.get("part_id"),
+                    "part_name": dinfo.get("part_name"),
+                    "region_uid": dinfo.get("region_uid"),
+                    "thickness": thick,
+                    "area": area,
+                    "area_unit": "m^2",
+                })
+            if len(sides) > 2:
+                classification = "unsupported"
+            else:
+                p0, p1 = sides[0]["part_id"], sides[1]["part_id"]
+                if p0 is None or p1 is None:
+                    classification = "shared_unowned"
+                elif p0 == p1:
+                    classification = "partition"
+                else:
+                    classification = "cross_part"
+            thicks = [s["thickness"] for s in sides]
+            unequal = (
+                not mesh.axisymmetric
+                and len(thicks) == 2
+                and None not in thicks
+                and not math.isclose(float(thicks[0]), float(thicks[1]), rel_tol=1e-12)
+            )
+            matched = contacts_by_curve.get(etag, [])
+            if classification == "unsupported":
+                treatment = "unsupported"
+            elif len(matched) > 1:
+                treatment = "duplicate_contact"
+            elif len(matched) == 1:
+                treatment = "contact"
+            else:
+                treatment = "continuity"
+            pair_key = (
+                f"interface:{min(parents)}-{max(parents)}"
+                if len(parents) == 2
+                else f"curve:{etag}"
+            )
+            reviewed = is_reviewed(
+                model, "unreviewed-continuity", pair_key, revision=revision, fingerprint=fp
+            ) or is_reviewed(
+                model, "unreviewed-continuity", f"curve:{etag}", revision=revision, fingerprint=fp
+            )
+            interfaces_list.append({
+                "curve": etag,
+                "subject": pair_key,
+                "length": length,
+                "classification": classification,
+                "treatment": treatment,
+                "sides": sides,
+                "unequal_thickness": unequal,
+                "contacts": [
+                    {
+                        "name": c.name,
+                        "uid": c.uid,
+                        "legacy": bool(c.legacy),
+                        "sides": list(c.sides),
+                    }
+                    for c in matched
+                ],
+                "reviewed": reviewed,
+            })
+        elif len(parents) == 1:
+            dom = parents[0]
+            dinfo = owners.get(dom, {})
+            thick = dinfo.get("thickness")
+            area = (
+                entity_axis_area[etag]
+                if mesh.axisymmetric
+                else (length * float(thick) if thick is not None else None)
+            )
+            zero_axis = entity_zero_axis.get(etag, False)
+            bcs_here = curve_bcs.get(etag, [])
+            streams_here = curve_streams.get(etag, [])
+            adiabatic_here = [b.name for b in bcs_here if isinstance(b, Adiabatic)]
+            active_loads = [b.name for b in bcs_here if not isinstance(b, Adiabatic)]
+            contributors = [*active_loads, *[f"stream:{s}" for s in streams_here]]
+            if zero_axis:
+                classification = "symmetry_axis"
+            elif contributors:
+                classification = "loaded"
+            elif adiabatic_here:
+                classification = "explicit_insulation"
+            else:
+                classification = "implicit_zero_flux"
+            reviewed = is_reviewed(
+                model, "uncovered-exterior", f"curve:{etag}", revision=revision, fingerprint=fp
+            )
+            entry = {
+                "curve": etag,
+                "domain": dom,
+                "part_id": dinfo.get("part_id"),
+                "part_name": dinfo.get("part_name"),
+                "area": area,
+                "area_unit": "m^2",
+                "zero_axis_area": zero_axis,
+                "classification": classification,
+                "contributors": contributors,
+                "adiabatic": adiabatic_here,
+                "reviewed": reviewed,
+            }
+            exteriors.append(entry)
+            a_val = area or 0.0
+            total_ext += a_val
+            if classification == "loaded":
+                total_loaded += a_val
+            elif classification == "explicit_insulation":
+                total_insul += a_val
+            elif not zero_axis:
+                total_implicit += a_val
+                uncovered_exteriors.append(entry)
+
+    # Connected thermal components across shared facets.
+    adj: dict[int, set[int]] = {r: set() for r in all_regions}
+    for parents in entity_regions.values():
+        plist = list(parents)
+        for i in range(len(plist)):
+            for j in range(i + 1, len(plist)):
+                adj[plist[i]].add(plist[j])
+                adj[plist[j]].add(plist[i])
+    visited: set[int] = set()
+    component_reports: list[dict[str, Any]] = []
+    unanchored: list[dict[str, Any]] = []
+    for rid in all_regions:
+        if rid in visited:
+            continue
+        comp: set[int] = set()
+        q = deque([rid])
+        visited.add(rid)
+        while q:
+            cur = q.popleft()
+            comp.add(cur)
+            for nxt in adj[cur]:
+                if nxt not in visited:
+                    visited.add(nxt)
+                    q.append(nxt)
+        refs = sorted({r for d in comp for r in domain_temp_refs.get(d, ())})
+        part_ids = sorted({owners[d]["part_id"] for d in comp if owners.get(d, {}).get("part_id")})
+        rep = {
+            "component": len(component_reports),
+            "domains": sorted(comp),
+            "parts": part_ids,
+            "temperature_references": refs,
+            "anchored": bool(refs),
+        }
+        component_reports.append(rep)
+        if model.solution.kind == "steady" and not refs:
+            unanchored.append(rep)
+
+    return {
+        "build_id": None,
+        "global": {
+            "exterior_area_m2": total_ext,
+            "loaded_area_m2": total_loaded,
+            "explicit_insulation_area_m2": total_insul,
+            "implicit_zero_flux_area_m2": total_implicit,
+        },
+        "parts": [],
+        "exteriors": exteriors,
+        "uncovered_exteriors": uncovered_exteriors,
+        "additive_overlaps": [],
+        "conflicting_temperatures": [],
+        "components": component_reports,
+        "unanchored_components": unanchored,
+        "interfaces": {
+            "build_id": None,
+            "interfaces": interfaces_list,
+            "partitions": [i for i in interfaces_list if i["classification"] == "partition"],
+            "cross_part": [i for i in interfaces_list if i["classification"] == "cross_part"],
+            "coincident_disconnected": [],
+            "unexpected_merges": [],
+        },
     }
 
 
@@ -645,7 +1035,13 @@ def readback_assignments(
 
     for term in problem.terms:
         if isinstance(term, ContactTerm):
-            pts = np.concatenate(
+            # CR-07: Physical support bounds use compiled facet node coordinates
+            # (vertices and midside nodes on quadratic/curved facets); integration-point
+            # bounds are reported separately under ``quadrature_bounds``.
+            node_pts = np.concatenate(
+                [mesh.nodes[b.conn.ravel()] for b, _ in term._sides], axis=0
+            )
+            gp_pts = np.concatenate(
                 [b.geom.xgp.reshape(-1, mesh.dim) for b, _ in term._sides], axis=0
             )
             area = float(sum((b.g * b.geom.dS).sum() for b, _ in term._sides))
@@ -663,7 +1059,8 @@ def readback_assignments(
                 "observed_region_pairs": [list(p) for p in term._observed_pairs],
                 "association": term.association(),
                 "conductance_t": float(term.h(t=t)) if not term.h.depends_on_position else None,
-                **_coords_summary(pts),
+                **_coords_summary(node_pts),
+                "quadrature_bounds": _coords_summary(gp_pts),
             })
             continue
 
@@ -805,14 +1202,85 @@ def readback_assignments(
     }
 
 
-def check_readback(
+_READBACK_META_KEYS = frozenset({
+    "kind",
+    "target",
+    "name",
+    "tolerance",
+    "rel_tol",
+    "length_abs_tol",
+    "area_abs_tol",
+    "volume_abs_tol",
+    "power_abs_tol",
+    "required",
+    "uid",
+    "owner_mode",
+    "description",
+})
+_READBACK_COMMON_CHECKS = frozenset({
+    "owner",
+    "owners",
+    "x",
+    "y",
+    "min_x",
+    "max_x",
+    "min_y",
+    "max_y",
+})
+_READBACK_KIND_CHECKS: dict[str, frozenset[str]] = {
+    "load": _READBACK_COMMON_CHECKS | {"area", "volume", "power_W", "basis"},
+    "contact": _READBACK_COMMON_CHECKS | {"area", "require_split_dofs"},
+    "stream": _READBACK_COMMON_CHECKS | {"mode"},
+    "region": _READBACK_COMMON_CHECKS | {"material", "thickness"},
+}
+# Quantity-specific default absolute tolerances (SI); relative tolerance defaults to 1e-6.
+_DEFAULT_LENGTH_ABS_TOL = 1e-6  # m
+_DEFAULT_AREA_ABS_TOL = 1e-12  # m^2 (1 um^2; avoids masking small-feature area errors)
+_DEFAULT_VOLUME_ABS_TOL = 1e-15  # m^3
+_DEFAULT_POWER_ABS_TOL = 1e-9  # W
+
+
+def _is_real_number(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+
+
+def _observed_owners(kind: str, observed: dict[str, Any]) -> list[str] | None:
+    if "owners" in observed and observed["owners"] is not None:
+        return [str(o) for o in observed["owners"]]
+    if kind == "region":
+        pid = observed.get("part_id")
+        return [str(pid)] if pid else []
+    if kind == "contact":
+        assoc = observed.get("association") or {}
+        sides = assoc.get("sides")
+        if sides:
+            return [str(s) for s in sides]
+    return None
+
+
+def evaluate_readback(
     readback: dict[str, Any],
     expectations: list[dict[str, Any]],
     *,
     strict: bool = False,
-) -> list[dict[str, Any]]:
-    """Compare independently read compiled support against declared expectations (F25, T11)."""
+) -> dict[str, Any]:
+    """Compare compiled support against expectations and record every comparison (F25, CR-03).
+
+    Default tolerances (SI) unless explicitly overridden by ``tolerance``, ``rel_tol``,
+    ``length_abs_tol``, ``area_abs_tol``, ``volume_abs_tol``, or ``power_abs_tol``:
+    - Length bounds (``x``, ``y``, ``min_x``, ``max_x``, ``min_y``, ``max_y``):
+      ``abs_tol = 1e-6 m``.
+    - Area (``area``): ``rel_tol = 1e-6``, ``abs_tol = 1e-12 m^2``.
+    - Volume (``volume``): ``rel_tol = 1e-6``, ``abs_tol = 1e-15 m^3``.
+    - Power (``power_W``): ``rel_tol = 1e-6``, ``abs_tol = 1e-9 W``.
+
+    Owner checks default to ``owner_mode="exclusive"`` (the assignment's observed owners
+    must equal the expected owner set); pass ``owner_mode="member"`` for membership checks.
+    Unrecognized or inapplicable check keys produce an explicit
+    ``readback-invalid-expectation`` finding instead of being ignored.
+    """
     findings: list[dict[str, Any]] = []
+    checks: list[dict[str, Any]] = []
     by_kind = {
         "load": {r["name"]: r for r in readback.get("loads", [])},
         "contact": {r["name"]: r for r in readback.get("contacts", [])},
@@ -821,14 +1289,123 @@ def check_readback(
     }
 
     for exp in expectations:
+        if not isinstance(exp, dict):
+            findings.append({
+                "severity": "error",
+                "code": "readback-invalid-expectation",
+                "kind": "expectation",
+                "name": "",
+                "message": f"expectation must be a mapping, got {type(exp).__name__}",
+            })
+            checks.append({
+                "kind": "expectation", "target": "", "check": "schema", "status": "invalid"
+            })
+            continue
+
         kind = str(exp.get("kind", "load"))
         target = str(exp.get("target", exp.get("name", "")))
-        tol = float(exp.get("tolerance", 1e-6))
-        rel_tol = float(exp.get("rel_tol", 1e-6))
         required = bool(exp.get("required", True))
         sev = "error" if (strict or required) else "warning"
 
-        observed = by_kind.get(kind, {}).get(target)
+        if kind not in _READBACK_KIND_CHECKS:
+            findings.append({
+                "severity": sev,
+                "code": "readback-invalid-expectation",
+                "kind": kind,
+                "name": target,
+                "message": (
+                    f"unsupported readback expectation kind {kind!r}; "
+                    f"expected one of {sorted(_READBACK_KIND_CHECKS)}"
+                ),
+            })
+            checks.append({"kind": kind, "target": target, "check": "kind", "status": "invalid"})
+            continue
+
+        # Validate tolerance & mode metadata cleanly.
+        explicit_tol = exp.get("tolerance")
+        if explicit_tol is not None and (
+            not _is_real_number(explicit_tol) or float(explicit_tol) < 0
+        ):
+            findings.append({
+                "severity": sev,
+                "code": "readback-invalid-expectation",
+                "kind": kind,
+                "name": target,
+                "message": f"invalid tolerance {explicit_tol!r} on {kind} {target!r}",
+            })
+            checks.append({
+                "kind": kind, "target": target, "check": "tolerance", "status": "invalid"
+            })
+            continue
+        raw_rel = exp.get("rel_tol", 1e-6)
+        if not _is_real_number(raw_rel) or float(raw_rel) < 0:
+            findings.append({
+                "severity": sev,
+                "code": "readback-invalid-expectation",
+                "kind": kind,
+                "name": target,
+                "message": f"invalid rel_tol {raw_rel!r} on {kind} {target!r}",
+            })
+            checks.append({"kind": kind, "target": target, "check": "rel_tol", "status": "invalid"})
+            continue
+        rel_tol = float(raw_rel)
+
+        len_tol = float(
+            exp["length_abs_tol"]
+            if "length_abs_tol" in exp
+            else (explicit_tol if explicit_tol is not None else _DEFAULT_LENGTH_ABS_TOL)
+        )
+        area_tol = float(
+            exp["area_abs_tol"]
+            if "area_abs_tol" in exp
+            else (explicit_tol if explicit_tol is not None else _DEFAULT_AREA_ABS_TOL)
+        )
+        vol_tol = float(
+            exp["volume_abs_tol"]
+            if "volume_abs_tol" in exp
+            else (explicit_tol if explicit_tol is not None else _DEFAULT_VOLUME_ABS_TOL)
+        )
+        pwr_tol = float(
+            exp["power_abs_tol"]
+            if "power_abs_tol" in exp
+            else (explicit_tol if explicit_tol is not None else _DEFAULT_POWER_ABS_TOL)
+        )
+
+        owner_mode = str(exp.get("owner_mode", "exclusive"))
+        if owner_mode not in ("exclusive", "member"):
+            findings.append({
+                "severity": sev,
+                "code": "readback-invalid-expectation",
+                "kind": kind,
+                "name": target,
+                "message": (
+                    f"invalid owner_mode {owner_mode!r} on {kind} {target!r}; "
+                    "expected 'exclusive' or 'member'"
+                ),
+            })
+            checks.append({
+                "kind": kind, "target": target, "check": "owner_mode", "status": "invalid"
+            })
+            continue
+
+        allowed_checks = _READBACK_KIND_CHECKS[kind]
+        unknown_keys = sorted(
+            k for k in exp if k not in _READBACK_META_KEYS and k not in allowed_checks
+        )
+        for bad_key in unknown_keys:
+            findings.append({
+                "severity": sev,
+                "code": "readback-invalid-expectation",
+                "kind": kind,
+                "name": target,
+                "message": (
+                    f"unsupported readback check key {bad_key!r} for {kind} {target!r}; "
+                    f"supported keys are {sorted(allowed_checks)}"
+                ),
+            })
+            checks.append({"kind": kind, "target": target, "check": bad_key, "status": "invalid"})
+
+        observed = by_kind[kind].get(target)
         if observed is None:
             findings.append({
                 "severity": sev,
@@ -839,31 +1416,130 @@ def check_readback(
                 "expected": target,
                 "observed": None,
             })
+            checks.append({"kind": kind, "target": target, "check": "exists", "status": "mismatch"})
             continue
 
+        checks.append({"kind": kind, "target": target, "check": "exists", "status": "passed"})
+
+        # Owner / owners check (exclusive by default; member opt-in).
         if "owner" in exp and exp["owner"] is not None:
             want = str(exp["owner"])
-            got = observed.get("owners", [])
-            if want not in got:
+            got = _observed_owners(kind, observed)
+            if got is None:
                 findings.append({
                     "severity": sev,
-                    "code": "readback-owner-mismatch",
+                    "code": "readback-unavailable",
                     "kind": kind,
                     "name": target,
-                    "message": (
-                        f"compiled {kind} {target!r} is attached to owner(s) {got}, "
-                        f"expected {want!r}"
-                    ),
-                    "expected": want,
-                    "observed": got,
+                    "message": f"compiled {kind} {target!r} has unavailable owner evidence",
                 })
+                checks.append({
+                    "kind": kind, "target": target, "check": "owner", "status": "unavailable"
+                })
+            else:
+                ok = (set(got) == {want}) if owner_mode == "exclusive" else (want in got)
+                if not ok:
+                    findings.append({
+                        "severity": sev,
+                        "code": "readback-owner-mismatch",
+                        "kind": kind,
+                        "name": target,
+                        "message": (
+                            f"compiled {kind} {target!r} is attached to owner(s) {got}, "
+                            f"expected {want!r} ({owner_mode})"
+                        ),
+                        "expected": want,
+                        "observed": got,
+                    })
+                    checks.append({
+                        "kind": kind, "target": target, "check": "owner", "status": "mismatch"
+                    })
+                else:
+                    checks.append({
+                        "kind": kind, "target": target, "check": "owner", "status": "passed"
+                    })
+
+        if "owners" in exp and exp["owners"] is not None:
+            raw_owners = exp["owners"]
+            if not isinstance(raw_owners, (list, tuple, set)):
+                findings.append({
+                    "severity": sev,
+                    "code": "readback-invalid-expectation",
+                    "kind": kind,
+                    "name": target,
+                    "message": f"owners expectation on {kind} {target!r} must be a sequence",
+                })
+                checks.append({
+                    "kind": kind, "target": target, "check": "owners", "status": "invalid"
+                })
+            else:
+                want_set = {str(o) for o in raw_owners}
+                got = _observed_owners(kind, observed)
+                if got is None:
+                    findings.append({
+                        "severity": sev,
+                        "code": "readback-unavailable",
+                        "kind": kind,
+                        "name": target,
+                        "message": f"compiled {kind} {target!r} has unavailable owner evidence",
+                    })
+                    checks.append({
+                        "kind": kind, "target": target, "check": "owners", "status": "unavailable"
+                    })
+                else:
+                    got_set = set(got)
+                    ok = (
+                        (got_set == want_set)
+                        if owner_mode == "exclusive"
+                        else (want_set <= got_set)
+                    )
+                    if not ok:
+                        findings.append({
+                            "severity": sev,
+                            "code": "readback-owner-mismatch",
+                            "kind": kind,
+                            "name": target,
+                            "message": (
+                                f"compiled {kind} {target!r} has owners {sorted(got_set)}, "
+                                f"expected {sorted(want_set)} ({owner_mode})"
+                            ),
+                            "expected": sorted(want_set),
+                            "observed": sorted(got_set),
+                        })
+                        checks.append({
+                            "kind": kind, "target": target, "check": "owners", "status": "mismatch"
+                        })
+                    else:
+                        checks.append({
+                            "kind": kind, "target": target, "check": "owners", "status": "passed"
+                        })
 
         for axis_key, field_min, field_max in (
             ("x", "x_min", "x_max"),
             ("y", "y_min", "y_max"),
         ):
             if axis_key in exp and exp[axis_key] is not None:
-                lo, hi = exp[axis_key]
+                rng = exp[axis_key]
+                if (
+                    not isinstance(rng, (list, tuple))
+                    or len(rng) != 2
+                    or (rng[0] is not None and not _is_real_number(rng[0]))
+                    or (rng[1] is not None and not _is_real_number(rng[1]))
+                ):
+                    findings.append({
+                        "severity": sev,
+                        "code": "readback-invalid-expectation",
+                        "kind": kind,
+                        "name": target,
+                        "message": (
+                            f"{axis_key} bound on {kind} {target!r} must be a [min, max] pair"
+                        ),
+                    })
+                    checks.append({
+                        "kind": kind, "target": target, "check": axis_key, "status": "invalid"
+                    })
+                    continue
+                lo, hi = rng
                 got_min, got_max = observed.get(field_min), observed.get(field_max)
                 if got_min is None or got_max is None:
                     findings.append({
@@ -873,8 +1549,11 @@ def check_readback(
                         "name": target,
                         "message": f"compiled {kind} {target!r} has unavailable {axis_key} bounds",
                     })
-                elif (lo is not None and got_min < float(lo) - tol) or (
-                    hi is not None and got_max > float(hi) + tol
+                    checks.append({
+                        "kind": kind, "target": target, "check": axis_key, "status": "unavailable"
+                    })
+                elif (lo is not None and got_min < float(lo) - len_tol) or (
+                    hi is not None and got_max > float(hi) + len_tol
                 ):
                     findings.append({
                         "severity": sev,
@@ -889,6 +1568,13 @@ def check_readback(
                         "observed": [got_min, got_max],
                         "unit": "m",
                     })
+                    checks.append({
+                        "kind": kind, "target": target, "check": axis_key, "status": "mismatch"
+                    })
+                else:
+                    checks.append({
+                        "kind": kind, "target": target, "check": axis_key, "status": "passed"
+                    })
 
         for bound_key, obs_key in (
             ("min_x", "x_min"),
@@ -897,9 +1583,32 @@ def check_readback(
             ("max_y", "y_max"),
         ):
             if bound_key in exp and exp[bound_key] is not None:
+                if not _is_real_number(exp[bound_key]):
+                    findings.append({
+                        "severity": sev,
+                        "code": "readback-invalid-expectation",
+                        "kind": kind,
+                        "name": target,
+                        "message": f"{bound_key} on {kind} {target!r} must be a finite number",
+                    })
+                    checks.append({
+                        "kind": kind, "target": target, "check": bound_key, "status": "invalid"
+                    })
+                    continue
                 want = float(exp[bound_key])
                 got = observed.get(obs_key)
-                if got is None or abs(float(got) - want) > tol:
+                if got is None:
+                    findings.append({
+                        "severity": sev,
+                        "code": "readback-unavailable",
+                        "kind": kind,
+                        "name": target,
+                        "message": f"compiled {kind} {target!r} has unavailable {obs_key}",
+                    })
+                    checks.append({
+                        "kind": kind, "target": target, "check": bound_key, "status": "unavailable"
+                    })
+                elif abs(float(got) - want) > len_tol:
                     findings.append({
                         "severity": sev,
                         "code": "readback-location-mismatch",
@@ -907,56 +1616,143 @@ def check_readback(
                         "name": target,
                         "message": (
                             f"compiled {kind} {target!r} has {obs_key}={got}, "
-                            f"expected {want:g} m (±{tol:g})"
+                            f"expected {want:g} m (±{len_tol:g})"
                         ),
                         "expected": want,
                         "observed": got,
                         "unit": "m",
                     })
+                    checks.append({
+                        "kind": kind, "target": target, "check": bound_key, "status": "mismatch"
+                    })
+                else:
+                    checks.append({
+                        "kind": kind, "target": target, "check": bound_key, "status": "passed"
+                    })
 
-        if "area" in exp and exp["area"] is not None:
-            want = float(exp["area"])
-            got = observed.get("area_m2")
-            if got is None or not math.isclose(float(got), want, rel_tol=rel_tol, abs_tol=tol):
-                findings.append({
-                    "severity": sev,
-                    "code": "readback-area-mismatch",
-                    "kind": kind,
-                    "name": target,
-                    "message": (
-                        f"compiled {kind} {target!r} active area is {got} m^2, "
-                        f"expected {want:g} m^2"
-                    ),
-                    "expected": want,
-                    "observed": got,
-                    "unit": "m^2",
-                })
+        for check_key, obs_key, unit, abs_tol, code in (
+            ("area", "area_m2", "m^2", area_tol, "readback-area-mismatch"),
+            ("volume", "volume_m3", "m^3", vol_tol, "readback-volume-mismatch"),
+            ("power_W", "integrated_power_W", "W", pwr_tol, "readback-power-mismatch"),
+            ("thickness", "thickness", "m", len_tol, "readback-thickness-mismatch"),
+        ):
+            if check_key in exp and exp[check_key] is not None and check_key in allowed_checks:
+                if not _is_real_number(exp[check_key]):
+                    findings.append({
+                        "severity": sev,
+                        "code": "readback-invalid-expectation",
+                        "kind": kind,
+                        "name": target,
+                        "message": f"{check_key} on {kind} {target!r} must be a finite number",
+                    })
+                    checks.append({
+                        "kind": kind, "target": target, "check": check_key, "status": "invalid"
+                    })
+                    continue
+                want = float(exp[check_key])
+                got = observed.get(obs_key)
+                if got is None:
+                    findings.append({
+                        "severity": sev,
+                        "code": "readback-unavailable",
+                        "kind": kind,
+                        "name": target,
+                        "message": (
+                            f"compiled {kind} {target!r} has unavailable {check_key} evidence"
+                        ),
+                    })
+                    checks.append({
+                        "kind": kind, "target": target, "check": check_key, "status": "unavailable"
+                    })
+                elif not math.isclose(float(got), want, rel_tol=rel_tol, abs_tol=abs_tol):
+                    findings.append({
+                        "severity": sev,
+                        "code": code,
+                        "kind": kind,
+                        "name": target,
+                        "message": (
+                            f"compiled {kind} {target!r} {check_key} is {got} {unit}, "
+                            f"expected {want:g} {unit}"
+                        ),
+                        "expected": want,
+                        "observed": got,
+                        "unit": unit,
+                    })
+                    checks.append({
+                        "kind": kind, "target": target, "check": check_key, "status": "mismatch"
+                    })
+                else:
+                    checks.append({
+                        "kind": kind, "target": target, "check": check_key, "status": "passed"
+                    })
 
-        if "power_W" in exp and exp["power_W"] is not None:
-            want = float(exp["power_W"])
-            got = observed.get("integrated_power_W")
-            if got is None or not math.isclose(float(got), want, rel_tol=rel_tol, abs_tol=tol):
-                findings.append({
-                    "severity": sev,
-                    "code": "readback-power-mismatch",
-                    "kind": kind,
-                    "name": target,
-                    "message": (
-                        f"compiled {kind} {target!r} integrates {got} W, expected {want:g} W"
-                    ),
-                    "expected": want,
-                    "observed": got,
-                    "unit": "W",
-                })
+        for str_key in ("basis", "mode", "material"):
+            if str_key in exp and exp[str_key] is not None and str_key in allowed_checks:
+                want = str(exp[str_key])
+                got = observed.get(str_key)
+                if got is None:
+                    findings.append({
+                        "severity": sev,
+                        "code": "readback-unavailable",
+                        "kind": kind,
+                        "name": target,
+                        "message": f"compiled {kind} {target!r} has unavailable {str_key}",
+                    })
+                    checks.append({
+                        "kind": kind, "target": target, "check": str_key, "status": "unavailable"
+                    })
+                elif str(got) != want:
+                    findings.append({
+                        "severity": sev,
+                        "code": f"readback-{str_key}-mismatch",
+                        "kind": kind,
+                        "name": target,
+                        "message": (
+                            f"compiled {kind} {target!r} has {str_key}={got!r}, expected {want!r}"
+                        ),
+                        "expected": want,
+                        "observed": got,
+                    })
+                    checks.append({
+                        "kind": kind, "target": target, "check": str_key, "status": "mismatch"
+                    })
+                else:
+                    checks.append({
+                        "kind": kind, "target": target, "check": str_key, "status": "passed"
+                    })
 
-        if exp.get("require_split_dofs") and kind == "contact":
-            if not observed.get("split_dofs_distinct"):
-                findings.append({
-                    "severity": sev,
-                    "code": "readback-unsplit-contact",
-                    "kind": kind,
-                    "name": target,
-                    "message": f"compiled contact {target!r} does not have distinct split DOFs",
-                })
+        if "require_split_dofs" in exp and kind == "contact":
+            if exp.get("require_split_dofs"):
+                if not observed.get("split_dofs_distinct"):
+                    findings.append({
+                        "severity": sev,
+                        "code": "readback-unsplit-contact",
+                        "kind": kind,
+                        "name": target,
+                        "message": f"compiled contact {target!r} does not have distinct split DOFs",
+                    })
+                    checks.append({
+                        "kind": kind,
+                        "target": target,
+                        "check": "require_split_dofs",
+                        "status": "mismatch",
+                    })
+                else:
+                    checks.append({
+                        "kind": kind,
+                        "target": target,
+                        "check": "require_split_dofs",
+                        "status": "passed",
+                    })
 
-    return findings
+    return {"findings": findings, "checks": checks}
+
+
+def check_readback(
+    readback: dict[str, Any],
+    expectations: list[dict[str, Any]],
+    *,
+    strict: bool = False,
+) -> list[dict[str, Any]]:
+    """Compare independently read compiled support against declared expectations (F25, T11)."""
+    return evaluate_readback(readback, expectations, strict=strict)["findings"]

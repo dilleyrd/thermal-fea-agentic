@@ -1,10 +1,10 @@
 # Specification 01 · requirements and verification
 
 [Specification v1.1](../01-ThermalFEA-Associative-Engineering-v1.1.md) governs acceptance.
-[PLAN.md](../PLAN.md) defines milestones M0–M8. Every capability (F01–F26) and acceptance
-scenario (T01–T12) has been implemented and verified against the live test suite on the
-Specification 01 working tree (`3,109 passed, 0 failed, 0 skipped` in `172.74 s`, `ruff` clean,
-guide pages in sync, freshly rebuilt Windows package smoke-tested).
+[PLAN.md](../PLAN.md) defines milestones M0–M8. Every capability (F01–F26), acceptance
+scenario (T01–T12), and code review finding (CR-01–CR-07 against `b464734`) has been
+implemented and verified against the live test suite (`3,125 passed, 0 failed, 0 skipped` in
+`162.39 s`, `ruff` clean, guide pages in sync, freshly rebuilt Windows package smoke-tested).
 
 | ID | Capability | Implementation | Component and stage | Acceptance | Verification | Residual notes / limitations |
 |---|---|---|---|---|---|---|
@@ -58,14 +58,26 @@ Tested working tree on top of baseline commit `4481d198245f3a71bfb699f45eb390b0c
 Windows 11 build 26300, Python 3.13.2, Gmsh 4.15.2, NumPy 2.5.4, SciPy 1.18.1, PySide6 6.12.0,
 Matplotlib 3.11.2, h5py 3.16.0, pytest 9.2.0, pytest-qt 4.5.0, Ruff 0.17.5, PyInstaller 6.22.3.
 
-### Final full verification run
+### Final full verification run (post CR-01–CR-07 closeout)
 - **Lint (`ruff check .`):** All checks passed (0 issues).
 - **User guide sync (`scripts/build_guide.py --check`):** `generated pages are up to date` (tutorial guide models `guide/tutorials/models/{t4-plate,fin-quench,cold-plate}.tfea` regenerated to schema 2 and verified byte-identical in `tests/verification/test_tutorials.py`).
-- **Windows frozen executable (`scripts/build_exe.ps1`):** Rebuilt cleanly from the tested Spec 01 tree in `85 s` (`dist/ThermalFEA`, `374 MB`); CLI smoke (`info ok; solve ok, T = 300.000..400.000 K`) and offscreen GUI smoke (`ok, 22 nodes, T = 300.000..400.000 K`) passed.
-- **Full pytest suite (`python -m pytest -p no:faulthandler -q --durations=10`):** **3,109 passed, 0 failed, 0 errors, 0 skipped in `172.74 s`** (baseline: 3,046 passed; **+63 new tests**, zero tests removed or weakened).
-  - 100,000-node, 100-step linear transient performance gate: **`13.15 s`** (baseline `13.33 s`; budget `60 s`).
-  - Frozen executable smoke test (`tests/packaging/test_frozen.py::test_built_program_smoke`): **PASSED** (`7.06 s`).
-  - Note on `-p no:faulthandler`: Required only in the restricted Windows test sandbox to avoid a spurious first-chance `0xc0000008` trap when `PySide6` and `gmsh` DLLs load in the same process; standard non-sandboxed execution runs `.\scripts\check.ps1` directly.
+- **Windows frozen executable (`scripts/build_exe.ps1`):** Rebuilt cleanly from the post-review Spec 01 tree in `80 s` (`dist/ThermalFEA`, `374 MB`); CLI smoke (`info ok; solve ok, T = 300.000..400.000 K`) and offscreen GUI smoke (`ok, 22 nodes, T = 300.000..400.000 K`) passed.
+- **Full pytest suite (`OMP_NUM_THREADS=1 python -m pytest -p no:faulthandler -q --durations=10`):** **3,125 passed, 0 failed, 0 errors, 0 skipped in `162.39 s`** (baseline `4481d19`: 3,046 passed; reviewed `b464734`: 3,109 passed; **+16 new CR-01–CR-07 tests**, zero tests removed or weakened).
+  - 100,000-node, 100-step linear transient performance gate: **`11.58 s`** (baseline `13.33 s`; budget `60 s`).
+  - Frozen executable smoke test (`tests/packaging/test_frozen.py::test_built_program_smoke`): **PASSED** (`6.25 s`).
+  - Note on `OMP_NUM_THREADS=1` / `-p no:faulthandler`: Needed only inside the restricted Windows test sandbox to avoid an OpenMP/OpenCASCADE thread-handle `0xc0000008` trap when `PySide6` and `gmsh` load in the same process; outside the sandbox, `.\scripts\check.ps1` runs directly.
+
+### Code review closeout (CR-01–CR-07 against `b464734`)
+
+| ID | Status | Regression test(s) |
+|---|---|---|
+| CR-01 | Confirmed and fixed | `tests/unit/test_cr_code_review.py::test_cr01_solve_validation_consistent_with_and_without_built` |
+| CR-02 | Confirmed and fixed | `tests/unit/test_cr_code_review.py::test_cr02_transitive_mesh_invalidation_and_cycle_safety`, `test_cr02_real_model_refinement_and_impact` |
+| CR-03 | Confirmed and fixed | `tests/unit/test_cr_code_review.py::test_cr03_readback_validation_small_area_and_exclusive_owners` |
+| CR-04 | Confirmed and fixed | `tests/unit/test_cr_code_review.py::test_cr04_review_scope_enforced_and_expires_after_engineering_edit` |
+| CR-05 | Confirmed and fixed | `tests/gui/test_m7_desktop_workflows.py::test_widget_*` (6 widget-driven `qtbot.mouseClick` tests) |
+| CR-06 | Confirmed and fixed | `tests/unit/test_cr_code_review.py::test_cr06_restart_segment_provenance_across_multiple_restarts_and_zero_step` |
+| CR-07 | Confirmed and fixed | `tests/unit/test_cr_code_review.py::test_cr07_contact_physical_endpoint_bounds_not_gauss_points` |
 
 ### Selection resolution & mapping scaling profile (same machine)
 

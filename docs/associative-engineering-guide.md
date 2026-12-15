@@ -87,20 +87,25 @@ The **Engineering** dock (`src/thermalfea/gui/engineering_tools.py`) is attached
 toggle:
 
 1. **Parts & Attributes:** Inspect flat parts (draft, multi-domain, computed volume) and typed
-   attributes; create, rename, duplicate, and delete parts with impact refusal/reassignment and
-   single-step undo/redo via `Document.edit`.
-2. **Selection Rules:** Inspect declarative recipes and explicit selections, click **Preview
-   selection** to highlight exact resolved entities in the viewport (`SceneView.highlight`) and
-   inspect membership reasons, owners, physical measures, expectation checks, and uses.
+   attributes; use **New part...**, **Rename...**, **Duplicate...**, **Delete...** (with visible
+   dependency list and reassignment selector), and **Add attribute...** with single-step
+   undo/redo via `Document.edit`.
+2. **Selection Rules:** Inspect declarative recipes and explicit selections, click **New / Edit
+   recipe...** to author or edit JSON recipes and expectations, and click **Preview selection** to
+   highlight exact resolved entities in the viewport (`SceneView.highlight`) and inspect
+   membership reasons, owners, physical measures, expectation checks, and uses.
 3. **Interfaces & Audit:** Inspect shared interfaces (cross-part continuity vs. finite contacts,
    side areas, unequal-thickness warnings, review state) and uncovered exterior boundaries; click
-   any row to highlight its curve in the viewport, toggle strict mode, or record scoped reviews.
-4. **Parameters & Configs:** View SI-evaluated parameters and configurations, compare any two
-   configurations side-by-side, materialize standalone or applied cases, and save/instantiate
-   versioned templates.
+   any row to highlight its curve in the viewport, toggle **Strict mode**, or click **Record
+   review...** to record a scoped review (showing `build_id`, `revision`, and engineering
+   `fingerprint` in both the dialog and the audit summary).
+4. **Parameters & Configs:** View SI-evaluated parameters and configurations; use **New config...**,
+   **Compare**, **Materialize...** (standalone `.tfea` export preserving baseline or grouped
+   apply-to-document), **Save template...**, and **Instantiate template...**.
 5. **Runs & Criteria:** Switch between the active run and archived historical runs (`Historical`
-   badge), inspect SI and display-unit measurements with exact Python API parity, and reevaluate
-   criteria with zero re-solves.
+   badge), inspect SI and display-unit measurements with exact Python API parity (including
+   segment-accurate model hashes across restarts), and click **Evaluate criteria** with zero
+   re-solves.
 
 ## 4. Independent Owner Review Walkthroughs (§9)
 

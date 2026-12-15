@@ -11,8 +11,10 @@ interactions go exclusively through :meth:`SceneView.highlight`.
 
 from __future__ import annotations
 
+import json
 import logging
-from collections.abc import Mapping
+import math
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -22,11 +24,16 @@ from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
     QComboBox,
+    QDialog,
+    QDialogButtonBox,
     QDockWidget,
+    QFileDialog,
+    QFormLayout,
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QLineEdit,
     QListWidget,
     QListWidgetItem,
     QPlainTextEdit,
@@ -189,8 +196,13 @@ def _format_config_diff(diff: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def _format_audit_summary(audit: dict[str, Any], *, strict: bool) -> str:
-    """Format global coverage audit metrics into readable text."""
+def _format_audit_summary(
+    audit: dict[str, Any],
+    *,
+    strict: bool,
+    reviews: Sequence[Mapping[str, Any]] = (),
+) -> str:
+    """Format global coverage audit metrics and recorded reviews into readable text."""
     glob = audit.get("global", {})
     lines = [
         f"Strict mode: {'enabled' if strict else 'disabled'}",
@@ -203,7 +215,633 @@ def _format_audit_summary(audit: dict[str, Any], *, strict: bool) -> str:
         f"Conflicting temperatures: {len(audit.get('conflicting_temperatures', []))}",
         f"Unanchored components: {len(audit.get('unanchored_components', []))}",
     ]
+    if reviews:
+        lines.append(f"Recorded reviews ({len(reviews)}):")
+        for rev in reviews:
+            scope_parts: list[str] = []
+            if rev.get("build_id") is not None:
+                scope_parts.append(f"build_id={rev['build_id']}")
+            if rev.get("fingerprint") is not None:
+                scope_parts.append(f"fingerprint={rev['fingerprint']}")
+            if rev.get("revision") is not None:
+                scope_parts.append(f"revision={rev['revision']}")
+            scope = ", ".join(scope_parts) if scope_parts else "unscoped"
+            lines.append(
+                f"  - [{rev.get('code', '')}] {rev.get('subject', '')}: "
+                f"{rev.get('reason', '')} ({scope})"
+            )
     return "\n".join(lines)
+
+
+def _parse_json_dict(
+    text: str, field_name: str, *, allow_empty: bool = False
+) -> dict[str, Any] | None:
+    """Parse a JSON object string into a Python dict."""
+    stripped = text.strip()
+    if not stripped:
+        return None if allow_empty else {}
+    try:
+        parsed = json.loads(stripped)
+    except json.JSONDecodeError as exc:
+        raise ModelError(f"{field_name}: invalid JSON ({exc.msg})") from None
+    if not isinstance(parsed, dict):
+        raise ModelError(f"{field_name}: expected a JSON object")
+    return parsed
+
+
+class PartDialog(QDialog):
+    """Modal dialog for creating, renaming, or duplicating a part."""
+
+    def __init__(
+        self,
+        title: str,
+        *,
+        initial_name: str = "",
+        domain_selections: Sequence[str] = (),
+        selected_selections: Sequence[str] = (),
+        show_selections: bool = True,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        layout = QVBoxLayout(self)
+
+        form = QFormLayout()
+        self.name_edit = QLineEdit(initial_name, self)
+        form.addRow("Part name:", self.name_edit)
+        layout.addLayout(form)
+
+        self.selections_label = QLabel("Domain selections (optional):", self)
+        self.selections_list = QListWidget(self)
+        self.selections_list.setSelectionMode(QAbstractItemView.SelectionMode.MultiSelection)
+        selected_set = set(selected_selections)
+        for sel_name in domain_selections:
+            item = QListWidgetItem(sel_name)
+            item.setData(Qt.ItemDataRole.UserRole, sel_name)
+            self.selections_list.addItem(item)
+            if sel_name in selected_set:
+                item.setSelected(True)
+        self.selections_label.setVisible(show_selections)
+        self.selections_list.setVisible(show_selections)
+        layout.addWidget(self.selections_label)
+        layout.addWidget(self.selections_list)
+
+        self.button_box = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel,
+            self,
+        )
+        self.button_box.accepted.connect(self.accept)
+        self.button_box.rejected.connect(self.reject)
+        layout.addWidget(self.button_box)
+
+    def part_name(self) -> str:
+        """Return the trimmed part name."""
+        return self.name_edit.text().strip()
+
+    def selected_selections(self) -> list[str]:
+        """Return the selected domain selection names."""
+        return [
+            str(item.data(Qt.ItemDataRole.UserRole) or item.text())
+            for item in self.selections_list.selectedItems()
+        ]
+
+
+class DeletePartDialog(QDialog):
+    """Modal dialog showing part dependencies and optional reassignment target."""
+
+    def __init__(
+        self,
+        part: Part,
+        users: Sequence[str],
+        other_parts: Sequence[Part],
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(f"Delete part: {part.name}")
+        layout = QVBoxLayout(self)
+
+        self.part_label = QLabel(f"Part: {part.name} ({part.uid})", self)
+        layout.addWidget(self.part_label)
+
+        layout.addWidget(QLabel("Referenced by:", self))
+        self.dependencies_text = QPlainTextEdit(self)
+        self.dependencies_text.setReadOnly(True)
+        self.dependencies_text.setPlainText(
+            "\n".join(users) if users else "No active dependencies."
+        )
+        layout.addWidget(self.dependencies_text)
+
+        form = QFormLayout()
+        self.reassign_combo = QComboBox(self)
+        self.reassign_combo.addItem("None (refuse if referenced)", None)
+        for other in other_parts:
+            self.reassign_combo.addItem(other.name, other.uid)
+        form.addRow("Reassign references to:", self.reassign_combo)
+        layout.addLayout(form)
+
+        self.button_box = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel,
+            self,
+        )
+        self.button_box.accepted.connect(self.accept)
+        self.button_box.rejected.connect(self.reject)
+        layout.addWidget(self.button_box)
+
+    def reassign_uid(self) -> str | None:
+        """Return the chosen reassignment part UID or ``None``."""
+        data = self.reassign_combo.currentData()
+        return str(data) if isinstance(data, str) and data else None
+
+
+class AttributeDialog(QDialog):
+    """Modal dialog for creating or updating a typed attribute."""
+
+    def __init__(
+        self,
+        model: Model,
+        *,
+        default_owner: str | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Add typed attribute")
+        layout = QVBoxLayout(self)
+
+        form = QFormLayout()
+        self.name_edit = QLineEdit(self)
+        self.kind_combo = QComboBox(self)
+        for kind in ("text", "number", "bool", "enum"):
+            self.kind_combo.addItem(kind)
+        self.value_edit = QLineEdit(self)
+        self.allowed_edit = QLineEdit(self)
+        self.allowed_edit.setPlaceholderText("Comma-separated values (enum only)")
+        self.unit_edit = QLineEdit(self)
+        self.unit_edit.setPlaceholderText("Optional, e.g. mm, degC")
+        self.quantity_edit = QLineEdit(self)
+        self.quantity_edit.setPlaceholderText("Optional, e.g. length")
+
+        self.target_combo = QComboBox(self)
+        for part in model.parts:
+            self.target_combo.addItem(f"part:{part.name}", ("owner", part.uid))
+        for sel_name in model.selections:
+            self.target_combo.addItem(f"selection:{sel_name}", ("selection", sel_name))
+        if default_owner is not None:
+            idx = self.target_combo.findData(("owner", default_owner))
+            if idx >= 0:
+                self.target_combo.setCurrentIndex(idx)
+
+        self.source_combo = QComboBox(self)
+        for source in ("analyst", "measured", "case_input", "template"):
+            self.source_combo.addItem(source)
+
+        form.addRow("Name:", self.name_edit)
+        form.addRow("Kind:", self.kind_combo)
+        form.addRow("Value:", self.value_edit)
+        form.addRow("Allowed (enum):", self.allowed_edit)
+        form.addRow("Unit:", self.unit_edit)
+        form.addRow("Quantity:", self.quantity_edit)
+        form.addRow("Target:", self.target_combo)
+        form.addRow("Source:", self.source_combo)
+        layout.addLayout(form)
+
+        self.button_box = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel,
+            self,
+        )
+        self.button_box.accepted.connect(self.accept)
+        self.button_box.rejected.connect(self.reject)
+        layout.addWidget(self.button_box)
+
+    def parsed_payload(self) -> dict[str, Any]:
+        """Validate and return keyword arguments for :meth:`EngineeringController.set_attribute`."""
+        name = self.name_edit.text().strip()
+        if not name:
+            raise ModelError("attribute requires a non-empty name")
+        kind = self.kind_combo.currentText()
+        raw_val = self.value_edit.text().strip()
+        value: Any
+        if kind == "number":
+            try:
+                num = float(raw_val)
+            except ValueError as exc:
+                raise ModelError(
+                    f"attribute {name!r}: expected numeric value, got {raw_val!r}"
+                ) from exc
+            if not math.isfinite(num):
+                raise ModelError(f"attribute {name!r}: numeric value must be finite")
+            value = num
+        elif kind == "bool":
+            lowered = raw_val.lower()
+            if lowered in ("true", "1", "yes"):
+                value = True
+            elif lowered in ("false", "0", "no"):
+                value = False
+            else:
+                raise ModelError(
+                    f"attribute {name!r}: expected bool ('true'/'false'), got {raw_val!r}"
+                )
+        elif kind == "enum":
+            value = raw_val
+        else:
+            value = self.value_edit.text()
+
+        target = self.target_combo.currentData()
+        if not isinstance(target, tuple) or len(target) != 2:
+            raise ModelError("select a valid part or selection target")
+        target_key, target_ref = target
+
+        kwargs: dict[str, Any] = {
+            "kind": kind,
+            "source": self.source_combo.currentText(),
+            target_key: target_ref,
+        }
+        unit = self.unit_edit.text().strip()
+        if unit:
+            kwargs["unit"] = unit
+        quantity = self.quantity_edit.text().strip()
+        if quantity:
+            kwargs["quantity"] = quantity
+        if kind == "enum":
+            allowed = [s.strip() for s in self.allowed_edit.text().split(",") if s.strip()]
+            if allowed:
+                kwargs["allowed"] = allowed
+        return {"name": name, "value": value, **kwargs}
+
+
+class RecipeDialog(QDialog):
+    """Modal dialog for creating or editing a declarative selection recipe."""
+
+    def __init__(
+        self,
+        *,
+        initial_name: str = "",
+        initial_dim: int = 1,
+        initial_recipe: Mapping[str, Any] | None = None,
+        initial_expectations: Mapping[str, Any] | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Selection recipe")
+        layout = QVBoxLayout(self)
+
+        form = QFormLayout()
+        self.name_edit = QLineEdit(initial_name, self)
+        self.dim_combo = QComboBox(self)
+        self.dim_combo.addItem("Curve (1)", 1)
+        self.dim_combo.addItem("Surface (2)", 2)
+        self.dim_combo.addItem("Point (0)", 0)
+        dim_idx = self.dim_combo.findData(int(initial_dim))
+        if dim_idx >= 0:
+            self.dim_combo.setCurrentIndex(dim_idx)
+
+        self.recipe_edit = QPlainTextEdit(self)
+        self.recipe_edit.setPlainText(
+            json.dumps(dict(initial_recipe) if initial_recipe is not None else {}, indent=2)
+        )
+        self.expectations_edit = QPlainTextEdit(self)
+        self.expectations_edit.setPlaceholderText(
+            'Optional JSON object, e.g. {"nonempty": true}'
+        )
+        if initial_expectations:
+            self.expectations_edit.setPlainText(
+                json.dumps(dict(initial_expectations), indent=2)
+            )
+
+        form.addRow("Selection name:", self.name_edit)
+        form.addRow("Entity kind:", self.dim_combo)
+        form.addRow("Recipe (JSON):", self.recipe_edit)
+        form.addRow("Expectations (JSON):", self.expectations_edit)
+        layout.addLayout(form)
+
+        self.button_box = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel,
+            self,
+        )
+        self.button_box.accepted.connect(self.accept)
+        self.button_box.rejected.connect(self.reject)
+        layout.addWidget(self.button_box)
+
+    def parsed_payload(self) -> tuple[str, int, dict[str, Any], dict[str, Any] | None]:
+        """Validate and return ``(name, dim, recipe, expectations)``."""
+        name = self.name_edit.text().strip()
+        if not name:
+            raise ModelError("selection recipe requires a non-empty name")
+        dim = int(self.dim_combo.currentData())
+        recipe = _parse_json_dict(self.recipe_edit.toPlainText(), "Recipe JSON") or {}
+        expectations = _parse_json_dict(
+            self.expectations_edit.toPlainText(), "Expectations JSON", allow_empty=True
+        )
+        return name, dim, recipe, expectations
+
+
+class ReviewDialog(QDialog):
+    """Modal dialog for recording a scoped engineering review exception."""
+
+    def __init__(
+        self,
+        *,
+        code: str = "",
+        subject: str = "",
+        reason: str = "",
+        build_id: str | None = None,
+        revision: int = 0,
+        fingerprint: str = "",
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Record scoped review")
+        layout = QVBoxLayout(self)
+
+        form = QFormLayout()
+        self.code_edit = QLineEdit(code, self)
+        self.subject_edit = QLineEdit(subject, self)
+        self.reason_edit = QPlainTextEdit(reason, self)
+        self.reason_edit.setPlaceholderText("Written engineering justification...")
+        self.scope_label = QLabel(
+            f"Scope: build_id={build_id or 'unbuilt'} | "
+            f"revision={revision} | fingerprint={fingerprint or 'n/a'}",
+            self,
+        )
+        self.scope_label.setWordWrap(True)
+
+        form.addRow("Issue code:", self.code_edit)
+        form.addRow("Subject:", self.subject_edit)
+        form.addRow("Reason:", self.reason_edit)
+        form.addRow("Review scope:", self.scope_label)
+        layout.addLayout(form)
+
+        self.button_box = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel,
+            self,
+        )
+        self.button_box.accepted.connect(self.accept)
+        self.button_box.rejected.connect(self.reject)
+        layout.addWidget(self.button_box)
+
+    def review_code(self) -> str:
+        """Return the trimmed issue code."""
+        return self.code_edit.text().strip()
+
+    def review_subject(self) -> str:
+        """Return the trimmed review subject."""
+        return self.subject_edit.text().strip()
+
+    def review_reason(self) -> str:
+        """Return the trimmed written reason."""
+        return self.reason_edit.toPlainText().strip()
+
+
+class ConfigurationDialog(QDialog):
+    """Modal dialog for creating or updating a named configuration."""
+
+    def __init__(
+        self,
+        existing_configs: Sequence[str] = (),
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("New configuration")
+        layout = QVBoxLayout(self)
+
+        form = QFormLayout()
+        self.name_edit = QLineEdit(self)
+        self.base_combo = QComboBox(self)
+        self.base_combo.addItem("Base model", None)
+        for cname in existing_configs:
+            self.base_combo.addItem(cname, cname)
+        self.description_edit = QLineEdit(self)
+        self.parameters_edit = QPlainTextEdit("{}", self)
+        self.materials_edit = QPlainTextEdit("{}", self)
+
+        form.addRow("Name:", self.name_edit)
+        form.addRow("Base:", self.base_combo)
+        form.addRow("Description:", self.description_edit)
+        form.addRow("Parameters (JSON):", self.parameters_edit)
+        form.addRow("Materials (JSON):", self.materials_edit)
+        layout.addLayout(form)
+
+        self.button_box = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel,
+            self,
+        )
+        self.button_box.accepted.connect(self.accept)
+        self.button_box.rejected.connect(self.reject)
+        layout.addWidget(self.button_box)
+
+    def parsed_payload(self) -> dict[str, Any]:
+        """Validate and return arguments for :meth:`EngineeringController.define_configuration`."""
+        name = self.name_edit.text().strip()
+        if not name:
+            raise ModelError("configuration name must be non-empty")
+        params = _parse_json_dict(
+            self.parameters_edit.toPlainText(), "Parameters JSON", allow_empty=True
+        )
+        mats = _parse_json_dict(
+            self.materials_edit.toPlainText(), "Materials JSON", allow_empty=True
+        )
+        base = self.base_combo.currentData()
+        return {
+            "name": name,
+            "base": str(base) if isinstance(base, str) and base else None,
+            "description": self.description_edit.text().strip(),
+            "parameters": params if params else None,
+            "materials": mats if mats else None,
+        }
+
+
+class MaterializeDialog(QDialog):
+    """Modal dialog for exporting a materialized configuration or applying it to the document."""
+
+    def __init__(
+        self,
+        config_names: Sequence[str] = (),
+        *,
+        initial_config: str | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Materialize configuration")
+        layout = QVBoxLayout(self)
+
+        form = QFormLayout()
+        self.config_combo = QComboBox(self)
+        self.config_combo.addItem("Base model", None)
+        for cname in config_names:
+            self.config_combo.addItem(cname, cname)
+        if initial_config is not None:
+            idx = self.config_combo.findData(initial_config)
+            if idx >= 0:
+                self.config_combo.setCurrentIndex(idx)
+
+        self.apply_checkbox = QCheckBox("Apply to current document", self)
+        self.apply_checkbox.setChecked(False)
+
+        path_row = QHBoxLayout()
+        self.path_edit = QLineEdit(self)
+        self.path_edit.setPlaceholderText("Standalone .tfea file path")
+        self.browse_button = QPushButton("Browse...", self)
+        self.browse_button.clicked.connect(self._browse_path)
+        path_row.addWidget(self.path_edit, stretch=1)
+        path_row.addWidget(self.browse_button)
+
+        self.apply_checkbox.toggled.connect(self._sync_path_enabled)
+        self._sync_path_enabled(False)
+
+        form.addRow("Configuration:", self.config_combo)
+        form.addRow("", self.apply_checkbox)
+        form.addRow("Output file:", path_row)
+        layout.addLayout(form)
+
+        self.button_box = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel,
+            self,
+        )
+        self.button_box.accepted.connect(self.accept)
+        self.button_box.rejected.connect(self.reject)
+        layout.addWidget(self.button_box)
+
+    def _sync_path_enabled(self, checked: bool) -> None:
+        self.path_edit.setEnabled(not checked)
+        self.browse_button.setEnabled(not checked)
+
+    def _browse_path(self) -> None:
+        chosen, _ = QFileDialog.getSaveFileName(
+            self,
+            "Save materialized model",
+            self.path_edit.text().strip(),
+            "ThermalFEA models (*.tfea);;All files (*)",
+        )
+        if chosen:
+            self.path_edit.setText(chosen)
+
+    def config_name(self) -> str | None:
+        """Return the selected configuration name or ``None`` for base model."""
+        data = self.config_combo.currentData()
+        return str(data) if isinstance(data, str) and data else None
+
+
+class SaveTemplateDialog(QDialog):
+    """Modal dialog for saving a versioned analysis template."""
+
+    def __init__(
+        self,
+        default_name: str,
+        *,
+        default_required: Sequence[str] = (),
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Save analysis template")
+        layout = QVBoxLayout(self)
+
+        form = QFormLayout()
+        path_row = QHBoxLayout()
+        self.path_edit = QLineEdit(self)
+        self.path_edit.setPlaceholderText("Template .json file path")
+        self.browse_button = QPushButton("Browse...", self)
+        self.browse_button.clicked.connect(self._browse_path)
+        path_row.addWidget(self.path_edit, stretch=1)
+        path_row.addWidget(self.browse_button)
+
+        self.name_edit = QLineEdit(default_name, self)
+        self.version_edit = QLineEdit("1.0.0", self)
+        self.required_inputs_edit = QLineEdit(", ".join(default_required), self)
+        self.required_inputs_edit.setPlaceholderText("Comma-separated parameter names")
+        self.description_edit = QLineEdit(self)
+
+        form.addRow("Template file:", path_row)
+        form.addRow("Template name:", self.name_edit)
+        form.addRow("Version:", self.version_edit)
+        form.addRow("Required inputs:", self.required_inputs_edit)
+        form.addRow("Description:", self.description_edit)
+        layout.addLayout(form)
+
+        self.button_box = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel,
+            self,
+        )
+        self.button_box.accepted.connect(self.accept)
+        self.button_box.rejected.connect(self.reject)
+        layout.addWidget(self.button_box)
+
+    def _browse_path(self) -> None:
+        chosen, _ = QFileDialog.getSaveFileName(
+            self,
+            "Save analysis template",
+            self.path_edit.text().strip(),
+            "JSON templates (*.json);;All files (*)",
+        )
+        if chosen:
+            self.path_edit.setText(chosen)
+
+    def required_inputs(self) -> list[str] | None:
+        """Return parsed required input names or ``None`` when blank."""
+        raw = self.required_inputs_edit.text().strip()
+        if not raw:
+            return None
+        return [item.strip() for item in raw.split(",") if item.strip()]
+
+
+class InstantiateTemplateDialog(QDialog):
+    """Modal dialog for instantiating a model from a saved template."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Instantiate analysis template")
+        layout = QVBoxLayout(self)
+
+        form = QFormLayout()
+        path_row = QHBoxLayout()
+        self.path_edit = QLineEdit(self)
+        self.path_edit.setPlaceholderText("Template .json file path")
+        self.browse_button = QPushButton("Browse...", self)
+        self.browse_button.clicked.connect(self._browse_path)
+        path_row.addWidget(self.path_edit, stretch=1)
+        path_row.addWidget(self.browse_button)
+
+        self.case_name_edit = QLineEdit(self)
+        self.case_name_edit.setPlaceholderText("Optional case name")
+        self.inputs_edit = QPlainTextEdit("{}", self)
+        self.load_checkbox = QCheckBox("Load into current document", self)
+        self.load_checkbox.setChecked(True)
+
+        form.addRow("Template file:", path_row)
+        form.addRow("Case name:", self.case_name_edit)
+        form.addRow("Inputs (JSON):", self.inputs_edit)
+        form.addRow("", self.load_checkbox)
+        layout.addLayout(form)
+
+        self.button_box = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel,
+            self,
+        )
+        self.button_box.accepted.connect(self.accept)
+        self.button_box.rejected.connect(self.reject)
+        layout.addWidget(self.button_box)
+
+    def _browse_path(self) -> None:
+        chosen, _ = QFileDialog.getOpenFileName(
+            self,
+            "Open analysis template",
+            self.path_edit.text().strip(),
+            "JSON templates (*.json);;All files (*)",
+        )
+        if chosen:
+            self.path_edit.setText(chosen)
+
+    def parsed_inputs(self) -> dict[str, float]:
+        """Parse template input overrides as a ``dict[str, float]``."""
+        raw = _parse_json_dict(self.inputs_edit.toPlainText(), "Inputs JSON") or {}
+        out: dict[str, float] = {}
+        for k, v in raw.items():
+            if (
+                isinstance(v, bool)
+                or not isinstance(v, (int, float))
+                or not math.isfinite(float(v))
+            ):
+                raise ModelError(f"template input {k!r} must be a finite number")
+            out[str(k)] = float(v)
+        return out
 
 
 class EngineeringPanel(QWidget):
@@ -235,12 +873,30 @@ class EngineeringPanel(QWidget):
         parts_box_layout = QVBoxLayout(parts_box)
         self.parts_list = QListWidget(parts_box)
         parts_box_layout.addWidget(self.parts_list)
+        parts_btn_row = QHBoxLayout()
+        self.new_part_button = QPushButton("New part...", parts_box)
+        self.rename_part_button = QPushButton("Rename...", parts_box)
+        self.duplicate_part_button = QPushButton("Duplicate...", parts_box)
+        self.delete_part_button = QPushButton("Delete...", parts_box)
+        for btn in (
+            self.new_part_button,
+            self.rename_part_button,
+            self.duplicate_part_button,
+            self.delete_part_button,
+        ):
+            parts_btn_row.addWidget(btn)
+        parts_box_layout.addLayout(parts_btn_row)
         parts_layout.addWidget(parts_box)
 
         attrs_box = QGroupBox("Typed attributes", parts_tab)
         attrs_box_layout = QVBoxLayout(attrs_box)
         self.attributes_list = QListWidget(attrs_box)
         attrs_box_layout.addWidget(self.attributes_list)
+        attrs_btn_row = QHBoxLayout()
+        self.add_attribute_button = QPushButton("Add attribute...", attrs_box)
+        attrs_btn_row.addWidget(self.add_attribute_button)
+        attrs_btn_row.addStretch(1)
+        attrs_box_layout.addLayout(attrs_btn_row)
         parts_layout.addWidget(attrs_box)
         self.tabs.addTab(parts_tab, "Parts & Attributes")
 
@@ -251,8 +907,12 @@ class EngineeringPanel(QWidget):
         sels_box_layout = QVBoxLayout(sels_box)
         self.selections_list = QListWidget(sels_box)
         sels_box_layout.addWidget(self.selections_list)
+        sels_btn_row = QHBoxLayout()
         self.preview_button = QPushButton("Preview selection", sels_box)
-        sels_box_layout.addWidget(self.preview_button)
+        self.define_recipe_button = QPushButton("New / Edit recipe...", sels_box)
+        sels_btn_row.addWidget(self.preview_button)
+        sels_btn_row.addWidget(self.define_recipe_button)
+        sels_box_layout.addLayout(sels_btn_row)
         sels_layout.addWidget(sels_box)
 
         preview_box = QGroupBox("Selection preview", sels_tab)
@@ -278,6 +938,12 @@ class EngineeringPanel(QWidget):
         uncov_box_layout.addWidget(self.uncovered_list)
         audit_layout.addWidget(uncov_box)
 
+        audit_btn_row = QHBoxLayout()
+        self.record_review_button = QPushButton("Record review...", audit_tab)
+        audit_btn_row.addWidget(self.record_review_button)
+        audit_btn_row.addStretch(1)
+        audit_layout.addLayout(audit_btn_row)
+
         summary_box = QGroupBox("Audit summary", audit_tab)
         summary_box_layout = QVBoxLayout(summary_box)
         self.audit_summary = QPlainTextEdit(summary_box)
@@ -299,6 +965,19 @@ class EngineeringPanel(QWidget):
         cfg_box_layout = QVBoxLayout(cfg_box)
         self.configs_list = QListWidget(cfg_box)
         cfg_box_layout.addWidget(self.configs_list)
+        cfg_btn_row = QHBoxLayout()
+        self.new_config_button = QPushButton("New config...", cfg_box)
+        self.materialize_config_button = QPushButton("Materialize...", cfg_box)
+        self.save_template_button = QPushButton("Save template...", cfg_box)
+        self.instantiate_template_button = QPushButton("Instantiate template...", cfg_box)
+        for btn in (
+            self.new_config_button,
+            self.materialize_config_button,
+            self.save_template_button,
+            self.instantiate_template_button,
+        ):
+            cfg_btn_row.addWidget(btn)
+        cfg_box_layout.addLayout(cfg_btn_row)
         cmp_row = QHBoxLayout()
         self.compare_left_combo = QComboBox(cfg_box)
         self.compare_right_combo = QComboBox(cfg_box)
@@ -365,6 +1044,8 @@ class EngineeringController(QObject):
         self.dock.setObjectName("EngineeringDock")
         self.dock.setWidget(self.panel)
         self._last_audit: dict[str, Any] | None = None
+        self._last_audit_selection: dict[str, Any] | None = None
+        self._active_dialog: QDialog | None = None
         self._ad_hoc_measurements: list[dict[str, Any]] = []
 
         # View & Tools menu actions
@@ -389,12 +1070,30 @@ class EngineeringController(QObject):
 
         # Panel interactions
         self.panel.strict_checkbox.toggled.connect(self._on_strict_toggled)
+        self.panel.new_part_button.clicked.connect(
+            lambda _checked=False: self._open_new_part_dialog()
+        )
+        self.panel.rename_part_button.clicked.connect(
+            lambda _checked=False: self._open_rename_part_dialog()
+        )
+        self.panel.duplicate_part_button.clicked.connect(
+            lambda _checked=False: self._open_duplicate_part_dialog()
+        )
+        self.panel.delete_part_button.clicked.connect(
+            lambda _checked=False: self._open_delete_part_dialog()
+        )
+        self.panel.add_attribute_button.clicked.connect(
+            lambda _checked=False: self._open_add_attribute_dialog()
+        )
         self.panel.selections_list.currentItemChanged.connect(
             lambda cur, _prev: self._on_selection_item_activated(cur)
         )
         self.panel.selections_list.itemClicked.connect(self._on_selection_item_activated)
         self.panel.preview_button.clicked.connect(
             lambda _checked=False: self._preview_selected_item()
+        )
+        self.panel.define_recipe_button.clicked.connect(
+            lambda _checked=False: self._open_recipe_dialog()
         )
         self.panel.interfaces_list.currentItemChanged.connect(
             lambda cur, _prev: self._highlight_curve_item(cur)
@@ -404,6 +1103,21 @@ class EngineeringController(QObject):
             lambda cur, _prev: self._highlight_curve_item(cur)
         )
         self.panel.uncovered_list.itemClicked.connect(self._highlight_curve_item)
+        self.panel.record_review_button.clicked.connect(
+            lambda _checked=False: self._open_review_dialog()
+        )
+        self.panel.new_config_button.clicked.connect(
+            lambda _checked=False: self._open_config_dialog()
+        )
+        self.panel.materialize_config_button.clicked.connect(
+            lambda _checked=False: self._open_materialize_dialog()
+        )
+        self.panel.save_template_button.clicked.connect(
+            lambda _checked=False: self._open_save_template_dialog()
+        )
+        self.panel.instantiate_template_button.clicked.connect(
+            lambda _checked=False: self._open_instantiate_template_dialog()
+        )
         self.panel.compare_button.clicked.connect(
             lambda _checked=False: self._on_compare_clicked()
         )
@@ -461,11 +1175,13 @@ class EngineeringController(QObject):
             self.window.show_error("Selection preview", str(exc))
 
     def _highlight_curve_item(self, item: QListWidgetItem | None) -> None:
-        if item is None or self.view is None:
+        if item is None:
             return
         data = item.data(Qt.ItemDataRole.UserRole)
-        if isinstance(data, dict) and "curve" in data:
-            self.view.highlight(1, [int(data["curve"])])
+        if isinstance(data, dict):
+            self._last_audit_selection = dict(data)
+            if self.view is not None and "curve" in data:
+                self.view.highlight(1, [int(data["curve"])])
 
     def _on_compare_clicked(self) -> None:
         left = self.panel.compare_left_combo.currentData()
@@ -552,10 +1268,16 @@ class EngineeringController(QObject):
         resolution, _ = resolved_info
 
         parts_list = self.panel.parts_list
+        prev_part_uid = (
+            parts_list.currentItem().data(Qt.ItemDataRole.UserRole)
+            if parts_list.currentItem() is not None
+            else None
+        )
         parts_list.blockSignals(True)
         try:
             parts_list.clear()
-            for part in model.parts:
+            selected_row = -1
+            for idx, part in enumerate(model.parts):
                 tags: list[str] = []
                 if not part.selections:
                     tags.append("draft")
@@ -584,6 +1306,10 @@ class EngineeringController(QObject):
                 )
                 item.setData(Qt.ItemDataRole.UserRole, part.uid)
                 parts_list.addItem(item)
+                if part.uid == prev_part_uid:
+                    selected_row = idx
+            if selected_row >= 0:
+                parts_list.setCurrentRow(selected_row)
         finally:
             parts_list.blockSignals(False)
 
@@ -618,10 +1344,16 @@ class EngineeringController(QObject):
         model = doc.model
         resolution, _ = resolved_info
         sels_list = self.panel.selections_list
+        prev_sel = (
+            sels_list.currentItem().data(Qt.ItemDataRole.UserRole)
+            if sels_list.currentItem() is not None
+            else None
+        )
         sels_list.blockSignals(True)
         try:
             sels_list.clear()
-            for name, sel in model.selections.items():
+            selected_row = -1
+            for idx, (name, sel) in enumerate(model.selections.items()):
                 word = entity_word(sel.dim, model)
                 if resolution is not None and name in resolution.selections:
                     rec = resolution.selections[name]
@@ -644,6 +1376,10 @@ class EngineeringController(QObject):
                 item = QListWidgetItem(" | ".join(parts))
                 item.setData(Qt.ItemDataRole.UserRole, name)
                 sels_list.addItem(item)
+                if name == prev_sel:
+                    selected_row = idx
+            if selected_row >= 0:
+                sels_list.setCurrentRow(selected_row)
         finally:
             sels_list.blockSignals(False)
 
@@ -651,6 +1387,7 @@ class EngineeringController(QObject):
         doc = self.document
         iface_list = self.panel.interfaces_list
         uncov_list = self.panel.uncovered_list
+        self._last_audit_selection = None
         iface_list.blockSignals(True)
         uncov_list.blockSignals(True)
         try:
@@ -715,7 +1452,11 @@ class EngineeringController(QObject):
                 uncov_list.addItem(item)
 
             self.panel.audit_summary.setPlainText(
-                _format_audit_summary(audit, strict=bool(doc.model.strict))
+                _format_audit_summary(
+                    audit,
+                    strict=bool(doc.model.strict),
+                    reviews=doc.model.reviews,
+                )
             )
         finally:
             iface_list.blockSignals(False)
@@ -771,7 +1512,9 @@ class EngineeringController(QObject):
                 desc = cfg.get("description", "")
                 base_str = f" (base: {base})" if base else ""
                 desc_str = f" - {desc}" if desc else ""
-                configs_list.addItem(f"{cname}{base_str}{desc_str}")
+                item = QListWidgetItem(f"{cname}{base_str}{desc_str}")
+                item.setData(Qt.ItemDataRole.UserRole, cname)
+                configs_list.addItem(item)
                 left_combo.addItem(cname, cname)
                 right_combo.addItem(cname, cname)
             idx_l = left_combo.findData(prev_left)
@@ -916,6 +1659,306 @@ class EngineeringController(QObject):
                         f" ({reason})" if reason else ""
                     )
                 crit_list.addItem(text)
+
+    # ------------------------------------------------------------------ modal dialog workflows
+    def _exec_dialog(self, dialog: QDialog) -> int:
+        self._active_dialog = dialog
+        try:
+            return int(dialog.exec())
+        finally:
+            self._active_dialog = None
+
+    def _selected_part(self) -> Part | None:
+        item = self.panel.parts_list.currentItem()
+        if item is None:
+            return None
+        uid = item.data(Qt.ItemDataRole.UserRole)
+        return next((p for p in self.document.model.parts if p.uid == uid), None)
+
+    def _select_part_uid(self, uid: str) -> None:
+        for idx in range(self.panel.parts_list.count()):
+            item = self.panel.parts_list.item(idx)
+            if item is not None and item.data(Qt.ItemDataRole.UserRole) == uid:
+                self.panel.parts_list.setCurrentRow(idx)
+                return
+
+    def _domain_selection_names(self) -> list[str]:
+        return [
+            name
+            for name, sel in self.document.model.selections.items()
+            if sel.dim == 2
+        ]
+
+    def _open_new_part_dialog(self) -> Part | None:
+        dlg = PartDialog(
+            "New part",
+            domain_selections=self._domain_selection_names(),
+            show_selections=True,
+            parent=self.window,
+        )
+        if self._exec_dialog(dlg) != int(QDialog.DialogCode.Accepted):
+            return None
+        try:
+            part = self.create_part(dlg.part_name(), dlg.selected_selections())
+        except ThermalFEAError as exc:
+            self.window.show_error("New part", str(exc))
+            return None
+        self._select_part_uid(part.uid)
+        return part
+
+    def _open_rename_part_dialog(self) -> None:
+        part = self._selected_part()
+        if part is None:
+            self.window.show_error("Rename part", "Select a part to rename.")
+            return
+        dlg = PartDialog(
+            f"Rename part: {part.name}",
+            initial_name=part.name,
+            show_selections=False,
+            parent=self.window,
+        )
+        if self._exec_dialog(dlg) != int(QDialog.DialogCode.Accepted):
+            return
+        try:
+            self.rename_part(part.uid, dlg.part_name())
+        except ThermalFEAError as exc:
+            self.window.show_error("Rename part", str(exc))
+
+    def _open_duplicate_part_dialog(self) -> Part | None:
+        part = self._selected_part()
+        if part is None:
+            self.window.show_error("Duplicate part", "Select a part to duplicate.")
+            return
+        dlg = PartDialog(
+            f"Duplicate part: {part.name}",
+            initial_name=f"{part.name} copy",
+            show_selections=False,
+            parent=self.window,
+        )
+        if self._exec_dialog(dlg) != int(QDialog.DialogCode.Accepted):
+            return None
+        try:
+            part = self.duplicate_part(part.uid, dlg.part_name())
+        except ThermalFEAError as exc:
+            self.window.show_error("Duplicate part", str(exc))
+            return None
+        self._select_part_uid(part.uid)
+        return part
+
+    def _open_delete_part_dialog(self) -> bool:
+        part = self._selected_part()
+        if part is None:
+            self.window.show_error("Delete part", "Select a part to delete.")
+            return False
+        users = api.part_users(self.document.model, part.uid)
+        others = [p for p in self.document.model.parts if p.uid != part.uid]
+        dlg = DeletePartDialog(part, users, others, parent=self.window)
+        if self._exec_dialog(dlg) != int(QDialog.DialogCode.Accepted):
+            return False
+        try:
+            self.delete_part(part.uid, reassign=dlg.reassign_uid())
+            return True
+        except ThermalFEAError as exc:
+            self.window.show_error("Delete part", str(exc))
+            return False
+
+    def _open_add_attribute_dialog(self) -> dict[str, Any] | None:
+        selected = self._selected_part()
+        dlg = AttributeDialog(
+            self.document.model,
+            default_owner=selected.uid if selected is not None else None,
+            parent=self.window,
+        )
+        if self._exec_dialog(dlg) != int(QDialog.DialogCode.Accepted):
+            return None
+        try:
+            payload = dlg.parsed_payload()
+            name = payload.pop("name")
+            value = payload.pop("value")
+            return self.set_attribute(name, value, **payload)
+        except ThermalFEAError as exc:
+            self.window.show_error("Add attribute", str(exc))
+            return None
+
+    def _open_recipe_dialog(self) -> Selection | None:
+        item = self.panel.selections_list.currentItem()
+        initial_name = ""
+        initial_dim = 1
+        initial_recipe: Mapping[str, Any] | None = None
+        initial_expectations: Mapping[str, Any] | None = None
+        if item is not None:
+            sel_name = item.data(Qt.ItemDataRole.UserRole)
+            if isinstance(sel_name, str) and sel_name in self.document.model.selections:
+                sel = self.document.model.selections[sel_name]
+                initial_name = sel.name
+                initial_dim = sel.dim
+                initial_recipe = sel.recipe
+                initial_expectations = sel.expectations or None
+
+        dlg = RecipeDialog(
+            initial_name=initial_name,
+            initial_dim=initial_dim,
+            initial_recipe=initial_recipe,
+            initial_expectations=initial_expectations,
+            parent=self.window,
+        )
+        if self._exec_dialog(dlg) != int(QDialog.DialogCode.Accepted):
+            return None
+        try:
+            name, dim, recipe, expectations = dlg.parsed_payload()
+            sel = self.define_recipe(name, dim, recipe, expectations=expectations)
+            for idx in range(self.panel.selections_list.count()):
+                row_item = self.panel.selections_list.item(idx)
+                if row_item is not None and row_item.data(Qt.ItemDataRole.UserRole) == name:
+                    self.panel.selections_list.setCurrentRow(idx)
+                    break
+            if self.document.built is not None:
+                self.preview_selection(name)
+            return sel
+        except ThermalFEAError as exc:
+            self.window.show_error("Selection recipe", str(exc))
+            return None
+
+    def _current_audit_item_data(self) -> dict[str, Any]:
+        if isinstance(self._last_audit_selection, dict):
+            return self._last_audit_selection
+        for list_widget in (self.panel.interfaces_list, self.panel.uncovered_list):
+            item = list_widget.currentItem()
+            if item is not None:
+                data = item.data(Qt.ItemDataRole.UserRole)
+                if isinstance(data, dict):
+                    return data
+        return {}
+
+    def _open_review_dialog(self) -> dict[str, Any] | None:
+        data = self._current_audit_item_data()
+        build_id = (
+            self.document.built.build_id if self.document.built is not None else None
+        )
+        fingerprint = api.review_fingerprint(self.document.model)
+        dlg = ReviewDialog(
+            code=str(data.get("code", "")),
+            subject=str(data.get("subject", "")),
+            build_id=build_id,
+            revision=self.document.revision,
+            fingerprint=fingerprint,
+            parent=self.window,
+        )
+        if self._exec_dialog(dlg) != int(QDialog.DialogCode.Accepted):
+            return None
+        try:
+            return self.record_review(
+                dlg.review_code(),
+                dlg.review_subject(),
+                dlg.review_reason(),
+                build_id=build_id,
+                revision=None,
+            )
+        except ThermalFEAError as exc:
+            self.window.show_error("Record review", str(exc))
+            return None
+
+    def _open_config_dialog(self) -> dict[str, Any] | None:
+        dlg = ConfigurationDialog(
+            list(self.document.model.configurations),
+            parent=self.window,
+        )
+        if self._exec_dialog(dlg) != int(QDialog.DialogCode.Accepted):
+            return None
+        try:
+            payload = dlg.parsed_payload()
+            name = payload.pop("name")
+            return self.define_configuration(name, **payload)
+        except ThermalFEAError as exc:
+            self.window.show_error("New configuration", str(exc))
+            return None
+
+    def _open_materialize_dialog(self) -> tuple[Model, dict[str, Any]] | None:
+        cfg_item = self.panel.configs_list.currentItem()
+        initial_cfg = (
+            cfg_item.data(Qt.ItemDataRole.UserRole)
+            if cfg_item is not None
+            else None
+        )
+        dlg = MaterializeDialog(
+            list(self.document.model.configurations),
+            initial_config=initial_cfg if isinstance(initial_cfg, str) else None,
+            parent=self.window,
+        )
+        if self._exec_dialog(dlg) != int(QDialog.DialogCode.Accepted):
+            return None
+        cfg_name = dlg.config_name()
+        apply_now = dlg.apply_checkbox.isChecked()
+        try:
+            if apply_now:
+                return self.materialize_configuration(cfg_name, apply=True)
+            out_raw = dlg.path_edit.text().strip()
+            if not out_raw:
+                self.window.show_error(
+                    "Materialize configuration",
+                    "Specify an output .tfea file path or choose Apply to current document.",
+                )
+                return None
+            mat_model, manifest = self.materialize_configuration(cfg_name, apply=False)
+            target = Path(out_raw)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            api.save(mat_model, target)
+            return mat_model, manifest
+        except (ThermalFEAError, OSError) as exc:
+            self.window.show_error("Materialize configuration", str(exc))
+            return None
+
+    def _open_save_template_dialog(self) -> dict[str, Any] | None:
+        default_required = [
+            pname
+            for pname, spec in self.document.model.parameters.items()
+            if isinstance(spec, Mapping)
+            and spec.get("expression") is None
+            and spec.get("default") is None
+        ]
+        dlg = SaveTemplateDialog(
+            self.document.model.name,
+            default_required=default_required,
+            parent=self.window,
+        )
+        if self._exec_dialog(dlg) != int(QDialog.DialogCode.Accepted):
+            return None
+        out_raw = dlg.path_edit.text().strip()
+        if not out_raw:
+            self.window.show_error("Save template", "Specify a template file path.")
+            return None
+        try:
+            return self.save_template(
+                out_raw,
+                name=dlg.name_edit.text().strip() or None,
+                version=dlg.version_edit.text().strip() or "1.0.0",
+                required_inputs=dlg.required_inputs(),
+                description=dlg.description_edit.text().strip(),
+            )
+        except (ThermalFEAError, OSError) as exc:
+            self.window.show_error("Save template", str(exc))
+            return None
+
+    def _open_instantiate_template_dialog(self) -> Model | None:
+        dlg = InstantiateTemplateDialog(parent=self.window)
+        if self._exec_dialog(dlg) != int(QDialog.DialogCode.Accepted):
+            return None
+        in_raw = dlg.path_edit.text().strip()
+        if not in_raw:
+            self.window.show_error("Instantiate template", "Specify a template file path.")
+            return None
+        try:
+            inputs = dlg.parsed_inputs()
+            case_name = dlg.case_name_edit.text().strip() or None
+            return self.instantiate_template(
+                in_raw,
+                inputs=inputs,
+                apply_to_document=dlg.load_checkbox.isChecked(),
+                name=case_name,
+            )
+        except (ThermalFEAError, OSError) as exc:
+            self.window.show_error("Instantiate template", str(exc))
+            return None
 
     # ------------------------------------------------------------------ Tab 1: Parts & Attributes
     def set_strict(self, enabled: bool) -> bool:

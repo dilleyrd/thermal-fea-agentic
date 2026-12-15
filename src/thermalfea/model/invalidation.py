@@ -155,6 +155,118 @@ def _comparable(data: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _resolve_part_selections(data: dict[str, Any], ref: Any) -> set[str]:
+    """Return domain selection names owned by part(s) matching ``ref`` (uid or name)."""
+    refs = ref if isinstance(ref, list) else [ref]
+    ref_strs = {str(r) for r in refs if r is not None}
+    out: set[str] = set()
+    for part in data.get("parts") or ():
+        if not isinstance(part, dict):
+            continue
+        if part.get("uid") in ref_strs or part.get("name") in ref_strs:
+            for s in part.get("selections") or ():
+                if isinstance(s, str):
+                    out.add(s)
+    return out
+
+
+def _walk_recipe_refs(
+    node: Any,
+    data: dict[str, Any],
+    sel_refs: set[str],
+    param_refs: set[str],
+    attr_refs: set[str],
+    part_flag: list[bool],
+) -> None:
+    """Recursively collect selection, parameter, part, and attribute references from a recipe."""
+    if isinstance(node, str):
+        if node.startswith("$") and len(node) > 1:
+            param_refs.add(node[1:])
+        return
+    if isinstance(node, list):
+        for item in node:
+            _walk_recipe_refs(item, data, sel_refs, param_refs, attr_refs, part_flag)
+        return
+    if not isinstance(node, dict):
+        return
+
+    for key, val in node.items():
+        if key == "ref":
+            for item in (val if isinstance(val, list) else [val]):
+                if isinstance(item, str) and item:
+                    sel_refs.add(item)
+        elif key in ("owner", "adjacent_owner"):
+            part_flag[0] = True
+            sel_refs.update(_resolve_part_selections(data, val))
+        elif key == "attribute":
+            if isinstance(val, str) and val:
+                attr_refs.add(val)
+            elif isinstance(val, dict) and isinstance(val.get("name"), str):
+                attr_refs.add(val["name"])
+            _walk_recipe_refs(val, data, sel_refs, param_refs, attr_refs, part_flag)
+        else:
+            _walk_recipe_refs(val, data, sel_refs, param_refs, attr_refs, part_flag)
+
+
+def _transitive_mesh_dependencies(
+    data: dict[str, Any],
+) -> tuple[set[str], set[str], bool, set[str]]:
+    """Follow mesh-control selection dependencies transitively (cycle-safe, CR-02).
+
+    Returns ``(selections, parameters, depends_on_parts, attributes)``.
+    """
+    seeds = _used_mesh_selections(data)
+    sels = data.get("selections") if isinstance(data.get("selections"), dict) else {}
+    uid_to_name = {
+        str(sel.get("uid")): sname
+        for sname, sel in sels.items()
+        if isinstance(sel, dict) and sel.get("uid")
+    }
+    attrs = data.get("attributes") if isinstance(data.get("attributes"), list) else []
+
+    visited: set[str] = set()
+    queue: list[str] = list(seeds)
+    param_refs: set[str] = set()
+    attr_refs: set[str] = set()
+    processed_attrs: set[str] = set()
+    part_flag = [False]
+
+    while queue:
+        raw_name = queue.pop()
+        sname = uid_to_name.get(raw_name, raw_name)
+        if sname in visited:
+            continue
+        visited.add(sname)
+        sel = sels.get(sname)
+        if not isinstance(sel, dict):
+            continue
+        recipe = sel.get("recipe")
+        if not recipe:
+            continue
+        new_sels: set[str] = set()
+        new_attrs: set[str] = set()
+        _walk_recipe_refs(recipe, data, new_sels, param_refs, new_attrs, part_flag)
+        attr_refs.update(new_attrs)
+        for dep in new_sels:
+            if dep not in visited:
+                queue.append(dep)
+        for aname in list(attr_refs - processed_attrs):
+            processed_attrs.add(aname)
+            for attr in attrs:
+                if not isinstance(attr, dict) or attr.get("name") != aname:
+                    continue
+                if isinstance(attr.get("selection"), str) and attr["selection"]:
+                    if attr["selection"] not in visited:
+                        queue.append(attr["selection"])
+                if attr.get("owner") is not None:
+                    part_flag[0] = True
+                    for ps in _resolve_part_selections(data, attr["owner"]):
+                        if ps not in visited:
+                            queue.append(ps)
+
+    return visited, param_refs, part_flag[0], attr_refs
+
+
 def _parameter_targets(data: dict[str, Any], names: set[str]) -> set[str]:
     """Target groups affected by parameter names (directly or through derived params)."""
     if not names:
@@ -182,7 +294,9 @@ def _parameter_targets(data: dict[str, Any], names: set[str]) -> set[str]:
             group = target.split("/", 1)[0]
             if group:
                 groups.add(group)
-    mesh_sels = _used_mesh_selections(data)
+    mesh_sels, mesh_params, _, _ = _transitive_mesh_dependencies(data)
+    if affected & mesh_params:
+        groups.add("mesh")
     sels = data.get("selections", {})
     if isinstance(sels, dict):
         for sname, sel in sels.items():
@@ -214,7 +328,7 @@ def classify_change(before: dict[str, Any], after: dict[str, Any]) -> Stage:
     if a.get("geometry") != b.get("geometry"):
         return "geometry"
 
-    # Parameter/binding changes: inspect bound targets conservatively.
+    # Parameter/binding changes: inspect bound targets and transitive recipe dependencies.
     pa, pb = a.get("parameters", {}), b.get("parameters", {})
     ba, bb = a.get("bindings", []), b.get("bindings", [])
     if pa != pb or ba != bb:
@@ -227,7 +341,9 @@ def classify_change(before: dict[str, Any], after: dict[str, Any]) -> Stage:
             diff = binding not in (ba or []) or binding not in (bb or [])
             if isinstance(binding, dict) and diff and isinstance(binding.get("parameter"), str):
                 changed_params.add(binding["parameter"])
-        groups = _parameter_targets(a, changed_params) | _parameter_targets(b, changed_params)
+        groups = _parameter_targets(before, changed_params) | _parameter_targets(
+            after, changed_params
+        )
         if "geometry" in groups:
             return "geometry"
         if groups & {"mesh", "mesh_settings"}:
@@ -236,17 +352,18 @@ def classify_change(before: dict[str, Any], after: dict[str, Any]) -> Stage:
     if a.get("mesh_settings") != b.get("mesh_settings") or a.get("analysis") != b.get("analysis"):
         return "mesh"
 
-    used = (
-        _dict_keys(a.get("mesh_settings"))
-        | _dict_keys(b.get("mesh_settings"))
-        | _mesh_selection_names(a.get("mesh_settings"))
-        | _mesh_selection_names(b.get("mesh_settings"))
-    )
+    # CR-02: Follow transitive selection, part, and attribute dependencies in both states.
+    sels_a, _, parts_a, attrs_a = _transitive_mesh_dependencies(before)
+    sels_b, _, parts_b, attrs_b = _transitive_mesh_dependencies(after)
+    used = sels_a | sels_b
     sa, sb = a["selections"], b["selections"]
     if any(sa.get(n) != sb.get(n) for n in used & (set(sa) | set(sb))):
         return "mesh"
 
-    # Part membership or attribute edits invalidate mesh if a mesh-used selection has a recipe.
+    if a.get("parts") != b.get("parts") and (parts_a or parts_b):
+        return "mesh"
+    if a.get("attributes") != b.get("attributes") and (attrs_a or attrs_b):
+        return "mesh"
     if a.get("parts") != b.get("parts") or a.get("attributes") != b.get("attributes"):
         for name in used:
             if (sa.get(name) or {}).get("recipe") or (sb.get(name) or {}).get("recipe"):

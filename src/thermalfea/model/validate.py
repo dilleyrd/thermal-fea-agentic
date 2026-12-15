@@ -227,8 +227,16 @@ def _known_temperatures(
 
 
 class _Checker:
-    def __init__(self, model: Model, built: BuiltGeometry | None, mesh: Mesh | None) -> None:
+    def __init__(
+        self,
+        model: Model,
+        built: BuiltGeometry | None,
+        mesh: Mesh | None,
+        *,
+        revision: int | None = None,
+    ) -> None:
         self.model, self.built, self.mesh = model, built, mesh
+        self.revision = revision
         self.issues: list[Issue] = []
         self.tags: dict[str, list[int]] = {}
 
@@ -764,13 +772,39 @@ class _Checker:
 
     def audit_checks(self) -> None:
         """Engineering audit: Owner Decisions 1-3, contact sides, components & strict mode."""
-        if self.built is None or not (
-            self.built.topology.domains or self.built.topology.boundaries
-        ):
-            return
-        from .audit import coverage_audit
+        from .audit import coverage_audit, mesh_coverage_audit
 
-        audit = coverage_audit(self.model, self.built, self.mesh)
+        has_topology = self.built is not None and bool(
+            self.built.topology.domains or self.built.topology.boundaries
+        )
+        if has_topology:
+            audit = coverage_audit(self.model, self.built, self.mesh, revision=self.revision)
+        elif self.mesh is not None and self.mesh.facets:
+            if self.model.strict and any(
+                sel.recipe or sel.expectations for sel in self.model.selections.values()
+            ):
+                self.error(
+                    "strict-requires-build",
+                    "strict mode with selection recipes or expectations requires built geometry; "
+                    "pass built=api.build(model) to api.validate() or api.solve()",
+                    "model",
+                    self.model.name,
+                    stage="audit",
+                    guidance="Call api.build(model) and pass built=built to validate/solve.",
+                )
+            audit = mesh_coverage_audit(self.model, self.mesh, revision=self.revision)
+        else:
+            if self.model.strict:
+                self.error(
+                    "strict-requires-build",
+                    "strict mode requires built geometry to audit exterior boundaries and "
+                    "interfaces; pass built=api.build(model) to api.validate() or api.solve()",
+                    "model",
+                    self.model.name,
+                    stage="audit",
+                    guidance="Call api.build(model) and pass built=built to validate/solve.",
+                )
+            return
         interfaces = audit["interfaces"]
 
         # 1. Interface checks: unequal thickness (Decision 1), contact side pairs, strict continuity
@@ -1091,7 +1125,13 @@ def _run(check: _Checker) -> list[Issue]:
     return check.issues
 
 
-def validate(model: Model, built: BuiltGeometry, mesh: Mesh | None = None) -> list[Issue]:
+def validate(
+    model: Model,
+    built: BuiltGeometry,
+    mesh: Mesh | None = None,
+    *,
+    revision: int | None = None,
+) -> list[Issue]:
     """Check a model before solving.
 
     Parameters
@@ -1101,20 +1141,24 @@ def validate(model: Model, built: BuiltGeometry, mesh: Mesh | None = None) -> li
         The current build of the model.
     mesh : Mesh, optional
         The mesh; checks that need it are skipped when it is ``None``.
+    revision : int, optional
+        Current document/edit revision for matching revision-scoped reviews.
 
     Returns
     -------
     list of Issue
         Errors (which block the solve) and warnings, in the order of the checks.
     """
-    return _run(_Checker(model, built, mesh))
+    return _run(_Checker(model, built, mesh, revision=revision))
 
 
-def validate_model(model: Model, mesh: Mesh | None = None) -> list[Issue]:
+def validate_model(
+    model: Model, mesh: Mesh | None = None, *, revision: int | None = None
+) -> list[Issue]:
     """Checks that need only the model (and the mesh, if given): Data §8.
 
-    Skipped: stale and empty selections, the surface coverage by regions, the contact
-    interface check and the points of selections (so a value that varies with position is
-    not sampled). The axis check uses the bounding box of the mesh.
+    When ``mesh`` is supplied, the mesh-backed engineering audit still checks unequal
+    planar contact thicknesses, contact side pairs, and strict exterior/continuity
+    coverage without touching the geometry kernel.
     """
-    return _run(_Checker(model, None, mesh))
+    return _run(_Checker(model, None, mesh, revision=revision))

@@ -10,23 +10,36 @@ approval.
 
 ## Verified Release Snapshot
 
-- **Base commit:** `4481d198245f3a71bfb699f45eb390b0cc214752` (all changes cleanly staged in the
-  working tree; frozen schema-1 example files untouched; `01-ThermalFEA-Associative-Engineering-v1.1.md` preserved).
+- **Reviewed commit:** `b464734894f86131581a0640c870c06ea2fcff9d` (CR-01–CR-07 fixes ready in
+  working tree for owner review & commit; Specification 02 still on hold).
 - **Lint & guide sync:** `ruff check .` passed (0 issues); `scripts/build_guide.py --check` passed
   (`generated pages are up to date`).
-- **Full test suite:** **3,109 passed, 0 failed, 0 errors, 0 skipped in `172.74 s`** (+63 new tests
-  over the 3,046 baseline; zero tests deleted or weakened).
-  - 100,000-node, 100-step linear transient performance gate: **`13.15 s`** (budget `60 s`).
+- **Full test suite:** **3,125 passed, 0 failed, 0 errors, 0 skipped in `162.39 s`** (+16 new
+  CR-01–CR-07 regression & widget tests over `b464734`; +79 over baseline `4481d19`).
+  - 100,000-node, 100-step linear transient performance gate: **`11.58 s`** (budget `60 s`).
   - Selection resolution + mesh mapping scaling: `0.0006 s` (13 curves) to `0.0053 s` (97 curves / 1,408 elements).
-- **Windows frozen executable (`dist/ThermalFEA`):** Rebuilt from the tested working tree in `85 s`
+- **Windows frozen executable (`dist/ThermalFEA`):** Rebuilt from the post-review tree in `80 s`
   (`374 MB`); both `thermalfea-cli.exe` (`info` + `solve`) and `ThermalFEA.exe` (offscreen GUI
   smoke test) passed in `scripts/build_exe.ps1` and `tests/packaging/test_frozen.py`.
 - **Documentation & traceability:**
-  - [requirements-traceability.md](requirements-traceability.md) — F01–F26 and T01–T12 verified with observed numerical tolerances.
-  - [subagent-log.md](subagent-log.md) — Complete subagent review log (`S01-01`–`S01-08`) and Gemini calibration matrix.
-  - [associative-engineering-guide.md](associative-engineering-guide.md) — Desktop & Python workflows, saved formats, and §9 owner review walkthroughs.
+  - [requirements-traceability.md](requirements-traceability.md) — F01–F26, T01–T12, and CR-01–CR-07 closeout verified.
+  - [subagent-log.md](subagent-log.md) — Complete subagent review log (`S01-01`–`S01-09`) and Gemini calibration matrix.
+  - [associative-engineering-guide.md](associative-engineering-guide.md) — Desktop & Python workflows, visible Engineering dock controls, saved formats, and §9 owner review walkthroughs.
 
 ## Running handoff log · newest first
+
+### 2026-12-14 · Code review CR-01–CR-07 closed (Ready for §9 Owner Review)
+
+- Reproduced and fixed all 7 findings from the code review of `b464734`:
+  - **CR-01:** Added `mesh_coverage_audit` fallback in `model/audit.py` + `model/validate.py` so `api.solve(model, mesh)` (without `built=`) enforces unequal-thickness contacts, legacy warnings, strict unclassified exteriors, and actionable `strict-requires-build` guidance consistently with `built=`.
+  - **CR-02:** Added cycle-safe `_transitive_mesh_dependencies` in `model/invalidation.py` following nested selection `ref`/set-op chains, `$param` refs, `owner`/`adjacent_owner` parts, and `attribute` predicates across both old and new states.
+  - **CR-03:** Upgraded `check_readback` + added `evaluate_readback` in `model/audit.py` with explicit schema/key validation (`readback-invalid-expectation`), quantity-specific tolerances (`1e-12 m^2` area default), exclusive-by-default owner checks (`owner_mode`), and `readback-unavailable` vs mismatch distinction.
+  - **CR-04:** Enforced strict scope matching in `is_reviewed` (missing caller context never satisfies a declared `build_id`/`revision`/`fingerprint`), added `review_fingerprint(model)` so engineering edits automatically expire obsolete approvals while preserving self-validity and save/reopen, and threaded `revision` through `validate`/`coverage_audit`/`interface_inventory`.
+  - **CR-05 (`S01-09`, `flash` Tier `[B]`, Neon-reviewed):** Added 9 modal `QDialog` forms and 10 visible authoring buttons across Tabs 1–4 of `gui/engineering_tools.py`, visible review scope/reason display, and 6 real widget-driven `qtbot.mouseClick` tests in `tests/gui/test_m7_desktop_workflows.py`.
+  - **CR-06:** Stored per-segment `associations`/`readback` in `ResultsWriter._prior_segment`, guarded `set_status` against zero-step restarts (`_model_pending`), and resolved historical step `model_hash`, `model`, and `associations` per segment in `post/measurements.py` (never substituting a later model).
+  - **CR-07:** Switched `ContactTerm` physical bounds in `readback_assignments` from `b.geom.xgp` to compiled facet node coordinates `mesh.nodes[b.conn.ravel()]`, retaining `quadrature_bounds` separately.
+- Rebuilt `dist/ThermalFEA`, re-ran oil-cooler batch study, and verified **3,125/3,125** pytest passes + `ruff` + `build_guide.py --check`.
+- **Next action:** Await owner acceptance of CR-01–CR-07 closeout and instructions on committing/pushing or starting Specification 02.
 
 ### 2026-12-14 · M7 & M8 complete (Ready for §9 Owner Review)
 

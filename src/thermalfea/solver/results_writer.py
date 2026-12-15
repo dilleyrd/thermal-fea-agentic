@@ -448,8 +448,12 @@ class ResultsWriter:
         meta.attrs["run_manifest"] = json.dumps(manifest, sort_keys=True)
 
     def set_status(self, status: str) -> None:
-        """Update run status (e.g. ``"complete"`` or ``"partial"``) in ``/meta``."""
-        if self._file is None:
+        """Update run status (e.g. ``"complete"`` or ``"partial"``) in ``/meta``.
+
+        On a restart that wrote zero new steps (``self._model_pending`` is still True),
+        ``/meta`` is left untouched so the prior segment's metadata is never overwritten.
+        """
+        if self._file is None or self._model_pending:
             return
         self._write_manifest(self._file["meta"], status=status)
 
@@ -465,9 +469,7 @@ class ResultsWriter:
         existing_run_id = str(meta.attrs.get("run_id", ""))
         if existing_run_id:
             self.run_id = existing_run_id
-        else:
-            meta.attrs["run_id"] = self.run_id
-        # Preserve prior segment model snapshot and step range for restart provenance (F23).
+        # Preserve prior segment model, associations, readback, and step range (F23, CR-06).
         prev_manifest_text = str(meta.attrs.get("run_manifest", ""))
         if prev_manifest_text:
             try:
@@ -481,6 +483,8 @@ class ResultsWriter:
             "model_hash": str(meta.attrs.get("model_hash", "")),
             "created": str(meta.attrs.get("created", "")),
             "model": str(meta.attrs.get("model", "")),
+            "associations": str(meta.attrs.get("associations", "")),
+            "readback": str(meta.attrs.get("readback", "")),
         }
         reactions = f["reactions"]
         self._names = [str(reactions[str(k)].attrs["name"]) for k in range(len(reactions))]
@@ -629,8 +633,12 @@ class ResultsWriter:
             raise RuntimeError("the results file is not open")
         if self._model_pending:
             if self._prior_segment is not None:
-                self._history.append(self._prior_segment)
+                lo, hi = self._prior_segment["step_range"]
+                if hi > lo:
+                    self._history.append(self._prior_segment)
                 self._prior_segment = None
+            if not f["meta"].attrs.get("run_id"):
+                f["meta"].attrs["run_id"] = self.run_id
             self._write_model(f["meta"])
             self._write_manifest(f["meta"], status="running")
             self._model_pending = False
