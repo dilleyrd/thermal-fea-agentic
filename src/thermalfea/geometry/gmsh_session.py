@@ -43,6 +43,7 @@ class GmshSession:
         self._initialized = False
         self._model_name: str | None = None
         self._serial = 0
+        self._next_id = 0
 
     @classmethod
     def get(cls) -> GmshSession:
@@ -110,14 +111,22 @@ class GmshSession:
         """Counter incremented by every :meth:`fresh_model`; identifies a build."""
         return self._serial
 
+    def next_model_name(self, base: str = "model") -> str:
+        """Return a session-unique gmsh model name derived from ``base``."""
+        with self.lock:
+            self._next_id += 1
+            return f"{base or 'model'}#{self._next_id}"
+
     @contextmanager
     def fresh_model(self, name: str) -> Iterator[ModuleType]:
-        """Clear the previous model, start a new one and hold the lock for the block.
+        """Stage the next model under the lock and restore the previous one on failure.
 
         Parameters
         ----------
         name : str
-            Name of the new gmsh model.
+            Name of the new gmsh model. When ``name`` differs from the currently active
+            model name (as with :meth:`next_model_name`), the previous model stays alive
+            until the block succeeds and is restored intact on failure.
 
         Yields
         ------
@@ -126,12 +135,33 @@ class GmshSession:
         """
         with self.lock:
             self._ensure_initialized()
-            gmsh.clear()
+            previous = self._model_name
+            staged = previous is not None and previous != name
+            if not staged:
+                gmsh.clear()
             gmsh.model.add(name)
             self._model_name = name
             self._serial += 1
             try:
                 yield gmsh
+            except BaseException:
+                try:
+                    gmsh.model.setCurrent(name)
+                    gmsh.model.remove()
+                except Exception:
+                    log.debug("failed to remove staged gmsh model %s", name, exc_info=True)
+                if staged and previous is not None:
+                    self._model_name = previous
+                    self._serial -= 1
+                    gmsh.model.setCurrent(previous)
+                else:
+                    self._model_name = None
+                raise
+            else:
+                if staged and previous is not None:
+                    gmsh.model.setCurrent(previous)
+                    gmsh.model.remove()
+                    gmsh.model.setCurrent(name)
             finally:
                 self.flush_messages()
 

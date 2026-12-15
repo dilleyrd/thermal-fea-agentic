@@ -56,17 +56,46 @@ class ContactTerm(BaseTerm):
                 f"contact {contact.name!r}: the conductance cannot depend on temperature; "
                 "give a constant or a function of time and position"
             )
+        self.contact = contact
         self.selection = contact.selection
         self.h = contact.conductance
         self.is_time_dependent = contact.conductance.depends_on_time
         self._sides: list[tuple[FacetBatch, ndarray]] = []
+        self._batch_signs: list[float] = []
+        self._resolved_sides: tuple[str, str] | None = None
+        self._observed_pairs: list[tuple[int, int]] = []
+
+    def _region_to_part(self, problem: CompiledProblem) -> dict[int, str]:
+        model = problem.model
+        if model is None:
+            return {}
+        by_sel = {r.selection: r.part_id for r in model.regions if r.part_id}
+        out: dict[int, str] = {}
+        for rid, rdata in problem.regions.items():
+            if rdata.name in by_sel:
+                out[int(rid)] = by_sel[rdata.name]
+        return out
 
     def setup(self, problem: CompiledProblem) -> None:
         """Pair the facets of the contact curves with the DOFs on the far side."""
         mesh = problem.mesh
         _, tags = problem.selection_tags(self.selection, (mesh.dim - 1,))
         partners = problem.cache.get(PARTNERS, {})
+        # Build elem_id -> region and node -> regions maps to identify both sides independently.
+        max_eid = max((int(b.elem_ids.max()) for b in mesh.blocks if b.elem_ids.size), default=-1)
+        elem_region = np.full(max_eid + 1, -1, dtype=int)
+        node_regions: dict[int, set[int]] = {}
+        for block in mesh.blocks:
+            elem_region[block.elem_ids] = block.region
+            for row, reg in zip(block.conn, block.region, strict=True):
+                r_int = int(reg)
+                for n in row:
+                    node_regions.setdefault(int(n), set()).add(r_int)
+        reg_part = self._region_to_part(problem)
+
         self._sides = []
+        self._observed_pairs = []
+        raw_part_pairs: list[tuple[str | None, str | None]] = []
         for tag in tags:
             partner = partners.get(int(tag))
             if partner is None:
@@ -78,9 +107,56 @@ class ContactTerm(BaseTerm):
                 far = partner[batch.conn]
                 if np.any(far < 0):
                     raise ModelError(f"curve {tag} has facets without a far side")
+                near_candidates = set.intersection(
+                    *(node_regions.get(int(n), set()) for n in batch.conn[0])
+                )
+                near_reg = next(iter(near_candidates), -1)
+                far_candidates = set.intersection(
+                    *(node_regions.get(int(n), set()) for n in far[0])
+                )
+                far_reg = next(iter(far_candidates), -1)
+                self._observed_pairs.append((near_reg, far_reg))
+                raw_part_pairs.append((reg_part.get(near_reg), reg_part.get(far_reg)))
                 self._sides.append((batch, problem.dofs.node_dofs(FIELD, far)))
         if not self._sides:
             raise ModelError(f"selection {self.selection!r} contains no element edges")
+
+        # Determine reproducible directed reporting pair [side_a, side_b].
+        self._resolved_sides = None
+        self._batch_signs = []
+        if len(self.contact.sides) == 2 and self.contact.sides[0] != self.contact.sides[1]:
+            self._resolved_sides = (self.contact.sides[0], self.contact.sides[1])
+        else:
+            valid = {(a, b) for a, b in raw_part_pairs if a and b and a != b}
+            unique_parts = sorted({p for pair in valid for p in pair})
+            if len(unique_parts) == 2:
+                self._resolved_sides = (unique_parts[0], unique_parts[1])
+
+        if self._resolved_sides is not None:
+            sa, sb = self._resolved_sides
+            for pa, pb in raw_part_pairs:
+                if (pa, pb) == (sa, sb):
+                    self._batch_signs.append(1.0)
+                elif (pa, pb) == (sb, sa):
+                    self._batch_signs.append(-1.0)
+                else:
+                    # Fallback if part IDs don't match cleanly
+                    self._resolved_sides = None
+                    self._batch_signs = []
+                    break
+
+    def association(self) -> dict[str, object] | None:
+        """Direction evidence stored in results metadata for F12/F22."""
+        if self._resolved_sides is None:
+            return None
+        signs = set(self._batch_signs)
+        single_sign = int(next(iter(signs))) if len(signs) == 1 else None
+        return {
+            "sides": list(self._resolved_sides),
+            "sign": single_sign,
+            "mixed_orientation": len(signs) > 1,
+            "region_pairs": [list(p) for p in self._observed_pairs],
+        }
 
     def _weight(self, s: State, batch: FacetBatch) -> ndarray:
         """``h_c g |J_s| w`` at the integration points [W/K], shape (f, gp)."""
@@ -104,9 +180,21 @@ class ContactTerm(BaseTerm):
             total += float((self._weight(s, batch) * jump).sum())
         return total
 
+    def directed_heat_across(self, s: State) -> float:
+        """Heat passing from named side A to side B [W], accumulated per oriented facet group."""
+        total = 0.0
+        for (batch, far), sign in zip(self._sides, self._batch_signs, strict=True):
+            jump = interpolate(batch.geom.N, s.u[batch.dofs] - s.u[far])
+            total += sign * float((self._weight(s, batch) * jump).sum())
+        return total
+
     def results(self, s: State) -> dict[str, ndarray]:
-        """Named result values: ``contact_heat:<name>`` [W], from side A to side B."""
-        return {f"contact_heat:{self.name}": np.array([self.heat_across(s)])}
+        """Named result values: legacy ``contact_heat:<name>`` and ``directed_heat:<name>`` [W]."""
+        out = {f"contact_heat:{self.name}": np.array([self.heat_across(s)])}
+        mixed = len(set(self._batch_signs)) > 1
+        if self._resolved_sides is not None and (len(self.contact.sides) == 2 or mixed):
+            out[f"directed_heat:{self.name}"] = np.array([self.directed_heat_across(s)])
+        return out
 
     def breakpoints(self) -> list[float]:
         """Breakpoints of the conductance function."""

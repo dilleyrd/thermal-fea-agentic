@@ -154,11 +154,12 @@ def test_round_trip_gives_an_equal_object() -> None:
 
 def test_json_shape() -> None:
     data = to_json(full_model())
-    assert data["schema_version"] == 1
+    assert data["schema_version"] == 2
     assert data["geometry"][0] == {"type": "point", "id": "p1", "x": 0.0, "y": 0.0}
     assert data["bcs"][0] == {
         "type": "fixed_temperature", "name": "base", "selection": "bottom", "active": True,
         "T": {"type": "constant", "value": 373.15},
+        "uid": full_model().bcs[0].uid,
     }
     assert data["bcs"][2]["active"] is False
     assert [op["type"] for op in data["geometry"]] == [
@@ -209,7 +210,7 @@ def test_load_errors(tmp_path: Path) -> None:
 def test_schema_version_is_checked() -> None:
     data = to_json(Model())
     with pytest.raises(ModelError, match="newer version"):
-        from_json({**data, "schema_version": 2})
+        from_json({**data, "schema_version": 3})
     with pytest.raises(ModelError, match="schema_version"):
         from_json({k: v for k, v in data.items() if k != "schema_version"})
     with pytest.raises(ModelError, match="schema_version"):
@@ -219,7 +220,7 @@ def test_schema_version_is_checked() -> None:
 
 
 def test_older_file_is_migrated(monkeypatch: pytest.MonkeyPatch) -> None:
-    assert migrations.MIGRATIONS == {}  # starts empty (Data §13)
+    assert set(migrations.MIGRATIONS) == {1}
 
     def v0_to_v1(d: dict) -> dict:
         d = dict(d)
@@ -233,7 +234,7 @@ def test_older_file_is_migrated(monkeypatch: pytest.MonkeyPatch) -> None:
     snapshot = copy.deepcopy(old)
     model = from_json(old)
     assert model.name == "From version 0"
-    assert model.schema_version == 1
+    assert model.schema_version == 2
     assert old == snapshot  # the input data is not modified
 
 

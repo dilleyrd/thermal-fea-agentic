@@ -18,7 +18,7 @@ from thermalfea.model.settings import MeshSettings, Refinement, SolutionSettings
 
 def test_default_model() -> None:
     m = Model()
-    assert (m.schema_version, m.name, m.analysis) == (1, "Untitled", "planar")
+    assert (m.schema_version, m.name, m.analysis) == (2, "Untitled", "planar")
     assert not m.axisymmetric
     assert Model(analysis="axisymmetric").axisymmetric
     assert m.display_units == UnitSettings()

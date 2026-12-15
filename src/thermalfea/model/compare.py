@@ -34,17 +34,38 @@ from .serialize import TYPE_KEY, to_json
 from .settings import MeshSettings, SolutionSettings
 
 #: Top-level keys of the model JSON that never change a result.
-#: Keys that never make results out of date (result items are display only, Data §3a).
-_IGNORED = ("display_units", "name", "schema_version", "result_items")
+#: Keys that never make results out of date (result items, requests, criteria and
+#: presentation metadata do not alter the solved physics).
+_IGNORED = (
+    "display_units",
+    "name",
+    "schema_version",
+    "result_items",
+    "requests",
+    "criteria",
+    "reviews",
+    "template",
+)
+_EMPTY_DEFAULTS = ("attributes", "parameters", "bindings", "configurations", "expectations")
 _VALUE_KINDS = ("function", "float", "int", "bool", "choice", "str")
 _ARROW = " → "
+
+
+def _strip_uid(record: dict[str, Any], *extra: str) -> dict[str, Any]:
+    skip = {"uid", *extra}
+    return {k: v for k, v in record.items() if k not in skip}
 
 
 def normalised(data: dict[str, Any]) -> dict[str, Any]:
     """Model JSON without what never changes a result (see the module docstring)."""
     out = {k: v for k, v in data.items() if k not in _IGNORED}
     out["selections"] = {
-        name: {k: v for k, v in sel.items() if k != "tags"}
+        name: {
+            k: v
+            for k, v in sel.items()
+            if k not in ("tags", "uid")
+            and not (k in ("recipe", "expectations") and not v)
+        }
         for name, sel in data.get("selections", {}).items()
         if name != ALL_SELECTION
     }
@@ -52,6 +73,64 @@ def normalised(data: dict[str, Any]) -> dict[str, Any]:
         name: {k: v for k, v in mat.items() if k != "source"}
         for name, mat in data.get("materials", {}).items()
     }
+    if "bcs" in out and isinstance(out["bcs"], list):
+        out["bcs"] = [_strip_uid(bc) for bc in out["bcs"]]
+    if "streams" in out and isinstance(out["streams"], list):
+        out["streams"] = [_strip_uid(s) for s in out["streams"]]
+    if "contacts" in out and isinstance(out["contacts"], list):
+        out["contacts"] = [
+            {
+                k: v
+                for k, v in c.items()
+                if k not in ("uid", "legacy") and not (k == "sides" and not v)
+            }
+            for c in out["contacts"]
+        ]
+    raw_parts = data.get("parts") if isinstance(data.get("parts"), list) else []
+    raw_regions = data.get("regions") if isinstance(data.get("regions"), list) else []
+    part_by_uid = {
+        p.get("uid"): p for p in raw_parts if isinstance(p, dict) and p.get("uid")
+    }
+    regions_per_part: dict[str, list[dict[str, Any]]] = {}
+    for reg in raw_regions:
+        if isinstance(reg, dict) and reg.get("part_id"):
+            regions_per_part.setdefault(reg["part_id"], []).append(reg)
+
+    def _is_trivial_part(part: dict[str, Any]) -> bool:
+        uid = part.get("uid")
+        owned = regions_per_part.get(uid, []) if uid else []
+        return len(owned) == 1 and list(part.get("selections", [])) == [owned[0].get("selection")]
+
+    if "regions" in out and isinstance(out["regions"], list):
+        norm_regions = []
+        for reg in out["regions"]:
+            owner = part_by_uid.get(reg.get("part_id"))
+            cleaned = _strip_uid(reg, "part_id", "name")
+            if owner is not None and not _is_trivial_part(owner):
+                cleaned["part_selections"] = list(owner.get("selections", []))
+            norm_regions.append(cleaned)
+        out["regions"] = norm_regions
+    nontrivial_parts = [
+        {"selections": list(p.get("selections", []))}
+        for p in raw_parts
+        if isinstance(p, dict) and not _is_trivial_part(p)
+    ]
+    if nontrivial_parts:
+        out["parts"] = nontrivial_parts
+    else:
+        out.pop("parts", None)
+    for key in _EMPTY_DEFAULTS:
+        val = out.get(key)
+        if val == [] or val == {}:
+            out.pop(key, None)
+        elif isinstance(val, list):
+            out[key] = [_strip_uid(item) if isinstance(item, dict) else item for item in val]
+        elif isinstance(val, dict):
+            out[key] = {
+                k: _strip_uid(v) if isinstance(v, dict) else v for k, v in val.items()
+            }
+    if out.get("strict") is False:
+        out.pop("strict", None)
     return out
 
 

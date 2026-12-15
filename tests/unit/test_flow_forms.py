@@ -20,7 +20,8 @@ def test_every_stream_field_except_name_is_in_the_spec() -> None:
     stream_fields = {f.name for f in fields(Stream)}
     spec_fields = [spec.name for spec in STREAM_FORM.fields]
     assert len(spec_fields) == len(set(spec_fields))
-    assert stream_fields - {"name"} == set(spec_fields)
+    assert "uid" in stream_fields
+    assert stream_fields - {"name", "uid"} == set(spec_fields)
 
 
 def test_quantities_are_known_or_none() -> None:

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from ..core.errors import ModelError
 
@@ -69,6 +69,9 @@ class Selection:
     dim: int
     tags: list[int] = field(default_factory=list)
     fingerprints: list[Fingerprint] = field(default_factory=list)
+    uid: str = field(default="", compare=False)
+    recipe: dict[str, Any] = field(default_factory=dict)
+    expectations: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not self.name:
@@ -139,7 +142,25 @@ def resolve(selection: Selection, built: BuiltGeometry) -> list[int]:
                 f"({fp.center[0]:.6g}, {fp.center[1]:.6g}), size {fp.measure:.6g}) no longer "
                 "exists in the geometry; select it again"
             )
-        tags.append(min(matches)[1])
+        if len(matches) > 1:
+            # A bounding box may disambiguate curves with equal centroids and lengths.
+            close = [tag for _,tag in matches if all(
+                abs(a-b) <= RESOLVE_TOL * length
+                for a,b in zip(fp.bbox, candidates[tag].bbox, strict=True)
+            )]
+            if len(close) != 1:
+                raise StaleSelectionError(
+                    f"selection {selection.name!r} is ambiguous at member {i+1}. "
+                    "Review its owner and select again."
+                )
+            tag = close[0]
+        else:
+            tag = matches[0][1]
+        if tag in tags:
+            raise StaleSelectionError(
+                f"selection {selection.name!r} is ambiguous: two members map to {tag}"
+            )
+        tags.append(tag)
     return tags
 
 
@@ -270,8 +291,35 @@ def selection_refs(model: Model, name: str) -> list[SelectionRef]:
                                 f"enclosure {enclosure.name} surface {j + 1}")  # fmt: skip
     for i, stream in enumerate(model.streams):
         refs += _value_refs(stream, "walls", name, ("streams", i), f"stream {stream.name} walls")
+    for i, part in enumerate(model.parts):
+        if not part.linked:
+            refs += _value_refs(part, "selections", name, ("parts", i), f"part {part.name}")
+    for group, records in (("attributes", model.attributes), ("requests", model.requests),
+                           ("expectations", model.expectations)):
+        for i, row in enumerate(records):
+            refs += _recipe_refs(row, name, (group, i), f"{group} {row.get('name',i)}")
+    for key, selection in model.selections.items():
+        refs += _recipe_refs(selection.recipe, name, ("selections", key), f"rule {key}")
     refs += _explicit_refs(model, name)
     return refs
+
+
+def _recipe_refs(data: dict, name: str, address: tuple, label: str) -> list[SelectionRef]:
+    found = []
+    for key, value in data.items():
+        if isinstance(value, dict):
+            found.extend(_recipe_refs(value,name,address,label))
+        elif key in ("selection","ref","adjacent") and value == name:
+            found.append(SelectionRef(address,label,data,key,"item"))
+        elif isinstance(value,list) and key in (
+            "union","intersection","difference","include","exclude"
+        ):
+            for i,item in enumerate(value):
+                if isinstance(item,dict):
+                    found.extend(_recipe_refs(item,name,address,label))
+                elif item == name:
+                    found.append(SelectionRef(address,label,value,i,"item"))
+    return found
 
 
 def _explicit_refs(model: Model, name: str) -> list[SelectionRef]:
@@ -388,6 +436,9 @@ def rename_selection(model: Model, old: str, new: str) -> bool:
             ref.container[ref.key] = new  # type: ignore[index]
         else:
             _replace_key(ref.container, old, new)  # type: ignore[arg-type]
+    for part in model.parts:
+        if part.linked:
+            part.selections = [new if value == old else value for value in part.selections]
     model.selections[old].name = new
     _replace_key(model.selections, old, new)
     return True

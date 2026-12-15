@@ -1,5 +1,6 @@
 {
   "analysis": "planar",
+  "attributes": [],
   "bcs": [
     {
       "active": true,
@@ -9,16 +10,21 @@
         "value": 20000.0
       },
       "selection": "top",
-      "type": "heat_flux"
+      "type": "heat_flux",
+      "uid": "7241d6ed21885f1c9c1c79618c04fe40"
     },
     {
       "active": true,
       "name": "Adiabatic 1",
       "selection": "ends",
-      "type": "adiabatic"
+      "type": "adiabatic",
+      "uid": "e7b4067d04bb52daaa73ee16825476d0"
     }
   ],
+  "bindings": [],
+  "configurations": {},
   "contacts": [],
+  "criteria": [],
   "display_units": {
     "angle": "rad",
     "area": "m^2",
@@ -37,6 +43,7 @@
     "velocity": "m/s"
   },
   "enclosures": [],
+  "expectations": [],
   "geometry": [
     {
       "corner_radius": 0.0,
@@ -91,20 +98,36 @@
   },
   "name": "Cold plate",
   "network": null,
+  "parameters": {},
+  "parts": [
+    {
+      "linked": true,
+      "name": "all",
+      "selections": [
+        "all"
+      ],
+      "uid": "776687aeb9705fba9ee8f3cbf87aa999"
+    }
+  ],
   "regions": [
     {
       "material": "Aluminum, Alloy 2024-T6",
       "material_angle": 0.0,
       "name": "",
+      "part_id": "776687aeb9705fba9ee8f3cbf87aa999",
       "selection": "all",
-      "thickness": 0.05
+      "thickness": 0.05,
+      "uid": "527a406640b75b8099f96e416ecec784"
     }
   ],
+  "requests": [],
   "result_items": [],
-  "schema_version": 1,
+  "reviews": [],
+  "schema_version": 2,
   "selections": {
     "all": {
       "dim": 2,
+      "expectations": {},
       "fingerprints": [
         {
           "bbox": [
@@ -125,12 +148,15 @@
         }
       ],
       "name": "all",
+      "recipe": {},
       "tags": [
         1
-      ]
+      ],
+      "uid": "479154ae137452c6bcbaa62effd168db"
     },
     "bottom": {
       "dim": 1,
+      "expectations": {},
       "fingerprints": [
         {
           "bbox": [
@@ -151,12 +177,15 @@
         }
       ],
       "name": "bottom",
+      "recipe": {},
       "tags": [
         1
-      ]
+      ],
+      "uid": "ee74c041d83c5852b513e2029f19c798"
     },
     "ends": {
       "dim": 1,
+      "expectations": {},
       "fingerprints": [
         {
           "bbox": [
@@ -194,13 +223,16 @@
         }
       ],
       "name": "ends",
+      "recipe": {},
       "tags": [
         4,
         2
-      ]
+      ],
+      "uid": "e5f1d9853b785f3298c4315179f88195"
     },
     "left": {
       "dim": 1,
+      "expectations": {},
       "fingerprints": [
         {
           "bbox": [
@@ -221,12 +253,15 @@
         }
       ],
       "name": "left",
+      "recipe": {},
       "tags": [
         4
-      ]
+      ],
+      "uid": "67e16e53cf0a59e39204381c61fc0b4a"
     },
     "right": {
       "dim": 1,
+      "expectations": {},
       "fingerprints": [
         {
           "bbox": [
@@ -247,12 +282,15 @@
         }
       ],
       "name": "right",
+      "recipe": {},
       "tags": [
         2
-      ]
+      ],
+      "uid": "d72bb6e24b715e7d86184651b4c0973a"
     },
     "top": {
       "dim": 1,
+      "expectations": {},
       "fingerprints": [
         {
           "bbox": [
@@ -273,9 +311,11 @@
         }
       ],
       "name": "top",
+      "recipe": {},
       "tags": [
         3
-      ]
+      ],
+      "uid": "9629b2aefb8b552fa7ed48e32df38487"
     }
   },
   "solution": {
@@ -328,10 +368,13 @@
         ]
       ],
       "roughness": 0.0,
+      "uid": "77815741c02853ea9cfb060c6ff1f373",
       "walls": [
         "bottom"
       ],
       "wetted_perimeter": 0.10400000000000001
     }
-  ]
+  ],
+  "strict": false,
+  "template": {}
 }

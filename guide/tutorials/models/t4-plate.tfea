@@ -1,5 +1,6 @@
 {
   "analysis": "planar",
+  "attributes": [],
   "bcs": [
     {
       "T": {
@@ -9,7 +10,8 @@
       "active": true,
       "name": "Fixed Temperature 1",
       "selection": "bottom",
-      "type": "fixed_temperature"
+      "type": "fixed_temperature",
+      "uid": "173ffaa3313b563599e6229b9536b4b2"
     },
     {
       "T_inf": {
@@ -23,16 +25,21 @@
       },
       "name": "Convection 1",
       "selection": "cooled",
-      "type": "convection"
+      "type": "convection",
+      "uid": "bfdeb327c98d5a418e70babac92572f0"
     },
     {
       "active": true,
       "name": "Adiabatic 1",
       "selection": "left",
-      "type": "adiabatic"
+      "type": "adiabatic",
+      "uid": "f0a746bad17f56319e1c18b0406faaca"
     }
   ],
+  "bindings": [],
+  "configurations": {},
   "contacts": [],
+  "criteria": [],
   "display_units": {
     "angle": "rad",
     "area": "m^2",
@@ -51,6 +58,7 @@
     "velocity": "m/s"
   },
   "enclosures": [],
+  "expectations": [],
   "geometry": [
     {
       "corner_radius": 0.0,
@@ -114,20 +122,36 @@
   },
   "name": "V-10 NAFEMS T4",
   "network": null,
+  "parameters": {},
+  "parts": [
+    {
+      "linked": true,
+      "name": "all",
+      "selections": [
+        "all"
+      ],
+      "uid": "776687aeb9705fba9ee8f3cbf87aa999"
+    }
+  ],
   "regions": [
     {
       "material": "solid",
       "material_angle": 0.0,
       "name": "",
+      "part_id": "776687aeb9705fba9ee8f3cbf87aa999",
       "selection": "all",
-      "thickness": 1.0
+      "thickness": 1.0,
+      "uid": "527a406640b75b8099f96e416ecec784"
     }
   ],
+  "requests": [],
   "result_items": [],
-  "schema_version": 1,
+  "reviews": [],
+  "schema_version": 2,
   "selections": {
     "all": {
       "dim": 2,
+      "expectations": {},
       "fingerprints": [
         {
           "bbox": [
@@ -165,13 +189,16 @@
         }
       ],
       "name": "all",
+      "recipe": {},
       "tags": [
         1,
         2
-      ]
+      ],
+      "uid": "479154ae137452c6bcbaa62effd168db"
     },
     "bottom": {
       "dim": 1,
+      "expectations": {},
       "fingerprints": [
         {
           "bbox": [
@@ -192,12 +219,15 @@
         }
       ],
       "name": "bottom",
+      "recipe": {},
       "tags": [
         1
-      ]
+      ],
+      "uid": "ee74c041d83c5852b513e2029f19c798"
     },
     "cooled": {
       "dim": 1,
+      "expectations": {},
       "fingerprints": [
         {
           "bbox": [
@@ -252,14 +282,17 @@
         }
       ],
       "name": "cooled",
+      "recipe": {},
       "tags": [
         2,
         5,
         6
-      ]
+      ],
+      "uid": "8a12645911485334b7369f5dceff1554"
     },
     "left": {
       "dim": 1,
+      "expectations": {},
       "fingerprints": [
         {
           "bbox": [
@@ -297,13 +330,16 @@
         }
       ],
       "name": "left",
+      "recipe": {},
       "tags": [
         4,
         7
-      ]
+      ],
+      "uid": "67e16e53cf0a59e39204381c61fc0b4a"
     },
     "right": {
       "dim": 1,
+      "expectations": {},
       "fingerprints": [
         {
           "bbox": [
@@ -341,13 +377,16 @@
         }
       ],
       "name": "right",
+      "recipe": {},
       "tags": [
         2,
         5
-      ]
+      ],
+      "uid": "d72bb6e24b715e7d86184651b4c0973a"
     },
     "top": {
       "dim": 1,
+      "expectations": {},
       "fingerprints": [
         {
           "bbox": [
@@ -368,9 +407,11 @@
         }
       ],
       "name": "top",
+      "recipe": {},
       "tags": [
         6
-      ]
+      ],
+      "uid": "9629b2aefb8b552fa7ed48e32df38487"
     }
   },
   "solution": {
@@ -392,5 +433,7 @@
     "time_tol": 0.02,
     "ttol": 0.0001
   },
-  "streams": []
+  "streams": [],
+  "strict": false,
+  "template": {}
 }

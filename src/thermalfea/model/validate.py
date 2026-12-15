@@ -10,7 +10,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 
@@ -73,6 +73,13 @@ class Issue:
     message: str
     kind: str = "model"
     name: str = ""
+    stage: str = "model"
+    subject_ids: tuple[str, ...] = ()
+    observed: Any = None
+    expected: Any = None
+    unit: str | None = None
+    guidance: str = ""
+    pending: bool = False
 
 
 def errors(issues: Iterable[Issue]) -> list[Issue]:
@@ -225,19 +232,59 @@ class _Checker:
         self.issues: list[Issue] = []
         self.tags: dict[str, list[int]] = {}
 
-    def error(self, code: str, message: str, kind: str = "model", name: str = "") -> None:
-        self.issues.append(Issue("error", code, message, kind, name))
+    def error(
+        self,
+        code: str,
+        message: str,
+        kind: str = "model",
+        name: str = "",
+        **extra: Any,
+    ) -> None:
+        self.issues.append(Issue("error", code, message, kind, name, **extra))
 
-    def warning(self, code: str, message: str, kind: str = "model", name: str = "") -> None:
-        self.issues.append(Issue("warning", code, message, kind, name))
+    def warning(
+        self,
+        code: str,
+        message: str,
+        kind: str = "model",
+        name: str = "",
+        **extra: Any,
+    ) -> None:
+        self.issues.append(Issue("warning", code, message, kind, name, **extra))
 
     # --------------------------------------------------------------------- selections
 
     def selections(self) -> None:
-        """No stale selection; remember the current tags of the good ones."""
+        """No stale selection; resolve recipes/expectations and remember current tags."""
         if self.built is None:
             return
-        for name, selection in self.model.selections.items():
+        model = self.model
+        has_recipes = bool(model.attributes) or any(
+            sel.recipe or sel.expectations for sel in model.selections.values()
+        )
+        if has_recipes:
+            from .recipes import resolve_case
+
+            try:
+                resolution = resolve_case(model, self.built, self.mesh, apply=False)
+            except ModelError as exc:
+                self.error("selection-cycle", str(exc), "selection", "")
+                return
+            for name, rec in resolution.selections.items():
+                if rec["state"] == "resolved":
+                    self.tags[name] = list(rec["tags"])
+            for issue in resolution.issues:
+                sev = issue.get("severity", "error")
+                code = str(issue.get("code", "selection-error"))
+                msg = str(issue.get("message", ""))
+                kind = str(issue.get("kind", "selection"))
+                name = str(issue.get("name", ""))
+                if sev == "warning":
+                    self.warning(code, msg, kind, name)
+                else:
+                    self.error(code, msg, kind, name)
+            return
+        for name, selection in model.selections.items():
             try:
                 self.tags[name] = resolve(selection, self.built)
             except StaleSelectionError as exc:
@@ -261,6 +308,97 @@ class _Checker:
             self.error("empty-selection", f"{who} {owner!r} uses selection {name!r}, which "
                        "contains no geometry", kind, owner)
         return tags
+
+    # -------------------------------------------------------------------------- parts
+
+    def parts(self) -> None:
+        """Check flat part ownership, containment, overlap and empty drafts (F01)."""
+        model = self.model
+        if not model.parts:
+            return
+        by_id = {p.uid: p for p in model.parts}
+        domain_owners: dict[int, list[tuple[str, bool]]] = {}
+        selection_owners: dict[str, list[str]] = {}
+        part_tags: dict[str, set[int]] = {}
+        for part in model.parts:
+            if part.linked:
+                owned_tags = set()
+                for sel_name in part.selections:
+                    tags = self.tags.get(sel_name)
+                    if tags is not None:
+                        owned_tags.update(tags)
+                part_tags[part.uid] = owned_tags
+                for tag in sorted(owned_tags):
+                    domain_owners.setdefault(tag, []).append((part.name, True))
+                continue
+            if not part.selections:
+                self.warning(
+                    "draft-part",
+                    f"part {part.name!r} has no assigned domains (incomplete draft)",
+                    "part",
+                    part.name,
+                )
+                part_tags[part.uid] = set()
+                continue
+            owned_tags = set()
+            for sel_name in part.selections:
+                selection_owners.setdefault(sel_name, []).append(part.name)
+                tags = self._use(sel_name, (SURFACE_DIM,), "part", part.name)
+                if tags is not None:
+                    owned_tags.update(tags)
+            part_tags[part.uid] = owned_tags
+            for tag in sorted(owned_tags):
+                domain_owners.setdefault(tag, []).append((part.name, False))
+        if self.built is not None:
+            for tag, entries in domain_owners.items():
+                if len(entries) > 1 and any(not linked for _, linked in entries):
+                    names = [name for name, _ in entries]
+                    self.error(
+                        "part-overlap",
+                        f"domain {tag} is owned by more than one part: "
+                        f"{', '.join(map(repr, names))}",
+                        "part",
+                        names[-1],
+                    )
+        else:
+            for sel_name, names in selection_owners.items():
+                if len(names) > 1:
+                    self.error(
+                        "part-overlap",
+                        f"domain selection {sel_name!r} is owned by more than one part: "
+                        f"{', '.join(map(repr, names))}",
+                        "part",
+                        names[-1],
+                    )
+        for region in model.regions:
+            if not region.part_id:
+                continue
+            owner = by_id.get(region.part_id)
+            if owner is None:
+                self.error(
+                    "unknown-part",
+                    f"region {region.selection!r} refers to unknown part {region.part_id!r}",
+                    "region",
+                    region.selection,
+                )
+                continue
+            if self.built is not None:
+                rtags = set(self.tags.get(region.selection, ()))
+                if rtags and not rtags <= part_tags.get(owner.uid, set()):
+                    self.error(
+                        "region-outside-part",
+                        f"region {region.selection!r} includes domains not owned by part "
+                        f"{owner.name!r}",
+                        "region",
+                        region.selection,
+                    )
+            elif region.selection not in owner.selections:
+                self.error(
+                    "region-outside-part",
+                    f"region {region.selection!r} is not listed in part {owner.name!r}",
+                    "region",
+                    region.selection,
+                )
 
     # ------------------------------------------------------------------------ regions
 
@@ -336,6 +474,25 @@ class _Checker:
         for bc in model.bcs:
             if not bc.active:
                 continue
+            if isinstance(bc, HeatFlow) and self.built is not None and model.axisymmetric:
+                btags = self.tags.get(bc.selection, [])
+                if btags and self.built.topology.boundaries:
+                    by_tag = {e.tag: e for e in self.built.topology.boundaries}
+                    total_area = sum(
+                        by_tag[t].measure * 2.0 * float(np.pi) * by_tag[t].center[0]
+                        for t in btags
+                        if t in by_tag
+                    )
+                    if total_area <= 1e-15:
+                        vals = _sample(bc.P, None, _sample_times(model, bc.P, True))
+                        if vals is None or any(abs(v) > 0.0 for v in vals):
+                            self.error(
+                                "zero-area-total-load",
+                                f"boundary condition {bc.name!r}: nonzero total heat flow "
+                                "cannot be distributed over a zero-area axis boundary",
+                                "bc",
+                                bc.name,
+                            )
             if isinstance(bc, (HeatPower, HeatFlow)) and bc.P.depends_on_position:
                 what, instead = (
                     ("power", "Heat Generation") if isinstance(bc, HeatPower)
@@ -572,6 +729,7 @@ class _Checker:
                        "contact", name)
         temps = [v for v, _, _ in known if v > 0.0]
         lo, hi = (min(temps), max(temps)) if temps else (300.0, 300.0)
+        covered_curves: dict[int, list[str]] = {}
         for contact in self.model.contacts:
             tags = self._use(contact.selection, (CURVE_DIM,), "contact", contact.name)
             fn = contact.conductance
@@ -586,11 +744,210 @@ class _Checker:
             if self.built is None:
                 continue
             for tag in tags or []:
+                covered_curves.setdefault(int(tag), []).append(contact.name)
                 n = len(self.built.curve_surfaces.get(tag, []))
                 if n != _INTERFACE_SIDES:
                     self.error("contact-not-interface", f"contact {contact.name!r}: boundary "
                                f"{tag} borders {n} part(s); a contact must lie between "
                                "exactly two", "contact", contact.name)
+        for tag, cnames in sorted(covered_curves.items()):
+            if len(cnames) > 1:
+                self.error(
+                    "duplicate-contact",
+                    f"boundary {tag} is covered by multiple contacts: "
+                    f"{', '.join(map(repr, cnames))}",
+                    "contact",
+                    cnames[-1],
+                    stage="interface",
+                    subject_ids=(f"curve:{tag}",),
+                )
+
+    def audit_checks(self) -> None:
+        """Engineering audit: Owner Decisions 1-3, contact sides, components & strict mode."""
+        if self.built is None or not (
+            self.built.topology.domains or self.built.topology.boundaries
+        ):
+            return
+        from .audit import coverage_audit
+
+        audit = coverage_audit(self.model, self.built, self.mesh)
+        interfaces = audit["interfaces"]
+
+        # 1. Interface checks: unequal thickness (Decision 1), contact side pairs, strict continuity
+        for iface in interfaces["interfaces"]:
+            curve = iface["curve"]
+            sides = iface["sides"]
+            if iface["treatment"] == "contact" and iface["contacts"]:
+                c_meta = iface["contacts"][0]
+                cname = c_meta["name"]
+                declared = c_meta["sides"]
+                actual_parts = [s["part_id"] for s in sides if s["part_id"]]
+                if declared:
+                    if len(declared) != 2 or set(declared) != set(actual_parts):
+                        self.error(
+                            "contact-wrong-sides",
+                            f"contact {cname!r} on curve {curve} declares sides {declared}, "
+                            f"but adjacent parts are {actual_parts}",
+                            "contact",
+                            cname,
+                            stage="interface",
+                            subject_ids=(f"curve:{curve}",),
+                            observed=actual_parts,
+                            expected=declared,
+                        )
+                if iface["unequal_thickness"]:
+                    areas = [s["area"] for s in sides]
+                    thicks = [s["thickness"] for s in sides]
+                    lower_dom = min(s["domain"] for s in sides)
+                    lower_side = next(s for s in sides if s["domain"] == lower_dom)
+                    msg = (
+                        f"contact {cname!r} on curve {curve} joins unequal planar thicknesses "
+                        f"{thicks} m (side areas {areas} m^2); lower surface tag {lower_dom} "
+                        f"(area {lower_side['area']} m^2) governs the contact integral and is "
+                        "construction-order dependent"
+                    )
+                    if c_meta["legacy"] and not self.model.strict:
+                        self.warning(
+                            "legacy-unequal-thickness-contact",
+                            msg,
+                            "contact",
+                            cname,
+                            stage="interface",
+                            subject_ids=(f"curve:{curve}",),
+                            observed=areas,
+                            unit="m^2",
+                            guidance="Match planar thicknesses or redefine the interface.",
+                        )
+                    else:
+                        self.error(
+                            "unequal-thickness-contact",
+                            msg,
+                            "contact",
+                            cname,
+                            stage="interface",
+                            subject_ids=(f"curve:{curve}",),
+                            observed=areas,
+                            unit="m^2",
+                            guidance="Assign equal planar thicknesses on both sides of contact.",
+                        )
+            elif iface["treatment"] == "continuity":
+                if iface["unequal_thickness"]:
+                    areas = [s["area"] for s in sides]
+                    self.warning(
+                        "unequal-thickness-continuity",
+                        f"shared boundary {curve} joins unequal planar thicknesses "
+                        f"(side areas {areas} m^2); continuous weak form preserved",
+                        "interface",
+                        iface["subject"],
+                        stage="interface",
+                        subject_ids=(f"curve:{curve}",),
+                        observed=areas,
+                        unit="m^2",
+                    )
+                if (
+                    self.model.strict
+                    and iface["classification"] == "cross_part"
+                    and not iface["reviewed"]
+                ):
+                    self.error(
+                        "unreviewed-continuity",
+                        f"strict mode: cross-part interface {iface['subject']} (curve {curve}) "
+                        "uses implicit thermal continuity without a recorded review or contact",
+                        "interface",
+                        iface["subject"],
+                        stage="interface",
+                        subject_ids=(f"curve:{curve}",),
+                        guidance="Define a Contact or record a scoped review exception.",
+                    )
+
+        # 2. Owner Decision 2: unexpected merges after fragmentation
+        for merge in interfaces["unexpected_merges"]:
+            msg = (
+                f"unexpected merge during fragmentation: pre-fragment domains "
+                f"{merge['before_tags']} from {merge['contributors']} collapsed into domain "
+                f"{merge['tags']}"
+            )
+            if self.model.strict:
+                self.error(
+                    "unexpected-merge",
+                    msg,
+                    "geometry",
+                    str(merge["tags"]),
+                    stage="geometry",
+                    observed=merge["contributors"],
+                    guidance="Separate coincident geometry inputs or remove duplicate operations.",
+                )
+            else:
+                self.warning(
+                    "unexpected-merge",
+                    msg,
+                    "geometry",
+                    str(merge["tags"]),
+                    stage="geometry",
+                    observed=merge["contributors"],
+                )
+
+        # 3. Owner Decision 3: conflicting FixedTemperature at shared vertices/DOFs
+        for conflict in audit["conflicting_temperatures"]:
+            dims = conflict.get("contributor_dims") or []
+            if not self.model.strict and 0 in dims:
+                continue  # ordinary mode allows a pinned point at the end of a fixed curve
+            loc = (
+                f"node {conflict['dof']}"
+                if conflict["location_kind"] == "node"
+                else f"vertex {conflict['vertex']}"
+            )
+            msg = (
+                f"conflicting fixed temperatures at {loc} (t={conflict['time']:g} s): "
+                f"{conflict['contributors']} prescribe {conflict['values_K']} K; "
+                f"{conflict['winner']!r} takes precedence"
+            )
+            emit = self.error if self.model.strict else self.warning
+            emit(
+                "conflicting-fixed-temperature",
+                msg,
+                "bc",
+                conflict["winner"],
+                stage="mesh" if self.mesh is not None else "geometry",
+                observed=conflict["values_K"],
+                unit="K",
+                guidance="Align boundary temperatures at the shared corner or split the boundary.",
+            )
+
+        # 4. F14 connected components: isolated steady component lacking temperature reference
+        if self.model.solution.kind == "steady" and len(audit["components"]) > 1:
+            for comp in audit["unanchored_components"]:
+                self.error(
+                    "unanchored-component",
+                    f"isolated thermal component {comp['component']} (domains {comp['domains']}, "
+                    f"parts {comp['parts']}) has no temperature reference in steady analysis",
+                    "model",
+                    f"component-{comp['component']}",
+                    stage="audit",
+                    observed=comp["domains"],
+                    guidance="Add a temperature, convection, radiation or stream condition.",
+                )
+
+        # 5. F15 strict mode: block unclassified positive-area exteriors
+        if self.model.strict:
+            for ext in audit["uncovered_exteriors"]:
+                if ext["reviewed"]:
+                    continue
+                area = ext["area"]
+                if area is None or area > 0.0:
+                    self.error(
+                        "uncovered-exterior",
+                        f"strict mode: positive-area exterior curve {ext['curve']} "
+                        f"(part {ext['part_name']!r}, area {area} m^2) has implicit zero flux "
+                        "without explicit insulation or review",
+                        "boundary",
+                        f"curve:{ext['curve']}",
+                        stage="audit",
+                        subject_ids=(f"curve:{ext['curve']}",),
+                        observed=area,
+                        unit="m^2",
+                        guidance="Assign an explicit load, Adiabatic insulation, or review.",
+                    )
 
     # ------------------------------------------------------------- streams and network
 
@@ -715,6 +1072,7 @@ def _run(check: _Checker) -> list[Issue]:
     for kind, name, message in not_implemented(check.model):
         check.error("not-implemented", message, kind, name)
     check.selections()
+    check.parts()
     check.regions()
     check.boundary_conditions()
     check.bc_values()
@@ -727,6 +1085,7 @@ def _run(check: _Checker) -> list[Issue]:
     check.initial_condition()
     check.axis()
     check.contacts(known)
+    check.audit_checks()
     for issue in check.issues:
         log.debug("validation %s [%s]: %s", issue.severity, issue.code, issue.message)
     return check.issues

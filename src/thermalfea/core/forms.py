@@ -42,7 +42,7 @@ FIELD_KINDS: tuple[str, ...] = (
 )
 
 #: Fields every object has that a form never shows.
-EXCLUDED_FIELDS = ("name", "active")
+EXCLUDED_FIELDS = ("name", "active", "uid")
 
 @dataclass(frozen=True)
 class FieldSpec:

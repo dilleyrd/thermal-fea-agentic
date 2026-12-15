@@ -42,6 +42,17 @@ def selection_tags(problem: CompiledProblem, name: str, dims: tuple[int, ...]) -
 def _resolve(selection: Selection, built: BuiltGeometry | None) -> list[int]:
     if built is None:  # trust the tags that api.build refreshed
         return list(selection.tags)
+    report = built.selection_resolution.get(selection.name)
+    if report is not None:
+        if report["state"] == "resolved":
+            return list(report["tags"])
+        issues = report.get("issues") or []
+        msg = (
+            issues[0]["message"]
+            if issues
+            else f"selection {selection.name!r} is {report['state']}"
+        )
+        raise ModelError(msg)
     try:
         return resolve(selection, built)
     except StaleSelectionError as exc:
@@ -174,6 +185,15 @@ def compile(  # noqa: A001
     missing = not_implemented(model)
     if missing:  # never solve a model while silently leaving part of it out
         raise ModelError("; ".join(message for _, _, message in missing))
+    if built is not None and (
+        model.attributes or any(s.recipe or s.expectations for s in model.selections.values())
+    ):
+        from ..model.recipes import resolve_case
+
+        resolution = resolve_case(model, built, mesh, apply=True)
+        if not resolution.ok:
+            errs = [i["message"] for i in resolution.issues if i.get("severity") == "error"]
+            raise ModelError("; ".join(errs))
     partners = origin = None
     if model.contacts:  # open the mesh along the contact curves (Theory §11)
         split = split_interfaces(mesh, _contact_tags(model, built, mesh))

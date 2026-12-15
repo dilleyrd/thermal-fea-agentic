@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import tempfile
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -17,18 +18,141 @@ from .core.errors import ModelError
 from .core.mesh import Mesh
 from .geometry import builder
 from .geometry.builder import BuiltGeometry
+from .geometry.topology import inspect_geometry as inspect_geometry
 from .materials import library
 from .materials.material import Fluid
 from .meshing import mesher
 from .model import geometry_ops as ops
+from .model.audit import (
+    check_readback as check_readback,
+)
+from .model.audit import (
+    coverage_audit as coverage_audit,
+)
+from .model.audit import (
+    interface_inventory as interface_inventory,
+)
+from .model.audit import (
+    readback_assignments as readback_assignments,
+)
+from .model.audit import (
+    record_review as record_review,
+)
+from .model.cases import (
+    apply_parameters as apply_parameters,
+)
+from .model.cases import (
+    clone_configuration as clone_configuration,
+)
+from .model.cases import (
+    compare_configurations as compare_configurations,
+)
+from .model.cases import (
+    define_configuration as define_configuration,
+)
+from .model.cases import (
+    effective_configuration as effective_configuration,
+)
+from .model.cases import (
+    evaluate_parameters as evaluate_parameters,
+)
+from .model.cases import (
+    instantiate_template as instantiate_template,
+)
+from .model.cases import (
+    load_template as load_template,
+)
+from .model.cases import (
+    materialize_configuration as materialize_configuration,
+)
+from .model.cases import (
+    save_template as save_template,
+)
+from .model.identity import (
+    assign_region_to_part as assign_region_to_part,
+)
+from .model.identity import (
+    create_part as create_part,
+)
+from .model.identity import (
+    delete_part as delete_part,
+)
+from .model.identity import (
+    duplicate as duplicate,
+)
+from .model.identity import (
+    duplicate_part as duplicate_part,
+)
+from .model.identity import (
+    ensure_ids,
+)
+from .model.identity import (
+    part_users as part_users,
+)
+from .model.identity import (
+    rename_part as rename_part,
+)
+from .model.identity import (
+    reorder_parts as reorder_parts,
+)
+from .model.identity import (
+    set_part_selections as set_part_selections,
+)
+from .model.invalidation import (
+    ChangeImpact as ChangeImpact,
+)
+from .model.invalidation import (
+    EditPreview as EditPreview,
+)
+from .model.invalidation import (
+    classify_change as classify_change,
+)
+from .model.invalidation import (
+    classify_impact as classify_impact,
+)
+from .model.invalidation import (
+    commit_preview as commit_preview,
+)
+from .model.invalidation import (
+    preview_edit as preview_edit,
+)
+from .model.invalidation import (
+    stage_signatures as stage_signatures,
+)
 from .model.model import Model, RegionAssignment
+from .model.model import Part as Part
+from .model.recipes import (
+    CaseResolution as CaseResolution,
+)
+from .model.recipes import (
+    ResolvedAttribute as ResolvedAttribute,
+)
+from .model.recipes import (
+    preview_selection as preview_selection,
+)
+from .model.recipes import (
+    resolve_case as resolve_case,
+)
+from .model.recipes import (
+    set_attribute as set_attribute,
+)
 from .model.selections import Fingerprint, Selection, refresh
 from .model.serialize import from_json, to_json
 from .model.validate import raise_if_errors, validate, validate_model
 from .post import export, plots
+from .post.measurements import (
+    evaluate_criteria as evaluate_criteria,
+)
+from .post.measurements import (
+    measure as measure,
+)
+from .post.measurements import (
+    record_verdict as record_verdict,
+)
 from .post.results import Results
 from .post.summary import text_summary
 from .solver.compile import compile as compile_problem
+from .solver.results_writer import archive_results as archive_results
 from .solver.run import StepInfo, run_steady, run_transient
 
 log = logging.getLogger(__name__)
@@ -62,8 +186,16 @@ def save(model: Model, path: str | Path) -> None:
     path : str or Path
         File to write.
     """
+    ensure_ids(model)
     text = json.dumps(to_json(model), sort_keys=True, indent=2, allow_nan=False)
-    Path(path).write_text(text + "\n", encoding="utf-8")
+    target = Path(path)
+    with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as stream:
+        temporary = Path(stream.name)
+    try:
+        temporary.write_text(text + "\n", encoding="utf-8")
+        os.replace(temporary, target)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def load(path: str | Path) -> Model:
@@ -110,7 +242,10 @@ def _select(
     if not chosen:
         raise ModelError(f"selection {name!r} matches nothing")
     selection = Selection(name, dim, chosen, [entities[t] for t in chosen])
+    if name in model.selections:
+        selection.uid = model.selections[name].uid
     model.selections[name] = selection
+    ensure_ids(model)
     return selection
 
 
@@ -353,9 +488,45 @@ def build(model: Model) -> BuiltGeometry:
         )
     else:
         model.selections.pop(ALL_SURFACES, None)
-    for message in refresh(model.selections, built).values():
-        log.warning("%s", message)
+    ensure_ids(model)
+    if (
+        model.attributes
+        or any(sel.recipe or sel.expectations for sel in model.selections.values())
+    ):
+        try:
+            resolution = resolve_case(model, built, apply=True)
+            for issue in resolution.issues:
+                log.warning("%s", issue["message"])
+        except ModelError as exc:
+            log.warning("%s", exc)
+    else:
+        for message in refresh(model.selections, built).values():
+            log.warning("%s", message)
     return built
+
+
+def define_selection_recipe(
+    model: Model,
+    name: str,
+    dim: int,
+    recipe: dict[str, Any],
+    *,
+    expectations: dict[str, Any] | None = None,
+) -> Selection:
+    """Create or update a declarative selection recipe with optional expectations (F07–F09)."""
+    existing = model.selections.get(name)
+    sel = Selection(
+        name=name,
+        dim=dim,
+        tags=list(existing.tags) if existing else [],
+        fingerprints=list(existing.fingerprints) if existing else [],
+        uid=existing.uid if existing else "",
+        recipe=dict(recipe),
+        expectations=dict(expectations or {}),
+    )
+    model.selections[name] = sel
+    ensure_ids(model)
+    return sel
 
 
 def mesh(model: Model, built: BuiltGeometry) -> Mesh:
@@ -414,7 +585,15 @@ def assign_region(
         model.materials.setdefault(found.name, found)
         material = found.name
     region = RegionAssignment(selection, material, float(thickness), float(material_angle))
+    previous = next((r for r in model.regions if r.selection == selection), None)
+    if previous:
+        region.uid, region.part_id, region.name = previous.uid, previous.part_id, previous.name
+    else:
+        owners = [p for p in model.parts if selection in p.selections and not p.linked]
+        if len(owners) == 1:
+            region.part_id = owners[0].uid
     model.regions = [r for r in model.regions if r.selection != selection] + [region]
+    ensure_ids(model)
     return region
 
 
@@ -457,6 +636,7 @@ def solve(
     built: BuiltGeometry | None = None,
     path: str | Path | None = None,
     restart: bool = False,
+    archive_previous: bool = False,
 ) -> Results:
     """Solve a model on a mesh and return its results.
 
@@ -492,12 +672,29 @@ def solve(
     ConvergenceError, SolverError
         If the solution fails.
     """
+    ensure_ids(model)
     issues = validate(model, built, mesh) if built is not None else validate_model(model, mesh)
     for issue in issues:
         if issue.severity == "warning":
             log.warning("%s %s: %s", issue.kind, issue.name, issue.message)
     raise_if_errors(issues)
     problem = compile_problem(model, built, mesh)
+    problem.cache["validation_issues"] = [
+        {
+            "severity": i.severity, "code": i.code,
+            "kind": i.kind, "name": i.name, "message": i.message,
+        }
+        for i in issues
+    ]
+    rb = readback_assignments(problem)
+    problem.cache["readback"] = rb
+    if model.expectations:
+        rb_findings = check_readback(rb, model.expectations, strict=model.strict)
+        problem.cache["readback_findings"] = rb_findings
+        rb_errors = [f for f in rb_findings if f.get("severity") == "error"]
+        if rb_errors:
+            text = "\n".join(f"- {f['message']}" for f in rb_errors)
+            raise ModelError(f"compiled assignment readback failed:\n{text}")
     if restart:
         if path is None:
             raise ModelError("restart needs the path of the results file to continue")
@@ -508,6 +705,8 @@ def solve(
     if path is None:
         folder = Path(tempfile.mkdtemp(prefix="thermalfea-"))
         path = folder / f"{_safe_file_stem(model.name)}.tfea.h5"
+    elif archive_previous:
+        archive_results(path)
     if model.solution.kind == "steady":
         run_steady(problem, path, progress)
     else:

@@ -55,6 +55,7 @@ import os
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from PySide6.QtCore import QEvent, QObject, Qt, Signal
 from PySide6.QtGui import QAction
@@ -75,6 +76,7 @@ from thermalfea.meshing.node_sets import node_sets_of
 from thermalfea.model.serialize import from_json, to_json
 from thermalfea.model.validate import Issue, errors
 from thermalfea.post.results import Results
+from thermalfea.solver.results_writer import archive_results
 from thermalfea.solver.run import StepInfo
 
 _log = logging.getLogger(__name__)
@@ -355,10 +357,20 @@ class SolveController(QObject):
         model = from_json(to_json(document.model))
         self._snapshot = to_json(document.model)
         self._mesh, self._built = document.mesh, document.built
+        self._generation = document.generation
+        self._target_path: Path | None = None
+        self._staging_path: Path | None = None
         if restart:
             path = document.results_path
         else:
-            path = api.results_path(document.path) if document.path is not None else None
+            final_path = api.results_path(document.path) if document.path is not None else None
+            if final_path is not None:
+                job_id = uuid4().hex[:8]
+                self._target_path = final_path
+                self._staging_path = final_path.parent / f".{final_path.name}.{job_id}.tmp.h5"
+                path = self._staging_path
+            else:
+                path = None
         built = document.built
         # selections added, renamed or redefined since meshing need their node sets in the
         # results file; they are found again on the same mesh (the mesh itself is unchanged)
@@ -450,15 +462,36 @@ class SolveController(QObject):
         self.message = message
         self._task = None
 
+    def _cleanup_staging(self) -> None:
+        if self._staging_path is not None:
+            self._staging_path.unlink(missing_ok=True)
+            self._staging_path = None
+        self._target_path = None
+
     def _store(self, results: Results | None) -> bool:
         """Hand results to the document unless it no longer matches; return ``True`` if kept."""
         document = self.document
         if results is None or not results.path.is_file():
+            self._cleanup_staging()
             return False
-        if document.mesh is not self._mesh or document.built is not self._built:
+        if (
+            document.generation != self._generation
+            or document.mesh is not self._mesh
+            or document.built is not self._built
+        ):
+            self._cleanup_staging()
             return False
+        published = results.path
+        if self._staging_path is not None and self._target_path is not None:
+            archived = archive_results(self._target_path)
+            if archived is not None:
+                document.result_history.append(archived)
+            os.replace(self._staging_path, self._target_path)
+            published = self._target_path
+            self._staging_path = None
+            self._target_path = None
         stale = classify_change(self._snapshot, to_json(document.model)) != "none"
-        document.set_results(results.path, stale=stale)
+        document.set_results(published, stale=stale)
         return True
 
     def _on_finished(self, results: object) -> None:
@@ -498,8 +531,8 @@ class SolveController(QObject):
             text += "; the document changed, so the results were discarded"
         elif kept and self.document.results_stale:
             text += "; the model changed meanwhile, so the results are marked out of date"
-        if kept:
-            text += f" ({run.path})"  # type: ignore[union-attr]
+        if kept and self.document.results_path is not None:
+            text += f" ({self.document.results_path})"
         if self.dialog is not None:
             self.dialog.set_state(state, text)
         self._end(outcome, text)
@@ -509,6 +542,7 @@ class SolveController(QObject):
         self.solve_finished.emit(outcome)
 
     def _on_failed(self, exc: object) -> None:
+        self._cleanup_staging()
         if isinstance(exc, ThermalFEAError):
             text = str(exc)
         else:

@@ -807,6 +807,7 @@ class ModelTree(QTreeWidget):
             name = unique_name("Stream", [s.name for s in model.streams])
             stream = copy.deepcopy(template)
             stream.name = name
+            stream.uid = ""
             stream.walls = []
             model.streams.append(stream)
             holder.append(len(model.streams) - 1)
@@ -913,6 +914,8 @@ class ModelTree(QTreeWidget):
 
         def mutate(model: Model) -> None:
             obj = copy.deepcopy(resolve(model, address))
+            if hasattr(obj, "uid"):
+                obj.uid = ""
             name = copy_name(
                 obj.name, self._names(model, address[0]), keep_digits=address[0] == "materials"
             )

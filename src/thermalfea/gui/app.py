@@ -16,6 +16,7 @@ from PySide6.QtWidgets import QApplication
 from thermalfea.core.errors import ThermalFEAError
 from thermalfea.gui.chart_tools import ChartController, attach_charts
 from thermalfea.gui.document import Document
+from thermalfea.gui.engineering_tools import EngineeringController, attach_engineering
 from thermalfea.gui.file_tools import FileController, attach_files
 from thermalfea.gui.flow_results import FlowController, attach_flow
 from thermalfea.gui.geometry_tools import GeometryController, attach_geometry_tools
@@ -143,6 +144,8 @@ class AppContext:
         Restores ``sys.excepthook``; ``None`` when no hook was installed.
     units : UnitsController or None
         The Tools > Units... entry and dialog.
+    engineering : EngineeringController or None
+        The associative Engineering dock and controller.
     """
 
     window: MainWindow
@@ -162,6 +165,7 @@ class AppContext:
     gmsh_worker: SerialWorker | None = None
     restore_hook: Callable[[], None] | None = None
     units: UnitsController | None = None
+    engineering: EngineeringController | None = None
 
     def shutdown(self, timeout_ms: int = JOIN_TIMEOUT_MS) -> bool:
         """Stop the worker threads (bounded waits) and restore the exception hook.
@@ -236,6 +240,7 @@ def build_application(
     attach_history(window, document, view, results_controller, charts)
     attach_paths(window, document, view, results_controller, charts)
     flow = attach_flow(window, document, view, results_controller)
+    engineering = attach_engineering(window, document, view)
     attach_inspect(
         window, document, view, tree,
         extra_busy=[lambda: results_controller.probe_active, lambda: charts.path_active],
@@ -268,6 +273,7 @@ def build_application(
         gmsh_worker=gmsh_worker,
         restore_hook=restore_hook,
         units=units,
+        engineering=engineering,
     )
 
 

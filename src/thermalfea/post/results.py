@@ -132,16 +132,44 @@ class Results:
 
     @cached_property
     def meta(self) -> dict[str, Any]:
-        """Header information: schema version, model hash, creation time, analysis."""
+        """Header information: schema version, model hash, creation time, analysis & run info."""
         with h5py.File(self.path, "r") as f:
             attrs = f["meta"].attrs
-            return {
+            out: dict[str, Any] = {
                 "schema_version": int(attrs["schema_version"]),
                 "model_hash": str(attrs["model_hash"]),
                 "created": str(attrs["created"]),
                 "analysis": str(attrs["analysis"]),
                 "settings": json.loads(attrs["settings"]),
             }
+            for key in ("run_id", "case_id", "status", "associations", "readback", "run_manifest"):
+                if key in attrs:
+                    out[key] = str(attrs[key])
+            return out
+
+    @property
+    def run_id(self) -> str | None:
+        """Unique identifier of this run, or ``None`` for legacy results files."""
+        return self.meta.get("run_id") or None
+
+    @property
+    def status(self) -> str:
+        """Run completion status: ``"complete"``, ``"partial"``, or ``"unknown"`` (legacy)."""
+        return str(self.meta.get("status") or "unknown")
+
+    @property
+    def run_manifest(self) -> dict[str, Any]:
+        """Structured run provenance manifest (or explicit unknown metadata for legacy files)."""
+        raw = self.meta.get("run_manifest")
+        if raw:
+            return dict(json.loads(raw))
+        return {
+            "manifest_version": 0,
+            "run_id": None,
+            "status": "unknown",
+            "associations_status": "unknown",
+            "history": [],
+        }
 
     @cached_property
     def problem(self) -> CompiledProblem:

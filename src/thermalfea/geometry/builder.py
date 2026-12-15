@@ -15,6 +15,8 @@ import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from types import ModuleType
+from typing import Any
+from uuid import uuid4
 
 import numpy as np
 from numpy import ndarray
@@ -25,6 +27,13 @@ from ..model.model import Model
 from ..model.selections import Fingerprint
 from .gmsh_session import GmshSession
 from .importers import import_shapes
+from .topology import (
+    BooleanMap,
+    EntityMap,
+    Reidentification,
+    Topology,
+    capture_topology,
+)
 
 log = logging.getLogger(__name__)
 
@@ -71,6 +80,13 @@ class BuiltGeometry:
     point_curves: dict[int, list[int]] = field(default_factory=dict)
     curve_polylines: dict[int, ndarray] = field(default_factory=dict)
     bbox: tuple[float, float, float, float, float, float] = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    build_id: str = field(default_factory=lambda: uuid4().hex)
+    topology: Topology = field(default_factory=Topology)
+    pre_fragment: Topology = field(default_factory=Topology)
+    fragment_map: tuple[EntityMap, ...] = ()
+    boolean_maps: tuple[BooleanMap, ...] = ()
+    reidentifications: tuple[Reidentification, ...] = ()
+    selection_resolution: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     @property
     def diagonal(self) -> float:
@@ -92,6 +108,11 @@ class BuildContext:
         self.op_entities: dict[str, list[DimTag]] = {}
         #: end-point tags of the curves made by curve operations, for ordering loops
         self.curve_ends: dict[int, tuple[int, int]] = {}
+        self.pre_fragment: Topology = Topology()
+        self.topology: Topology = Topology()
+        self.fragment_map: tuple[EntityMap, ...] = ()
+        self.boolean_maps: list[BooleanMap] = []
+        self.reidentifications: list[Reidentification] = []
 
     def entities(self, op_id: str) -> list[DimTag]:
         """Entities owned by an earlier operation."""
@@ -142,15 +163,20 @@ class BuildContext:
                     out[entity] = self.signature(entity)
         return out
 
-    def reidentify(self, before: dict[DimTag, ndarray]) -> None:
+    def reidentify(self, before: dict[DimTag, ndarray], *, stage: str = "op") -> None:
         """Re-find the entities of a :meth:`snapshot` after gmsh may have renumbered them.
 
-        Each entity keeps its tag if the entity now carrying that tag has the same
-        signature, moves to the tag of the entity that has it, or is dropped from every
-        operation when no entity matches.
+        Each entity keeps its tag if the entity now carrying that tag uniquely matches
+        its signature, moves to a single justified match, or is dropped when missing or
+        ambiguous. Every non-trivial transition is recorded in :attr:`reidentifications`.
         """
         current: dict[int, tuple[ndarray, ndarray]] = {}
         table: dict[DimTag, list[DimTag]] = {}
+        owners_of: dict[DimTag, tuple[str, ...]] = {
+            entity: tuple(op_id for op_id, ents in self.op_entities.items() if entity in ents)
+            for entity in before
+        }
+        matched_map: dict[DimTag, list[DimTag]] = {}
         for entity, sig in before.items():
             dim, tag = entity
             if dim not in current:
@@ -160,9 +186,42 @@ class BuildContext:
             tags, sigs = current[dim]
             tol = SIGNATURE_TOL * max(1.0, float(np.abs(sig).max()))
             same = np.all(np.abs(sigs - sig) <= tol, axis=1) if tags.size else np.zeros(0, bool)
-            if same[tags == tag].any():
-                continue  # unchanged
-            table[entity] = [(dim, int(tags[same][0]))] if same.any() else []
+            matched_map[entity] = [(dim, int(t)) for t in tags[same]]
+
+        # Detect many-to-one collisions across distinct snapshot entities.
+        target_claims: dict[DimTag, int] = {}
+        for cands in matched_map.values():
+            if len(cands) == 1:
+                target_claims[cands[0]] = target_claims.get(cands[0], 0) + 1
+
+        for entity, candidates in matched_map.items():
+            contribs = owners_of[entity]
+            if not candidates:
+                self.reidentifications.append(
+                    Reidentification(stage, entity, (), "missing", contribs)
+                )
+                table[entity] = []
+                continue
+            if len(candidates) == 1:
+                target = candidates[0]
+                if target_claims.get(target, 0) > 1:
+                    self.reidentifications.append(
+                        Reidentification(stage, entity, (target,), "ambiguous", contribs)
+                    )
+                    table[entity] = []
+                elif target != entity:
+                    self.reidentifications.append(
+                        Reidentification(stage, entity, (target,), "changed", contribs)
+                    )
+                    table[entity] = [target]
+                continue
+            # Multiple candidates match the geometric signature.
+            if entity in candidates and sum(1 for c in matched_map.values() if entity in c) == 1:
+                continue  # original tag uniquely preserved
+            self.reidentifications.append(
+                Reidentification(stage, entity, tuple(candidates), "ambiguous", contribs)
+            )
+            table[entity] = []
         self.apply_table(table)
 
     def apply_table(self, table: dict[DimTag, list[DimTag]]) -> None:
@@ -419,8 +478,19 @@ def _boolean(ctx: BuildContext, op: ops.Boolean) -> list[DimTag]:
     ]
     before = ctx.snapshot(exclude=objects + tools)
     result, mapping = operation(objects, tools)
-    ctx.remap(objects + tools, mapping)
-    ctx.reidentify(before)
+    inputs = objects + tools
+    ctx.boolean_maps.append(
+        BooleanMap(
+            operation=op.id,
+            kind=op.kind,
+            inputs=tuple(
+                EntityMap(src, tuple((int(d), int(t)) for d, t in targets))
+                for src, targets in zip(inputs, mapping, strict=True)
+            ),
+        )
+    )
+    ctx.remap(inputs, mapping)
+    ctx.reidentify(before, stage=f"boolean:{op.id}")
     return [(int(d), int(t)) for d, t in result]
 
 
@@ -494,12 +564,20 @@ def _fragment_and_clean(ctx: BuildContext) -> None:
     lines) are removed, so that nothing is meshed without a parent element.
     """
     occ, model = ctx.occ, ctx.gmsh.model
+    occ.synchronize()
+    ctx.pre_fragment = capture_topology(ctx.gmsh, ctx.op_entities)
     surfaces = [(int(d), int(t)) for d, t in occ.getEntities(SURFACE_DIM)]
     if len(surfaces) > 1:
         before = ctx.snapshot(exclude=surfaces)
         _, mapping = occ.fragment(surfaces, [])
+        ctx.fragment_map = tuple(
+            EntityMap(src, tuple((int(d), int(t)) for d, t in targets))
+            for src, targets in zip(surfaces, mapping, strict=True)
+        )
         ctx.remap(surfaces, mapping)
-        ctx.reidentify(before)
+        ctx.reidentify(before, stage="fragment")
+    else:
+        ctx.fragment_map = tuple(EntityMap(s, (s,)) for s in surfaces)
     occ.synchronize()
     for dim in range(SURFACE_DIM - 1, -1, -1):
         dangling = [
@@ -513,6 +591,7 @@ def _fragment_and_clean(ctx: BuildContext) -> None:
     alive = {(int(d), int(t)) for d, t in model.getEntities()}
     for op_id, owned in ctx.op_entities.items():
         ctx.op_entities[op_id] = [e for e in owned if e in alive]
+    ctx.topology = capture_topology(ctx.gmsh, ctx.op_entities)
 
 
 def _fingerprint(ctx: BuildContext, dim: int, tag: int) -> Fingerprint:
@@ -531,7 +610,15 @@ def _fingerprint(ctx: BuildContext, dim: int, tag: int) -> Fingerprint:
 def _describe(ctx: BuildContext, serial: int) -> BuiltGeometry:
     """Collect the final entities, fingerprints, adjacency and display polylines."""
     model = ctx.gmsh.model
-    built = BuiltGeometry(serial=serial, op_entities=ctx.op_entities)
+    built = BuiltGeometry(
+        serial=serial,
+        op_entities=ctx.op_entities,
+        topology=ctx.topology,
+        pre_fragment=ctx.pre_fragment,
+        fragment_map=ctx.fragment_map,
+        boolean_maps=tuple(ctx.boolean_maps),
+        reidentifications=tuple(ctx.reidentifications),
+    )
     for dim in (POINT_DIM, CURVE_DIM, SURFACE_DIM):
         target = built.entities(dim)
         for _, tag in model.getEntities(dim):
@@ -593,7 +680,7 @@ def build(model: Model) -> BuiltGeometry:
         If an operation is invalid or gmsh fails; the message names the operation.
     """
     session = GmshSession.get()
-    with session.fresh_model(model.name or "model") as gmsh:
+    with session.fresh_model(session.next_model_name(model.name or "model")) as gmsh:
         ctx = BuildContext(gmsh)
         replay(ctx, model)
         try:

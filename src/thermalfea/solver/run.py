@@ -132,6 +132,7 @@ def run_steady(
             extras=flow_results(problem, result.T, STEADY_TIME),
             terms=term_results(problem, result.T, STEADY_TIME),
         )
+        writer.set_status("complete" if result.converged else "partial")
     if progress is not None:
         progress(
             StepInfo(0, STEADY_TIME, 0.0, result.iterations, result.converged, result.residual,
@@ -390,6 +391,7 @@ def run_transient(
             store(
                 last["record"], last["balance"], last["extras"], last["terms"]  # type: ignore[arg-type]
             )
+        writer.set_status("partial" if result.cancelled else "complete")
 
     if last["balance"] is not None:
         log_balance(last["balance"])  # type: ignore[arg-type]

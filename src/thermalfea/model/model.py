@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Any, Literal
+from uuid import uuid4
 
 from ..core.errors import ModelError
 from ..core.functions import Constant, Function
@@ -15,7 +16,17 @@ from .result_items import ResultItem
 from .selections import Selection
 from .settings import MeshSettings, SolutionSettings
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+
+
+@dataclass
+class Part:
+    """A durable engineering owner of domain selections, possibly an empty draft."""
+
+    name: str
+    selections: list[str] = field(default_factory=list)
+    uid: str = field(default_factory=lambda: uuid4().hex)
+    linked: bool = False
 
 #: Element size [m] of a new model, until the user sets one (OPEN_QUESTIONS Q4).
 DEFAULT_GLOBAL_SIZE = 0.01
@@ -47,6 +58,8 @@ class RegionAssignment:
     thickness: float = 1.0
     material_angle: float = 0.0
     name: str = ""
+    uid: str = field(default="", compare=False)
+    part_id: str = field(default="", compare=False)
 
 
 def part_name(region: RegionAssignment) -> str:
@@ -152,8 +165,22 @@ class Model:
     contacts: list[Contact] = field(default_factory=list)
     solution: SolutionSettings = field(default_factory=SolutionSettings)
     result_items: list[ResultItem] = field(default_factory=list)
+    parts: list[Part] = field(default_factory=list)
+    attributes: list[dict[str, Any]] = field(default_factory=list)
+    parameters: dict[str, dict[str, Any]] = field(default_factory=dict)
+    bindings: list[dict[str, Any]] = field(default_factory=list)
+    configurations: dict[str, dict[str, Any]] = field(default_factory=dict)
+    template: dict[str, Any] = field(default_factory=dict)
+    requests: list[dict[str, Any]] = field(default_factory=list)
+    criteria: list[dict[str, Any]] = field(default_factory=list)
+    expectations: list[dict[str, Any]] = field(default_factory=list)
+    reviews: list[dict[str, Any]] = field(default_factory=list)
+    strict: bool = False
 
     def __post_init__(self) -> None:
+        from .identity import ensure_ids
+
+        ensure_ids(self)
         if self.analysis not in ("planar", "axisymmetric"):
             raise ModelError(f"analysis must be 'planar' or 'axisymmetric', got {self.analysis!r}")
 

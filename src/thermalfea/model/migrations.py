@@ -1,7 +1,7 @@
 """Model-file migrations (Data §13, Plan §7 rule 10).
 
 ``MIGRATIONS[n]`` upgrades a model dict from schema version ``n`` to ``n + 1``. Loading an
-older file applies them in sequence. The table starts empty: version 1 is the first.
+older file applies them in sequence. Version 1 is the first.
 """
 
 from __future__ import annotations
@@ -14,7 +14,15 @@ from ..core.errors import ModelError
 
 log = logging.getLogger(__name__)
 
-MIGRATIONS: dict[int, Callable[[dict[str, Any]], dict[str, Any]]] = {}
+def _v1_to_v2(data: dict[str, Any]) -> dict[str, Any]:
+    """Retain prior contact semantics. Model initialization supplies deterministic IDs."""
+    for contact in data.get("contacts", []):
+        if isinstance(contact, dict):
+            contact["legacy"] = True
+    return data
+
+
+MIGRATIONS: dict[int, Callable[[dict[str, Any]], dict[str, Any]]] = {1: _v1_to_v2}
 
 
 def migrate(data: dict[str, Any], target: int) -> dict[str, Any]:

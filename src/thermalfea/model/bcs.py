@@ -51,6 +51,7 @@ class BoundaryCondition:
     name: str
     selection: str
     active: bool = field(default=True, kw_only=True)
+    uid: str = field(default="", kw_only=True, compare=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not self.name:
@@ -210,6 +211,9 @@ class Contact:
     name: str
     selection: str
     conductance: Function
+    uid: str = field(default="", compare=False)
+    sides: list[str] = field(default_factory=list)
+    legacy: bool = False
 
     def __post_init__(self) -> None:
         coerce_functions(self)
@@ -351,6 +355,7 @@ class Stream:
     h_multiplier: float = 1.0
     h_override: Function | None = None
     diameter_ratio: float | None = None
+    uid: str = field(default="", compare=False)
 
     def __post_init__(self) -> None:
         _choice(self.mode, ("in_plane", "through_plane"), "stream mode")

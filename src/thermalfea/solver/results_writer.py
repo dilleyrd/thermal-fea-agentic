@@ -37,11 +37,13 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import shutil
 from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
 from types import TracebackType
 from typing import Any
+from uuid import uuid4
 
 import h5py
 import numpy as np
@@ -50,7 +52,9 @@ from numpy import ndarray
 from ..core.errors import ModelError
 from ..core.mesh import Mesh
 from ..materials.material import PHYSICAL_PROPERTIES
+from ..model.invalidation import stage_signatures
 from ..model.serialize import to_json
+from ..physics.contact import ContactTerm
 from ..post.energy import EnergyBalance
 from .problem import TEMPERATURE, CompiledProblem
 
@@ -60,6 +64,7 @@ RESULTS_SCHEMA_VERSION = 2
 #: Unit quantity and units of a term result, by the part of its key before ``":"``.
 TERM_RESULT_UNITS: dict[str, tuple[str, str]] = {
     "contact_heat": ("power", "W"),
+    "directed_heat": ("power", "W"),
     "h_mean": ("htc", "W/(m^2 K)"),
 }
 ENERGY_COLUMNS = ("heat_in", "heat_out", "net", "stored_rate", "imbalance", "relative_imbalance")
@@ -252,6 +257,55 @@ def _extent(nodes: ndarray) -> float:
     return float(np.ptp(nodes, axis=0).max()) if nodes.size else 1.0
 
 
+def archive_results(path: str | Path) -> Path | None:
+    """Archive an existing results file into a sibling ``.history`` folder before replacement."""
+    target = Path(path)
+    if not target.is_file():
+        return None
+    tag = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    run_short = ""
+    try:
+        with h5py.File(target, "r") as f:
+            rid = str(f["meta"].attrs.get("run_id", ""))
+            if rid:
+                run_short = f"_{rid[:8]}"
+    except OSError:
+        pass
+    history_dir = target.parent / ".history"
+    history_dir.mkdir(parents=True, exist_ok=True)
+    stem = target.name.removesuffix(".tfea.h5").removesuffix(".h5")
+    archived = history_dir / f"{stem}_{tag}{run_short}.tfea.h5"
+    counter = 1
+    while archived.exists():
+        archived = history_dir / f"{stem}_{tag}{run_short}_{counter}.tfea.h5"
+        counter += 1
+    shutil.copy2(target, archived)
+    return archived
+
+
+def _contact_associations(problem: CompiledProblem) -> dict[str, Any]:
+    contacts: dict[str, Any] = {}
+    for term in problem.terms:
+        if isinstance(term, ContactTerm):
+            assoc = term.association()
+            if assoc is not None:
+                contacts[term.name] = assoc
+    return {
+        "contacts": contacts,
+        "build_id": problem.built.build_id if problem.built is not None else None,
+    }
+
+
+def _mesh_summary(mesh: Mesh) -> dict[str, Any]:
+    return {
+        "dim": mesh.dim,
+        "axisymmetric": bool(mesh.axisymmetric),
+        "n_nodes": int(mesh.n_nodes),
+        "n_elements": int(sum(b.conn.shape[0] for b in mesh.blocks)),
+        "n_facets": int(sum(fb.conn.shape[0] for fb in mesh.facets)),
+    }
+
+
 class ResultsWriter:
     """Streams the steps of one solve into a results file.
 
@@ -284,6 +338,9 @@ class ResultsWriter:
         self._streams: list[str] = []
         self.n_steps = 0
         self._model_pending = False
+        self.run_id: str = str(problem.cache.get("run_id") or uuid4().hex)
+        self._prior_segment: dict[str, Any] | None = None
+        self._history: list[dict[str, Any]] = []
 
     # ----------------------------------------------------------------- context manager
 
@@ -309,7 +366,11 @@ class ResultsWriter:
         meta = f.create_group("meta")
         meta.attrs["schema_version"] = RESULTS_SCHEMA_VERSION
         meta.attrs["created"] = datetime.now(UTC).isoformat(timespec="seconds")
+        meta.attrs["run_id"] = self.run_id
+        meta.attrs["case_id"] = str(problem.cache.get("case_id", ""))
+        meta.attrs["status"] = "running"
         self._write_model(meta)
+        self._write_manifest(meta, status="running")
         meta.attrs["regions"] = json.dumps(region_data(problem), sort_keys=True)
         write_mesh(f.create_group("mesh"), problem.mesh)
 
@@ -358,6 +419,40 @@ class ResultsWriter:
             geometry = "axisymmetric" if problem.mesh.axisymmetric else "planar"
             meta.attrs["analysis"] = f"{geometry}, {problem.settings.kind}"
 
+    def _write_manifest(self, meta: h5py.Group, *, status: str) -> None:
+        """Write versioned run metadata, associations and observed readback into ``/meta``."""
+        problem = self.problem
+        assoc = _contact_associations(problem)
+        meta.attrs["associations"] = json.dumps(assoc, sort_keys=True)
+        readback = problem.cache.get("readback")
+        if readback is not None:
+            meta.attrs["readback"] = json.dumps(readback, sort_keys=True)
+        model = problem.model
+        manifest = {
+            "manifest_version": 1,
+            "run_id": self.run_id,
+            "case_id": str(problem.cache.get("case_id", "")),
+            "status": status,
+            "package_version": "0.1.0",
+            "build_id": problem.built.build_id if problem.built is not None else None,
+            "stage_signatures": stage_signatures(model) if model is not None else {},
+            "template": dict(model.template) if model is not None else {},
+            "configuration": problem.cache.get("configuration"),
+            "external_dependencies": problem.cache.get("external_dependencies", []),
+            "mesh_summary": _mesh_summary(problem.mesh),
+            "validation_issues": problem.cache.get("validation_issues", []),
+            "readback_findings": problem.cache.get("readback_findings", []),
+            "history": self._history,
+        }
+        meta.attrs["status"] = status
+        meta.attrs["run_manifest"] = json.dumps(manifest, sort_keys=True)
+
+    def set_status(self, status: str) -> None:
+        """Update run status (e.g. ``"complete"`` or ``"partial"``) in ``/meta``."""
+        if self._file is None:
+            return
+        self._write_manifest(self._file["meta"], status=status)
+
     def _reopen(self) -> None:
         """Open an existing file to add steps after those it holds."""
         problem = self.problem
@@ -366,6 +461,27 @@ class ResultsWriter:
         check_restart_compatible(self.path, problem)
         self._file = f = h5py.File(self.path, "r+")
         self.n_steps = int(f["steps"]["time"].shape[0])
+        meta = f["meta"]
+        existing_run_id = str(meta.attrs.get("run_id", ""))
+        if existing_run_id:
+            self.run_id = existing_run_id
+        else:
+            meta.attrs["run_id"] = self.run_id
+        # Preserve prior segment model snapshot and step range for restart provenance (F23).
+        prev_manifest_text = str(meta.attrs.get("run_manifest", ""))
+        if prev_manifest_text:
+            try:
+                prev_manifest = json.loads(prev_manifest_text)
+                self._history = list(prev_manifest.get("history", []))
+            except ValueError:
+                self._history = []
+        prev_end = self._history[-1]["step_range"][1] if self._history else 0
+        self._prior_segment = {
+            "step_range": [prev_end, self.n_steps],
+            "model_hash": str(meta.attrs.get("model_hash", "")),
+            "created": str(meta.attrs.get("created", "")),
+            "model": str(meta.attrs.get("model", "")),
+        }
         reactions = f["reactions"]
         self._names = [str(reactions[str(k)].attrs["name"]) for k in range(len(reactions))]
         fluid = f["fluid"]
@@ -512,7 +628,11 @@ class ResultsWriter:
         if f is None:
             raise RuntimeError("the results file is not open")
         if self._model_pending:
+            if self._prior_segment is not None:
+                self._history.append(self._prior_segment)
+                self._prior_segment = None
             self._write_model(f["meta"])
+            self._write_manifest(f["meta"], status="running")
             self._model_pending = False
         i = self.n_steps
         steps = f["steps"]

@@ -41,9 +41,29 @@ from typing import Any
 from PySide6.QtCore import QObject, Signal
 from PySide6.QtGui import QUndoStack
 
+from thermalfea.core.errors import ModelError
 from thermalfea.core.mesh import Mesh
 from thermalfea.geometry.builder import BuiltGeometry
 from thermalfea.gui.commands import ModelEditCommand
+from thermalfea.model.identity import ensure_ids
+from thermalfea.model.invalidation import (
+    ChangeImpact as ChangeImpact,
+)
+from thermalfea.model.invalidation import (
+    EditPreview as EditPreview,
+)
+from thermalfea.model.invalidation import (
+    _comparable as _comparable,
+)
+from thermalfea.model.invalidation import (
+    classify_change as classify_change,
+)
+from thermalfea.model.invalidation import (
+    classify_impact as classify_impact,
+)
+from thermalfea.model.invalidation import (
+    preview_edit as _preview_edit,
+)
 from thermalfea.model.model import Model
 from thermalfea.model.serialize import from_json, to_json
 
@@ -54,85 +74,6 @@ ALL_SELECTION = "all"
 
 def _dumps(data: dict[str, Any]) -> str:
     return json.dumps(data, sort_keys=True)
-
-
-def _comparable(data: dict[str, Any]) -> dict[str, Any]:
-    """Model JSON without the build-derived selection caches (tags, ``"all"``), without
-    the display units (they change how numbers are shown, never what is computed) and
-    without the result items (displays of the results, Data §3a)."""
-    out = dict(data)
-    out.pop("display_units", None)
-    out.pop("result_items", None)
-    selections = {
-        name: {k: v for k, v in sel.items() if k != "tags"}
-        for name, sel in data.get("selections", {}).items()
-        if name != ALL_SELECTION
-    }
-    out["selections"] = selections
-    return out
-
-
-def _dict_keys(value: Any) -> set[str]:
-    """Every dict key found anywhere in ``value``."""
-    keys: set[str] = set()
-    if isinstance(value, dict):
-        for k, v in value.items():
-            keys.add(k)
-            keys |= _dict_keys(v)
-    elif isinstance(value, list):
-        for v in value:
-            keys |= _dict_keys(v)
-    return keys
-
-
-def _mesh_selection_names(mesh_settings: Any) -> set[str]:
-    """Selection names stored as values in mesh settings: ``structured_surfaces`` (a list
-    of names) and each refinement's ``selection``."""
-    names: set[str] = set()
-    if not isinstance(mesh_settings, dict):
-        return names
-    surfaces = mesh_settings.get("structured_surfaces")
-    if isinstance(surfaces, list):
-        names |= {s for s in surfaces if isinstance(s, str)}
-    for refinement in mesh_settings.get("refinements") or []:
-        if isinstance(refinement, dict) and isinstance(refinement.get("selection"), str):
-            names.add(refinement["selection"])
-    return names
-
-
-def classify_change(before: dict[str, Any], after: dict[str, Any]) -> str:
-    """Return what a change between two model JSONs invalidates.
-
-    Parameters
-    ----------
-    before, after : dict
-        Model JSON data.
-
-    Returns
-    -------
-    {"none", "results", "mesh", "geometry"}
-        ``"geometry"`` invalidates geometry, mesh and results; ``"mesh"`` mesh and
-        results; ``"results"`` only results; ``"none"`` nothing.
-    """
-    a, b = _comparable(before), _comparable(after)
-    if a == b:
-        return "none"
-    if a.get("geometry") != b.get("geometry"):
-        return "geometry"
-    if a.get("mesh_settings") != b.get("mesh_settings") or a.get("analysis") != b.get(
-        "analysis"
-    ):
-        return "mesh"
-    used = (
-        _dict_keys(a.get("mesh_settings"))
-        | _dict_keys(b.get("mesh_settings"))
-        | _mesh_selection_names(a.get("mesh_settings"))
-        | _mesh_selection_names(b.get("mesh_settings"))
-    )
-    sa, sb = a["selections"], b["selections"]
-    if any(sa.get(n) != sb.get(n) for n in used & (set(sa) | set(sb))):
-        return "mesh"
-    return "results"
 
 
 class Document(QObject):
@@ -177,10 +118,12 @@ class Document(QObject):
         super().__init__(parent)
         self.undo_stack = QUndoStack(self)
         self.model: Model = model if model is not None else Model()
+        ensure_ids(self.model)
         self.path: Path | None = None
         self.built: BuiltGeometry | None = None
         self.mesh: Mesh | None = None
         self.results_path: Path | None = None
+        self.result_history: list[Path] = []
         self.geometry_stale = True
         self.mesh_stale = True
         self.results_stale = True
@@ -189,6 +132,7 @@ class Document(QObject):
         #: Counts replaced documents (:meth:`set_model`): work started for an earlier
         #: model must not be attached to a later one.
         self.generation = 0
+        self.revision = 0
         #: Counts edits (also undo/redo) that changed the selections; a background build
         #: that started before the latest one has stale selection tags.
         self.selection_revision = 0
@@ -231,10 +175,40 @@ class Document(QObject):
         before = _dumps(to_json(self.model))
         working = from_json(json.loads(before))
         mutate(working)
+        ensure_ids(working)
         after = _dumps(to_json(working))
         if after == before:
             return False
         self.undo_stack.push(ModelEditCommand(self, text, before, after, merge_key))
+        return True
+
+    def preview_edit(self, text: str, mutate: Callable[[Model], None]) -> EditPreview:
+        """Preview a grouped edit without mutating the document or undo stack (F20)."""
+        return _preview_edit(
+            self.model, mutate, base_revision=self.revision, description=text
+        )
+
+    def commit_preview(self, preview: EditPreview, merge_key: str | None = None) -> bool:
+        """Commit a preview as one undo step after verifying the document revision.
+
+        Raises
+        ------
+        ModelError
+            If the document has been edited since ``preview`` was generated.
+        """
+        if self.revision != preview.base_revision:
+            raise ModelError(
+                f"stale edit preview: expected revision {preview.base_revision}, "
+                f"but document is at revision {self.revision}"
+            )
+        if not preview.changed:
+            return False
+        self.undo_stack.push(
+            ModelEditCommand(
+                self, preview.description or "Grouped edit",
+                preview.before_json, preview.after_json, merge_key,
+            )
+        )
         return True
 
     def apply_snapshot(self, snapshot: str, previous: str) -> None:
@@ -249,6 +223,7 @@ class Document(QObject):
         """
         data = json.loads(snapshot)
         before = json.loads(previous)
+        self.revision += 1
         change = classify_change(before, data)
         if before.get("selections") != data.get("selections"):
             self.selection_revision += 1
@@ -396,11 +371,14 @@ class Document(QObject):
         self.undo_stack.clear()
         self.undo_stack.setClean()
         self.generation += 1
+        self.revision += 1
         self.model = model
+        ensure_ids(self.model)
         self.path = Path(path) if path is not None else None
         self.built = None
         self.mesh = None
         self.results_path = None
+        self.result_history = []
         self._built_geometry = None
         self._built_selections = {}
         self._clear_stale(True, True, True)

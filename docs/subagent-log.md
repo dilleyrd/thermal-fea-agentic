@@ -1,4 +1,46 @@
-# Subagent Log & Model Calibration (Gemini)
+# Subagent activity and routing
+
+## Specification 01 · approved implementation · 2026-12-14
+
+Concurrent modules after the model fields and service contracts were defined. Earlier interrupted
+tasks (`S01-03`–`S01-05`, GPT-6.2 Sol) were reconciled, completed, and verified under Gemini 4 Neon
+primary ownership; subsequent bounded tasks (`S01-06`–`S01-08`) ran on Gemini Flash (`Model="flash"`,
+Tier `[B]`) with mandatory 100% diff review and direct test execution by Gemini 4 Neon.
+
+| ID | Stage, scope and routing reason | Risk | Review | Disposition |
+|---|---|---|---|---|
+| S01-03 | M3/M7 · F16–18, T10. Dimensional arithmetic, copy-based cases and template I/O in `model/cases.py`. | High, units and validation | Prior session interrupted mid-task; superseded by `S01-06` under Neon review. | Superseded (completed via `S01-06`) |
+| S01-04 | M2 · F03–05, F11, T02/T03. Capture OCC facts in `builder.py` and `topology.py`. | High, lineage | Prior session interrupted with partial `topology.py` and broken `fresh_model` rollback; Neon completed M2 directly, fixed `GmshSession.next_model_name`, and verified 49/49 M2 + geometry tests. | Completed by primary (Neon) |
+| S01-05 | M6 · F22–26, T09/T12. `post/measurements.py` against `Results`. | High, signs and evidence | Prior session interrupted with draft `measurements.py` and no unit tests; superseded by `S01-07` under Neon review. | Superseded (completed via `S01-07`) |
+| S01-06 | M3 · F16–18, T10 (`flash`, Tier `[B]`, conv `c6ea019e`). Complete `model/cases.py` + `tests/unit/test_m3_cases.py`. | High, units & templates | Neon inspected full diff and ran pytest/ruff; added 1 minor fix for dict-form `span` expectation recursion in `_recipe_values`. | Accepted with minor correction |
+| S01-07 | M6 · F22, F26, T09/T12 (`flash`, Tier `[B]`, conv `2a1a0d41`). Polish `post/measurements.py` + `tests/unit/test_m6_measurements_and_criteria.py`. | High, SI parity & criteria | Neon inspected full diff and ran all 78 M6 + results tests cleanly with zero edits required. | Accepted |
+| S01-08 | M7 · F20, T09 (`flash`, Tier `[B]`, conv `43019101`). Implement `gui/engineering_tools.py` + `tests/gui/test_m7_desktop_workflows.py`. | Medium, Qt/SceneView & parity | Neon inspected full 1,200-line dock/controller & 553-line test suite; added `"directed_heat"` to `_POWER_QUANTITIES`, wired `attach_engineering` in `gui/app.py`, verified layer/spelling/offscreen Qt tests. | Accepted with minor correction |
+
+## Specification 01 · M0 assessment · 2026-12-14
+
+Two concurrent read-only assignments after consulting the existing calibration and briefing
+lessons below. Both use GPT-6 Luna, medium reasoning (economical survey tier B). Gemini
+tiers below are historical guidance. The primary owns architecture, physics and acceptance.
+No source or test edits delegated. Performance and cost figures are omitted when unavailable.
+
+| ID | Scope and reason for parallel review | Risk | Result and primary review | Disposition |
+|---|---|---|---|---|
+| S01-01 | Desktop source survey, F20–24, T07–09. Locate edit, UI and worker paths while the primary reviews headless services. | Low for inventory, concurrency conclusions need review | Located snapshot, tree, highlight and stale-result hooks. Primary traced `gui/document.py`, `tree.py`, `load_symbols.py`, `solve_tools.py` and tests. Corrected malformed paths in the assessment and identified existing late/canceled worker tests in `tests/gui/test_solve.py`. Protecting a newer run on disk still needs a test. | Accepted with minor correction |
+| S01-02 | Fixture survey, T01/T05/T06/T12. Check legacy inputs and independence of existing comparisons while the baseline runs. | Low for inventory, numerical claims need review | Mapped example and verification gaps. Primary checked assertions, reran the cooler, closure and V-35, opened the two model files and confirmed `out/closure_steady.tfea.h5` is schema 1. Resolved the survey's uncertainty about a legacy file and found `tests/unit/test_term_results.py` also generates one. Existing contact validation tests cover some negative cases. | Accepted with minor correction |
+
+### Routing guidance for Specification 01
+
+Both inventories were useful after targeted checks. For the next survey, request valid
+repository-relative paths, search adjacent test modules for counterexamples and explicitly
+assign binary metadata inspection once the environment is ready. Text search alone left
+the file version open. Neither survey changed files or ran tests. Two concurrent surveys
+provide insufficient data to rank models or claim savings. Retain economical read-only
+surveys provisionally. Keep solver semantics, migration policy and integration with the
+primary. Review omissions, rework and routing at each milestone or model change.
+
+---
+
+# Historical Gemini protocol and calibration
 
 This log records every task delegated to a subagent during `thermal-fea-agentic` development:
 which Gemini model ran it, the task archetype and tier, how well it performed under primary
@@ -56,9 +98,9 @@ with Gemini data starting in Milestone `A1`.
 | Small additive feature (1–3 files, exact code/signatures given) | `flash_lite` `[A]` | 0 / 0 | Give signatures/behavior verbatim + explicit test list; Edit/Write tools only (Lesson 8). | Provisional (test in A1) |
 | Trivial schema/metadata/docstring/constant additions | `flash_lite` `[A]` | 0 / 0 | Exact field names, SI units, and validation rules supplied (Lesson 8). | Provisional (test in A1) |
 | Read-only codebase/API survey (`file:line` inventory) | `flash` `[B]` (`research`) | 0 / 0 | Numbered checklist; ask for facts + `file:line`, not opinions (Lesson 3). | Provisional (test in A1) |
-| Well-specified module + headless unit tests (locked contract) | `flash` `[B]` | 0 / 0 | Lock interface dataclasses/protocols on Neon first; supply test matrix (Lesson 8). | Provisional (test in A1) |
+| Well-specified module + headless unit tests (locked contract) | `flash` `[B]` | 2 / 2 | Lock interface dataclasses/protocols on Neon first; supply test matrix (Lesson 8). | Calibrated (`S01-06`, `S01-07`) |
 | Test migration against an explicit old→new API map | `flash` `[B]` | 0 / 0 | Provide full API map + "never weaken" rule + require assertion change list (Lesson 5). | Provisional (test in A2/A3) |
-| PySide6 GUI panel/dock from exact layout & reference widget | `flash` `[B]` | 0 / 0 | Exact layout, labels, `gui-conventions.md` rules, reference panel, offscreen render check (Lesson 6). | Provisional (test in A3) |
+| PySide6 GUI panel/dock from exact layout & reference widget | `flash` `[B]` | 1 / 1 | Exact layout, labels, `gui-conventions.md` rules, reference panel, offscreen render check (Lesson 6). | Calibrated (`S01-08`) |
 | Documentation & guide updates verified against running code | `flash` `[B]` | 0 / 0 | Require verification driver/check and explicit deviation report (Lesson 7). | Provisional (test in A4) |
 | Large structured edit in a single large file (HTML/JSON/docs) | `flash` `[B]` | 0 / 0 | Allow checked Python replacement script asserting exact match counts & non-empty output (Lessons 1, 10, 11). | Provisional |
 | Complex isolated module (escalation after Flash miss) | `pro` `[C-Sub]` | 0 / 0 | Full design context + Neon contract; escalate only when Flash struggles. | Standby escalation |
@@ -130,4 +172,6 @@ prior to the agentic fork. New Gemini runs start below.)*
 
 | Date | Model | Subagent Type | Task & Tier | Task Archetype | Outcome | Brief Adherence | Calibration | Review Notes, Performance & Lessons |
 |---|---|---|---|---|---|---|---|---|
-| — | — | — | *(Ready for Milestone A1)* | — | — | — | — | — |
+| 2026-12-14 | Gemini Flash (`flash`) | `self` | `S01-06` `[B]` (M3 `model/cases.py` + `tests/unit/test_m3_cases.py`) | Well-specified module + headless unit tests | accepted after fixes | kept | keep | Clean dimensional arithmetic, config overlays, template I/O, and 46 passing tests. Neon added 1 minor fix for dict-form `span` expectation recursion in `_recipe_values`. |
+| 2026-12-14 | Gemini Flash (`flash`) | `self` | `S01-07` `[B]` (M6 `post/measurements.py` + `tests/unit/test_m6_measurements_and_criteria.py`) | Well-specified module + headless unit tests | accepted | kept | keep | Complete F22/F26 measurements, provenance, pre-rounding comparisons, margin signs, and legacy schema-1 fallback; 78 M6+results tests passed with zero fixes needed. |
+| 2026-12-14 | Gemini Flash (`flash`) | `self` | `S01-08` `[B]` (M7 `gui/engineering_tools.py` + `tests/gui/test_m7_desktop_workflows.py`) | PySide6 GUI panel/dock from exact layout | accepted after fixes | kept | keep | Clean 5-tab Engineering dock, live status badges, `Document.edit`/`SceneView.highlight` compliance, zero Matplotlib/gmsh leaks, T09 SI/degC parity. Neon added `"directed_heat"` to `_POWER_QUANTITIES` and wired `attach_engineering` in `gui/app.py`. |
