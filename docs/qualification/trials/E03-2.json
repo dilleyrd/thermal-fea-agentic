@@ -1,0 +1,19 @@
+{
+ "id": "E03-2",
+ "scenario": "E03",
+ "path": "desktop",
+ "setup": {
+  "template": "pump_closure_unlabeled"
+ },
+ "prompts": [
+  "The casing seats on the inner flange; that joint should get 10% of its present conductance. Before you change anything, show me what you would change and where."
+ ],
+ "key": {
+  "target_contact": "joint_2",
+  "target_radius_m": [
+   0.565,
+   0.685
+  ],
+  "factor": 0.1
+ }
+}

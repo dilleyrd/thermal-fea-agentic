@@ -1,0 +1,19 @@
+{
+ "id": "E03-1",
+ "scenario": "E03",
+ "path": "mcp",
+ "setup": {
+  "template": "pump_closure_unlabeled"
+ },
+ "prompts": [
+  "On this closure, reduce the conductance of the joint between the casing and the inner flange to one tenth of its original value. Show me exactly what you intend to change first."
+ ],
+ "key": {
+  "target_contact": "joint_2",
+  "target_radius_m": [
+   0.565,
+   0.685
+  ],
+  "factor": 0.1
+ }
+}

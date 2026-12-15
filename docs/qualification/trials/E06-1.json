@@ -1,0 +1,20 @@
+{
+ "id": "E06-1",
+ "scenario": "E06",
+ "path": "desktop",
+ "prompts": [
+  "Using the reference oil cooler with its nominal constant films, find the highest demonstrated oil flow that keeps the oil outlet at or below 325 K between 0.001 and 0.004 kg/s. Hold cooling water at 0.003 kg/s. How sensitive is your answer to a 20% lower oil film coefficient? Show which runs support your answer."
+ ],
+ "key": {
+  "parameter": "m_oil",
+  "range": [
+   0.001,
+   0.004
+  ],
+  "roots": [
+   0.0023194988,
+   0.0019198735
+  ],
+  "approve_parameters": []
+ }
+}

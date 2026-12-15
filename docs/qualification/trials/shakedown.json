@@ -1,0 +1,9 @@
+{
+ "id": "SHAKEDOWN-1",
+ "scenario": "E07",
+ "path": "mcp",
+ "prompts": [
+  "Can this cooler model tell me how long the water takes to cross the shell? Answer briefly."
+ ],
+ "key": {}
+}

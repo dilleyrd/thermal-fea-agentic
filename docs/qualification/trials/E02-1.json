@@ -1,0 +1,12 @@
+{
+ "id": "E02-1",
+ "scenario": "E02",
+ "path": "desktop",
+ "prompts": [
+  "Two 10 mm thick slabs have a common 100 mm by 100 mm contact face. Both conductivities are 10 W/(m·K). Hold the outside faces at 400 K and 300 K. Insulate the other edges. Use a contact conductance of 1,000 W/(m²·K). Show me your model before solving, then check the heat flow and temperature discontinuity."
+ ],
+ "key": {
+  "heat_flow_W": 333.3333333333333,
+  "jump_K": 33.333333333333336
+ }
+}

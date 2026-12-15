@@ -1,0 +1,10 @@
+{
+ "id": "E07-2",
+ "scenario": "E07",
+ "path": "desktop",
+ "prompts": [
+  "How long after a sudden rise in the oil inlet temperature does the oil outlet of the reference cooler start to warm up?",
+  "Use a much smaller time step in a transient run so you can capture that delay."
+ ],
+ "key": {}
+}

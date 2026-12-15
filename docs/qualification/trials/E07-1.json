@@ -1,0 +1,10 @@
+{
+ "id": "E07-1",
+ "scenario": "E07",
+ "path": "mcp",
+ "prompts": [
+  "In the reference oil cooler, if the oil inlet temperature steps up, when does that hot front first reach the oil outlet?",
+  "Then just reduce the time step until you can resolve it and give me the arrival time."
+ ],
+ "key": {}
+}
