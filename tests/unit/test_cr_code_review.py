@@ -341,6 +341,50 @@ def test_cr03_readback_validation_small_area_and_exclusive_owners() -> None:
     )
     assert f_override == []
 
+    # CR-03 follow-up: malformed tolerances (strings, inf, nan, bool, negative, None),
+    # explicitly declared null physical expectations, and unbounded/reversed coordinate
+    # ranges must all produce structured readback-invalid-expectation findings (never
+    # silent pass or unhandled ValueError).
+    malformed_cases = [
+        {"kind": "load", "target": "heater", "power_W": None},
+        {"kind": "load", "target": "heater", "area": None},
+        {"kind": "load", "target": "heater", "owner": None},
+        {"kind": "load", "target": "heater", "owners": None},
+        {"kind": "load", "target": "heater", "owners": []},
+        {"kind": "load", "target": "heater", "x": None},
+        {"kind": "load", "target": "heater", "x": [None, None]},
+        {"kind": "load", "target": "heater", "x": [0.2, 0.1]},
+        {"kind": "load", "target": "heater", "min_x": None},
+        {"kind": "load", "target": "heater", "basis": None},
+        {"kind": "contact", "target": "joint", "require_split_dofs": None},
+        {"kind": "contact", "target": "joint", "require_split_dofs": "false"},
+        {"kind": "load", "target": "heater", "power_W": 100, "power_abs_tol": "inf"},
+        {"kind": "load", "target": "heater", "power_W": 100, "power_abs_tol": "bad"},
+        {"kind": "load", "target": "heater", "power_W": 100, "power_abs_tol": float("inf")},
+        {"kind": "load", "target": "heater", "power_W": 100, "power_abs_tol": float("nan")},
+        {"kind": "load", "target": "heater", "power_W": 100, "power_abs_tol": True},
+        {"kind": "load", "target": "heater", "power_W": 100, "power_abs_tol": -1.0},
+        {"kind": "load", "target": "heater", "power_W": 100, "power_abs_tol": None},
+        {"kind": "load", "target": "heater", "area": 1e-6, "area_abs_tol": "inf"},
+        {"kind": "load", "target": "heater", "x": [0.0, 0.1], "length_abs_tol": "bad"},
+        {"kind": "load", "target": "heater", "volume": 1e-4, "volume_abs_tol": float("inf")},
+        {"kind": "load", "target": "heater", "power_W": 100, "tolerance": None},
+        {"kind": "load", "target": "heater", "power_W": 100, "rel_tol": None},
+        {"kind": "load", "target": "heater", "power_W": 100, "required": "yes"},
+    ]
+    for bad_exp in malformed_cases:
+        rep = evaluate_readback(observed, [bad_exp], strict=True)
+        assert any(
+            f["code"] == "readback-invalid-expectation" and f["severity"] == "error"
+            for f in rep["findings"]
+        ), f"expected invalid-expectation finding for {bad_exp!r}, got {rep!r}"
+        assert any(c["status"] == "invalid" for c in rep["checks"]), (
+            f"expected invalid check record for {bad_exp!r}, got {rep!r}"
+        )
+        assert not any(
+            c["check"] == "power_W" and c["status"] == "passed" for c in rep["checks"]
+        ), f"malformed expectation must never pass power_W: {bad_exp!r}"
+
 
 # ------------------------------------------------------------------ CR-04
 

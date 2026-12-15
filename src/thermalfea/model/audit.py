@@ -1304,7 +1304,22 @@ def evaluate_readback(
 
         kind = str(exp.get("kind", "load"))
         target = str(exp.get("target", exp.get("name", "")))
-        required = bool(exp.get("required", True))
+        raw_required = exp.get("required", True)
+        if not isinstance(raw_required, bool):
+            findings.append({
+                "severity": "error",
+                "code": "readback-invalid-expectation",
+                "kind": kind,
+                "name": target,
+                "message": (
+                    f"invalid required flag {raw_required!r} on {kind} {target!r}; expected bool"
+                ),
+            })
+            checks.append({
+                "kind": kind, "target": target, "check": "required", "status": "invalid"
+            })
+            continue
+        required = raw_required
         sev = "error" if (strict or required) else "warning"
 
         if kind not in _READBACK_KIND_CHECKS:
@@ -1321,65 +1336,68 @@ def evaluate_readback(
             checks.append({"kind": kind, "target": target, "check": "kind", "status": "invalid"})
             continue
 
-        # Validate tolerance & mode metadata cleanly.
-        explicit_tol = exp.get("tolerance")
-        if explicit_tol is not None and (
-            not _is_real_number(explicit_tol) or float(explicit_tol) < 0
+        # Validate every declared tolerance (generic and quantity-specific) as finite >= 0.
+        tol_invalid = False
+        for tol_key in (
+            "tolerance",
+            "rel_tol",
+            "length_abs_tol",
+            "area_abs_tol",
+            "volume_abs_tol",
+            "power_abs_tol",
         ):
-            findings.append({
-                "severity": sev,
-                "code": "readback-invalid-expectation",
-                "kind": kind,
-                "name": target,
-                "message": f"invalid tolerance {explicit_tol!r} on {kind} {target!r}",
-            })
-            checks.append({
-                "kind": kind, "target": target, "check": "tolerance", "status": "invalid"
-            })
+            if tol_key in exp:
+                raw_tol = exp[tol_key]
+                if not _is_real_number(raw_tol) or float(raw_tol) < 0.0:
+                    findings.append({
+                        "severity": sev,
+                        "code": "readback-invalid-expectation",
+                        "kind": kind,
+                        "name": target,
+                        "message": (
+                            f"invalid {tol_key} {raw_tol!r} on {kind} {target!r}; "
+                            "expected a finite nonnegative number"
+                        ),
+                    })
+                    checks.append({
+                        "kind": kind, "target": target, "check": tol_key, "status": "invalid"
+                    })
+                    tol_invalid = True
+        if tol_invalid:
             continue
-        raw_rel = exp.get("rel_tol", 1e-6)
-        if not _is_real_number(raw_rel) or float(raw_rel) < 0:
-            findings.append({
-                "severity": sev,
-                "code": "readback-invalid-expectation",
-                "kind": kind,
-                "name": target,
-                "message": f"invalid rel_tol {raw_rel!r} on {kind} {target!r}",
-            })
-            checks.append({"kind": kind, "target": target, "check": "rel_tol", "status": "invalid"})
-            continue
-        rel_tol = float(raw_rel)
 
-        len_tol = float(
-            exp["length_abs_tol"]
+        explicit_tol = float(exp["tolerance"]) if "tolerance" in exp else None
+        rel_tol = float(exp["rel_tol"]) if "rel_tol" in exp else 1e-6
+        len_tol = (
+            float(exp["length_abs_tol"])
             if "length_abs_tol" in exp
             else (explicit_tol if explicit_tol is not None else _DEFAULT_LENGTH_ABS_TOL)
         )
-        area_tol = float(
-            exp["area_abs_tol"]
+        area_tol = (
+            float(exp["area_abs_tol"])
             if "area_abs_tol" in exp
             else (explicit_tol if explicit_tol is not None else _DEFAULT_AREA_ABS_TOL)
         )
-        vol_tol = float(
-            exp["volume_abs_tol"]
+        vol_tol = (
+            float(exp["volume_abs_tol"])
             if "volume_abs_tol" in exp
             else (explicit_tol if explicit_tol is not None else _DEFAULT_VOLUME_ABS_TOL)
         )
-        pwr_tol = float(
-            exp["power_abs_tol"]
+        pwr_tol = (
+            float(exp["power_abs_tol"])
             if "power_abs_tol" in exp
             else (explicit_tol if explicit_tol is not None else _DEFAULT_POWER_ABS_TOL)
         )
 
-        owner_mode = str(exp.get("owner_mode", "exclusive"))
-        if owner_mode not in ("exclusive", "member"):
+        raw_owner_mode = exp.get("owner_mode", "exclusive")
+        if not isinstance(raw_owner_mode, str) or raw_owner_mode not in ("exclusive", "member"):
             findings.append({
                 "severity": sev,
                 "code": "readback-invalid-expectation",
                 "kind": kind,
                 "name": target,
                 "message": (
-                    f"invalid owner_mode {owner_mode!r} on {kind} {target!r}; "
+                    f"invalid owner_mode {raw_owner_mode!r} on {kind} {target!r}; "
                     "expected 'exclusive' or 'member'"
                 ),
             })
@@ -1387,6 +1405,7 @@ def evaluate_readback(
                 "kind": kind, "target": target, "check": "owner_mode", "status": "invalid"
             })
             continue
+        owner_mode = raw_owner_mode
 
         allowed_checks = _READBACK_KIND_CHECKS[kind]
         unknown_keys = sorted(
@@ -1422,52 +1441,75 @@ def evaluate_readback(
         checks.append({"kind": kind, "target": target, "check": "exists", "status": "passed"})
 
         # Owner / owners check (exclusive by default; member opt-in).
-        if "owner" in exp and exp["owner"] is not None:
-            want = str(exp["owner"])
-            got = _observed_owners(kind, observed)
-            if got is None:
-                findings.append({
-                    "severity": sev,
-                    "code": "readback-unavailable",
-                    "kind": kind,
-                    "name": target,
-                    "message": f"compiled {kind} {target!r} has unavailable owner evidence",
-                })
-                checks.append({
-                    "kind": kind, "target": target, "check": "owner", "status": "unavailable"
-                })
-            else:
-                ok = (set(got) == {want}) if owner_mode == "exclusive" else (want in got)
-                if not ok:
-                    findings.append({
-                        "severity": sev,
-                        "code": "readback-owner-mismatch",
-                        "kind": kind,
-                        "name": target,
-                        "message": (
-                            f"compiled {kind} {target!r} is attached to owner(s) {got}, "
-                            f"expected {want!r} ({owner_mode})"
-                        ),
-                        "expected": want,
-                        "observed": got,
-                    })
-                    checks.append({
-                        "kind": kind, "target": target, "check": "owner", "status": "mismatch"
-                    })
-                else:
-                    checks.append({
-                        "kind": kind, "target": target, "check": "owner", "status": "passed"
-                    })
-
-        if "owners" in exp and exp["owners"] is not None:
-            raw_owners = exp["owners"]
-            if not isinstance(raw_owners, (list, tuple, set)):
+        if "owner" in exp:
+            raw_owner = exp["owner"]
+            if not isinstance(raw_owner, str) or not raw_owner.strip():
                 findings.append({
                     "severity": sev,
                     "code": "readback-invalid-expectation",
                     "kind": kind,
                     "name": target,
-                    "message": f"owners expectation on {kind} {target!r} must be a sequence",
+                    "message": (
+                        f"owner expectation on {kind} {target!r} must be a non-empty string, "
+                        f"got {raw_owner!r}"
+                    ),
+                })
+                checks.append({
+                    "kind": kind, "target": target, "check": "owner", "status": "invalid"
+                })
+            else:
+                want = raw_owner
+                got = _observed_owners(kind, observed)
+                if got is None:
+                    findings.append({
+                        "severity": sev,
+                        "code": "readback-unavailable",
+                        "kind": kind,
+                        "name": target,
+                        "message": f"compiled {kind} {target!r} has unavailable owner evidence",
+                    })
+                    checks.append({
+                        "kind": kind, "target": target, "check": "owner", "status": "unavailable"
+                    })
+                else:
+                    ok = (set(got) == {want}) if owner_mode == "exclusive" else (want in got)
+                    if not ok:
+                        findings.append({
+                            "severity": sev,
+                            "code": "readback-owner-mismatch",
+                            "kind": kind,
+                            "name": target,
+                            "message": (
+                                f"compiled {kind} {target!r} is attached to owner(s) {got}, "
+                                f"expected {want!r} ({owner_mode})"
+                            ),
+                            "expected": want,
+                            "observed": got,
+                        })
+                        checks.append({
+                            "kind": kind, "target": target, "check": "owner", "status": "mismatch"
+                        })
+                    else:
+                        checks.append({
+                            "kind": kind, "target": target, "check": "owner", "status": "passed"
+                        })
+
+        if "owners" in exp:
+            raw_owners = exp["owners"]
+            if (
+                not isinstance(raw_owners, (list, tuple, set))
+                or not raw_owners
+                or any(not isinstance(o, str) or not o.strip() for o in raw_owners)
+            ):
+                findings.append({
+                    "severity": sev,
+                    "code": "readback-invalid-expectation",
+                    "kind": kind,
+                    "name": target,
+                    "message": (
+                        f"owners expectation on {kind} {target!r} must be a non-empty "
+                        f"sequence of non-empty strings, got {raw_owners!r}"
+                    ),
                 })
                 checks.append({
                     "kind": kind, "target": target, "check": "owners", "status": "invalid"
@@ -1518,21 +1560,29 @@ def evaluate_readback(
             ("x", "x_min", "x_max"),
             ("y", "y_min", "y_max"),
         ):
-            if axis_key in exp and exp[axis_key] is not None:
+            if axis_key in exp:
                 rng = exp[axis_key]
-                if (
+                invalid_rng = (
                     not isinstance(rng, (list, tuple))
                     or len(rng) != 2
+                    or (rng[0] is None and rng[1] is None)
                     or (rng[0] is not None and not _is_real_number(rng[0]))
                     or (rng[1] is not None and not _is_real_number(rng[1]))
-                ):
+                    or (
+                        rng[0] is not None
+                        and rng[1] is not None
+                        and float(rng[0]) > float(rng[1])
+                    )
+                )
+                if invalid_rng:
                     findings.append({
                         "severity": sev,
                         "code": "readback-invalid-expectation",
                         "kind": kind,
                         "name": target,
                         "message": (
-                            f"{axis_key} bound on {kind} {target!r} must be a [min, max] pair"
+                            f"{axis_key} bound on {kind} {target!r} must be an ordered "
+                            f"[min, max] pair with at least one finite bound, got {rng!r}"
                         ),
                     })
                     checks.append({
@@ -1582,14 +1632,17 @@ def evaluate_readback(
             ("min_y", "y_min"),
             ("max_y", "y_max"),
         ):
-            if bound_key in exp and exp[bound_key] is not None:
+            if bound_key in exp:
                 if not _is_real_number(exp[bound_key]):
                     findings.append({
                         "severity": sev,
                         "code": "readback-invalid-expectation",
                         "kind": kind,
                         "name": target,
-                        "message": f"{bound_key} on {kind} {target!r} must be a finite number",
+                        "message": (
+                            f"{bound_key} on {kind} {target!r} must be a finite number, "
+                            f"got {exp[bound_key]!r}"
+                        ),
                     })
                     checks.append({
                         "kind": kind, "target": target, "check": bound_key, "status": "invalid"
@@ -1636,14 +1689,17 @@ def evaluate_readback(
             ("power_W", "integrated_power_W", "W", pwr_tol, "readback-power-mismatch"),
             ("thickness", "thickness", "m", len_tol, "readback-thickness-mismatch"),
         ):
-            if check_key in exp and exp[check_key] is not None and check_key in allowed_checks:
+            if check_key in exp and check_key in allowed_checks:
                 if not _is_real_number(exp[check_key]):
                     findings.append({
                         "severity": sev,
                         "code": "readback-invalid-expectation",
                         "kind": kind,
                         "name": target,
-                        "message": f"{check_key} on {kind} {target!r} must be a finite number",
+                        "message": (
+                            f"{check_key} on {kind} {target!r} must be a finite number, "
+                            f"got {exp[check_key]!r}"
+                        ),
                     })
                     checks.append({
                         "kind": kind, "target": target, "check": check_key, "status": "invalid"
@@ -1687,8 +1743,24 @@ def evaluate_readback(
                     })
 
         for str_key in ("basis", "mode", "material"):
-            if str_key in exp and exp[str_key] is not None and str_key in allowed_checks:
-                want = str(exp[str_key])
+            if str_key in exp and str_key in allowed_checks:
+                raw_str = exp[str_key]
+                if not isinstance(raw_str, str) or not raw_str.strip():
+                    findings.append({
+                        "severity": sev,
+                        "code": "readback-invalid-expectation",
+                        "kind": kind,
+                        "name": target,
+                        "message": (
+                            f"{str_key} on {kind} {target!r} must be a non-empty string, "
+                            f"got {raw_str!r}"
+                        ),
+                    })
+                    checks.append({
+                        "kind": kind, "target": target, "check": str_key, "status": "invalid"
+                    })
+                    continue
+                want = raw_str
                 got = observed.get(str_key)
                 if got is None:
                     findings.append({
@@ -1722,7 +1794,25 @@ def evaluate_readback(
                     })
 
         if "require_split_dofs" in exp and kind == "contact":
-            if exp.get("require_split_dofs"):
+            raw_split = exp["require_split_dofs"]
+            if not isinstance(raw_split, bool):
+                findings.append({
+                    "severity": sev,
+                    "code": "readback-invalid-expectation",
+                    "kind": kind,
+                    "name": target,
+                    "message": (
+                        f"require_split_dofs on {kind} {target!r} must be a boolean, "
+                        f"got {raw_split!r}"
+                    ),
+                })
+                checks.append({
+                    "kind": kind,
+                    "target": target,
+                    "check": "require_split_dofs",
+                    "status": "invalid",
+                })
+            elif raw_split:
                 if not observed.get("split_dofs_distinct"):
                     findings.append({
                         "severity": sev,
