@@ -1,5 +1,16 @@
 # Subagent activity and routing
 
+## Specification 02 · agentic application · from 2026-12-15
+
+Primary agent: Claude Opus 5.5 (Claude Code). Available delegates are Claude Sonnet 5.5,
+Claude Haiku 5.5 and Claude Opus 5.5 through the Claude Code `Agent` tool. Tier is given as
+model plus agent type. Durations and token counts are from the harness completion notices and
+are given only when observed. No monetary cost is available for subagents.
+
+| ID | Date · stage | Model · type | Task and requirement IDs | Routing reason · risk | Result and primary verification | Disposition · lesson |
+|---|---|---|---|---|---|---|
+| S02-01 | 12-15 · S0 | Sonnet 5.5 · Explore (read-only) | Inventory of the fixtures (cooler e-NTU, closure seat and seal, two-slab), the T01–T12 and CR-to-test map, the API surface, GUI threading and units, for the §1 entry checks | A bounded survey that ran in parallel with the baseline suite · low | Delivered a sectioned inventory with `path:line` (75 k tokens, 18 tool calls, 75 s). The primary checked `test_m5_audit_and_readback.py:28` (two-slab), `oil_cooler.py:175-226` (e-NTU), the closure contact sides in `test_spec01_acceptance.py:135-235` and the cooler template parameters, and all were correct. The flagged UNCERTAIN items were left uncertain, and none was wrong. | Accepted without correction · Sonnet Explore suits read-only surveys with explicit numbered questions; keep it. |
+
 ## Specification 01 · approved implementation · 2026-12-14
 
 Concurrent modules after the model fields and service contracts were defined. Earlier interrupted
