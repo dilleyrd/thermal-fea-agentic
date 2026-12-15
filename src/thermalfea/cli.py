@@ -126,7 +126,26 @@ def _parser() -> argparse.ArgumentParser:
         help="continue the transient run in the results file to the end time of the model",
     )
     solve.set_defaults(func=_solve)
+    worker = sub.add_parser("study-worker", help="(internal) run one isolated study solve job")
+    worker.add_argument("job", help="path of the job.json of a study run")
+    worker.set_defaults(func=lambda a: _study_worker(a.job))
+    mcp = sub.add_parser("mcp", help="serve a study to an MCP client over stdio "
+                         "(same options as thermalfea-mcp)")
+    mcp.add_argument("rest", nargs=argparse.REMAINDER)
+    mcp.set_defaults(func=lambda a: _mcp(a.rest))
     return parser
+
+
+def _study_worker(job: str) -> int:
+    from .study.worker import run_job
+
+    return run_job(job)
+
+
+def _mcp(rest: list[str]) -> int:
+    from .agent.mcp_server import main as mcp_main
+
+    return mcp_main(rest)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

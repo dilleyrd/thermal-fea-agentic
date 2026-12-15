@@ -28,6 +28,11 @@ frozen; its notes are archived in [archive/](archive/)). **Plan** [../PLAN.md](.
 | `74d6149` | S0: plan, entry checks (5 passed), log |
 | `5203e51` | S1: `thermalfea.study` core |
 | `f8fd694` | S2+S3: desktop Study workspace, providers, orchestrator, MCP server, overlap fix |
+| `720ade3` | S4 cooler: threshold search, planner/admission, stream changes, applicability |
+| `bcbf360` | S4 closure: partition, exclusion (collar), capability table, split template |
+| `c827ddd` | S5 replay: inspect saved, plan/authorize/replay, symbolic template recipes (SF-1) |
+| `898d317` | S5 governance (A12/A21), requirement integrity, refinement study, repeated-failure pause |
+| `a21b6da` | S5 owner review record (A35), desktop replay/inspect/review, E17/E20 desktop |
 
 ## Architecture map (new code)
 
@@ -50,14 +55,49 @@ frozen; its notes are archived in [archive/](archive/)). **Plan** [../PLAN.md](.
   - `study_tools.py`: controller, DocumentStore and loopback bridge.
   - `study_views.py`: the dock widget, delegated as S02-02.
 
-## Test status
+## Foundation findings (no foundation code changed)
+
+- **SF-1.** `api.instantiate_template` returns a materialized instance, so recipe references
+  such as `$r_in` become numbers. The study layer restores the symbolic recipes from the
+  template, and runs and read tools use `materialize_configuration`.
+- **SF-2.** The foundation `validate_model` (no build) refuses strict models. The study layer
+  validates against the built, materialized case instead.
+
+## Watch items
+
+- E06 once failed in a full spec02 run: the nominal search reported 4 attempts with no
+  bracket. It has not reproduced in five reruns. The vacuous-"bracketed" status bug it exposed
+  is fixed, and the test now prints per-sample errors if it recurs.
+
+## Test status (at `a21b6da`)
+
+- Full suite: **3,199 passed**, ruff clean.
+- `tests/spec02`: 51 passed. GUI Spec 02 tests: 23 passed.
+- E-test coverage, deterministic:
+  - Done: E02–E17 and E19–E24, with E18 the only gap.
+  - Pending: E01 (clean install), the live trials and blind evaluation (E18 and §9.1).
+
+## Older status
 
 - Full suite at `f8fd694`, before the overlap fix: **3,171 passed**.
 - `tests/spec02`: 27 passed.
 - `tests/gui/test_s2_desktop_u01.py`: 3 passed.
 - `tests/gui/test_study_views.py`: 17 passed.
 
-## Next actions
+## Next actions (S6)
+
+1. E01: install into a clean venv without extras, then with `[agent]`. Add a
+   `thermalfea study-worker` CLI command for the frozen build, and rebuild and smoke-test
+   `dist/`.
+2. Run Claude Code as the real external MCP client (configuration in `docs/agent/`).
+3. Live trial harness (`scripts/live_trials.py`): 12 trials, E02, E03, E06 and E07 × 3, on
+   both client paths. The third trial of each scenario is a blind variant from the evaluator
+   subagent.
+4. Traceability matrix A01–A35 and E01–E24, the §10 package, the owner HTML walkthrough and
+   the blank U01–U05 record (`study.review.to_html`), and the manual vs assisted cooler
+   comparison.
+
+## Earlier next actions
 
 1. **S4 cooler**
    - Wire `threshold.py` into a `threshold_search` tool, with an envelope required.
