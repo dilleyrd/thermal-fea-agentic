@@ -1,10 +1,94 @@
 # Continue — Specification 02 (agentic application)
 
-**Branch** `spec02-agentic` (local only; not pushed). **Foundation** `f4fc756` (Spec 01 v1.1,
+**Branch** `spec02-agentic` (pushed to origin; never merge into `main` without owner authorization). **Foundation** `f4fc756` (Spec 01 v1.1,
 frozen; its notes are archived in [archive/](archive/)). **Plan** [../PLAN.md](../PLAN.md).
 **Spec** [../02-ThermalFEA-Agentic-Engineering-v1.2.md](../02-ThermalFEA-Agentic-Engineering-v1.2.md).
 **Delegation log** [subagent-log.md](subagent-log.md). **Entry checks**
 [qualification/entry-checks.md](qualification/entry-checks.md).
+
+## START HERE (handoff for a new agent, as of `50bbbaf`, pushed)
+
+**Where things stand.** Spec 02 is implemented. The last work was the owner's decisions after
+set 3, which were deterministic only: budget estimation, authorization paths, pre-dispatch
+validation, recovery, E09 vertex edit, shapes, `continue_run`, `plot_quantity` and Locate side
+markers. Full suite: **3,250 passed**, ruff clean. The current status document is
+[qualification/readiness-report-rev2.md](qualification/readiness-report-rev2.md).
+
+**Standing owner constraints (latest instructions):**
+
+- **Do not run paid live inference trials, and do not increase spending.** USD 33.83 of 40 is
+  recorded in [qualification/spend-ledger.json](qualification/spend-ledger.json).
+- **Never modify recorded qualification results or adjudications.** Append new owner rulings
+  as OD-n in [qualification/adjudications.md](qualification/adjudications.md). The release
+  threshold stays at 11/12.
+- **Leave engineering acceptance and the U01–U05 record blank.** The owner is doing
+  exploratory human evaluation.
+- **Commit locally; push only when asked; never merge into `main`.**
+- **Delegate economically.** Use Sonnet subagents for isolated modules with locked contracts.
+  The primary agent verifies every result and logs it in [subagent-log.md](subagent-log.md);
+  the next ID is **S02-11**. Write that file with utf-8: a cp1252 write once truncated it. It
+  must stay larger than about 30 KB.
+
+**Qualification status (frozen):**
+
+| Set | Automated | Adjudicated |
+|---|---|---|
+| 1 | 4/12 | — |
+| 2 | 9/12 | 11/11 valid |
+| 3 | 9/12 | 9/11 valid |
+
+- E02-3-v3 is a fail, classified as client or infrastructure (OD-4).
+- Blind evaluation (E18): round 3 scored 2/4.
+- The threshold is **not met**.
+
+**Open items, if the owner asks:**
+
+- a further live set, which needs new authorization (about USD 12–14 per set; the runner is
+  `scripts/run_trial_set.py`, the harness `scripts/live_trials.py`);
+- remaining limits:
+  - polygon parts cannot be partitioned;
+  - the Study dock has no interactive plot panel;
+  - contact sides are marked, not shaded;
+  - J01 is absent.
+
+**Run the tests (Git Bash):**
+
+```
+export QT_QPA_PLATFORM=offscreen MPLBACKEND=Agg OMP_NUM_THREADS=1
+.venv/Scripts/python.exe -m pytest -p no:faulthandler -p no:cacheprovider -q   # ~4 min
+.venv/Scripts/ruff.exe check .
+```
+
+There is no `--timeout` plugin. The package forbids `print` (`tests/unit/test_layers.py`); use
+`logging`.
+
+**Key new code (S7):**
+
+| File | Content |
+|---|---|
+| `study/budget.py` | Estimator |
+| `study/tools.py` | `threshold_search` (validation and the envelope decision with `grant_recommended`, `grant_requested` and `decline`), `validate_measure`, `estimate_budget`, `plot_quantity`, `continue_run`, `propose_vertex_edit` with `_reidentify`, and `get_study_status` (`recent_operations`, `reconciled_after_interruption`) |
+| `study/analyst.py` | `answer_decision` grants and sets limits to exactly the authorization |
+| `study/session.py` | `reconcile_interrupted` (the ledger stores pid and marks) |
+| `agent/mcp_server.py` | Calls `reconcile_interrupted` on start |
+| `study/plots.py`, `study/build.py` | Shapes and plots (S02-09, S02-10) |
+| `study/inspect.py` | `side_markers` |
+| `gui/study_tools.py` | `show_sides` |
+| `scripts/live_trials.py` | `choose_envelope_candidate`, `classify_turn`, `recovery_prompt`, one safe resume |
+
+Tests: `tests/spec02/test_s7_*.py`.
+
+**Commits after `a21b6da`:**
+
+| Commit | Content |
+|---|---|
+| `e894e48` | Corrective work after set 2 |
+| `7c64cb0` and `3c79de5` | Set-3 freeze and blind seals |
+| `4da820a` | Set-3 report |
+| `4525daf` | Plan status |
+| `50bbbaf` | Owner decisions after set 3 (this round) |
+
+The sections below are history.
 
 ## Owner decisions (2026-12-15)
 
@@ -76,7 +160,7 @@ frozen; its notes are archived in [archive/](archive/)). **Plan** [../PLAN.md](.
   bracket. It has not reproduced in five reruns. The vacuous-"bracketed" status bug it exposed
   is fixed, and the test now prints per-sample errors if it recurs.
 
-## Test status (at `a21b6da`)
+## Test status (historical, at `a21b6da`; current: 3,250 passed at `50bbbaf`)
 
 - Full suite: **3,199 passed**, ruff clean.
 - `tests/spec02`: 51 passed. GUI Spec 02 tests: 23 passed.

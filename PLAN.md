@@ -1,6 +1,6 @@
 # Specification 02 implementation plan
 
-**Status (end of 12-15):**
+**Status (current; handoff in [docs/CONTINUE.md](docs/CONTINUE.md) → START HERE):**
 
 - S0–S5 are complete and verified deterministically.
 - S6 delivered E01, the external client, the frozen build, two live sets, the blind
@@ -15,7 +15,7 @@
 **Governing text:** [02-ThermalFEA-Agentic-Engineering-v1.2.md](02-ThermalFEA-Agentic-Engineering-v1.2.md).
 **Authorized foundation:** `f4fc756412290e6264fe96926643d9312529388c` (Specification 01 v1.1 plus
 CR-01–CR-07). **Branch:** `spec02-agentic`, starting with `38bd994`, which preserves the
-pre-existing Spec 01 freeze notes and adds the spec. Nothing is pushed. The Spec 01 plan and
+pre-existing Spec 01 freeze notes and adds the spec. The branch is pushed to origin (not merged). The Spec 01 plan and
 traceability are archived in [docs/archive/](docs/archive/).
 
 Owner decisions on 2026-12-15:
