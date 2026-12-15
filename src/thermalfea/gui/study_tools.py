@@ -292,6 +292,7 @@ class StudyController(QObject):
         self.dock.setWidget(self.dock_widget)
         self.open_run_command: Callable[[Path], Any] = self._spawn_viewer
         self.build_geometry: Callable[[], None] | None = None
+        self.open_url: Callable[[Any], Any] = QDesktopServices.openUrl
         self._wire()
         self._timer = QTimer(self)
         self._timer.setInterval(500)
@@ -333,6 +334,10 @@ class StudyController(QObject):
                            (None, None),
                            ("Assistant &settings…", self.assistant_settings),
                            ("Allow e&xternal assistants to attach", "bridge"),
+                           (None, None),
+                           ("&Inspect saved results", self.inspect_saved),
+                           ("&Replay in a new study…", self.replay_dialog),
+                           ("Owner &review record…", self.review_record),
                            ("Show study &workspace", self.show)):
             if text is None:
                 menu.addSeparator()
@@ -720,6 +725,85 @@ class StudyController(QObject):
             self.study.session, channel="desktop", analyst=os.environ.get("USERNAME", "analyst"),
             subject=verdict_id, decision=decision, rationale=rationale, verdict_id=verdict_id))
 
+    # ---------------------------------------------------------- replay/review
+    def inspect_saved(self) -> dict[str, Any] | None:
+        """Read the saved evidence with zero solves and summarize it (A34)."""
+        if self.study is None:
+            return None
+        from thermalfea.study import replay
+
+        out = replay.inspect_saved(self.study.record)
+        lines = [f"{r['label']}: {r['state']}"
+                 + ("" if r["results_available"] or r["state"] != "complete"
+                    else " (results file missing)") for r in out["runs"]]
+        lines += [f"Method {m['method']} {m.get('version', '')}: "
+                  + ("unchanged" if m.get("compatible") else m.get("message", "changed"))
+                  for m in out["methods"]]
+        self.dock_widget.append_message(
+            "system", "Saved evidence (no solve was run):\n" + "\n".join(lines or ["none"])
+            + ("\nGaps: " + "; ".join(out["gaps"]) if out["gaps"] else ""))
+        return out
+
+    def replay_into(self, target_path: str | Path, *, confirm: Callable[[str], bool]
+                    ) -> dict[str, Any] | None:
+        """Plan, show, authorize (analyst) and run a replay into an isolated new study."""
+        if self.study is None:
+            return None
+        from thermalfea.study import replay
+
+        source = self.study.record.root
+        p = replay.plan(self.study.record)
+        text = (f"Replay {len(p['steps'])} recorded step(s) and {p['estimate']['solves']} "
+                f"solve(s) into a new study without the assistant.\n"
+                + ("Prior decisions applied as recorded: " + "; ".join(
+                    str(d["question"]) for d in p["prior_decisions"]) + "\n"
+                   if p["prior_decisions"] else "")
+                + ("Blocked: " + "; ".join(p["blockers"]) + "\n" if p["blockers"] else "")
+                + "Earlier approvals and spending authority are not transferred. Continue?")
+        if not confirm(text):
+            return None
+        target = open_study(target_path, create=True,
+                            title=self.study.record.data["title"] + " (replay)")
+        try:
+            replay.authorize(target.record, p, channel="desktop")
+            out = replay.replay(source, target, p)
+        finally:
+            target.close()
+        msg = (f"Replay {out['status'].replace('_', ' ')}: "
+               + ", ".join(f"{r.get('label')}: {r.get('status')}" for r in out["runs"])
+               + (f". Stopped at step {out['checkpoint']['seq']}: "
+                  f"{out['checkpoint']['message']}" if out.get("checkpoint") else ""))
+        self.dock_widget.append_message("system", msg + f"\nNew study: {target_path}")
+        return out
+
+    def replay_dialog(self) -> None:
+        if self.study is None:
+            return
+        folder = QFileDialog.getExistingDirectory(self.window, "Folder for the replayed study")
+        if not folder:
+            return
+        name = self.study.record.root.stem + " replay" + SUFFIX
+        self.replay_into(Path(folder) / name, confirm=lambda text: QMessageBox.question(
+            self.window, "Replay in a new study", text) == QMessageBox.StandardButton.Yes)
+
+    def review_record(self) -> Path | None:
+        """Create (or open) the blank owner review record beside the study (A35)."""
+        if self.study is None:
+            return None
+        from thermalfea.study import review
+
+        folder = self.study.record.root / "owner-review"
+        path = folder / "owner-review.json"
+        rec = review.load(path) if path.is_file() else review.blank(
+            {"study": self.study.record.data["study_id"]})
+        review.save(rec, path)
+        page = folder / "owner-review.html"
+        page.write_text(review.to_html(rec), "utf-8")
+        from PySide6.QtCore import QUrl
+
+        self.open_url(QUrl.fromLocalFile(str(page)))
+        return page
+
     # ---------------------------------------------------------------- bridge
     def execute_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         """Run one tool as the desktop agent does (gmsh thread, or GUI thread inline)."""
@@ -788,7 +872,7 @@ class StudyController(QObject):
         target = self.study.record.root / path / "assessment.md"
         from PySide6.QtCore import QUrl
 
-        QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
+        self.open_url(QUrl.fromLocalFile(str(target)))
 
     def _poll(self) -> None:
         if self.study is None:
