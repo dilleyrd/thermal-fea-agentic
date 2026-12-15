@@ -174,3 +174,16 @@ def test_e16_planner_bounds_unknown_estimate_exhaustion_and_timeout(cooler):
     assert st["state"] == "timeout"
     found = cooler.call("verify_run", {"run_id": run["run_id"]})["findings"]
     assert found[0]["status"] == "unresolved"
+
+
+def test_a26_calibration_evidence_reused_as_validation_blocks_the_recommendation(cooler):
+    run = cooler.call("run_case", {"operation_id": "r", "label": "nominal",
+                                   "wait_s": 120})["run"]
+    reqs = [{"name": "outlet", **REQ_T, "evidence_id": "rig-test-7",
+             "evidence_role": "calibration"},
+            {"name": "outlet check", **REQ_T, "evidence_id": "rig-test-7",
+             "evidence_role": "validation"}]
+    table = cooler.call("evaluate_requirements", {"run_ids": [run["run_id"]],
+                                                  "requirements": reqs})["tables"][0]
+    assert table["overall"]["status"] == "insufficient_evidence"
+    assert any("calibration" in b for b in table["overall"]["blockers"])

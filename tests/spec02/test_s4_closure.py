@@ -164,11 +164,11 @@ def test_e21_partition_required_then_partition_and_exclude(study):
     assert ex["proposal"]["targets"][0]["removed_area_m2"] == pytest.approx(0.005)
 
 
-def test_e21_parameter_driven_part_is_not_partitioned(study):
-    study.call("instantiate_template", {"operation_id": "t", "template": "oil_cooler"})
-    out = study.call("propose_partition", {"operation_id": "p", "part": "Copper Tube",
-                                           "axis": "y", "at": {"value": 1, "unit": "m"}})
-    assert out["status"] == "error" and "oil_cooler_split" in out["message"]
+def test_e21_non_rectangular_part_is_not_partitioned(study):
+    study.call("instantiate_template", {"operation_id": "t", "template": "pump_closure"})
+    out = study.call("propose_partition", {"operation_id": "p", "part": "casing",
+                                           "axis": "y", "fraction": 0.5})
+    assert out["status"] == "error" and "not a single rectangle" in out["message"]
 
 
 def test_e07_transport_limit_is_stated_by_the_application(study):

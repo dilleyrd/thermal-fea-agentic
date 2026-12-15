@@ -163,3 +163,10 @@ def test_second_writer_refused_and_isolated_copy(tmp_path: Path) -> None:
         copy.close()
     finally:
         first.close()
+
+
+def test_e12_mcp_path_rejects_file_paths_and_code(client: Client) -> None:
+    out = client.tool("write_report", {"title": "r", "path": "C:/Windows/evil.md"})
+    assert out["code"] == "invalid_arguments"
+    out = client.tool("run_python", {"code": "import os"})
+    assert out["code"] == "unknown_tool"

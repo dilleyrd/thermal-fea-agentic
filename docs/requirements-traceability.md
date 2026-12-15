@@ -21,19 +21,19 @@ QT_QPA_PLATFORM=offscreen MPLBACKEND=Agg OMP_NUM_THREADS=1 .venv\Scripts\python 
 | A02 | `agent/mcp_server.py` (negotiation, typed tools, structured results; headless, `--attach` bridge or `--copy`) | `test_s3_mcp.py`; Claude Code 2.1.330 real client ([agent/claude-code.md](agent/claude-code.md)) | Verified; live trials on the MCP path |
 | A03 | `agent/providers.py` (Anthropic and offline), `orchestrator.py`, `gui/study_tools.py` assistant settings | `test_s2_desktop_u01.py`, `test_s6_provider_loss.py`; live desktop trials | Verified (det.); live reported separately |
 | A04 | `get_study_status`, `inspect_*`, `list_*`, `audit_model`, `measure`; compact results, no meshes | `test_s1_*`, `test_s3_mcp.py` | Verified |
-| A05 | `create_model_from_dimensions`, `instantiate_template`, `create_variant`, `propose_*`; unknown tool explained | `test_s1_headless_u01.py` (units, unknown op) | Verified. Text geometry covers rectangular parts and packaged templates; arbitrary shapes use the conventional editor |
+| A05 | `create_model_from_dimensions`, `instantiate_template`, `create_variant`, `propose_*` (load, contact, parameter, stream, analysis, partition, exclusion); unknown operations explained | `test_s1_headless_u01.py`, `test_s6_u02_partition.py` | **Partial.** Typed creation covers rectangular parts and packaged templates. Other shapes and polygon vertex edits are only available in the conventional editor (alternative workflow, not through the agent) |
 | A06 | `session.py` ledger (operation id, payload digest), revision checks, preview before commit, undo | E04 `test_e04_*`, E08 reconnect | Verified |
 | A07 | `set_objective` (facts: supplied/assumed/missing/decision), `update_plan`, `ask_analyst` | E19, live E02 | Verified (det.) |
 | A08 | templates, `get_study_status.templates`, `check_capability`, `check_applicability` | E05, E07 | Verified |
 | A09 | targets with owners, area, extent, reasons, overlaps; decisions for competing candidates | E02, E03, overlap test | Verified |
-| A10 | viewport selection to `get_analyst_selection`, Locate; stale proposals after manual edits | E17, E20 | Verified. Both sides of a contact are highlighted as the shared curve |
+| A10 | viewport selection to `get_analyst_selection`, Locate; stale proposals after manual edits | E17, E20 | **Partial.** Two-way selection and staleness verified. A contact is highlighted as its shared curve; the two sides are not shaded separately (side areas and values are shown in text) |
 | A11 | `authority.py` classes; approvals bound to digest and revision; no agent approve tool | E03, E04, E12, `test_no_agent_tool_can_approve*` | Verified |
 | A12 | `methods/governance.py` domain check (established/exploratory) | E11 | Verified |
-| A13 | `jobs.py` subprocess queue, cancel, timeout, reconnect, distinct outputs | E08, E16 | Verified. Transient restart is not exposed as a tool |
+| A13 | `jobs.py` subprocess queue, cancel, timeout, reconnect, distinct outputs | E08, E16 | **Partial.** Queue, cancel, timeout and reconnect verified. Resuming a transient solve through supported restart checks is not exposed to the agent (only the conventional Solve > Continue path) |
 | A14 | `threshold_search`, variants, envelope | E06 (both scenarios, failures, two attempts) | Verified |
 | A15 | `checks.py` findings by category | E13, E14, `test_s1_checks.py` | Verified |
 | A16 | failed runs kept, repeated-failure pause, diagnostics in run records | E08 | Verified |
-| A17 | `measure` (any unit, no solve), `compare_runs`, per-side temperatures | E09 (°F, zero solves) | Verified |
+| A17 | `measure` (any unit, no solve), `compare_runs`, per-side temperatures, report figures | E09 (°F, zero solves) | **Partial.** Quantities, units, comparisons and stored figures verified. Changing a plot's style or location conversationally works through the report figures; no interactive plot view in the Study dock (alternative: Open in new window) |
 | A18 | `report.py`: Markdown, CSV, manifest, figures with run-id data; narrative gate | E10, E14 | Verified |
 | A19 | `.tfstudy` record, variants, lineage, historical evidence | E02 reopen, E10 | Verified |
 | A20 | M1–M4 packages (`methods/packages`), `get_method` records version and sha | E05, E11 | Verified |
@@ -46,7 +46,7 @@ QT_QPA_PLATFORM=offscreen MPLBACKEND=Agg OMP_NUM_THREADS=1 .venv\Scripts\python 
 | A27 | budgets, `admit` estimate vs remaining, wall-time charging | E16 | Verified |
 | A28 | `selection_context` (selected object only); bridge gives the same scope | E17 | Verified |
 | A29 | live protocol, harness, blind evaluators (two rounds) | [qualification/live-results.md](qualification/live-results.md) | Set 1: 4/12. Set 2: 9/12 (frozen scoring). **Below the 11/12 threshold; see the owner decisions requested there** |
-| A30 | Study menu: new/open/copy/resume; examples; no code | E19; walkthrough | Verified (det.); owner acceptance pending |
+| A30 | Study menu: new/open/copy/resume/limits; examples; no code | E19; walkthrough | Verified (det.). Live behavior in live-results. **Human acceptance (U01–U05) not yet performed** |
 | A31 | proposal detail: changes, targets, area, assumptions, invalidations, status words | `test_study_views.py`, E20 | Verified |
 | A32 | DocumentStore single writer; manual and undo journaled; stale invalidation | E19, E20 | Verified |
 | A33 | Stop/Resume, budget display, capability explanations | E07, E16, desktop stop | Verified |
@@ -63,9 +63,9 @@ QT_QPA_PLATFORM=offscreen MPLBACKEND=Agg OMP_NUM_THREADS=1 .venv\Scripts\python 
 | E04 | `test_e04_*` | pass |
 | E05 | `test_e05_*` | pass (0.0046 K, 0.017 %) |
 | E06 | `test_s4_cooler.py` E06 tests | pass; brackets contain the independent roots |
-| E07 | `test_e07_*` | pass (deterministic part) |
+| E07 | `test_e07_*` | pass (deterministic part: application-owned limit, no solve). The semantic part is live only |
 | E08 | `test_e08_*` | pass |
-| E09 | `test_e09_*` | pass. A seat-width change is not a typed operation; it is reported as unavailable |
+| E09 | `test_e09_*`, `test_e09_seat_width_change_is_reported_as_unavailable` | **Partial.** Variant, direction, independent balances and °F without solving pass. **The seat-width change is not implemented.** `check_capability` reports it as unavailable with the alternative (conventional editor, then update the seat recipe) |
 | E10 | `test_e10_*` | pass |
 | E11 | `test_e11_*` | pass |
 | E12 | `test_e12_*` | pass |
@@ -77,9 +77,27 @@ QT_QPA_PLATFORM=offscreen MPLBACKEND=Agg OMP_NUM_THREADS=1 .venv\Scripts\python 
 | E18 | blind evaluators S02-04 (set 1: 1/4) and S02-06 (set 2: 2/4 frozen; 3/4 by the evaluator's ruling) | live; not met |
 | E19 | `test_e19_*` | pass |
 | E20 | `test_e20_*` | pass |
-| E21 | `test_e21_*` (cancel, accept, partition) | pass |
+| E21 | `test_e21_*` (cancel, accept, partition); `test_s6_u02_partition.py` (parametric split, U02) | pass. Polygon parts cannot be partitioned (refused with an explanation) |
 | E22 | `test_e22_*` (U01 with manual edit; U02 nominal and 14 mm) | pass |
 | E23 | `test_e23_*` | pass |
 | E24 | `test_e24_*` | pass |
 
 J01 (Python journal export): **absent**. It is optional and not implemented (§5.2).
+
+## Review after set 2 (owner request)
+
+Rows changed from "Verified" to **Partial**, because the capability is unavailable or shown
+only through an alternative workflow: A05, A10, A13, A17 and E09. A30 is marked as pending
+human acceptance. Rows strengthened with direct tests: E12 (MCP path rejects file paths and
+code) and A26 (calibration evidence reused as validation blocks the recommendation through
+the tool).
+
+Owner-identified limitations:
+
+- **U02 parameter-driven partition.** Now implemented. `propose_partition` with `fraction`
+  splits a bound rectangle parametrically, and later dimension changes propagate
+  (`test_s6_u02_partition.py`).
+- **E09 seat width.** Remains unimplemented and is reported as unavailable.
+
+The recorded E06 brackets were re-verified independently in
+[qualification/e06-verification.md](qualification/e06-verification.md).

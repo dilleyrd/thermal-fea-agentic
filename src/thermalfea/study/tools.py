@@ -1481,64 +1481,117 @@ def _applicability(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
 
 
 @tool("propose_partition", "Propose a partition of a part", "propose",
-      "Split a rectangular part into two rectangles at a coordinate (axis x or y), keeping "
-      "one part, its material and every engineering-role target (which then resolve to both "
-      "segments). Needed before a load can apply to only part of a face. Remeshing follows. "
-      "Parameter-driven parts are not partitioned this way (use the packaged split template).",
+      "Split a rectangular part into two rectangles, keeping one part, its material and every "
+      "engineering-role target (which then resolve to both segments). Give either a "
+      "coordinate 'at' (with units) or a 'fraction' (0-1) along the axis. A parameter-driven "
+      "part is split parametrically: the segment lengths become derived parameters, so later "
+      "dimension changes still propagate. Remeshing follows; divisions apply per segment.",
       {"part": {"type": "string"}, "axis": {"type": "string", "enum": ["x", "y"]},
-       "at": _VALUE, "variant": {"type": "string"}, "apply": {"type": "boolean"}},
-      ["part", "axis", "at"])
+       "at": _VALUE, "fraction": {"type": "number"}, "variant": {"type": "string"},
+       "apply": {"type": "boolean"}},
+      ["part", "axis"])
 def _partition(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
     from ..model.geometry_ops import Rectangle
-    from .methods.refcheck import _rect
 
     variant = args.get("variant")
     model, _rev = _model(ctx, variant)
     uid = build.part_uid(model, args["part"])
     part = next(p for p in model.parts if p.uid == uid)
-    bound = [str(b.get("target", "")) for b in (model.bindings or [])
-             if str(b.get("target", "")).startswith("geometry/")]
-    try:
-        rect = _rect(model, part.name)
-    except ModelError:
-        rect = None
-    if rect is None and not bound:
+    rect = _part_rectangle(model, part)
+    if rect is None:
         raise ModelError(f"{part.name} is not a single rectangle; only rectangular parts can "
                          "be partitioned by this operation")
-    if rect is None or any(t.startswith(f"geometry/{rect.id}/") for t in bound):
-        raise ModelError(f"{part.name} is parameter-driven (its geometry is bound to model "
-                         "parameters); partitioning it would break those bindings. Start from "
-                         "a split template (e.g. oil_cooler_split) on a separate study instead")
-    at = build.si(args["at"], "length", "partition coordinate")
-    lo, size = (rect.x, rect.width) if args["axis"] == "x" else (rect.y, rect.height)
-    if not lo + 1e-9 < at < lo + size - 1e-9:
-        raise ModelError(f"the partition coordinate must lie strictly inside {part.name}")
-    body_sel = next(s_ for s_ in part.selections
-                    if (model.selections[s_].recipe or {}).get("op") == rect.id)
-    a_id, b_id = f"{rect.id}_a", f"{rect.id}_b"
-    if args["axis"] == "x":
-        a = Rectangle(id=a_id, x=rect.x, y=rect.y, width=at - rect.x, height=rect.height)
-        b = Rectangle(id=b_id, x=at, y=rect.y, width=rect.x + rect.width - at,
-                      height=rect.height)
+    if ("at" in args) == ("fraction" in args):
+        raise ModelError("give either a coordinate 'at' or a 'fraction' along the axis")
+    pos, size_f = ("x", "width") if args["axis"] == "x" else ("y", "height")
+    bindings = {str(b.get("target")): b.get("parameter") for b in (model.bindings or [])
+                if str(b.get("target", "")).startswith(f"geometry/{rect.id}/")}
+    lo, size = getattr(rect, pos), getattr(rect, size_f)
+    if "fraction" in args:
+        frac = float(args["fraction"])
+        if not 0.0 < frac < 1.0:
+            raise ModelError("the fraction must lie strictly between 0 and 1")
+        at = lo + frac * size
     else:
-        a = Rectangle(id=a_id, x=rect.x, y=rect.y, width=rect.width, height=at - rect.y)
-        b = Rectangle(id=b_id, x=rect.x, y=at, width=rect.width,
-                      height=rect.y + rect.height - at)
+        at = build.si(args["at"], "length", "partition coordinate")
+        frac = (at - lo) / size
+        if not lo + 1e-9 < at < lo + size - 1e-9:
+            raise ModelError(f"the partition coordinate must lie strictly inside {part.name}")
+    a_id, b_id = f"{rect.id}_a", f"{rect.id}_b"
+    fields = {"x": rect.x, "y": rect.y, "width": rect.width, "height": rect.height}
+    a = Rectangle(id=a_id, **{**fields, size_f: at - lo})
+    b = Rectangle(id=b_id, **{**fields, pos: at, size_f: lo + size - at})
+    new_params: dict[str, dict[str, Any]] = {}
+    new_bindings: list[dict[str, Any]] = []
+    parametric = bool(bindings)
+    if parametric:
+        size_p = bindings.get(f"geometry/{rect.id}/{size_f}")
+        pos_p = bindings.get(f"geometry/{rect.id}/{pos}")
+        if size_p is None:
+            raise ModelError(f"{part.name}'s {size_f} is not parameter-driven while other "
+                             "dimensions are; split it with a coordinate on a copy instead")
+        if pos_p is None and abs(lo) > 1e-15:
+            raise ModelError(f"{part.name} starts at a fixed {pos} = {lo:g} m while its {size_f} "
+                             "is parameter-driven; a parametric split needs the start bound to "
+                             "a parameter or at zero")
+        cut, rest = f"{rect.id}_{size_f}_a", f"{rect.id}_{size_f}_b"
+        new_params[cut] = {"unit": "m", "expression": f"{frac!r} * {size_p}"}
+        new_params[rest] = {"unit": "m", "expression": f"{size_p} - {cut}"}
+        start_b = f"{rect.id}_{pos}_b"
+        new_params[start_b] = {"unit": "m", "expression": cut if pos_p is None
+                               else f"{pos_p} + {cut}"}
+        for field, param in bindings.items():
+            name = field.rsplit("/", 1)[1]
+            if name in (pos, size_f):
+                continue
+            new_bindings += [{"target": f"geometry/{a_id}/{name}", "parameter": param},
+                             {"target": f"geometry/{b_id}/{name}", "parameter": param}]
+        new_bindings += [{"target": f"geometry/{a_id}/{size_f}", "parameter": cut},
+                         {"target": f"geometry/{b_id}/{size_f}", "parameter": rest},
+                         {"target": f"geometry/{b_id}/{pos}", "parameter": start_b}]
+        if pos_p is not None:
+            new_bindings.append({"target": f"geometry/{a_id}/{pos}", "parameter": pos_p})
+    body_sel = next((s_ for s_ in part.selections
+                     if (model.selections[s_].recipe or {}).get("op") == rect.id), None)
 
     def mutate(m: Model) -> None:
         i = next(k for k, op in enumerate(m.geometry) if getattr(op, "id", None) == rect.id)
         m.geometry[i:i + 1] = [a, b]
-        m.selections[body_sel].recipe = {"union": [{"op": a_id}, {"op": b_id}]}
+        if body_sel is not None:
+            m.selections[body_sel].recipe = {"union": [{"op": a_id}, {"op": b_id}]}
+        if parametric:
+            m.parameters = {**(m.parameters or {}), **new_params}
+            m.bindings = [x for x in (m.bindings or [])
+                          if not str(x.get("target", "")).startswith(f"geometry/{rect.id}/")]
+            m.bindings += new_bindings
 
     cls, reason = _draft_or(ctx, model, "consequential", variant)
     prop = ctx.session.propose(
         tool="propose_partition", args=args,
-        title=f"Partition {part.name} at {args['axis']} = {at:g} m",
+        title=f"Partition {part.name} at {args['axis']} = {at:g} m"
+              + (f" ({frac:g} of its {size_f}, parametric)" if parametric else ""),
         mutate=mutate, cls=cls, reason=reason, variant=variant,
-        targets=[{"part": part.name, "axis": args["axis"], "at_m": at,
-                  "consequence": "geometry rebuild and remesh; targets defined by role "
-                                 "resolve to both segments; earlier results become historical"}])
+        targets=[{"part": part.name, "axis": args["axis"], "at_m": at, "fraction": frac,
+                  "parametric": parametric, "new_parameters": new_params,
+                  "consequence": "geometry rebuild and remesh (divisions apply per segment); "
+                                 "targets defined by role resolve to both segments; earlier "
+                                 "results become historical"}])
     return _proposal_result(ctx, prop, auto_apply=args.get("apply", True))
+
+
+def _part_rectangle(model: Model, part: Any) -> Any:
+    """The single rectangle that forms a part (by its body recipe or as the only surface op)."""
+    from ..model.geometry_ops import Rectangle
+    from .methods.refcheck import _rect
+
+    try:
+        return _rect(model, part.name)
+    except (ModelError, StopIteration):
+        pass
+    rects = [op for op in model.geometry if isinstance(op, Rectangle)]
+    if len(model.parts) == 1 and len(rects) == 1 and len(model.geometry) == 1:
+        return rects[0]
+    return None
 
 
 @tool("propose_exclusion", "Propose excluding part of a load's target", "propose",
@@ -1646,6 +1699,16 @@ CAPABILITIES = {
                "it does not add physics the formulation lacks",
         "can_compute": "temporal convergence of the modeled quantities (M2)",
         "needs": "a formulation that contains the phenomenon",
+    },
+    "contact_width_change": {
+        "supported": False,
+        "why": ("changing the width of a seated contact (e.g. the closure's main seat) means "
+                "moving a vertex of a polygon built from tabulated dimensions and re-targeting "
+                "the seat's selection; this build has no typed operation for that"),
+        "can_compute": "conductance changes on the existing seat, or a partition of a "
+                       "rectangular part followed by a narrower contact target",
+        "needs": "a geometry edit in the conventional editor (then the seat recipe updated), "
+                 "or a future vertex-edit operation",
     },
     "3d": {"supported": False, "why": "the solver is 2D planar or axisymmetric",
            "can_compute": "2D sections with stated depth or revolution", "needs": "a 3D model"},
