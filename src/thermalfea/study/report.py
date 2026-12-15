@@ -92,6 +92,60 @@ def _fmt(v: Any) -> str:
     return str(v)
 
 
+def _figures(session: StudySession, jobs: JobQueue, folder: Path,
+             runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Deterministic figures; every plotted point is listed with its run id in a CSV."""
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+
+    from .jobs import results_path
+
+    figs: list[dict[str, Any]] = []
+    folder.mkdir(parents=True, exist_ok=True)
+    for i, search in enumerate(session.record.data["evidence"].get("searches", []) or []):
+        fig = Figure(figsize=(6.4, 4.0), dpi=120)
+        FigureCanvasAgg(fig)
+        ax = fig.add_subplot(1, 1, 1)
+        ok = [p for p in search["samples"] if p["ok"]]
+        bad = [p for p in search["samples"] if not p["ok"]]
+        ax.plot([p["x"] for p in ok], [p["observed"] for p in ok], "o-", label="solved samples")
+        if bad:
+            lo = min(p["observed"] for p in ok) if ok else search["limit"]
+            ax.plot([p["x"] for p in bad], [lo] * len(bad), "x", label="failed samples")
+        ax.axhline(search["limit"], linestyle="--", label=f"limit {search['limit']:g}")
+        for br in search["brackets"]:
+            ax.axvspan(br["feasible"]["x"], br["infeasible"]["x"], alpha=0.3)
+        ax.set_xlabel(f"{search['parameter']} [{search['unit']}]")
+        ax.set_ylabel(f"observed [{search.get('observed_unit') or 'SI'}]")
+        ax.set_title(f"Threshold search: {search.get('scenario')}")
+        ax.legend(loc="best", fontsize=8)
+        name = f"figure-{i + 1}-threshold"
+        fig.savefig(folder / f"{name}.png")
+        rows = ["x,observed,ok,run_id,purpose"] + [
+            f"{p['x']!r},{p.get('observed', '')!r},{p['ok']},{p.get('run_id')},{p['purpose']}"
+            for p in search["samples"]]
+        _atomic_write_text(folder / f"{name}.csv", "\n".join(rows) + "\n")
+        figs.append({"file": f"{name}.png", "data": f"{name}.csv",
+                     "caption": f"{search.get('scenario')}: {search['parameter']} vs observed "
+                                "quantity; shaded brackets; each point is a stored run",
+                     "runs": [p.get("run_id") for p in search["samples"]]})
+    current = [r for r in runs if r.get("state") == "complete" and r.get("basis_physical")
+               == session.current_digest(r.get("variant"))]
+    if current:
+        from .. import api
+
+        run = current[0]
+        path = results_path(session.record, run)
+        if path is not None:
+            name = "figure-temperature"
+            fig = api.plot_contour(api.Results(path), path=folder / f"{name}.png")
+            del fig
+            figs.append({"file": f"{name}.png", "data": None, "runs": [run["run_id"]],
+                         "caption": f"Temperature field of run {run['run_id']} "
+                                    f"({run.get('label')}), last stored step"})
+    return figs
+
+
 def write_report(
     session: StudySession, jobs: JobQueue, *, title: str, run_ids: list[str] | None = None,
     narrative: str | None = None,
@@ -221,6 +275,18 @@ def write_report(
            "- Quasi-steady streams carry no fluid transport delay or storage.", ""]
     rid = new_id("report")
     folder = rec.root / "reports" / rid
+    try:
+        figs = _figures(session, jobs, folder, runs)
+    except Exception as exc:  # a figure must never block the evidence report
+        figs = [{"error": f"figure rendering failed: {exc}"}]
+    manifest["figures"] = figs
+    if figs:
+        md += ["## Figures", ""]
+        for f in figs:
+            if f.get("file"):
+                md += [f"![{f['caption']}]({f['file']})", "",
+                       f"*{f['caption']}*" + (f" Data: `{f['data']}`." if f.get("data") else ""),
+                       ""]
     _atomic_write_text(folder / "assessment.md", "\n".join(md))
     buf = io.StringIO()
     fields = ["run_id", "label", "status_of_evidence", "requirement", "operator", "limit", "unit",

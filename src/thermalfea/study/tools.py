@@ -1210,7 +1210,11 @@ def _evaluate(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
                                        uncertainty=r.get("uncertainty"), stale=stale)
                 for i, r in enumerate(args["requirements"])]
         found = _verify(ctx, run_id)
-        overall = checks.overall_recommendation(rows, found, stale=stale)
+        roles = [{"evidence_id": r.get("evidence_id"), "role": r.get("evidence_role"),
+                  "requirement": r.get("name")} for r in args["requirements"]
+                 if r.get("evidence_id") and r.get("evidence_role")]
+        overall = checks.overall_recommendation(rows, found, stale=stale,
+                                                open_issues=checks.independence_issues(roles))
         record = {"id": new_id("verdict"), "time": now(), "run_id": run_id,
                   "requirements": copy.deepcopy(args["requirements"]), "rows": rows,
                   "findings": found, "overall": overall, "issued_by": "application"}
@@ -1316,11 +1320,20 @@ def _threshold(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
     env = authority.envelope_covers(ctx.record, {name: lo}) if authority.envelope_covers(
         ctx.record, {name: hi}) else None
     if env is None or env["max_solves"] - env["solves_used"] < 1:
-        raise AuthorityError(
-            "envelope_required",
-            f"varying {name} over [{lo:g}, {hi:g}] {spec['unit']} needs the analyst to grant a "
-            f"study envelope for that range and up to {max_attempts} solves",
-            parameter=name, range=[lo, hi], solves=max_attempts)
+        out = _open_decision(
+            ctx, code="envelope_required",
+            question=(f"May the assistant vary {name} over {lo:g} to {hi:g} {spec['unit']} "
+                      f"using up to {max_attempts} solves for this study?"),
+            candidates=[{"id": "grant", "label": f"Grant {name} {lo:g}-{hi:g} {spec['unit']}, "
+                         f"up to {max_attempts} solves"},
+                        {"id": "decline", "label": "Do not grant"}],
+            tool_name="threshold_search",
+            request={"parameter": name, "range": [lo, hi], "solves": max_attempts,
+                     "unit": spec["unit"]}, variant=variant)
+        out["code"] = "envelope_required"
+        out["next"] = ("the analyst decides in ThermalFEA; after they grant it, call "
+                       "threshold_search again")
+        return out
     env_left = env["max_solves"] - env["solves_used"]
     budget_left = int(authority.budget_state(ctx.record)["remaining"]["solve_attempts"])
     allowed = max(0, min(max_attempts, env_left, budget_left))

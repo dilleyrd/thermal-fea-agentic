@@ -162,8 +162,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         Process exit code: 0 on success, 1 on a ThermalFEA error, 2 when the solution
         did not converge.
     """
+    raw = list(sys.argv[1:] if argv is None else argv)
+    if raw[:1] == ["mcp"]:  # pass every remaining option through to the MCP server
+        return _mcp(raw[1:])
     parser = _parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw)
     if args.command is None:
         parser.print_usage(sys.stdout)
         return EXIT_OK

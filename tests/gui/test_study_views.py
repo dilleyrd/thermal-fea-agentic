@@ -206,8 +206,8 @@ def test_status_words_in_lists(dock):
     texts = [dock.proposal_list.item(i).text() for i in range(dock.proposal_list.count())]
     assert texts[0].startswith("PROPOSED")  # newest first
     assert any("STALE" in t for t in texts)
-    assert "historical" in dock.runs_table.item(0, 5).text()
-    assert dock.runs_table.item(1, 5).text() == "current"
+    assert "historical" in dock.runs_table.item(0, 4).text()
+    assert dock.runs_table.item(1, 4).text() == "current"
 
 
 def test_proposal_detail_text(dock):

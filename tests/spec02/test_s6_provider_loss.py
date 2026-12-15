@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from conftest import SLAB
+from spec02_helpers import SLAB
 
 from thermalfea.agent.orchestrator import Orchestrator
 from thermalfea.agent.providers import ScriptedProvider

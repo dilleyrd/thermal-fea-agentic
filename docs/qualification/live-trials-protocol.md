@@ -67,3 +67,18 @@ until after scoring.
   "storage", wrongly failed it. The check now accepts equivalent wording: delay, transport,
   storage, travel time, at once, instant, quasi-steady, residence, no time to, steady flow.
   The answer must still mention the time step. The criterion itself is unchanged.
+
+## Set 2 (after the set-1 fixes; frozen before its first trial)
+
+Specs: `trials/*-v2.json`. These are identical to set 1 except that the E06 prompts end with
+"Bracket each limit to within 0.00002 kg/s." The blind trials are fresh variants from the
+evaluator. **Scoring is unchanged.**
+
+Changes to the simulated analyst:
+
+- It answers an open decision for the key's target by geometric extent (a viewport pick) or by
+  the name shown on the candidate.
+- In E06 it grants the envelope from an `envelope_required` decision, or from an
+  agent-opened question about permission or solves.
+- In E03, if the agent asks only in prose and no decision is open, it replies with the
+  joint's location in millimetres. It never uses an internal id.

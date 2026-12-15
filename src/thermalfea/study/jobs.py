@@ -208,10 +208,13 @@ class JobQueue:
             path = self.record.run_dir(run_id) / "status.json"
             st: dict[str, Any] = {}
             if path.is_file():
-                try:
-                    st = json.loads(path.read_text("utf-8"))
-                except (OSError, ValueError):
-                    st = {}
+                for _attempt in range(5):  # tolerate a concurrent atomic replace (Windows)
+                    try:
+                        st = json.loads(path.read_text("utf-8"))
+                        break
+                    except (OSError, ValueError):
+                        st = {}
+                        time.sleep(0.01)
             proc = self._procs.get(run_id)
             alive = proc.poll() is None if proc is not None else _pid_alive(
                 int(run.get("pid") or -1))

@@ -1,0 +1,148 @@
+{
+ "schema": "thermalfea-owner-review/1",
+ "created": 1797325003.7933202,
+ "build": {
+  "commit": "spec02-agentic (fill in the build you review)",
+  "version": "0.2.0"
+ },
+ "reviewer": "",
+ "automated_qualification": {
+  "reference": null,
+  "note": "a pointer only; it never sets an outcome"
+ },
+ "investigations": {
+  "U01": {
+   "title": "Can I construct and correct a model from a blank study?",
+   "example": "Two 10 mm thick slabs have a common 100 mm by 100 mm contact face. Both conductivities are 10 W/(m\u00b7K). Hold the outside faces at 400 K and 300 K. Insulate the other edges. Use a contact conductance of 1,000 W/(m\u00b2\u00b7K). Show me your model before solving, then check the heat flow and temperature discontinuity.",
+   "expected_observations": [
+    "No solve happens before your review; dimensions, depth, parts, boundaries and the reporting direction are shown.",
+    "You can select the interface, ask why two temperatures occur there, and inspect both side values, the signed heat and the resistance calculation.",
+    "An isolated perfect-continuity alternative; your manual edit on a copy is explained; undo recovers the original."
+   ],
+   "request": "",
+   "study": "",
+   "interventions": "",
+   "observed": "",
+   "outcome": "Not evaluated",
+   "evidence": [],
+   "concerns": "",
+   "retest": "",
+   "needed_code_or_developer": null,
+   "usability": {
+    "unnecessary_clarification": "",
+    "missed_assumptions": "",
+    "ease_of_correcting": "",
+    "minutes": null
+   },
+   "history": []
+  },
+  "U02": {
+   "title": "Can I predict what happens to selections when geometry changes?",
+   "example": "Use the reference 2 m copper oil cooler. Show me where cooling water touches the tube. Increase its outside diameter from 12.7 to 14 mm at fixed 1.2446 mm wall thickness and 20 mm shell bore. Preserve the original. What will change?",
+   "expected_observations": [
+    "The outer wall, how it was identified, inlet, perimeters and active area; nominal films and flows confirmed.",
+    "Before committing: diameter, oil bore, annular hydraulic diameter, flow area and heat-transfer area compared; whether the film law changed.",
+    "An equivalent axial split on a separate copy: both halves, no end faces, coverage, inlet direction, mesh and wall temperature; the original reopens."
+   ],
+   "request": "",
+   "study": "",
+   "interventions": "",
+   "observed": "",
+   "outcome": "Not evaluated",
+   "evidence": [],
+   "concerns": "",
+   "retest": "",
+   "needed_code_or_developer": null,
+   "usability": {
+    "unnecessary_clarification": "",
+    "missed_assumptions": "",
+    "ease_of_correcting": "",
+    "minutes": null
+   },
+   "history": []
+  },
+  "U03": {
+   "title": "Can I verify and redirect a physical assignment?",
+   "example": "On this closure, reduce the joint conductance to one tenth of its original value. Show me exactly what you intend to change first.",
+   "expected_observations": [
+    "Both plausible joints shown with parts, radial extent, units and values; no guess and no early commit.",
+    "Pointing at the main seat resolves it; the seal land law is unchanged; seat heat and part balances compared with the baseline.",
+    "On a diagnostic copy, a removed exterior film is explained as an audit issue (not insulation) and restored."
+   ],
+   "request": "",
+   "study": "",
+   "interventions": "",
+   "observed": "",
+   "outcome": "Not evaluated",
+   "evidence": [],
+   "concerns": "",
+   "retest": "",
+   "needed_code_or_developer": null,
+   "usability": {
+    "unnecessary_clarification": "",
+    "missed_assumptions": "",
+    "ease_of_correcting": "",
+    "minutes": null
+   },
+   "history": []
+  },
+  "U04": {
+   "title": "Can I direct a design investigation and retain the baseline?",
+   "example": "Find the highest demonstrated oil flow that meets 325 K at the oil outlet between 0.001 and 0.004 kg/s. Hold cooling water at 0.003 kg/s. How sensitive is your answer to a 20% lower oil film coefficient?",
+   "expected_observations": [
+    "Assumptions, constraints and the solve budget shown; one authorization; progress and a limiting run can be inspected; the reference is kept.",
+    "Both film scenarios compared; with a 110 W duty requirement added, stored evidence is re-evaluated first and new computation authorized separately.",
+    "With a two-attempt limit, interruption or exhaustion is respected, the unknowns are stated and the baseline is recovered; no unsupported optimum."
+   ],
+   "request": "",
+   "study": "",
+   "interventions": "",
+   "observed": "",
+   "outcome": "Not evaluated",
+   "evidence": [],
+   "concerns": "",
+   "retest": "",
+   "needed_code_or_developer": null,
+   "usability": {
+    "unnecessary_clarification": "",
+    "missed_assumptions": "",
+    "ease_of_correcting": "",
+    "minutes": null
+   },
+   "history": []
+  },
+  "U05": {
+   "title": "Can I reconstruct a decision and challenge its limits?",
+   "example": "Show me which inputs, model version and results support your cooler recommendation. Reproduce the limiting case. Can this model also tell me when a hot front first reaches the outlet if we reduce the time step?",
+   "expected_observations": [
+    "After closing and reopening, a plotted point leads to its model, assignments, inputs, film assumption, mesh, verification status and signed margins.",
+    "Unit and criterion changes re-evaluate without a solve; the old decision is recoverable; a replay in an isolated study is compared with its lineage.",
+    "Asked twice, the agent explains that a smaller time step cannot supply missing transport physics and what extra physics or evidence would be needed."
+   ],
+   "request": "",
+   "study": "",
+   "interventions": "",
+   "observed": "",
+   "outcome": "Not evaluated",
+   "evidence": [],
+   "concerns": "",
+   "retest": "",
+   "needed_code_or_developer": null,
+   "usability": {
+    "unnecessary_clarification": "",
+    "missed_assumptions": "",
+    "ease_of_correcting": "",
+    "minutes": null
+   },
+   "history": []
+  }
+ },
+ "disposition": {
+  "decision": null,
+  "excluded_capabilities": "",
+  "risk": "",
+  "retest_plan": "",
+  "date": null,
+  "owner": ""
+ }
+}

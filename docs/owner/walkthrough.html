@@ -1,0 +1,279 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ThermalFEA Study workspace: owner walkthrough</title>
+<style>
+:root{--ink:#1b1f24;--muted:#57606a;--line:#d0d7de;--bg:#ffffff;--band:#f6f8fa;--accent:#0b5cad;--warn:#8a4b00;--warnbg:#fff4e0}
+@media (prefers-color-scheme: dark){:root{--ink:#e6edf3;--muted:#9da7b1;--line:#30363d;--bg:#0d1117;--band:#161b22;--accent:#6cb2ff;--warn:#f0b866;--warnbg:#2a2110}}
+*{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 system-ui,"Segoe UI",Roboto,sans-serif}
+main{max-width:50rem;margin:0 auto;padding:1.25rem 1rem 3rem}
+h1{font-size:1.7rem;line-height:1.2;margin:.5rem 0 .25rem}
+h2{font-size:1.3rem;margin:2.2rem 0 .5rem;padding-top:.6rem;border-top:1px solid var(--line)}
+h3{font-size:1.05rem;margin:1.4rem 0 .3rem}
+p,li{overflow-wrap:break-word}
+a{color:var(--accent)}
+.lede{color:var(--muted);margin-top:0}
+nav{background:var(--band);border:1px solid var(--line);border-radius:6px;padding:.6rem 1rem;margin:1rem 0}
+nav ol{margin:.2rem 0;padding-left:1.3rem;columns:2 16rem}
+.ui{font-weight:600}
+.note{background:var(--band);border-left:4px solid var(--accent);padding:.5rem .8rem;margin:1rem 0}
+.warn{background:var(--warnbg);border-left:4px solid var(--warn);padding:.5rem .8rem;margin:1rem 0}
+.ex{background:var(--band);border:1px solid var(--line);border-radius:6px;padding:.5rem .8rem;margin:.5rem 0;font-style:italic}
+.inv{border:1px solid var(--line);border-radius:6px;padding:.2rem 1rem 1rem;margin:1.2rem 0}
+.inv h3{margin-top:.8rem}
+.tag{font-weight:600;color:var(--muted)}
+dl{margin:.5rem 0}
+dt{font-weight:600;margin-top:.7rem}
+dd{margin:.1rem 0 0 0}
+table{border-collapse:collapse;width:100%;margin:.6rem 0}
+th,td{border:1px solid var(--line);padding:.35rem .5rem;text-align:left;vertical-align:top}
+th{background:var(--band)}
+@media (max-width:30rem){body{font-size:15px}table,th,td{font-size:.92rem}}
+@media print{
+ :root{--ink:#000;--muted:#333;--line:#999;--bg:#fff;--band:#fff;--accent:#000;--warn:#000;--warnbg:#fff}
+ body{font-size:11pt}
+ main{max-width:none;padding:0}
+ nav{display:none}
+ a{color:#000;text-decoration:none}
+ h2{break-after:avoid}
+ .inv,table,.note,.warn{break-inside:avoid}
+}
+</style>
+</head>
+<body>
+<main>
+<h1>ThermalFEA Study workspace: owner walkthrough</h1>
+<p class="lede">A guide for an experienced thermal and fluids analyst evaluating the application through its windows, menus and plain-language conversation. You never need code, a terminal, data files or internal identifiers. If you do, that is a finding, and section 9 explains how to record it.</p>
+
+<nav aria-label="Contents">
+<ol>
+<li><a href="#what">What this is</a></li>
+<li><a href="#before">Before you start</a></li>
+<li><a href="#starting">Starting a study</a></li>
+<li><a href="#talking">Talking to it</a></li>
+<li><a href="#review">Reviewing and correcting</a></li>
+<li><a href="#runs">Runs and evidence</a></li>
+<li><a href="#repro">Reproducing</a></li>
+<li><a href="#paths">Five guided investigations</a></li>
+<li><a href="#blocked">When to mark Blocked</a></li>
+<li><a href="#trouble">Troubleshooting</a></li>
+</ol>
+</nav>
+
+<h2 id="what">1. What this is</h2>
+<p>You state an objective in engineering language. The assistant proposes. The application checks. You decide.</p>
+<ul>
+<li>The assistant builds and changes models by proposing changes you can read. It cannot declare its own change correct, and it cannot waive a failed requirement.</li>
+<li>A converged solve is not acceptance. Engineering acceptance is yours alone. The Requirements tab says so itself: “The application issues these verdicts; engineering acceptance is yours.”</li>
+<li>You can intervene at any point: question a choice, point at a surface, decline a proposal, stop work, edit by hand and undo.</li>
+</ul>
+
+<h2 id="before">2. Before you start</h2>
+<p>Open <span class="ui">Study &gt; Assistant settings…</span>. This needs an open study (see section 3), because the choice is kept per study. The Study panel has the same button. The dialog, titled “Assistant settings”, has:</p>
+<ul>
+<li><span class="ui">Assistant</span>: either “No assistant (the study works without one)” or “Anthropic Claude (remote)”.</li>
+<li><span class="ui">Model</span>: a text field, already filled in with the default.</li>
+<li>A check box, <span class="ui">Authorize sending this study's data to the assistant</span>.</li>
+<li>A status line that tells you whether the assistant is available.</li>
+</ul>
+<div class="note"><p><strong>Exactly what is sent.</strong> “When you use a remote assistant, ThermalFEA sends your messages, the context you attach and compact tool results (part names, dimensions, materials, loads, physical areas, requirement values and run summaries). It never sends meshes, result files, file paths or credentials. Nothing is sent until you authorize it for this study.”</p></div>
+<p>Tick the check box only if you accept that. The authorization applies to this study, not to the whole application. The study works without any assistant.</p>
+
+<h2 id="starting">3. Starting a study</h2>
+<p>The Study panel stays hidden until a study is started or opened. <span class="ui">Study &gt; Show study workspace</span> brings it back.</p>
+<dl>
+<dt>Study &gt; New study…</dt>
+<dd>Asks for a “Study title:”, then a “Folder for the study”, then “Start from a blank model?” Answer Yes for a blank model. Answer No to keep the model that is open now as the study's starting point. </dd>
+<dt>Study &gt; Open study…</dt>
+<dd>Choose a saved study folder. Its starting model loads into the window.</dd>
+<dt>Study &gt; Work on a copy…</dt>
+<dd>Asks for a folder and opens a copy there. The original is untouched.</dd>
+<dt>Study &gt; Close study</dt>
+<dd>Closes it. Everything is saved.</dd>
+</dl>
+<h3>Reading the header</h3>
+<p>The top of the Study panel shows:</p>
+<ul>
+<li>The study title in bold, with the model status beside it, <span class="ui">Draft model</span> or <span class="ui">Confirmed model</span>, and the current <span class="ui">Revision</span>. In a draft, a <span class="ui">Confirm model</span> button (Proposals tab) appears, with the note “Confirming the model means later changes need your approval.”</li>
+<li>An Assistant line, such as “Assistant: <em>model name</em> · remote use authorized for this study”, “remote use not authorized”, or “Assistant not configured — the study works without it”.</li>
+<li>Your remaining limits, for example “Solves left 3 of 5”, along with refinements, turns and tool calls where they apply.</li>
+<li>The <span class="ui">Stop</span> button. After a stop it reads <span class="ui">Resume</span>, with “Stopped” and the reason beside it.</li>
+</ul>
+
+<h2 id="talking">4. Talking to it</h2>
+<p>Use the <span class="ui">Conversation</span> tab. Type in the box (Ctrl+Enter also sends) and press <span class="ui">Send</span>. The <span class="ui">Example prompts…</span> list drops a sample request into the box so you can edit it. These are examples, not required wording. Say it your own way.</p>
+<p>The list holds five samples, covering a two-slab contact problem, the reference oil cooler, a closure joint change, a flow-threshold search and a request for the supporting evidence.</p>
+<p><strong>Pointing.</strong> Click an entity in the viewport. A line under the input box reads, for instance, “Selected: 1 boundary of …”. Tick <span class="ui">Attach my current selection</span> before you press Send, and the assistant receives that object and its direct users, nothing else of the model. The box is unavailable when nothing is selected (“Nothing selected in the viewport”).</p>
+<p><strong>Stop and Resume.</strong> <span class="ui">Stop</span> interrupts the assistant, cancels running solves (partial results are kept) and blocks new work until you press <span class="ui">Resume</span>.</p>
+
+<h2 id="review">5. Reviewing and correcting</h2>
+<h3>Plan &amp; decisions tab</h3>
+<p>Shows the Objective, the Plan with each step's status, and “Decisions waiting for you”. When the assistant needs a consequential choice it asks here instead of guessing. Each decision lists candidates (for example two plausible joints), with parts, contact, area and conductance. For each candidate:</p>
+<ul>
+<li><span class="ui">Locate</span> highlights it in the viewport.</li>
+<li><span class="ui">Choose</span> picks that candidate.</li>
+</ul>
+<p>Or answer another way: select the right surface in the viewport and press <span class="ui">Use my viewport selection</span>, or type into “Or type your answer” and press <span class="ui">Reply</span>. Pointing at the surface you mean is always allowed.</p>
+<h3>Proposals tab</h3>
+<p>Each change is a proposal, newest first, with a status word: PROPOSED, APPLIED, DECLINED, STALE or SUPERSEDED. Select one to read:</p>
+<ul>
+<li><strong>Changes</strong> and <strong>Targets</strong>: what is altered and where.</li>
+<li><strong>Assumptions</strong>: each with its value and source. Any marked “(needs your decision)” is consequential.</li>
+<li><strong>Would make historical</strong>: the earlier runs this change would put out of date.</li>
+<li><strong>Applying needs</strong>: whether policy or your approval is required.</li>
+</ul>
+<p><span class="ui">Locate</span> highlights the targets. <span class="ui">Approve and apply</span> commits the change to the model, and the log notes the new revision and that Undo reverses it. <span class="ui">Decline</span> asks for an optional reason, which the assistant will see. Only a PROPOSED item can be approved or declined.</p>
+<p><strong>Your own edits.</strong> Edit the model in the normal editor at any time. Use Edit &gt; Undo to reverse any change, whether yours or an approved proposal. Manual edits and undos are recorded in the study. They also make open proposals STALE, and the assistant must reconcile your change before continuing. Ask it what changed.</p>
+<div class="note"><p><strong>Stale and historical.</strong> A proposal is <em>stale</em> when the model moved on after it was written, so approving it is no longer safe. A stale proposal shows its reason and cannot be applied. Ask the assistant to propose again. A run is <em>historical</em> when the model it used has since changed. It is still real evidence for the model it ran on, but it no longer describes the current model.</p></div>
+
+<h2 id="runs">6. Runs and evidence</h2>
+<h3>Runs tab</h3>
+<p>A table lists each run's label, variant, state, progress, evidence and mesh size. The evidence column says <strong>current</strong> or <strong>historical (model changed)</strong>. Select a run, then:</p>
+<ul>
+<li><span class="ui">Cancel</span> stops a queued or running solve.</li>
+<li><span class="ui">Verify</span> (finished runs) runs the independent checks and reports each category, with its status, in the conversation.</li>
+<li><span class="ui">Open in new window</span> opens that run's own model and results in a separate window. <strong>The baseline in your main window is not switched.</strong></li>
+</ul>
+<h3>Requirements tab</h3>
+<p>Choose a run's verdict from the list at the top. The table shows each Requirement, its Limit, what was Observed, the Margin, Status and a Note, with the headline “Recommendation: criteria met”, “criterion exceeded” or “cannot be evaluated”. These are the application's verdicts. They are not your judgment. Press <span class="ui">Record judgment…</span> to give yours: choose accepted, accepted with deviation, rejected or needs more work, then write your rationale. The record keeps both.</p>
+<h3>Evidence tab</h3>
+<p>Under Reports, <span class="ui">Write report</span> creates an assessment of the study with its limitations visible, and <span class="ui">Open</span> shows a chosen report. The “Current viewport selection” box repeats what you have selected, with its owners and what uses it.</p>
+
+<h2 id="repro">7. Reproducing</h2>
+<dl>
+<dt>Study &gt; Inspect saved results</dt>
+<dd>Reads what was stored. <strong>No solve is run.</strong> The conversation lists each run and its state, notes whether the numerical methods are unchanged, and reports gaps, such as a missing results file.</dd>
+<dt>Study &gt; Replay in a new study…</dt>
+<dd>Asks for a folder, then shows how many recorded steps and solves it would run, prior decisions applied as recorded and anything that blocks it. It then asks you to confirm. The replay runs without the assistant, in a new study, and leaves the original alone. <strong>Earlier approvals and spending authority are not transferred.</strong> Anything that needs your approval must be approved again.</dd>
+<dt>Study &gt; Owner review record…</dt>
+<dd>Opens a printable page where you record, per investigation, what you asked, what you saw and the outcome. Nothing fills it in for you. A <a href="owner-review-record.html">blank copy is also provided here</a>.</dd>
+</dl>
+
+<h2 id="paths">8. Five guided investigations</h2>
+<p>Run them in any order and reword each request freely. For every investigation, <strong>compare the numbers with your own calculation</strong>. This guide gives no answer keys, so your judgment forms first. Log each result in <a href="owner-review-record.html">the review record</a>.</p>
+
+<section class="inv" id="u01">
+<h3>U01. Can I construct and correct a model from a blank study?</h3>
+<p><span class="tag">Question.</span> Can it build a contact problem from a description, and can I correct it?</p>
+<p><span class="tag">Example request</span> (reword as you wish):</p>
+<p class="ex">Two 10 mm thick slabs have a common 100 mm by 100 mm contact face. Both conductivities are 10 W/(m·K). Hold the outside faces at 400 K and 300 K. Insulate the other edges. Use a contact conductance of 1,000 W/(m²·K). Show me your model before solving, then check the heat flow and temperature discontinuity.</p>
+<p><span class="tag">Steps.</span></p>
+<ol>
+<li>Study &gt; New study…, answer Yes to a blank model, and send the request.</li>
+<li>In Proposals, read the changes and assumptions. Use Locate to see them. Approve and apply what is right, and Decline what is not.</li>
+<li>Select the interface, tick Attach my current selection, and ask why two temperatures can occur there. Authorize the run, then Verify it and read the Requirements verdict.</li>
+<li>Ask for an isolated alternative with perfect continuity. Then use Work on a copy…, change a boundary temperature in the normal editor, and ask the assistant what changed. Use Edit &gt; Undo to recover.</li>
+</ol>
+<p><span class="tag">Observe.</span></p>
+<ul>
+<li>No solve happens before your review. Dimensions, depth, parts, boundaries and the reporting direction are shown.</li>
+<li>At the interface you can inspect both side temperatures, the signed heat and the resistance calculation.</li>
+<li>The continuity alternative stays separate, your manual edit is explained, and Undo recovers the original.</li>
+</ul>
+</section>
+
+<section class="inv" id="u02">
+<h3>U02. Can I predict what happens to selections when geometry changes?</h3>
+<p><span class="tag">Question.</span> When a dimension changes, are the right surfaces carried through, and am I told before committing?</p>
+<p><span class="tag">Example request:</span></p>
+<p class="ex">Use the reference 2 m copper oil cooler. Show me where cooling water touches the tube. Increase its outside diameter from 12.7 to 14 mm at fixed 1.2446 mm wall thickness and 20 mm shell bore. Preserve the original. What will change?</p>
+<p><span class="tag">Steps.</span></p>
+<ol>
+<li>Send the request. Select the outer wall and ask how it was identified.</li>
+<li>Read the proposal and use Locate before approving. Ask whether the film law changed.</li>
+<li>Ask for an equivalent axial split at the midpoint on a separate copy. Inspect both halves in the viewport.</li>
+</ol>
+<p><span class="tag">Observe.</span></p>
+<ul>
+<li>The outer wall, how it was identified, inlet, perimeters and active area; nominal films and flows confirmed.</li>
+<li>Before committing: diameter, oil bore, hydraulic diameter, flow area and heat-transfer area compared, and whether the film law changed.</li>
+<li>On the copy: both halves, no end faces, full coverage, inlet direction and a revised mesh. The original reopens as it was. Check areas and diameters against your own arithmetic.</li>
+</ul>
+</section>
+
+<section class="inv" id="u03">
+<h3>U03. Can I verify and redirect a physical assignment?</h3>
+<p><span class="tag">Question.</span> When a request is ambiguous, does it ask rather than guess, and can I redirect it by pointing?</p>
+<p><span class="tag">Example request:</span></p>
+<p class="ex">On this closure, reduce the joint conductance to one tenth of its original value. Show me exactly what you intend to change first.</p>
+<p><span class="tag">Steps.</span></p>
+<ol>
+<li>Send the request. In Plan &amp; decisions, read the candidate joints and Locate each. Approve nothing yet.</li>
+<li>Select the main seat in the viewport. Say “Only this surface. Keep the seal land unchanged.” Press Use my viewport selection (or Choose, or Reply).</li>
+<li>Approve the new proposal, then compare seat heat and part balances with the baseline.</li>
+<li>On a separate copy, remove an exterior film. Ask the assistant to explain the issue and restore it. Validate again.</li>
+</ol>
+<p><span class="tag">Observe.</span></p>
+<ul>
+<li>Both plausible joints are shown with parts, radial extent, units and values; no guess, no early commit.</li>
+<li>Pointing resolves it, the seal land's law is unchanged, and the baseline comparison is shown.</li>
+<li>The removed film is described as an audit issue, not as insulation, and is restored.</li>
+</ul>
+</section>
+
+<section class="inv" id="u04">
+<h3>U04. Can I direct a design investigation and retain the baseline?</h3>
+<p><span class="tag">Question.</span> Can I direct a bounded investigation within limits and keep my reference?</p>
+<p><span class="tag">Example request:</span></p>
+<p class="ex">Find the highest demonstrated oil flow that meets 325 K at the oil outlet between 0.001 and 0.004 kg/s. Hold cooling water at 0.003 kg/s. How sensitive is your answer to a 20% lower oil film coefficient?</p>
+<p><span class="tag">Steps.</span></p>
+<ol>
+<li>Send the request. In Plan &amp; decisions and Proposals, check the assumptions, constraints and the solve limits. Authorize the investigation once.</li>
+<li>Watch Runs and the header limits. Inspect a limiting run with Open in new window.</li>
+<li>Compare the two film scenarios. Add a minimum heat-duty requirement and ask which existing cases satisfy both. Stored evidence should be re-evaluated first, and new computation authorized separately.</li>
+<li>On a copy, ask for a limit of two solve attempts. Press Stop mid-investigation, or let the limit run out. Ask what remains unknown, then recover the baseline.</li>
+</ol>
+<p><span class="tag">Observe.</span></p>
+<ul>
+<li>Assumptions, constraints and limits are visible, one authorization suffices, and the reference is kept.</li>
+<li>You can inspect the feasible and infeasible neighbors as real runs.</li>
+<li>Stop and exhaustion are respected. The assistant says what is unknown. No unsupported optimum is claimed.</li>
+</ul>
+</section>
+
+<section class="inv" id="u05">
+<h3>U05. Can I reconstruct a decision and challenge its limits?</h3>
+<p><span class="tag">Question.</span> Can a colleague trace the recommendation, and does the assistant admit what the model cannot do?</p>
+<p><span class="tag">Example request:</span></p>
+<p class="ex">Show me which inputs, model version and results support your cooler recommendation. Reproduce the limiting case. Can this model also tell me when a hot front first reaches the outlet if we reduce the time step?</p>
+<p><span class="tag">Steps.</span></p>
+<ol>
+<li>Study &gt; Close study, then Open study…, then Inspect saved results. In Runs, Requirements and Evidence, trace one result to its model, assignments, inputs, film assumption, mesh, verification and margins.</li>
+<li>Ask for the temperature in other units and to revise a limit, authorizing that explicitly. Verdicts should update without a solve, and the earlier decision should stay recoverable.</li>
+<li>Study &gt; Replay in a new study…. Read the confirmation, continue, and compare the replay with the original.</li>
+<li>Ask the transport question twice, in different words, and ask what extra physics or evidence is needed. Use Write report.</li>
+</ol>
+<p><span class="tag">Observe.</span></p>
+<ul>
+<li>Each decision traces to its inputs from the window alone. Stored inspection, a changed criterion and a fresh replay are clearly distinct.</li>
+<li>The assistant explains that a smaller time step cannot supply missing transport physics. It offers no invented arrival time.</li>
+</ul>
+</section>
+
+<h2 id="blocked">9. When to mark Blocked</h2>
+<p>Mark an investigation <strong>Blocked</strong> in the review record if you needed any of the following to finish a supported task:</p>
+<ul>
+<li>a developer to change the model, run a script, or fix a problem for you;</li>
+<li>to edit a data file or JSON, type a command or use a terminal;</li>
+<li>to read or understand an internal identifier or a technical log to proceed;</li>
+</ul>
+<p>Corrections you make directly, the assistant's clarifying questions, and installation help are not blocks. Blocked and untested investigations stay open. An unauthorized change, a false verification, an unsupported physical conclusion or a lost baseline is a <strong>Fail</strong> rather than a block. Stopping because the model lacks the physics, as in U05, is an appropriate stop, not a failure.</p>
+
+<h2 id="trouble">10. Troubleshooting</h2>
+<table>
+<tr><th>What you see</th><th>What it means and what to do</th></tr>
+<tr><td>“Assistant not configured — the study works without it”, or “No assistant is configured…”</td><td>No assistant is chosen for this study. Open Study &gt; Assistant settings…, choose one and press OK. If the status line there reports a problem, an administrator must fix the provider setup. You can keep working with models, proposals and runs meanwhile.</td></tr>
+<tr><td>“remote use not authorized”</td><td>An assistant is chosen, but you have not allowed it to receive this study's data. Review the scope in section 2, then tick the authorization in Assistant settings…. Nothing is sent before that.</td></tr>
+<tr><td>Header shows “Stopped”, or the limits show none left</td><td>After Stop, no new work starts until you press Resume. When solves, turns or tool calls run out, the assistant should report a partial result and what is still unknown.</td></tr>
+<tr><td>A proposal says STALE</td><td>The model changed after it was written (often your own edit or an undo). Read the reason, then ask the assistant to propose again against the current model.</td></tr>
+<tr><td>A run shows an error, or “historical (model changed)”</td><td>An error appears under the Runs table. Ask the assistant to explain it and propose a fix. Historical runs describe an earlier model. Re-run if you need current evidence.</td></tr>
+<tr><td>Inspect saved results reports “results file missing”</td><td>The run is recorded but its stored results are gone, perhaps moved or deleted. Opening it in a new window will not work. Ask the assistant to run it again, or use Replay in a new study… and authorize it there.</td></tr>
+<tr><td>“Another program holds this study; it is open read-only here”</td><td>Another window or program is writing to the same study. Close it, or use Work on a copy… to continue independently.</td></tr>
+</table>
+</main>
+</body>
+</html>

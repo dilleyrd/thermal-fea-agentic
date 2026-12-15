@@ -40,11 +40,20 @@ from ..study.tools import REGISTRY, ToolContext, call
 SUPPORTED = ("2025-06-18", "2025-03-26", "2024-11-05")
 SERVER_INFO = {"name": "thermalfea", "title": "ThermalFEA studies", "version": "0.2.0"}
 INSTRUCTIONS = (
-    "ThermalFEA thermal finite-element studies. Start with get_study_status. All values need "
-    "units. Proposals that need the analyst stay pending until the analyst approves them in "
-    "ThermalFEA (or through request_analyst_approval when your client supports elicitation). "
-    "Numerical verdicts come only from the application; cite run ids."
-)
+    "ThermalFEA thermal finite-element studies. Working rules: (1) Start with "
+    "get_study_status; record the objective with set_objective. (2) Every value needs a unit. "
+    "(3) When several targets are plausible, never guess and do not ask only in prose: call "
+    "the change tool with the parts (e.g. propose_contact_change with 'between') so "
+    "ThermalFEA opens a decision the analyst answers by pointing, or use ask_analyst; then "
+    "poll get_decision and repeat the request with decision_id. (4) Proposals that need the "
+    "analyst stay pending until the analyst approves them in ThermalFEA (or through "
+    "request_analyst_approval when your client supports elicitation); you cannot approve. "
+    "(5) Numerical verdicts come only from the application: verify every solved answer with "
+    "check_reference when a reference applies (series_slabs, counterflow_entu) and with "
+    "verify_run / evaluate_requirements; hand calculations are explanations, not verdicts. "
+    "(6) For a threshold, call threshold_search; if it returns a decision for a study "
+    "envelope, wait for the analyst (get_decision) and call it again. (7) Ask "
+    "check_capability before answering whether the model can compute something. Cite runs.")
 log = logging.getLogger(__name__)
 
 

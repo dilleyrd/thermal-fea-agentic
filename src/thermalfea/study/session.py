@@ -245,7 +245,7 @@ class StudySession:
                            "message": str(exc), "committed": False}
             with self.record.update() as data:
                 if outcome.get("committed") is False and outcome.get("status") in (
-                        "refused", "error", "conflict", "blocked"):
+                        "refused", "error", "conflict", "blocked", "needs_decision"):
                     # nothing happened: a retry with the same key may succeed later (A06)
                     data["operations"].pop(operation_id, None)
                     data["history"].append({"time": now(), "kind": "operation_not_committed",

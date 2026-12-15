@@ -7,8 +7,8 @@ import shutil
 from pathlib import Path
 
 import pytest
+from spec02_helpers import two_slab_text
 
-from conftest import two_slab_text
 from thermalfea.agent.orchestrator import Orchestrator
 from thermalfea.agent.providers import ScriptedProvider
 from thermalfea.core.functions import Constant

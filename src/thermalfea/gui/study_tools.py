@@ -333,6 +333,7 @@ class StudyController(QObject):
                            ("&Close study", self.close_study),
                            (None, None),
                            ("Assistant &settings…", self.assistant_settings),
+                           ("Study &limits…", self.limits_dialog),
                            ("Allow e&xternal assistants to attach", "bridge"),
                            (None, None),
                            ("&Inspect saved results", self.inspect_saved),
@@ -671,8 +672,11 @@ class StudyController(QObject):
             self.study.session, decision_id, channel="desktop", **kwargs))
         if out and self.orchestrator is not None:
             ans = out["answer"]
-            self.send(f"(Analyst answered decision {decision_id}: "
-                      f"{ans.get('candidate') or ans.get('text')})")
+            dec = self.study.record.data["decisions"][decision_id]
+            label = next((c.get("label") or c.get("contact") or c["id"]
+                          for c in dec["candidates"] if c["id"] == ans.get("candidate")),
+                         ans.get("text"))
+            self.send(f"I answered your question in ThermalFEA: {label}. Please continue.")
 
     def locate(self, handle: Any) -> None:
         if not isinstance(handle, dict) or not handle.get("tags"):
@@ -712,11 +716,14 @@ class StudyController(QObject):
     def record_disposition(self, verdict_id: str) -> None:
         if self.study is None:
             return
-        choices = ["accepted", "accepted_with_deviation", "rejected", "needs_more_work"]
-        decision, ok = QInputDialog.getItem(self.window, "Record judgment", "Your decision:",
-                                            choices, 3, False)
+        labels = {"Accepted": "accepted", "Accepted with a recorded deviation":
+                  "accepted_with_deviation", "Rejected": "rejected",
+                  "Needs more work": "needs_more_work"}
+        shown, ok = QInputDialog.getItem(self.window, "Record judgment", "Your decision:",
+                                         list(labels), 3, False)
         if not ok:
             return
+        decision = labels[shown]
         rationale, ok = QInputDialog.getMultiLineText(self.window, "Record judgment",
                                                       "Rationale:")
         if not ok:
@@ -724,6 +731,43 @@ class StudyController(QObject):
         self._guard("Judgment", lambda: analyst.record_disposition(
             self.study.session, channel="desktop", analyst=os.environ.get("USERNAME", "analyst"),
             subject=verdict_id, decision=decision, rationale=rationale, verdict_id=verdict_id))
+
+    # ---------------------------------------------------------------- limits
+    def limits_dialog(self) -> None:
+        """Show the study limits and remaining allowance; edits are analyst actions (§6)."""
+        if self.study is None:
+            return
+        from PySide6.QtWidgets import QDoubleSpinBox
+
+        state = authority.budget_state(self.study.record)
+        dlg = QDialog(self.window)
+        dlg.setWindowTitle("Study limits")
+        form = QFormLayout()
+        names = {"solve_attempts": "Solve attempts", "refinements": "Refinement levels",
+                 "wall_time_s": "Solver wall time [s]", "model_turns": "Assistant turns",
+                 "tool_calls": "Operations"}
+        boxes = {}
+        for key, label in names.items():
+            box = QDoubleSpinBox()
+            box.setDecimals(0)
+            box.setRange(0, 1e7)
+            box.setValue(float(state["limits"][key]))
+            boxes[key] = box
+            form.addRow(f"{label} (used {state['used'].get(key, 0):g})", box)
+        lay = QVBoxLayout(dlg)
+        lay.addLayout(form)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
+                                   | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(dlg.accept)
+        buttons.rejected.connect(dlg.reject)
+        lay.addWidget(buttons)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self.set_limits({k: b.value() for k, b in boxes.items()})
+
+    def set_limits(self, limits: dict[str, float]) -> None:
+        if self.study is not None:
+            self._guard("Limits", lambda: analyst.set_limits(self.study.session, limits,
+                                                             channel="desktop"))
 
     # ---------------------------------------------------------- replay/review
     def inspect_saved(self) -> dict[str, Any] | None:
@@ -769,8 +813,15 @@ class StudyController(QObject):
             out = replay.replay(source, target, p)
         finally:
             target.close()
+        detail = []
+        for r in out["runs"]:
+            for c in r.get("comparisons", []):
+                detail.append(f"  {r.get('label')} · {c.get('requirement') or c['quantity']}: "
+                              f"original {c['original']:.6g}, replayed {c['replayed']:.6g} "
+                              f"({'within' if c['within'] else 'outside'} {c['tolerance']})")
         msg = (f"Replay {out['status'].replace('_', ' ')}: "
                + ", ".join(f"{r.get('label')}: {r.get('status')}" for r in out["runs"])
+               + ("\n" + "\n".join(detail) if detail else "")
                + (f". Stopped at step {out['checkpoint']['seq']}: "
                   f"{out['checkpoint']['message']}" if out.get("checkpoint") else ""))
         self.dock_widget.append_message("system", msg + f"\nNew study: {target_path}")
@@ -944,6 +995,7 @@ class StudyController(QObject):
             "verdicts": verdicts,
             "reports": data["reports"],
             "selection": sel,
+            "selected_run": runs[-1] if runs else None,
             "examples": EXAMPLES,
         }
 

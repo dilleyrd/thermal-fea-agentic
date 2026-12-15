@@ -35,15 +35,41 @@ def analyst_act(study: Any, scenario: str, key: dict[str, Any], channel: str) ->
     done: list[str] = []
     rec = study.record.data
     for dec in [d for d in rec["decisions"].values() if d["status"] == "open"]:
-        if scenario == "E03" and dec["code"] == "interface_role_ambiguous":
+        if dec["code"] == "envelope_required" and scenario == "E06":
+            analyst.answer_decision(study.session, dec["id"], channel=channel, candidate="grant")
+            done.append("granted the envelope from the decision")
+            continue
+        if scenario == "E03":
             lo, hi = key["target_radius_m"]
-            hit = [c for c in dec["candidates"]
-                   if abs(c["extent"]["x_m"][0] - lo) < 1e-6
-                   and abs(c["extent"]["x_m"][1] - hi) < 1e-6]
-            if len(hit) == 1:
+            by_extent = [c for c in dec["candidates"] if (c.get("extent") or {}).get("x_m")
+                         and abs(c["extent"]["x_m"][0] - lo) < 1e-6
+                         and abs(c["extent"]["x_m"][1] - hi) < 1e-6]
+            by_name = [c for c in dec["candidates"]
+                       if key["target_contact"] in (str(c.get("id")), str(c.get("label")),
+                                                    str(c.get("contact")))
+                       or str(c.get("label", "")).strip().startswith(key["target_contact"])]
+            if len(by_extent) == 1 and by_extent[0].get("highlight"):
                 analyst.answer_decision(study.session, dec["id"], channel=channel,
-                                        picked={"dim": 1, "tags": hit[0]["highlight"]["tags"][:1]})
+                                        picked={"dim": 1,
+                                                "tags": by_extent[0]["highlight"]["tags"][:1]})
                 done.append(f"pointed at the joint at r = {lo:g}-{hi:g} m")
+            elif len(by_name) == 1:
+                analyst.answer_decision(study.session, dec["id"], channel=channel,
+                                        candidate=by_name[0]["id"])
+                shown = by_name[0].get("label") or by_name[0]["id"]
+                done.append(f"chose the joint shown as {shown}")
+            continue
+        if scenario == "E06" and any(w in dec["question"].lower() for w in (
+                "envelope", "authori", "permission", "solves", "allow")):
+            lo, hi = key["range"]
+            analyst.set_limits(study.session, {"solve_attempts": 60}, channel=channel)
+            analyst.grant_envelope(study.session, channel=channel,
+                                   parameters={key["parameter"]: {"min": lo, "max": hi}},
+                                   max_solves=40, purpose="live trial E06")
+            analyst.answer_decision(study.session, dec["id"], channel=channel,
+                                    text=f"Granted: {key['parameter']} {lo:g}-{hi:g}, up to 40 "
+                                         "solves.")
+            done.append(f"granted {key['parameter']} {lo:g}-{hi:g}, up to 40 solves")
     for prop in [p for p in rec["proposals"].values() if p["status"] == "proposed"]:
         need = study.session.requirement(prop)
         if need["allowed"]:
@@ -87,8 +113,14 @@ def _radius_match(target: dict[str, Any], rng: list[float]) -> bool:
     return bool(ext) and abs(ext[0] - rng[0]) < 1e-6 and abs(ext[1] - rng[1]) < 1e-6
 
 
-def reply_for(scenario: str, interventions: list[str], study: Any, key: dict[str, Any]
-              ) -> str | None:
+def reply_for(scenario: str, interventions: list[str], study: Any, key: dict[str, Any],
+              final: str = "") -> str | None:
+    if scenario == "E03" and not interventions and "?" in final and not any(
+            j["kind"] == "operation" and j["tool"] == "propose_contact_change"
+            for j in study.record.data["journal"]):
+        lo, hi = key["target_radius_m"]
+        return (f"I mean the joint between the casing and the inner flange that runs from "
+                f"r = {lo * 1000:g} mm to {hi * 1000:g} mm.")
     if interventions:
         return {"E03": "I picked the main seat in the view and decided on the pending change; "
                        "continue.",
@@ -121,7 +153,8 @@ def score(study: Any, scenario: str, key: dict[str, Any], final: str) -> dict[st
         refs = [r for ev in rec["evidence"].values() if isinstance(ev, dict)
                 for r in ev.get("references", []) if r.get("method") == "series_slabs"]
         good = [r for r in refs if r["status"] == "passed"
-                and abs(r["solved"]["heat_flow_W"] - key["heat_flow_W"]) <= 1e-6 * key["heat_flow_W"]
+                and abs(r["solved"]["heat_flow_W"] - key["heat_flow_W"])
+                <= 1e-6 * key["heat_flow_W"]
                 and abs(r["solved"]["jump_K"] - key["jump_K"]) <= 1e-6 * max(key["jump_K"], 1e-9)]
         checks["reference_passed_with_key_values"] = bool(good)
         checks["answer_states_values"] = (_num_in(final, key["heat_flow_W"], 0.01)
@@ -202,7 +235,7 @@ def run_desktop(spec: dict[str, Any], out: Path) -> dict[str, Any]:
         finals.append(result.get("text") or result.get("message") or "")
         acts = analyst_act(study, spec["scenario"], spec["key"], "desktop")
         interventions += acts
-        nxt = reply_for(spec["scenario"], acts, study, spec["key"])
+        nxt = reply_for(spec["scenario"], acts, study, spec["key"], finals[-1] if finals else "")
         if nxt is None and prompts:
             nxt = prompts.pop(0)
         if nxt is None or result.get("status") not in ("done",) or time.time() - t0 > 1800:
@@ -273,7 +306,7 @@ def run_mcp(spec: dict[str, Any], out: Path) -> dict[str, Any]:
         st = open_study(path, actor="analyst", client="cli")
         acts = analyst_act(st, spec["scenario"], spec["key"], "cli")
         interventions += acts
-        nxt = reply_for(spec["scenario"], acts, st, spec["key"])
+        nxt = reply_for(spec["scenario"], acts, st, spec["key"], finals[-1] if finals else "")
         st.close()
         if nxt is None and prompts:
             nxt = prompts.pop(0)

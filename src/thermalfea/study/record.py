@@ -103,7 +103,16 @@ def _atomic_write_text(path: Path, text: str) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
             handle.write(text)
-        os.replace(tmp, path)
+        # On Windows the replace fails while another process has the target open (e.g. a
+        # job monitor reading status.json at that instant); retry briefly instead of failing.
+        for attempt in range(50):
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:
+                if attempt == 49:
+                    raise
+                time.sleep(0.01 * (1 + attempt % 5))
     except BaseException:
         try:
             os.unlink(tmp)

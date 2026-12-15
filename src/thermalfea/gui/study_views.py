@@ -236,6 +236,9 @@ class StudyDock(QWidget):
         self.stop_button = QPushButton("Stop", self)
         self.stop_button.setToolTip("Stop the assistant after its current step")
         self.stop_button.clicked.connect(self._on_stop_clicked)
+        self.pending_label = QLabel("", self)
+        self.pending_label.setWordWrap(True)
+        box.addWidget(self.pending_label)
         row3.addWidget(self.budget_label, stretch=1)
         row3.addWidget(self.stop_reason_label, stretch=1)
         row3.addWidget(self.stop_button)
@@ -328,7 +331,7 @@ class StudyDock(QWidget):
         tab = QWidget(self)
         lay = QVBoxLayout(tab)
         self.runs_table = _table(
-            tab, ["Run", "Label", "Variant", "State", "Progress", "Evidence", "Mesh"]
+            tab, ["Run", "Variant", "State", "Progress", "Evidence", "Mesh", "Run id"]
         )
         self.runs_table.itemSelectionChanged.connect(self._update_run_buttons)
         lay.addWidget(self.runs_table, stretch=1)
@@ -478,7 +481,17 @@ class StudyDock(QWidget):
                 left = _num(remaining[key])
                 tail = f" of {_num(limits[key])}" if key in limits else ""
                 parts.append(f"{word} left {left}{tail}")
+        if "wall_time_s" in remaining:
+            parts.append(f"time left {_num(round(float(remaining['wall_time_s'])))} s")
         self.budget_label.setText(" · ".join(parts) if parts else "Budget —")
+        waiting = sum(1 for p in _items(st, "proposals") if p.get("status") == "proposed")
+        waiting_d = len([d for d in _items(st, "decisions") if d.get("status", "open") == "open"])
+        run = st.get("selected_run") or {}
+        bits = [f"Waiting for you: {waiting_d} decision(s), {waiting} proposal(s)"]
+        if run:
+            bits.append(f"Latest run: {run.get('label')} ({run.get('state')}, "
+                        f"{'current' if run.get('current') else 'historical'})")
+        self.pending_label.setText(" · ".join(bits))
         stopped = budget.get("stopped")
         self._stopped = bool(stopped)
         if stopped:
@@ -628,7 +641,6 @@ class StudyDock(QWidget):
             mesh = r.get("mesh")
             rows.append(
                 [
-                    str(r.get("run_id", "")),
                     str(r.get("label", "")),
                     str(r.get("variant") or _DASH),
                     str(r.get("state", "")),
@@ -637,6 +649,7 @@ class StudyDock(QWidget):
                     f"{mesh.get('nodes')} nodes, {mesh.get('elements')} elements"
                     if isinstance(mesh, Mapping)
                     else _DASH,
+                    str(r.get("run_id", "")),
                 ]
             )
         self.runs_table.blockSignals(True)
@@ -657,7 +670,7 @@ class StudyDock(QWidget):
         self.verdict_combo.clear()
         for v in self._verdicts:
             self.verdict_combo.addItem(
-                f"{v.get('label', v.get('verdict_id', ''))} ({v.get('run_id', '')})",
+                f"{v.get('label') or 'run'}",
                 str(v.get("verdict_id", "")),
             )
         idx = self.verdict_combo.findData(prev) if prev is not None else -1

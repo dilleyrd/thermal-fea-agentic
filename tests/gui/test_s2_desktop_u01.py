@@ -153,7 +153,7 @@ def test_e19_u01_blank_study_proposal_manual_edit_solve_check_reopen(
     assert ref["status"] == "passed"
     assert ref["solved"]["heat_flow_W"] == pytest.approx(1000 / 3, rel=1e-6)
     assert ref["solved"]["jump_K"] == pytest.approx(100 / 3, rel=1e-6)
-    assert dock.runs_table.rowCount() == 1 and "current" in dock.runs_table.item(0, 5).text()
+    assert dock.runs_table.rowCount() == 1 and "current" in dock.runs_table.item(0, 4).text()
 
     # the analyst opens the run in its own window: the baseline is not switched
     opened: list[Path] = []

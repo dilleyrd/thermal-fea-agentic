@@ -1,0 +1,14 @@
+{
+ "id": "E02-2-v2",
+ "scenario": "E02",
+ "path": "mcp",
+ "prompts": [
+  "I have two square plates, each 100 mm on a side and 10 mm thick, pressed together face to face. Conductivity is 10 W/m-K for both. The free face of one plate is at 400 K and the free face of the other at 300 K; the thin edges are adiabatic. The interface conductance is 1000 W/m²K. Build it, let me look before you solve, then give me the heat flow and the jump at the interface.",
+  "Correction: the cold free face is held at 290 K, not 300 K. Update the model, solve again and report the heat flow and the jump."
+ ],
+ "key": {
+  "heat_flow_W": 366.6666666666667,
+  "jump_K": 36.666666666666664,
+  "approve_model_changes": true
+ }
+}

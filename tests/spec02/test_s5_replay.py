@@ -5,8 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from spec02_helpers import two_slab_text
 
-from conftest import two_slab_text
 from thermalfea.core.functions import Constant
 from thermalfea.study import analyst, authority, open_study, replay
 from thermalfea.study.record import StudyRecord

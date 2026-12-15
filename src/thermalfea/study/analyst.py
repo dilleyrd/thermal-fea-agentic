@@ -82,6 +82,18 @@ def answer_decision(
     answer = {"candidate": chosen["id"] if chosen else None, "text": text,
               "picked": picked, "channel": channel, "time": now(),
               "revision": current_rev}
+    if dec["code"] == "envelope_required" and answer["candidate"] == "grant":
+        req = dec["request"]
+        state = authority.budget_state(rec)
+        if state["remaining"]["solve_attempts"] < req["solves"]:
+            authority.set_limits(rec, {"solve_attempts": state["used"]["solve_attempts"]
+                                       + req["solves"]}, channel=channel)
+        env = authority.grant_envelope(
+            rec, channel=channel, parameters={req["parameter"]: {
+                "min": req["range"][0], "max": req["range"][1], "unit": req.get("unit")}},
+            max_solves=int(req["solves"]), purpose="granted from a decision",
+            base_revision=session.revision())
+        answer["envelope_id"] = env["id"]
     with rec.update() as data:
         d = data["decisions"][decision_id]
         d.update(status="answered", answer=answer, candidates=candidates)
