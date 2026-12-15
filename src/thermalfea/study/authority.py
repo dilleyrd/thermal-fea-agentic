@@ -129,20 +129,43 @@ def grant_envelope(
     analyst: str = "analyst",
     purpose: str = "",
     base_revision: int | None = None,
+    expires_s: float | None = None,
+    grant_kind: str = "supplemental",
+    replaces_envelope_id: str | None = None,
+    metadata: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Authorize bounded variation once (§6 row 3): parameter ranges and a solve allowance.
 
     ``parameters`` maps a parameter or target name to ``{"min", "max", "unit"}``.
+    ``grant_kind`` is ``"supplemental"`` (adds allowance) or ``"replacement"`` (deactivates
+    ``replaces_envelope_id`` and releases its unused solves).
     """
     if channel not in ANALYST_CHANNELS:
         raise AuthorityError("approval_channel_invalid", "an envelope needs an analyst channel")
-    if max_solves < 0:
-        raise ModelError("max_solves must be nonnegative")
+    if isinstance(max_solves, bool) or not isinstance(max_solves, int) or max_solves < 0:
+        raise ModelError("max_solves must be a nonnegative integer")
+    if expires_s is not None and (
+        isinstance(expires_s, bool)
+        or not isinstance(expires_s, (int, float))
+        or not math.isfinite(expires_s)
+    ):
+        raise ModelError("expires_s must be a finite number or None")
+    if grant_kind not in ("supplemental", "replacement"):
+        raise ModelError("grant_kind must be 'supplemental' or 'replacement'")
+    if grant_kind == "replacement" and not replaces_envelope_id:
+        raise ModelError("replacement grants must specify replaces_envelope_id")
     for name, rng in parameters.items():
         lo, hi = rng.get("min"), rng.get("max")
-        if not (isinstance(lo, (int, float)) and isinstance(hi, (int, float)) and lo <= hi):
-            raise ModelError(f"envelope range for {name!r} must have numeric min <= max")
-    env = {
+        if (
+            isinstance(lo, bool)
+            or isinstance(hi, bool)
+            or not isinstance(lo, (int, float))
+            or not isinstance(hi, (int, float))
+            or not (math.isfinite(lo) and math.isfinite(hi) and lo <= hi)
+        ):
+            raise ModelError(f"envelope range for {name!r} must have finite numeric min <= max")
+    t = now()
+    env: dict[str, Any] = {
         "id": new_id("env"),
         "parameters": parameters,
         "max_solves": int(max_solves),
@@ -151,32 +174,166 @@ def grant_envelope(
         "analyst": analyst,
         "purpose": purpose,
         "base_revision": base_revision,
-        "time": now(),
+        "time": t,
+        "expires": None if expires_s is None else t + float(expires_s),
+        "grant_kind": grant_kind,
+        "replaces_envelope_id": replaces_envelope_id if grant_kind == "replacement" else None,
         "active": True,
     }
+    if metadata:
+        env["metadata"] = dict(metadata)
     with record.update() as data:
+        if grant_kind == "replacement":
+            target = next(
+                (e for e in data["envelopes"] if e["id"] == replaces_envelope_id),
+                None,
+            )
+            if target is None:
+                raise ModelError(f"unknown envelope {replaces_envelope_id!r} to replace")
+            if not target.get("active", False):
+                raise ModelError(
+                    f"envelope {replaces_envelope_id!r} is already inactive and cannot be replaced"
+                )
+            target["active"] = False
+            target["replaced_by"] = env["id"]
+            target["replaced_time"] = t
         data["envelopes"].append(env)
-        data["history"].append({"time": now(), "kind": "envelope", "envelope": env})
+        data["history"].append({"time": t, "kind": "envelope", "envelope": env})
     return env
 
 
+def _envelope_is_expired(env: dict[str, Any], *, at: float | None = None) -> bool:
+    exp = env.get("expires")
+    if exp is None:
+        return False
+    return float(exp) < (now() if at is None else at)
+
+
+def _envelope_is_applicable(
+    env: dict[str, Any], *, at: float | None = None, min_remaining: int = 0
+) -> bool:
+    if not env.get("active", False):
+        return False
+    if _envelope_is_expired(env, at=at):
+        return False
+    remaining = int(env.get("max_solves", 0)) - int(env.get("solves_used", 0))
+    return remaining >= min_remaining
+
+
+def _range_contains(rng: dict[str, Any], value: float) -> bool:
+    lo = float(rng["min"])
+    hi = float(rng["max"])
+    return lo - 1e-12 * abs(lo) <= value <= hi + 1e-12 * abs(hi)
+
+
 def envelope_covers(
-    record: StudyRecord, values: dict[str, float], envelope_id: str | None = None
+    record: StudyRecord,
+    values: dict[str, float],
+    envelope_id: str | None = None,
+    *,
+    min_remaining: int = 0,
 ) -> dict[str, Any] | None:
-    """The active envelope that admits every value in ``values`` (in the envelope units)."""
+    """The active, unexpired envelope that admits every value in ``values``."""
+    t = now()
     for env in reversed(record.data["envelopes"]):
-        if not env["active"] or (envelope_id and env["id"] != envelope_id):
+        if envelope_id and env["id"] != envelope_id:
+            continue
+        if not _envelope_is_applicable(env, at=t, min_remaining=min_remaining):
             continue
         ok = True
         for name, value in values.items():
             rng = env["parameters"].get(name)
-            if rng is None or not (rng["min"] - 1e-12 * abs(rng["min"]) <= value
-                                   <= rng["max"] + 1e-12 * abs(rng["max"])):
+            if rng is None or not _range_contains(rng, float(value)):
                 ok = False
                 break
         if ok:
             return env
     return None
+
+
+def envelope_covers_interval(
+    record: StudyRecord,
+    parameter: str,
+    lo: float,
+    hi: float,
+    *,
+    envelope_id: str | None = None,
+    min_remaining: int = 1,
+) -> dict[str, Any] | None:
+    """Return one active, unexpired envelope whose range covers the entire interval ``[lo, hi]``."""
+    if not (math.isfinite(lo) and math.isfinite(hi) and lo <= hi):
+        return None
+    t = now()
+    for env in reversed(record.data["envelopes"]):
+        if envelope_id and env["id"] != envelope_id:
+            continue
+        if not _envelope_is_applicable(env, at=t, min_remaining=min_remaining):
+            continue
+        rng = env["parameters"].get(parameter)
+        if rng is None:
+            continue
+        if _range_contains(rng, lo) and _range_contains(rng, hi):
+            return env
+    return None
+
+
+def verify_envelope_sample(
+    record: StudyRecord, envelope_id: str, values: dict[str, float]
+) -> dict[str, Any]:
+    """Verify ``envelope_id`` is active, unexpired, non-exhausted, and covers ``values``."""
+    env = next((e for e in record.data["envelopes"] if e["id"] == envelope_id), None)
+    if env is None:
+        raise AuthorityError("envelope_not_found", f"envelope {envelope_id!r} was not found")
+    if not env.get("active", False):
+        raise AuthorityError("envelope_inactive", f"envelope {envelope_id!r} is no longer active")
+    if _envelope_is_expired(env):
+        raise AuthorityError("envelope_expired", f"envelope {envelope_id!r} has expired")
+    if int(env.get("max_solves", 0)) - int(env.get("solves_used", 0)) < 1:
+        raise AuthorityError(
+            "envelope_exhausted",
+            f"envelope {envelope_id!r} solve allowance is exhausted "
+            f"({env.get('solves_used', 0)} of {env.get('max_solves', 0)} used)",
+        )
+    for name, value in values.items():
+        rng = env["parameters"].get(name)
+        if rng is None or not _range_contains(rng, float(value)):
+            raise AuthorityError(
+                "envelope_out_of_range",
+                f"sample {name}={value:g} is outside authorized envelope {envelope_id!r}",
+            )
+    return env
+
+
+def envelope_accounting(
+    record: StudyRecord, *, replaces_envelope_id: str | None = None
+) -> dict[str, int]:
+    """Cumulative solve accounting across all envelopes in ``record``.
+
+    Inactive or expired envelopes retain their consumed ``solves_used`` while their unused
+    remainder can no longer be dispatched. When ``replaces_envelope_id`` names an active,
+    unexpired envelope, ``released_solves`` is its unused remainder and
+    ``committed_after_release`` is the cumulative commitment once that envelope is replaced.
+    """
+    t = now()
+    used_solves = 0
+    active_remaining = 0
+    released = 0
+    for env in record.data.get("envelopes", []):
+        used = int(env.get("solves_used", 0))
+        used_solves += used
+        if _envelope_is_applicable(env, at=t, min_remaining=0):
+            rem = max(0, int(env.get("max_solves", 0)) - used)
+            active_remaining += rem
+            if replaces_envelope_id and env["id"] == replaces_envelope_id:
+                released = rem
+    committed = used_solves + active_remaining
+    return {
+        "used_solves": used_solves,
+        "active_remaining_solves": active_remaining,
+        "committed_solves": committed,
+        "released_solves": released,
+        "committed_after_release": committed - released,
+    }
 
 
 # ---------------------------------------------------------------------- budgets

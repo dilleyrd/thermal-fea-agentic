@@ -70,8 +70,11 @@ def search(
         if should_stop():
             stop_reason = stop_reason or "stopped by the analyst"
             return False
-        attempts += 1
         out = evaluate(x, purpose)
+        if out.get("stop_search"):
+            stop_reason = stop_reason or out.get("error") or "stopped by authorization"
+            return False
+        attempts += 1
         entry = {"x": x, "purpose": purpose, "ok": bool(out.get("ok")),
                  "run_id": out.get("run_id"), "error": out.get("error")}
         if entry["ok"]:

@@ -1344,16 +1344,19 @@ def _get_method(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
       "Find where a requirement (e.g. oil outlet <= 325 K) changes from met to not met as one "
       "independent parameter varies over [lo, hi]. Evaluates both ends, the baseline and "
       "interior samples, then bisects each crossing on solved points to target_width within "
-      "max_attempts solves. Failed samples are kept and never bridged. Needs an analyst-"
-      "granted study envelope covering the range and solves (ask the analyst once).",
+      "the authorized solve budget. Omit max_attempts to use the authorized recommended plan, "
+      "or set allow_reduced=true if intentionally running fewer attempts than estimated for "
+      "target_width. Failed samples are kept and never bridged. Needs a single active, "
+      "unexpired analyst-granted study envelope covering [lo, hi] and solves.",
       {"parameter": {"type": "string"}, "unit": {"type": "string"},
        "lo": {"type": "number"}, "hi": {"type": "number"},
        "include": {"type": "array", "items": {"type": "number"}},
        "requirement": {"type": "object"}, "target_width": {"type": "number"},
-       "max_attempts": {"type": "integer"}, "interior": {"type": "integer"},
-       "uncertainty": {"type": "number"}, "variant": {"type": "string"},
-       "scenario": {"type": "string"}, "planned_searches": {"type": "integer"}},
-      ["parameter", "unit", "lo", "hi", "requirement", "target_width", "max_attempts"])
+       "max_attempts": {"type": "integer"}, "allow_reduced": {"type": "boolean"},
+       "interior": {"type": "integer"}, "uncertainty": {"type": "number"},
+       "variant": {"type": "string"}, "scenario": {"type": "string"},
+       "planned_searches": {"type": "integer"}},
+      ["parameter", "unit", "lo", "hi", "requirement", "target_width"])
 def _threshold(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
     from .. import api
     from .threshold import search
@@ -1367,7 +1370,16 @@ def _threshold(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
     if args["unit"] != spec["unit"]:
         raise ModelError(f"give {name} in its declared unit {spec['unit']!r}")
     lo, hi = float(args["lo"]), float(args["hi"])
-    max_attempts = int(args["max_attempts"])
+    if not (math.isfinite(lo) and math.isfinite(hi) and lo < hi):
+        raise ModelError("threshold_search requires finite bounds with lo < hi")
+    target_width = float(args["target_width"])
+    if not (math.isfinite(target_width) and target_width > 0):
+        raise ModelError("threshold_search requires a finite positive target_width")
+    raw_attempts = args.get("max_attempts")
+    if raw_attempts is not None:
+        if isinstance(raw_attempts, bool) or not isinstance(raw_attempts, int) or raw_attempts < 1:
+            raise ModelError("max_attempts must be a positive integer when provided")
+    allow_reduced = bool(args.get("allow_reduced", False))
     req0 = args["requirement"]
     for key in ("quantity", "operator", "limit"):
         if key not in req0:
@@ -1379,14 +1391,14 @@ def _threshold(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
     validate_measure(model, req0["quantity"], req0.get("unit"), "requirement")
     from .budget import search_solves
 
-    need = search_solves(lo=lo, hi=hi, target_width=float(args["target_width"]),
+    need = search_solves(lo=lo, hi=hi, target_width=target_width,
                          include=[float(v) for v in args.get("include", [])],
                          interior=int(args.get("interior", 2)))
     planned = max(1, int(args.get("planned_searches", 1)))
+    per_search_rec = math.ceil(need["solves"] * 1.25) + 2
     recommended = math.ceil(need["solves"] * planned * 1.25) + 2
-    env = authority.envelope_covers(ctx.record, {name: lo}) if authority.envelope_covers(
-        ctx.record, {name: hi}) else None
-    if env is None or env["max_solves"] - env["solves_used"] < 1:
+    env = authority.envelope_covers_interval(ctx.record, name, lo, hi, min_remaining=1)
+    if env is None:
         state = authority.budget_state(ctx.record)
         note = (f"Estimated need: {need['solves']} solves per search ({need['basis']}) x "
                 f"{planned} planned search(es), plus 25 % contingency and 2 retries = "
@@ -1396,10 +1408,10 @@ def _threshold(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
         cands = [{"id": "grant_recommended", "solves": recommended,
                   "label": f"Grant {name} {lo:g}-{hi:g} {spec['unit']}, {recommended} solves "
                            "(recommended)"}]
-        if max_attempts * planned != recommended:
-            cands.append({"id": "grant_requested", "solves": max_attempts * planned,
+        if raw_attempts is not None and raw_attempts * planned != recommended:
+            cands.append({"id": "grant_requested", "solves": raw_attempts * planned,
                           "label": f"Grant {name} {lo:g}-{hi:g} {spec['unit']}, "
-                                   f"{max_attempts * planned} solves (as requested)"})
+                                   f"{raw_attempts * planned} solves (as requested)"})
         cands.append({"id": "decline", "label": "Do not grant"})
         out = _open_decision(
             ctx, code="envelope_required",
@@ -1407,17 +1419,36 @@ def _threshold(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
                       + note),
             candidates=cands, tool_name="threshold_search",
             request={"parameter": name, "range": [lo, hi], "solves": recommended,
-                     "unit": spec["unit"], "estimate": need, "planned_searches": planned},
+                     "unit": spec["unit"], "estimate": need, "planned_searches": planned,
+                     "recommended_per_search": per_search_rec},
             variant=variant)
         out["estimate"] = need
         out["recommended_solves"] = recommended
+        out["recommended_per_search"] = per_search_rec
         out["code"] = "envelope_required"
-        out["next"] = ("the analyst decides in ThermalFEA; after they grant it, call "
-                       "threshold_search again")
+        out["next"] = (
+            "the analyst decides in ThermalFEA; after they grant it, call threshold_search "
+            f"again omitting max_attempts (or with max_attempts >= {need['solves']}) to execute "
+            "the authorized plan, or pass allow_reduced=true for an intentionally reduced search"
+        )
         return out
     env_left = env["max_solves"] - env["solves_used"]
+    if raw_attempts is not None and raw_attempts < need["solves"] and not allow_reduced:
+        raise ModelError(
+            f"max_attempts={raw_attempts} is below the {need['solves']} solves estimated to "
+            f"reach target_width={target_width:g} {spec['unit']} ({need['basis']}). "
+            f"Envelope {env['id']} has {env_left} solve(s) remaining. Omit max_attempts "
+            f"(or set max_attempts >= {need['solves']}) to execute the authorized plan, "
+            "or pass allow_reduced=true to intentionally run a reduced investigation."
+        )
+    meta = env.get("metadata") or {}
+    if raw_attempts is None:
+        per_search_cap = int(meta.get("recommended_per_search") or per_search_rec)
+        requested_attempts = max(need["solves"], per_search_cap)
+    else:
+        requested_attempts = raw_attempts
     budget_left = int(authority.budget_state(ctx.record)["remaining"]["solve_attempts"])
-    allowed = max(0, min(max_attempts, env_left, budget_left))
+    allowed = max(0, min(requested_attempts, env_left, budget_left))
     req = req0
     scenario = args.get("scenario") or (variant or "baseline")
     base_json = to_json(model)
@@ -1426,6 +1457,16 @@ def _threshold(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
         measure_req["unit"] = req["unit"]
 
     def evaluate(x: float, purpose: str) -> dict[str, Any]:
+        try:
+            authority.verify_envelope_sample(ctx.record, env["id"], {name: x})
+        except AuthorityError as exc:
+            return {
+                "ok": False,
+                "error": str(exc),
+                "skipped": True,
+                "stop_search": True,
+                "authorization_error": exc.code,
+            }
         gate = ctx.jobs.admit(variant)
         if not gate["admit"]:
             return {"ok": False, "error": gate["reason"], "skipped": True}
@@ -1456,20 +1497,23 @@ def _threshold(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
     result = search(
         evaluate, lo=lo, hi=hi, include=[float(v) for v in args.get("include", [])],
         operator=req["operator"], limit=float(req["limit"]),
-        target_width=float(args["target_width"]), max_attempts=allowed,
+        target_width=target_width, max_attempts=allowed,
         interior=int(args.get("interior", 2)), uncertainty=float(args.get("uncertainty", 0.0)),
         should_stop=lambda: bool(authority.budget_state(ctx.record)["stopped"]),
     )
+    reduced = bool(allow_reduced and raw_attempts is not None and raw_attempts < need["solves"])
     result.update(parameter=name, unit=spec["unit"], scenario=scenario, variant=variant,
-                  requested_attempts=max_attempts, granted_attempts=allowed,
+                  requested_attempts=requested_attempts, granted_attempts=allowed,
+                  reduced_investigation=reduced,
                   envelope_id=env["id"], observed_unit=req.get("unit"),
                   revision=rev, fixed_inputs="all other model inputs as in the case")
-    if allowed < max_attempts:
-        result["notes"].append(f"only {allowed} of {max_attempts} requested solves were "
+    if allowed < requested_attempts:
+        result["notes"].append(f"only {allowed} of {requested_attempts} requested solves were "
                                "available (envelope or study budget)")
-    if max_attempts < need["solves"]:
-        result["notes"].append(f"max_attempts {max_attempts} is below the {need['solves']} "
-                               "solves estimated for the target width; ask for more")
+    if reduced:
+        result["notes"].append(f"reduced investigation explicitly requested: max_attempts "
+                               f"{raw_attempts} is below the {need['solves']} solves estimated "
+                               "for the target width")
     result["estimate"] = need
     with ctx.record.update() as d:
         d["evidence"].setdefault("searches", []).append({"time": now(), **result})

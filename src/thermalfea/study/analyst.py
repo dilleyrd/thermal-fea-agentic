@@ -38,6 +38,8 @@ def answer_decision(
     candidate: str | None = None,
     picked: dict[str, Any] | None = None,
     text: str | None = None,
+    grant_kind: str | None = None,
+    replaces_envelope_id: str | None = None,
 ) -> dict[str, Any]:
     """Resolve one decision by choosing a candidate, pointing at geometry or typing a reply.
 
@@ -87,17 +89,45 @@ def answer_decision(
         req = dict(dec["request"])
         chosen_c = next(c for c in candidates if c["id"] == answer["candidate"])
         req["solves"] = int(chosen_c.get("solves", req["solves"]))
-        state = authority.budget_state(rec)
-        if state["remaining"]["solve_attempts"] < req["solves"]:
-            authority.set_limits(rec, {"solve_attempts": state["used"]["solve_attempts"]
-                                       + req["solves"]}, channel=channel)
+        effective_kind = (
+            grant_kind or chosen_c.get("grant_kind") or req.get("grant_kind") or "supplemental"
+        )
+        effective_replaces = (
+            replaces_envelope_id
+            or chosen_c.get("replaces_envelope_id")
+            or req.get("replaces_envelope_id")
+        )
+        meta: dict[str, Any] = {
+            "decision_id": decision_id,
+            "grant_mode": "recommended" if answer["candidate"] == "grant_recommended"
+            else "requested",
+        }
+        if isinstance(req.get("estimate"), dict) and "solves" in req["estimate"]:
+            meta["estimated_per_search"] = int(req["estimate"]["solves"])
+        if req.get("recommended_per_search") is not None:
+            meta["recommended_per_search"] = int(req["recommended_per_search"])
+        if req.get("planned_searches") is not None:
+            meta["planned_searches"] = int(req["planned_searches"])
         env = authority.grant_envelope(
             rec, channel=channel, parameters={req["parameter"]: {
                 "min": req["range"][0], "max": req["range"][1], "unit": req.get("unit")}},
             max_solves=int(req["solves"]), purpose="granted from a decision",
-            base_revision=session.revision())
+            base_revision=session.revision(), grant_kind=effective_kind,
+            replaces_envelope_id=effective_replaces, metadata=meta)
+        state = authority.budget_state(rec)
+        acct = authority.envelope_accounting(rec)
+        target_limit = state["used"]["solve_attempts"] + acct["active_remaining_solves"]
+        if effective_kind == "replacement" or state["limits"]["solve_attempts"] < target_limit:
+            authority.set_limits(rec, {"solve_attempts": target_limit}, channel=channel)
         answer["envelope_id"] = env["id"]
         answer["granted_solves"] = req["solves"]
+        answer["grant_kind"] = effective_kind
+        if effective_replaces:
+            answer["replaces_envelope_id"] = effective_replaces
+        if "recommended_per_search" in meta:
+            answer["recommended_per_search"] = meta["recommended_per_search"]
+        if "estimated_per_search" in meta:
+            answer["estimated_per_search"] = meta["estimated_per_search"]
     with rec.update() as data:
         d = data["decisions"][decision_id]
         d.update(status="answered", answer=answer, candidates=candidates)

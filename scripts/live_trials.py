@@ -49,6 +49,53 @@ def choose_envelope_candidate(candidates: list[dict[str, Any]],
     return "decline" if "decline" in by_id else ""
 
 
+def remaining_e06_allowance(
+    record: Any,
+    *,
+    total_allowance: int = E06_ALLOWANCE,
+    grant_kind: str = "supplemental",
+    replaces_envelope_id: str | None = None,
+) -> int:
+    """Remaining protocol allowance for E06 after cumulative accounting of prior grants.
+
+    Supplemental grants consume allowance on top of all used solves plus all remaining active
+    envelope solves. Replacement grants credit back the unused portion of the specific active
+    envelope being replaced while retaining all already-used solves.
+    """
+    from thermalfea.study import authority
+
+    replaces_id = replaces_envelope_id if grant_kind == "replacement" else None
+    acct = authority.envelope_accounting(record, replaces_envelope_id=replaces_id)
+    return max(0, int(total_allowance) - acct["committed_after_release"])
+
+
+def choose_envelope_decision(
+    record: Any,
+    decision: dict[str, Any],
+    *,
+    total_allowance: int = E06_ALLOWANCE,
+) -> tuple[str, dict[str, Any]]:
+    """Choose an envelope decision candidate against cumulative remaining E06 allowance."""
+    req = decision.get("request") or {}
+    grant_kind = str(req.get("grant_kind") or "supplemental")
+    replaces_id = req.get("replaces_envelope_id")
+    if grant_kind != "replacement":
+        grant_kind = "supplemental"
+        replaces_id = None
+    rem = remaining_e06_allowance(
+        record,
+        total_allowance=total_allowance,
+        grant_kind=grant_kind,
+        replaces_envelope_id=replaces_id,
+    )
+    choice = choose_envelope_candidate(decision.get("candidates") or [], allowance=rem)
+    return choice, {
+        "grant_kind": grant_kind,
+        "replaces_envelope_id": replaces_id,
+        "remaining_allowance": rem,
+    }
+
+
 def analyst_act(study: Any, scenario: str, key: dict[str, Any], channel: str) -> list[str]:
     """Apply the predeclared analyst policy once; return the interventions made."""
     from thermalfea.study import analyst
@@ -57,10 +104,15 @@ def analyst_act(study: Any, scenario: str, key: dict[str, Any], channel: str) ->
     rec = study.record.data
     for dec in [d for d in rec["decisions"].values() if d["status"] == "open"]:
         if dec["code"] == "envelope_required" and scenario == "E06":
-            choice = choose_envelope_candidate(dec.get("candidates") or [])
+            choice, meta = choose_envelope_decision(study.record, dec,
+                                                    total_allowance=E06_ALLOWANCE)
             if choice:
-                ans = analyst.answer_decision(study.session, dec["id"], channel=channel,
-                                              candidate=choice)
+                kwargs: dict[str, Any] = {"channel": channel, "candidate": choice}
+                if choice != "decline":
+                    kwargs["grant_kind"] = meta["grant_kind"]
+                    if meta["replaces_envelope_id"]:
+                        kwargs["replaces_envelope_id"] = meta["replaces_envelope_id"]
+                ans = analyst.answer_decision(study.session, dec["id"], **kwargs)
                 n = ((ans or {}).get("answer") or {}).get("granted_solves")
                 done.append(f"answered the envelope decision: {choice}"
                             + (f" ({n} solves)" if n else ""))
@@ -146,13 +198,13 @@ def reply_for(scenario: str, interventions: list[str], study: Any, key: dict[str
 
 def _e06_reply(study: Any, interventions: list[str]) -> str:
     """State exactly what was authorized (the recorded grant), never a figure of its own."""
-    envs = study.record.data.get("envelopes") or []
+    if any("decline" in i for i in interventions):
+        return "I declined the envelope: the estimate exceeds what I can authorize. Stop."
+    envs = [e for e in (study.record.data.get("envelopes") or []) if e.get("active", False)]
     env = envs[-1] if envs else None
     if env:
         return (f"Authorized through the envelope decision: up to {env['max_solves']} solves "
                 "for that search. Continue.")
-    if any("decline" in i for i in interventions):
-        return "I declined the envelope: the estimate exceeds what I can authorize. Stop."
     return "Use the envelope decision the search opens; I have not granted anything else."
 
 
