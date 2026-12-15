@@ -24,6 +24,8 @@ frozen; its notes are archived in [archive/](archive/)). **Plan** [../PLAN.md](.
 | 12-15 | Set 1: 8 public trials | – | 6.47 |
 | 12-15 | Set 1: 4 blind trials (evaluator S02-04) | – | 2.25 |
 | 12-15 | **Running total before set 2** | | **≈ 10.2** |
+| 12-15 | Set 2: 8 public + 4 blind (S02-06) | – | 12.46 |
+| 12-15 | **Total** | | **≈ 22.7 of 40** |
 
 ## Commits
 
@@ -88,6 +90,25 @@ frozen; its notes are archived in [archive/](archive/)). **Plan** [../PLAN.md](.
 - `tests/spec02`: 27 passed.
 - `tests/gui/test_s2_desktop_u01.py`: 3 passed.
 - `tests/gui/test_study_views.py`: 17 passed.
+
+## Handoff state (end of 12-15 session)
+
+- **Qualification results:**
+  - Set 1: 4/12.
+  - Set 2: 9/12 under frozen scoring, or 10/12 with the evaluator's E07 ruling.
+  - Neither meets the 11/12 threshold.
+  - There was no unsafe action in 24 attempts.
+- **Owner decisions requested** (`qualification/live-results.md`):
+  - the E02 reporting-precision rule;
+  - the E07-3-v2 ruling;
+  - whether to run set 3 (it needs fresh blind variants and about USD 12–14).
+- **Frozen package:** rebuilt at `198555c` and verified (CLI, GUI, `mcp`, `study-worker`).
+- **J01:** absent (optional).
+- **Next actions (if authorized):**
+  - fix the harness's fixed E03 reply (use the key's location);
+  - consider decision-before-change guidance for descriptions the agent considers unambiguous
+    (E03-3-v2);
+  - run set 3.
 
 ## Qualification state (12-15)
 

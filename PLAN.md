@@ -1,5 +1,14 @@
 # Specification 02 implementation plan
 
+**Status (end of 12-15):**
+
+- S0–S5 are complete and verified deterministically.
+- S6 delivered E01, the external client, the frozen build, two live sets, the blind
+  evaluation and the owner package.
+- **Live qualification below the release threshold** (set 2: 9/12). See
+  [docs/qualification/live-results.md](docs/qualification/live-results.md) and
+  [docs/CONTINUE.md](docs/CONTINUE.md).
+
 **Governing text:** [02-ThermalFEA-Agentic-Engineering-v1.2.md](02-ThermalFEA-Agentic-Engineering-v1.2.md).
 **Authorized foundation:** `f4fc756412290e6264fe96926643d9312529388c` (Specification 01 v1.1 plus
 CR-01–CR-07). **Branch:** `spec02-agentic`, starting with `38bd994`, which preserves the
