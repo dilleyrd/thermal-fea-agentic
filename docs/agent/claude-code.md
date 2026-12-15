@@ -58,5 +58,5 @@ thermalfea-study D:/studies/cooler.tfstudy envelope --param m_oil=0.001:0.004 --
 ## Verified
 
 On 2026-12-15, Claude Code 2.1.330 started the server from such a configuration, negotiated
-the protocol, listed 44 tools and called `get_study_status`. Claude Code reported a cost of
+the protocol and called `get_study_status`, which returned all 45 operations. Claude Code reported a cost of
 USD 0.18 for that session.
