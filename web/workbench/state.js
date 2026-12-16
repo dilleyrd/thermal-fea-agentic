@@ -1,6 +1,6 @@
 /**
- * Pure reactive state store, unit formatting helpers, and snapshot indexing
- * for the read-only ThermalFEA Workbench (Increment 1).
+ * Reactive state store, engineering formatting helpers, and snapshot indexing
+ * for ThermalFEA Workbench.
  */
 
 const MATERIAL_PALETTE = [
@@ -42,6 +42,7 @@ export const store = createStore({
   snapshot: null,
   index: null,
   samples: [],
+  defaultSample: null,
   selectedSample: null,
   loading: true,
   error: null,
@@ -54,6 +55,7 @@ export const store = createStore({
   colorBy: "Part",
   showLabels: true,
   showLoads: true,
+  showContactMarkers: false,
   showGrid: true,
   stretchMode: "auto",
   zoom: 1,
@@ -65,13 +67,62 @@ export const store = createStore({
 });
 
 /**
- * Format a numeric value cleanly without noisy floating-point artifacts.
+ * Normalize ASCII unit/arrow shorthand into consistent engineering typography.
+ */
+export function normalizeUnits(text) {
+  if (text == null) return "";
+  return String(text)
+    .replaceAll("m^2", "m²")
+    .replaceAll("W/(m^2 K)", "W/(m²·K)")
+    .replaceAll("W/m^2", "W/m²")
+    .replaceAll("->", "→");
+}
+
+/**
+ * Format a numeric value cleanly with thousands commas and no float artifacts.
  */
 export function formatNumber(val, sigDigits = 6) {
   if (typeof val !== "number" || !Number.isFinite(val)) return "—";
-  if (val === 0) return "0";
+  if (Math.abs(val) < 1e-12) return "0";
   const rounded = Number(val.toPrecision(sigDigits));
+  if (Math.abs(rounded) >= 1000) {
+    return rounded.toLocaleString("en-US", { maximumSignificantDigits: sigDigits });
+  }
   return String(rounded);
+}
+
+/**
+ * Format an engineering number with unit-aware decimal alignment (e.g. 0.010 m², 0.100 K/W).
+ */
+export function formatMeasure(val, unit = "") {
+  if (typeof val !== "number" || !Number.isFinite(val)) return "—";
+  const normUnit = normalizeUnits(unit);
+  let numStr;
+  if (normUnit === "m²") {
+    if (Math.abs(val) < 1e-12) {
+      numStr = "0";
+    } else if (Math.abs(val) >= 0.001) {
+      const f3 = Number(val.toFixed(3));
+      if (Math.abs(val - f3) <= Math.abs(val) * 1e-4 + 1e-9) {
+        numStr = val.toFixed(3);
+      } else {
+        numStr = formatNumber(val, 4);
+      }
+    } else {
+      numStr = formatNumber(val, 4);
+    }
+  } else if (normUnit === "K/W") {
+    if (Math.abs(val) < 1e-12) {
+      numStr = "0";
+    } else if (Math.abs(val) >= 0.01) {
+      numStr = val.toFixed(3);
+    } else {
+      numStr = formatNumber(val, 3);
+    }
+  } else {
+    numStr = formatNumber(val, 6);
+  }
+  return normUnit ? `${numStr} ${normUnit}` : numStr;
 }
 
 /**
@@ -83,7 +134,11 @@ export function formatTemp(siK, unit = "K") {
   if (typeof siK !== "number" || !Number.isFinite(siK)) return "—";
   const converted = unit === "°C" ? siK - 273.15 : siK;
   const rounded = Math.abs(converted) < 1e-9 ? 0 : Number(converted.toFixed(2));
-  return `${rounded} ${unit}`;
+  const numStr =
+    Math.abs(rounded) >= 1000
+      ? rounded.toLocaleString("en-US", { maximumFractionDigits: 2 })
+      : String(rounded);
+  return `${numStr} ${unit}`;
 }
 
 /**
@@ -93,24 +148,35 @@ export function formatInspectorField(field, tempUnit = "K") {
   if (!field || field.unavailable) {
     return {
       unavailable: true,
-      text: field?.reason ? `Unavailable (${field.reason})` : "Unavailable",
+      text: field?.reason ? `Unavailable (${normalizeUnits(field.reason)})` : "Unavailable",
     };
   }
   if (field.kind === "temperature" && typeof field.si_K === "number") {
     return { unavailable: false, text: formatTemp(field.si_K, tempUnit) };
   }
   if (typeof field.value === "number") {
-    const num = formatNumber(field.value);
     return {
       unavailable: false,
-      text: field.unit ? `${num} ${field.unit}` : num,
+      text: formatMeasure(field.value, field.unit || ""),
     };
   }
-  const text = field.value == null ? "—" : String(field.value);
+  const text = field.value == null ? "—" : normalizeUnits(String(field.value));
+  const unit = field.unit ? normalizeUnits(field.unit) : "";
   return {
     unavailable: false,
-    text: field.unit ? `${text} ${field.unit}` : text,
+    text: unit ? `${text} ${unit}` : text,
   };
+}
+
+/**
+ * Extract the plain-language objective string from snapshot.study.objective.
+ */
+export function extractObjectiveText(study) {
+  const obj = study?.objective;
+  if (!obj) return "";
+  if (typeof obj === "string") return obj.trim();
+  if (typeof obj.question === "string") return obj.question.trim();
+  return "";
 }
 
 /**

@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>ThermalFEA Workbench</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230b263c'/%3E%3Cpolygon points='5,6 27,6 24,12 16,12 9,26 5,26 12,12 5,12' fill='%233eded0'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
@@ -17,8 +18,8 @@
     <div class="source-controls">
       <select id="sample-select" aria-label="Model sample" hidden></select>
       <span id="source-label" class="source-pill" hidden></span>
-      <span id="revision-badge" class="rev-badge"></span>
-      <span class="readonly-badge" title="Browser viewer is read-only in Increment 1">Read-only · Increment 1</span>
+      <span id="revision-badge" class="rev-badge" hidden></span>
+      <span class="readonly-badge" title="Browser workbench inspects models and studies without modifying files">Read-only</span>
     </div>
 
     <div class="grow"></div>
@@ -46,6 +47,7 @@
         <input id="find-input" type="search" placeholder="Find model objects…" aria-label="Find model objects">
       </div>
       <div class="tree scroll" id="tree"></div>
+      <div class="vdrag" id="drag-left-v" title="Resize explorer and inspector" role="separator" aria-orientation="horizontal" tabindex="0"></div>
       <details id="inspector" open>
         <summary>Object inspector</summary>
         <div id="props"></div>
@@ -63,14 +65,10 @@
           <button id="layers-btn" type="button" class="plain" aria-expanded="false" aria-controls="layers-popover">Layers ⌄</button>
           <div id="layers-popover" class="popover" role="dialog" aria-label="Display layers" hidden></div>
         </div>
-        <button id="toggle-right" type="button" class="plain" title="Toggle study panel">◫</button>
+        <button id="toggle-right" type="button" class="plain" title="Toggle study review">◫</button>
       </div>
 
-      <div id="drawing">
-        <svg id="graphic" viewBox="0 0 600 500" aria-label="Engineering geometry viewport"></svg>
-
-        <div id="mode-banner" class="mode-banner" hidden role="status"></div>
-
+      <div class="tools-bar">
         <div id="tools" role="toolbar" aria-label="Viewport controls">
           <select id="filter-select" aria-label="Selection filter">
             <option value="Smart select">Smart select</option>
@@ -85,23 +83,29 @@
           <button id="scale-btn" type="button" title="Toggle true scale vs display stretch">True scale</button>
           <button id="clear-sel" type="button" title="Clear selection (Esc)">×</button>
         </div>
-
-        <div id="legend" aria-live="polite"></div>
       </div>
 
-      <div id="readout" aria-label="Physical summary"></div>
+      <div id="mode-banner" class="mode-banner" hidden role="status"></div>
+
+      <div id="drawing">
+        <svg id="graphic" viewBox="0 0 680 500" aria-label="Engineering geometry viewport"></svg>
+      </div>
+
+      <div id="legend" aria-live="polite"></div>
+
+      <div id="readout" aria-label="Engineering summary"></div>
     </section>
 
-    <div class="drag r" id="drag-right" data-side="r" title="Resize study panel" role="separator" aria-orientation="vertical" tabindex="0"></div>
+    <div class="drag r" id="drag-right" data-side="r" title="Resize study review" role="separator" aria-orientation="vertical" tabindex="0"></div>
 
-    <section id="right" aria-label="Study and proposal">
+    <section id="right" aria-label="Study review">
       <div class="top row">
-        <h3>Study &amp; Proposal</h3>
-        <span class="ro-pill right">Read-only</span>
+        <h3>Study review</h3>
       </div>
-      <div id="action" aria-live="polite"></div>
-      <div id="study-scroll" class="scroll study-body"></div>
-      <div id="study-footer" class="ro-notice"></div>
+      <div id="right-scroll" class="scroll right-scroll">
+        <div id="action" aria-live="polite"></div>
+        <div id="study-scroll" class="study-body"></div>
+      </div>
     </section>
   </main>
 

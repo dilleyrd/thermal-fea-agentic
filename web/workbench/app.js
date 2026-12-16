@@ -1,11 +1,13 @@
 /**
- * Application bootstrap and event wiring for ThermalFEA Workbench (Increment 1).
+ * Application bootstrap and event wiring for ThermalFEA Workbench.
  */
 
 import {
   buildHelpContent,
+  buildProposalDetailsModal,
   buildStageModalContent,
   buildUnderTheHoodContent,
+  isTreeRendering,
   openModal,
   renderExplorer,
   renderFooter,
@@ -28,6 +30,9 @@ import {
   wireViewportInteraction,
 } from "./viewport.js";
 
+const SVG_CX = 340;
+const SVG_CY = 250;
+
 function collectDom() {
   const byId = (id) => document.getElementById(id);
   return {
@@ -38,11 +43,13 @@ function collectDom() {
     refreshBtn: byId("refresh-btn"),
     helpBtn: byId("help-btn"),
     steps: byId("steps"),
+    leftPane: byId("left"),
     collapseLeft: byId("collapse-left"),
     toggleLeft: byId("toggle-left"),
     toggleRight: byId("toggle-right"),
     findInput: byId("find-input"),
     tree: byId("tree"),
+    dragLeftV: byId("drag-left-v"),
     inspector: byId("inspector"),
     props: byId("props"),
     views: byId("views"),
@@ -61,7 +68,6 @@ function collectDom() {
     readout: byId("readout"),
     action: byId("action"),
     studyScroll: byId("study-scroll"),
-    studyFooter: byId("study-footer"),
     status: byId("status"),
     basisSummary: byId("basis-summary"),
     underHoodBtn: byId("under-hood-btn"),
@@ -94,8 +100,6 @@ function renderAll(dom, state) {
       <button type="button" class="p" id="retry-load-btn">Retry</button>
     </div>`;
     dom.studyScroll.innerHTML = "";
-    dom.studyFooter.innerHTML =
-      "Check that the ThermalFEA Workbench server is running.";
     const retryBtn = document.getElementById("retry-load-btn");
     if (retryBtn) {
       retryBtn.addEventListener("click", () => loadSnapshot(dom, state.selectedSample));
@@ -119,11 +123,14 @@ function renderAll(dom, state) {
 async function fetchSamples() {
   try {
     const res = await fetch("/api/samples", { cache: "no-store" });
-    if (!res.ok) return [];
+    if (!res.ok) return { samples: [], defaultSample: null };
     const data = await res.json();
-    return Array.isArray(data?.samples) ? data.samples : [];
+    return {
+      samples: Array.isArray(data?.samples) ? data.samples : [],
+      defaultSample: typeof data?.default_sample === "string" ? data.default_sample : null,
+    };
   } catch {
-    return [];
+    return { samples: [], defaultSample: null };
   }
 }
 
@@ -131,7 +138,11 @@ async function loadSnapshot(dom, sampleKey = null, { preserveSelection = false }
   store.setState({ loading: true, error: null });
   dom.refreshBtn.disabled = true;
   try {
-    const query = sampleKey ? `?sample=${encodeURIComponent(sampleKey)}` : "";
+    const prev = store.getState();
+    const inSampleMode = Array.isArray(prev.samples) && prev.samples.length > 0;
+    const effectiveSample = inSampleMode ? sampleKey : null;
+    const query = effectiveSample ? `?sample=${encodeURIComponent(effectiveSample)}` : "";
+
     const res = await fetch(`/api/snapshot${query}`, { cache: "no-store" });
     const payload = await res.json().catch(() => null);
     if (!res.ok) {
@@ -143,17 +154,15 @@ async function loadSnapshot(dom, sampleKey = null, { preserveSelection = false }
     }
 
     const index = indexSnapshot(payload);
-    const prev = store.getState();
     const prevIdValid =
       preserveSelection && prev.selectedId && index.objectsById.has(prev.selectedId);
     const selectedId = prevIdValid
       ? prev.selectedId
       : pickInitialObjectId(payload);
 
-    const activeSample =
-      sampleKey ||
-      payload.meta?.source?.sample_key ||
-      prev.selectedSample;
+    const activeSample = inSampleMode
+      ? effectiveSample || payload.meta?.source?.sample_key || prev.selectedSample
+      : null;
 
     const unit =
       prev.snapshot === null &&
@@ -189,7 +198,6 @@ function locateObject(dom, objectId) {
   const obj = index.objectsById.get(objectId);
   if (!obj) return;
 
-  // Ensure explorer & inspector are visible, never changing viewMode!
   dom.inspector.open = true;
 
   const ref = obj.geometry_ref;
@@ -218,8 +226,8 @@ function locateObject(dom, objectId) {
       store.setState({
         selectedId: objectId,
         hideLeft: false,
-        panX: (300 - avgX) * targetZoom,
-        panY: (248 - avgY) * targetZoom,
+        panX: (SVG_CX - avgX) * targetZoom,
+        panY: (SVG_CY - avgY) * targetZoom,
         zoom: targetZoom,
       });
       return;
@@ -236,7 +244,7 @@ function locateObject(dom, objectId) {
 }
 
 function wireSplitters(dom) {
-  const attach = (el, isLeft) => {
+  const attachHorizontal = (el, isLeft) => {
     el.addEventListener("pointerdown", (e) => {
       el.setPointerCapture(e.pointerId);
       el.classList.add("active");
@@ -245,8 +253,8 @@ function wireSplitters(dom) {
       if (!el.hasPointerCapture(e.pointerId)) return;
       const otherWidth = isLeft
         ? document.getElementById("right").offsetWidth
-        : document.getElementById("left").offsetWidth;
-      const minW = isLeft ? 210 : 275;
+        : dom.leftPane.offsetWidth;
+      const minW = isLeft ? 210 : 285;
       const maxW = Math.max(minW, window.innerWidth - 360 - otherWidth);
       const raw = isLeft ? e.clientX : window.innerWidth - e.clientX;
       const clamped = Math.max(minW, Math.min(maxW, raw));
@@ -260,15 +268,67 @@ function wireSplitters(dom) {
     };
     el.addEventListener("pointerup", endDrag);
     el.addEventListener("pointercancel", endDrag);
+
+    el.addEventListener("keydown", (e) => {
+      if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+      e.preventDefault();
+      const prop = isLeft ? "--l" : "--r";
+      const cur = isLeft ? dom.leftPane.offsetWidth : document.getElementById("right").offsetWidth;
+      const delta = e.key === "ArrowRight" ? (isLeft ? 16 : -16) : (isLeft ? -16 : 16);
+      const minW = isLeft ? 210 : 285;
+      const clamped = Math.max(minW, Math.min(540, cur + delta));
+      document.body.style.setProperty(prop, `${clamped}px`);
+    });
   };
-  attach(dom.dragLeft, true);
-  attach(dom.dragRight, false);
+  attachHorizontal(dom.dragLeft, true);
+  attachHorizontal(dom.dragRight, false);
+
+  // UX-04: Draggable vertical split between Explorer (#tree) and Inspector (#inspector)
+  const vEl = dom.dragLeftV;
+  if (vEl) {
+    vEl.addEventListener("pointerdown", (e) => {
+      vEl.setPointerCapture(e.pointerId);
+      vEl.classList.add("active");
+    });
+    vEl.addEventListener("pointermove", (e) => {
+      if (!vEl.hasPointerCapture(e.pointerId)) return;
+      const leftRect = dom.leftPane.getBoundingClientRect();
+      const rawInspH = leftRect.bottom - e.clientY;
+      const maxH = Math.max(120, leftRect.height - 160);
+      const clamped = Math.max(110, Math.min(maxH, rawInspH));
+      dom.inspector.open = true;
+      document.body.style.setProperty("--insp-h", `${clamped}px`);
+    });
+    const endVDrag = (e) => {
+      if (vEl.hasPointerCapture(e.pointerId)) {
+        vEl.releasePointerCapture(e.pointerId);
+      }
+      vEl.classList.remove("active");
+    };
+    vEl.addEventListener("pointerup", endVDrag);
+    vEl.addEventListener("pointercancel", endVDrag);
+
+    vEl.addEventListener("keydown", (e) => {
+      if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
+      e.preventDefault();
+      const leftRect = dom.leftPane.getBoundingClientRect();
+      const cur = dom.inspector.offsetHeight || 240;
+      const delta = e.key === "ArrowUp" ? 18 : -18;
+      const maxH = Math.max(120, leftRect.height - 160);
+      const clamped = Math.max(110, Math.min(maxH, cur + delta));
+      dom.inspector.open = true;
+      document.body.style.setProperty("--insp-h", `${clamped}px`);
+    });
+  }
 }
 
 function wireEvents(dom) {
-  // Header controls
+  // WB-04: Sample selector updates URL query so Refresh preserves selection
   dom.sampleSelect.addEventListener("change", () => {
     const key = dom.sampleSelect.value;
+    if (key) {
+      window.history.replaceState(null, "", `?sample=${encodeURIComponent(key)}`);
+    }
     loadSnapshot(dom, key, { preserveSelection: false });
   });
 
@@ -316,23 +376,23 @@ function wireEvents(dom) {
     if (!btn) return;
     const id = btn.getAttribute("data-object-id");
     dom.inspector.open = true;
-    // CRITICAL: selecting an object (even Mesh or Results) never changes viewMode!
     store.setState({ selectedId: id });
   });
 
+  // CRITICAL LOOP FIX: Never call store.setState() inside a `toggle` listener on dom.tree.
+  // Update closedGroups silently in-place only for user-initiated toggles when not rendering.
   dom.tree.addEventListener(
     "toggle",
     (e) => {
+      if (isTreeRendering()) return;
       const det = e.target;
       if (!(det instanceof HTMLDetailsElement)) return;
       const state = store.getState();
       if (state.searchQuery.trim()) return;
       const grp = det.getAttribute("data-group");
       if (!grp) return;
-      const next = new Set(state.closedGroups);
-      if (det.open) next.delete(grp);
-      else next.add(grp);
-      store.setState({ closedGroups: next });
+      if (det.open) state.closedGroups.delete(grp);
+      else state.closedGroups.add(grp);
     },
     true,
   );
@@ -350,7 +410,6 @@ function wireEvents(dom) {
         btn.textContent = "Copied!";
         setTimeout(() => renderInspector(dom, store.getState()), 1200);
       } catch {
-        // Fallback selection prompt if clipboard unavailable
         window.prompt("Object ID:", state.selectedId);
       }
     }
@@ -365,7 +424,7 @@ function wireEvents(dom) {
   dom.toggleLeft.addEventListener("click", toggleL);
   dom.toggleRight.addEventListener("click", toggleR);
 
-  // View mode tabs (independent of selection!)
+  // View mode tabs (independent of selection)
   dom.views.addEventListener("click", (e) => {
     const btn = e.target.closest("[data-view-mode]");
     if (!btn) return;
@@ -436,13 +495,23 @@ function wireEvents(dom) {
     store.setState({ selectedId: objId });
   });
 
-  // Right Study & Proposal locate links
-  const handleLocateClick = (e) => {
+  // Right Study Review actions (Locate + Proposal Details)
+  const handleStudyClick = (e) => {
+    const detailBtn = e.target.closest('[data-action="proposal-details"]');
+    if (detailBtn) {
+      const snap = store.getState().snapshot;
+      const openProps =
+        snap?.study?.open_proposals ||
+        (snap?.study?.proposals || []).filter((p) => p.status === "proposed");
+      const info = buildProposalDetailsModal(snap, openProps[0] || null);
+      openModal(dom, info.title, info.html);
+      return;
+    }
+
     const btn = e.target.closest("[data-locate-id]");
     if (!btn) return;
     let id = btn.getAttribute("data-locate-id");
     if (!id) {
-      // Fallback: resolve from highlight tags via entity_map
       const dim = btn.getAttribute("data-highlight-dim");
       const tags = (btn.getAttribute("data-highlight-tags") || "")
         .split(",")
@@ -455,10 +524,18 @@ function wireEvents(dom) {
     }
     if (id) locateObject(dom, id);
   };
-  dom.action.addEventListener("click", handleLocateClick);
-  dom.studyScroll.addEventListener("click", handleLocateClick);
+  dom.action.addEventListener("click", handleStudyClick);
+  dom.studyScroll.addEventListener("click", handleStudyClick);
 
-  // Resizable splitters
+  // Readout Model counts link
+  dom.readout.addEventListener("click", (e) => {
+    const btn = e.target.closest('[data-action="open-hood"]');
+    if (!btn) return;
+    const info = buildUnderTheHoodContent(store.getState().snapshot);
+    openModal(dom, info.title, info.html);
+  });
+
+  // Resizable splitters (horizontal & left vertical)
   wireSplitters(dom);
 
   // Keyboard shortcuts
@@ -487,16 +564,27 @@ async function init() {
   store.subscribe((state) => renderAll(dom, state));
   wireEvents(dom);
 
-  const samples = await fetchSamples();
-  const urlParams = new URLSearchParams(window.location.search);
-  const requestedSample = urlParams.get("sample");
+  const { samples, defaultSample } = await fetchSamples();
   const sampleKeys = samples.map((s) => s.key || s.sample_key).filter(Boolean);
-  const initialSample =
-    requestedSample && sampleKeys.includes(requestedSample)
-      ? requestedSample
-      : sampleKeys[0] || null;
 
-  store.setState({ samples, selectedSample: initialSample });
+  let initialSample = null;
+  if (sampleKeys.length > 0) {
+    const urlParams = new URLSearchParams(window.location.search);
+    const requestedSample = urlParams.get("sample");
+    if (requestedSample && sampleKeys.includes(requestedSample)) {
+      initialSample = requestedSample;
+    } else if (defaultSample && sampleKeys.includes(defaultSample)) {
+      initialSample = defaultSample;
+    } else {
+      initialSample = sampleKeys[0];
+    }
+  }
+
+  store.setState({
+    samples,
+    defaultSample,
+    selectedSample: initialSample,
+  });
   await loadSnapshot(dom, initialSample);
 }
 

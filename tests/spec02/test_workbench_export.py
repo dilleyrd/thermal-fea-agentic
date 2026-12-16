@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import copy
+import hashlib
 import json
 import threading
 import urllib.error
@@ -12,16 +14,21 @@ from typing import Any
 import pytest
 
 from thermalfea import api
+from thermalfea.core.errors import ModelError
 from thermalfea.core.functions import Constant, Expression
+from thermalfea.model.bcs import Adiabatic
 from thermalfea.model.selections import Fingerprint, Selection
-from thermalfea.study import cli, open_study, workbench
-from thermalfea.study.samples import build_sample, build_two_slab_wall
+from thermalfea.model.serialize import to_json
+from thermalfea.study import cli, jobs, open_study, record, workbench
+from thermalfea.study.record import physical_digest
+from thermalfea.study.samples import SAMPLES, build_sample, build_two_slab_wall
 from thermalfea.study.workbench import (
     SCHEMA_VERSION,
     build_workbench_snapshot,
     create_workbench_server,
     export_model_file_snapshot,
     export_sample_snapshot,
+    export_study_snapshot,
 )
 
 
@@ -85,7 +92,8 @@ def test_reference_wall_snapshot_real_backend_data() -> None:
     joint = _obj(snap, name="Joint", group="Interfaces")
     assert _field(joint, "Physical area")["value"] == pytest.approx(0.01)
     assert _field(joint, "Conductance h")["value"] == pytest.approx(1000.0)
-    assert _field(joint, "Interface resistance 1/(hA)")["value"] == pytest.approx(0.1)
+    assert _field(joint, "Joint resistance 1/(hA)")["value"] == pytest.approx(0.1)
+    assert _field(joint, "Connected parts")["value"] == "HotSlab ↔ ColdSlab"
     markers = joint["geometry_ref"]["side_markers"]
     assert len(markers) == 2
     assert {m["part"] for m in markers} == {"HotSlab", "ColdSlab"}
@@ -121,7 +129,7 @@ def test_reference_wall_snapshot_real_backend_data() -> None:
 
     results_obj = _obj(snap, name="FEM results", group="Results")
     assert results_obj["status"] == "unavailable"
-    for label in ("Solved runs", "Field visualization"):
+    for label in ("Current solved runs", "Field visualization"):
         fld = _field(results_obj, label)
         assert fld["unavailable"] is True
         assert fld["reason"]
@@ -132,18 +140,21 @@ def test_asymmetric_wall_variation_and_explicit_vs_uncovered_distinction() -> No
 
     assert snap["meta"]["depth_m"] == pytest.approx(0.05)
     assert snap["meta"]["counts"]["uncovered_exteriors"] == 2
+    assert snap["meta"]["counts"]["uncovered_edge_groups"] == 1
 
     hot_slab = _obj(snap, name="HotSlab", group="Parts")
     cold_slab = _obj(snap, name="ColdSlab", group="Parts")
     assert _field(hot_slab, "Dimensions (x × y)")["value"] == "15 × 80 mm"
+    assert _field(hot_slab, "Depth")["value"] == pytest.approx(50.0)
     assert _field(hot_slab, "Material")["value"] == "Carbon steel (45 W/(m·K))"
     assert _field(cold_slab, "Dimensions (x × y)")["value"] == "25 × 80 mm"
+    assert _field(cold_slab, "Depth")["value"] == pytest.approx(50.0)
     assert _field(cold_slab, "Material")["value"] == "Ceramic tile (2.5 W/(m·K))"
 
     joint = _obj(snap, name="Joint", group="Interfaces")
     assert _field(joint, "Physical area")["value"] == pytest.approx(0.004)
     assert _field(joint, "Conductance h")["value"] == pytest.approx(600.0)
-    assert _field(joint, "Interface resistance 1/(hA)")["value"] == pytest.approx(
+    assert _field(joint, "Joint resistance 1/(hA)")["value"] == pytest.approx(
         1.0 / (600.0 * 0.004)
     )
 
@@ -258,7 +269,7 @@ def test_model_file_changes_reflected_automatically_over_localhost_http(
 
         joint2 = _obj(snap2, name="Joint", group="Interfaces")
         assert _field(joint2, "Conductance h")["value"] == pytest.approx(2500.0)
-        assert _field(joint2, "Interface resistance 1/(hA)")["value"] == pytest.approx(0.04)
+        assert _field(joint2, "Joint resistance 1/(hA)")["value"] == pytest.approx(0.04)
         mat2 = _obj(snap2, name="Slab k10", group="Materials")
         assert _field(mat2, "Thermal conductivity k")["value"] == pytest.approx(25.0)
         hot2 = _obj(snap2, name="HotSlab", group="Parts")
@@ -302,3 +313,467 @@ def test_cli_export_workbench_writes_valid_snapshot_json(tmp_path: Path) -> None
     assert data2["meta"]["schema_version"] == "workbench-snapshot/1"
     assert data1["study"]["present"] is True
     assert data2["meta"]["counts"]["uncovered_exteriors"] == 2
+
+
+def _tree_hashes(root: Path) -> dict[str, str]:
+    return {
+        p.relative_to(root).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+        for p in sorted(root.rglob("*"))
+        if p.is_file()
+    }
+
+
+def test_wb01_read_only_study_export_and_http_leave_study_untouched(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    study_path = tmp_path / "ro.tfstudy"
+    st = open_study(study_path, create=True, title="Read-only study")
+    try:
+        build_sample(st, "wall")
+        model, rev = st.session.snapshot()
+        phys = physical_digest(to_json(model))
+    finally:
+        st.close()
+
+    study_json_path = study_path / "study.json"
+    study_data = json.loads(study_json_path.read_text(encoding="utf-8"))
+    study_data["runs"] = {
+        "run-queued-1": {
+            "run_id": "run-queued-1",
+            "label": "Queued solver job",
+            "variant": None,
+            "revision": rev,
+            "basis_physical": phys,
+            "state": "queued",
+            "submitted": 100.0,
+        },
+        "run-running-dead": {
+            "run_id": "run-running-dead",
+            "label": "Dead PID running job",
+            "variant": None,
+            "revision": rev,
+            "basis_physical": phys,
+            "state": "running",
+            "pid": 99999999,
+            "submitted": 101.0,
+        },
+    }
+    study_json_path.write_text(json.dumps(study_data, indent=2), encoding="utf-8")
+
+    corrupt_study = tmp_path / "corrupt.tfstudy"
+    corrupt_study.mkdir()
+    (corrupt_study / "study.json").write_text("{corrupt json", encoding="utf-8")
+
+    before_ro = _tree_hashes(study_path)
+    before_corrupt = _tree_hashes(corrupt_study)
+    assert "writer.lock" not in before_ro
+
+    calls: list[str] = []
+
+    def _spy(name: str):
+        def _blocked(*_args: Any, **_kwargs: Any) -> Any:
+            calls.append(name)
+            raise AssertionError(f"forbidden mutating/worker call: {name}")
+
+        return _blocked
+
+    import thermalfea.study as study_pkg
+
+    monkeypatch.setattr(study_pkg, "open_study", _spy("open_study"))
+    monkeypatch.setattr(workbench, "open_study", _spy("workbench.open_study"))
+    monkeypatch.setattr(jobs.JobQueue, "reconnect", _spy("JobQueue.reconnect"))
+    monkeypatch.setattr(jobs.JobQueue, "submit", _spy("JobQueue.submit"))
+    monkeypatch.setattr(jobs.JobQueue, "cancel", _spy("JobQueue.cancel"))
+    monkeypatch.setattr(record.StudyRecord, "acquire_writer", _spy("StudyRecord.acquire_writer"))
+
+    # (a) CLI export
+    out_json = tmp_path / "ro_export.json"
+    assert cli.main([str(study_path), "export-workbench", "--out", str(out_json)]) == 0
+    cli_snap = json.loads(out_json.read_text(encoding="utf-8"))
+    assert cli_snap["study"]["present"] is True
+    assert len(cli_snap["study"]["current_runs"]) == 2
+    assert cli_snap["study"]["workflow"]["active_stage"] == "solve"
+
+    # (b) Direct export_study_snapshot
+    direct_snap = export_study_snapshot(study_path)
+    assert direct_snap["study"]["workflow"]["owner"] == "Solver active"
+
+    # (c) HTTP GET /api/snapshot twice (initial load + refresh)
+    server = create_workbench_server(
+        lambda _s: export_study_snapshot(study_path),
+        host="127.0.0.1",
+        port=0,
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        host, port = server.server_address[:2]
+        base = f"http://{host}:{port}"
+        for _ in range(2):
+            with urllib.request.urlopen(f"{base}/api/snapshot") as resp:
+                assert resp.status == 200
+                http_snap = json.loads(resp.read().decode("utf-8"))
+                assert http_snap["study"]["workflow"]["active_stage"] == "solve"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+    # (d) Failed read on corrupt study.json leaves folder untouched
+    with pytest.raises(ModelError):
+        export_study_snapshot(corrupt_study)
+
+    assert _tree_hashes(study_path) == before_ro
+    assert _tree_hashes(corrupt_study) == before_corrupt
+    assert not (study_path / "writer.lock").exists()
+    assert not (corrupt_study / "writer.lock").exists()
+    assert calls == []
+
+
+def test_wb02_workflow_and_evidence_honesty(tmp_path: Path) -> None:
+    st = open_study(tmp_path / "wb02.tfstudy", create=True, title="WB-02 Honesty")
+    try:
+        build_two_slab_wall(st, confirm=True, propose_conductance_W_m2K=None)
+        model, _rev = st.session.snapshot()
+        built = st.session.built(model)
+        base_study = copy.deepcopy(st.record.data)
+    finally:
+        st.close()
+
+    model_json = to_json(model)
+    phys = physical_digest(model_json)
+
+    def _base_study(revision: int = 2) -> dict[str, Any]:
+        sd = copy.deepcopy(base_study)
+        sd["status"] = "confirmed"
+        sd["proposals"] = {}
+        sd["decisions"] = {}
+        sd["runs"] = {}
+        sd["verdicts"] = []
+        sd["dispositions"] = []
+        return sd
+
+    # a. Pending proposal older than 25 events stays visible
+    sd_a = _base_study(revision=2)
+    sd_a["proposals"]["prop-open-old"] = {
+        "id": "prop-open-old",
+        "tool": "propose_contact_change",
+        "title": "Old pending proposal",
+        "status": "proposed",
+        "variant": None,
+        "base_revision": 2,
+        "created": 1.0,
+        "targets": [],
+    }
+    for i in range(30):
+        pid = f"prop-hist-{i:02d}"
+        sd_a["proposals"][pid] = {
+            "id": pid,
+            "tool": "propose_contact_change",
+            "title": f"Historical proposal {i}",
+            "status": "applied" if i % 2 == 0 else "declined",
+            "variant": None,
+            "base_revision": 2,
+            "created": 10.0 + i,
+            "targets": [],
+        }
+    snap_a = build_workbench_snapshot(
+        model, built, study_data=sd_a, model_json=model_json, revision=2
+    )
+    assert "prop-open-old" in [p["id"] for p in snap_a["study"]["proposals"]]
+    assert "prop-open-old" in [p["id"] for p in snap_a["study"]["open_proposals"]]
+    assert snap_a["study"]["workflow"]["active_stage"] == "review"
+
+    # b. Timeout and interruption on confirmed study
+    for bad_state, expected_phrase in (
+        ("timeout", "timed out"),
+        ("interrupted", "interrupted"),
+    ):
+        sd_b = _base_study(revision=2)
+        sd_b["runs"][f"run-{bad_state}"] = {
+            "run_id": f"run-{bad_state}",
+            "label": f"Run {bad_state}",
+            "variant": None,
+            "revision": 2,
+            "basis_physical": phys,
+            "state": bad_state,
+            "error": f"Job {expected_phrase}.",
+            "completed": 50.0,
+        }
+        snap_b = build_workbench_snapshot(
+            model, built, study_data=sd_b, model_json=model_json, revision=2
+        )
+        wf_b = snap_b["study"]["workflow"]
+        assert wf_b["active_stage"] == "solve"
+        assert wf_b["tone"] == "red"
+        assert expected_phrase in wf_b["headline"].lower()
+        assert expected_phrase in wf_b["owner"].lower()
+        assert "ready" not in wf_b["owner"].lower()
+        assert "ready" not in wf_b["headline"].lower()
+
+    # c. Old verdict with newer run is NOT mistaken for verification
+    sd_c = _base_study(revision=2)
+    sd_c["runs"] = {
+        "run-old": {
+            "run_id": "run-old",
+            "label": "Old run",
+            "variant": None,
+            "revision": 1,
+            "basis_physical": "stale-digest",
+            "state": "complete",
+            "completed": 10.0,
+        },
+        "run-new": {
+            "run_id": "run-new",
+            "label": "Current run",
+            "variant": None,
+            "revision": 2,
+            "basis_physical": phys,
+            "state": "complete",
+            "completed": 20.0,
+        },
+    }
+    sd_c["verdicts"] = [
+        {
+            "id": "ver-old",
+            "run_id": "run-old",
+            "overall": {"status": "passed", "failed": False},
+            "rows": [{"name": "Energy balance", "passed": True}],
+        }
+    ]
+    snap_c = build_workbench_snapshot(
+        model, built, study_data=sd_c, model_json=model_json, revision=2
+    )
+    assert snap_c["study"]["verdicts"] == []
+    assert [v["verdict_id"] for v in snap_c["study"]["historical_verdicts"]] == ["ver-old"]
+    wf_c = snap_c["study"]["workflow"]
+    assert wf_c["active_stage"] == "evaluate"
+    assert "not yet verified" in wf_c["headline"].lower()
+    assert "run verification" in wf_c["next_action"].lower()
+
+    # d. Successful retry supersedes earlier failure
+    sd_d = _base_study(revision=2)
+    sd_d["runs"] = {
+        "run-fail": {
+            "run_id": "run-fail",
+            "label": "First attempt",
+            "variant": None,
+            "revision": 2,
+            "basis_physical": phys,
+            "state": "failed",
+            "error": "Transient solver failure",
+            "completed": 10.0,
+        },
+        "run-ok": {
+            "run_id": "run-ok",
+            "label": "Retry attempt",
+            "variant": None,
+            "revision": 2,
+            "basis_physical": phys,
+            "state": "complete",
+            "completed": 20.0,
+        },
+    }
+    snap_d = build_workbench_snapshot(
+        model, built, study_data=sd_d, model_json=model_json, revision=2
+    )
+    wf_d = snap_d["study"]["workflow"]
+    assert wf_d["active_stage"] == "evaluate"
+    assert wf_d["tone"] != "red"
+    assert "blocked" not in wf_d["owner"].lower()
+
+    # e. Revision drift marks open proposal stale
+    sd_e = _base_study(revision=3)
+    sd_e["proposals"]["prop-r2"] = {
+        "id": "prop-r2",
+        "tool": "propose_contact_change",
+        "title": "Outdated r2 change",
+        "status": "proposed",
+        "variant": None,
+        "base_revision": 2,
+        "created": 5.0,
+        "targets": [],
+    }
+    snap_e = build_workbench_snapshot(
+        model, built, study_data=sd_e, model_json=model_json, revision=3
+    )
+    assert snap_e["study"]["open_proposals"] == []
+    assert len(snap_e["study"]["stale_proposals"]) == 1
+    stale_prop = next(p for p in snap_e["study"]["proposals"] if p["id"] == "prop-r2")
+    assert stale_prop["status"] == "stale"
+    assert stale_prop["applicable"] is False
+    assert snap_e["study"]["workflow"]["active_stage"] == "review"
+    assert snap_e["study"]["workflow"]["tone"] == "red"
+
+    # f. Standalone model has no implied study history
+    snap_f = build_workbench_snapshot(model, built, study=None, study_data=None)
+    assert snap_f["study"]["present"] is False
+    assert snap_f["study"]["status"] == "standalone"
+    stage_notes = {s["id"]: s["note"] for s in snap_f["study"]["workflow"]["stages"]}
+    assert stage_notes["review"] == "No study"
+    assert stage_notes["solve"] == "No study"
+    assert stage_notes["evaluate"] == "No study"
+
+
+def test_wb03_suppressed_bc_yields_to_uncovered_or_active_replacement(tmp_path: Path) -> None:
+    st = open_study(tmp_path / "wb03.tfstudy", create=True, title="WB-03 Suppressed BC")
+    try:
+        build_sample(st, "wall")
+        model, _rev = st.session.snapshot()
+    finally:
+        st.close()
+
+    ins2_bc = next(bc for bc in model.bcs if bc.name == "Insulated edge 2")
+    ins2_bc.active = False
+
+    snap1 = build_workbench_snapshot(model)
+    ins2_obj = _obj(snap1, name="Insulated edge 2", group="Loads & conditions")
+    assert ins2_obj["status"] == "suppressed"
+
+    uncovered = [o for o in snap1["objects"] if o["group"] == "Uncovered exteriors"]
+    assert len(uncovered) == 2
+    assert snap1["meta"]["counts"]["uncovered_edge_groups"] == 1
+    assert snap1["meta"]["counts"]["uncovered_exteriors"] == 2
+
+    top_tags: list[int] = []
+    for item in uncovered:
+        assert item["status"] == "implicit_zero_flux"
+        tag = item["geometry_ref"]["tags"][0]
+        top_tags.append(tag)
+        owner = _field(item, "Owner part")["value"]
+        assert item["name"] == f"Top · {owner} (c{tag})"
+        curve_ids = snap1["entity_map"]["curves"][str(tag)]
+        assert curve_ids[0] == item["id"]
+        assert ins2_obj["id"] in curve_ids[1:]
+
+    # Active replacement Adiabatic BC on the top edge while keeping Insulated edge 2 suppressed
+    model.bcs.append(Adiabatic("Top replacement", ins2_bc.selection, active=True))
+    snap2 = build_workbench_snapshot(model)
+
+    assert snap2["meta"]["counts"]["uncovered_exteriors"] == 0
+    assert not [o for o in snap2["objects"] if o["group"] == "Uncovered exteriors"]
+    ins2_obj2 = _obj(snap2, name="Insulated edge 2", group="Loads & conditions")
+    rep_obj = _obj(snap2, name="Top replacement", group="Loads & conditions")
+    assert ins2_obj2["status"] == "suppressed"
+    assert rep_obj["status"] == "resolved"
+    for tag in top_tags:
+        curve_ids = snap2["entity_map"]["curves"][str(tag)]
+        assert curve_ids[0] == rep_obj["id"]
+        assert ins2_obj2["id"] in curve_ids[1:]
+
+
+def test_wb04_starting_sample_and_source_isolation(tmp_path: Path) -> None:
+    samples_meta = [
+        {"key": k, "label": SAMPLES[k]["label"], "description": SAMPLES[k]["description"]}
+        for k in ("wall", "wall_asymmetric")
+    ]
+    sample_server = create_workbench_server(
+        lambda sample_q: export_sample_snapshot(
+            sample_q if sample_q in SAMPLES else "wall_asymmetric"
+        ),
+        host="127.0.0.1",
+        port=0,
+        available_samples=samples_meta,
+        default_sample="wall_asymmetric",
+    )
+    t1 = threading.Thread(target=sample_server.serve_forever, daemon=True)
+    t1.start()
+    try:
+        host, port = sample_server.server_address[:2]
+        base = f"http://{host}:{port}"
+
+        with urllib.request.urlopen(f"{base}/api/samples") as resp:
+            assert resp.status == 200
+            samples_info = json.loads(resp.read().decode("utf-8"))
+        assert samples_info["default_sample"] == "wall_asymmetric"
+
+        with urllib.request.urlopen(f"{base}/api/snapshot") as resp:
+            assert resp.status == 200
+            snap_default = json.loads(resp.read().decode("utf-8"))
+        assert snap_default["meta"]["source"]["sample_key"] == "wall_asymmetric"
+
+        with urllib.request.urlopen(f"{base}/api/snapshot?sample=wall") as resp:
+            assert resp.status == 200
+            snap_wall = json.loads(resp.read().decode("utf-8"))
+        assert snap_wall["meta"]["source"]["sample_key"] == "wall"
+
+        with urllib.request.urlopen(f"{base}/api/snapshot?sample=wall_asymmetric") as resp:
+            assert resp.status == 200
+            snap_back = json.loads(resp.read().decode("utf-8"))
+        assert snap_back["meta"]["source"]["sample_key"] == "wall_asymmetric"
+    finally:
+        sample_server.shutdown()
+        sample_server.server_close()
+        t1.join(timeout=2.0)
+
+    # Standalone .tfea server ignores ?sample=wall and preserves exact .tfea source
+    st = open_study(tmp_path / "wb04.tfstudy", create=True, title="WB-04 Model")
+    try:
+        build_two_slab_wall(st, name="Isolated model", confirm=False)
+        model, _rev = st.session.snapshot()
+    finally:
+        st.close()
+
+    tfea_path = tmp_path / "isolated.tfea"
+    api.save(model, tfea_path)
+
+    file_server = create_workbench_server(
+        lambda _s: export_model_file_snapshot(tfea_path),
+        host="127.0.0.1",
+        port=0,
+        available_samples=[],
+        default_sample=None,
+    )
+    t2 = threading.Thread(target=file_server.serve_forever, daemon=True)
+    t2.start()
+    try:
+        host, port = file_server.server_address[:2]
+        base = f"http://{host}:{port}"
+
+        with urllib.request.urlopen(f"{base}/api/samples") as resp:
+            assert resp.status == 200
+            file_samples = json.loads(resp.read().decode("utf-8"))
+        assert file_samples["samples"] == []
+        assert file_samples["default_sample"] is None
+
+        with urllib.request.urlopen(f"{base}/api/snapshot?sample=wall") as resp:
+            assert resp.status == 200
+            snap_file = json.loads(resp.read().decode("utf-8"))
+        assert snap_file["meta"]["source"]["kind"] == "tfea"
+        assert snap_file["meta"]["model_name"] == "Isolated model"
+        assert snap_file["study"]["present"] is False
+    finally:
+        file_server.shutdown()
+        file_server.server_close()
+        t2.join(timeout=2.0)
+
+
+def test_ux08_and_ux09_calculated_resistance_and_objectives(tmp_path: Path) -> None:
+    snap_wall = export_sample_snapshot("wall")
+    obj_wall = snap_wall["study"]["objective"]
+    assert isinstance(obj_wall, dict) and str(obj_wall.get("question") or "").strip()
+    target_wall = snap_wall["study"]["open_proposals"][0]["targets"][0]
+    assert target_wall["current_R_K_W"] == pytest.approx(0.1)
+    assert target_wall["proposed_R_K_W"] == pytest.approx(0.05)
+    assert isinstance(target_wall["resistance_basis"], str) and target_wall["resistance_basis"]
+
+    snap_asym = export_sample_snapshot("wall_asymmetric")
+    obj_asym = snap_asym["study"]["objective"]
+    assert isinstance(obj_asym, dict) and str(obj_asym.get("question") or "").strip()
+    target_asym = snap_asym["study"]["open_proposals"][0]["targets"][0]
+    assert target_asym["current_R_K_W"] == pytest.approx(1.0 / (600.0 * 0.004), abs=1e-5)
+    assert target_asym["proposed_R_K_W"] == pytest.approx(1.0 / (1200.0 * 0.004), abs=1e-5)
+    assert isinstance(target_asym["resistance_basis"], str) and target_asym["resistance_basis"]
+
+    # Study without set_objective preserves objective=None (never fabricated)
+    no_obj_study = tmp_path / "no_objective.tfstudy"
+    st = open_study(no_obj_study, create=True, title="No objective study")
+    try:
+        build_two_slab_wall(st, confirm=True, objective_question=None)
+    finally:
+        st.close()
+
+    snap_no_obj = export_study_snapshot(no_obj_study)
+    assert snap_no_obj["study"]["present"] is True
+    assert snap_no_obj["study"]["objective"] is None

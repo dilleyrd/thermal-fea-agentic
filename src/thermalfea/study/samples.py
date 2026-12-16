@@ -28,6 +28,7 @@ def build_two_slab_wall(
     adiabatic_edges: tuple[str, ...] = ("bottom", "top"),
     confirm: bool = True,
     propose_conductance_W_m2K: float | None = 2000.0,
+    objective_question: str | None = None,
 ) -> dict[str, Any]:
     """Build a planar two-slab composite wall through real study operations.
 
@@ -125,13 +126,9 @@ def build_two_slab_wall(
         })
     if confirm:
         analyst.confirm_model(study.session, channel="analyst_api")
+        if objective_question:
+            out["objective"] = c("set_objective", {"question": objective_question})
         if propose_conductance_W_m2K is not None and conductance_W_m2K is not None:
-            c("set_objective", {
-                "summary": (
-                    f"Evaluate changing Joint conductance from {conductance_W_m2K:g} to "
-                    f"{propose_conductance_W_m2K:g} W/(m²·K) on {name}."
-                ),
-            })
             out["proposal"] = c("propose_contact_change", {
                 "operation_id": f"{prefix}-prop-joint",
                 "contact": "Joint",
@@ -163,15 +160,17 @@ SAMPLES: dict[str, dict[str, Any]] = {
             "adiabatic_edges": ("bottom", "top"),
             "confirm": True,
             "propose_conductance_W_m2K": 2000.0,
+            "objective_question": (
+                "How would doubling the joint conductance affect its thermal resistance?"
+            ),
         },
     },
     "wall_asymmetric": {
-        "label": "Asymmetric wall (15 + 25 mm · Steel / Ceramic · 1 uncovered edge)",
+        "label": "Asymmetric wall (15 + 25 mm · Steel / Ceramic)",
         "description": (
-            "Data-driven variation: 15 mm Steel (k = 45 W/(m·K)) + 25 mm Ceramic "
+            "Data-driven variation: 15 mm Carbon steel (k = 45 W/(m·K)) + 25 mm Ceramic tile "
             "(k = 2.5 W/(m·K)), 80 mm height × 50 mm depth (A = 0.004 m²), 450/290 K, "
-            "h = 600 W/(m²·K), bottom explicitly adiabatic and top left uncovered "
-            "(implicit zero-flux)."
+            "h = 600 W/(m²·K), bottom explicitly adiabatic and top uncovered across two segments."
         ),
         "kwargs": {
             "prefix": "asym",
@@ -188,6 +187,10 @@ SAMPLES: dict[str, dict[str, Any]] = {
             "adiabatic_edges": ("bottom",),
             "confirm": True,
             "propose_conductance_W_m2K": 1200.0,
+            "objective_question": (
+                "Check the steel–ceramic joint and identify any exterior surfaces without "
+                "an assigned condition."
+            ),
         },
     },
 }

@@ -1,13 +1,20 @@
-"""Read-only Workbench snapshot exporter and localhost viewer server (Increment 1).
+"""Read-only Workbench snapshot exporter and localhost viewer server (Increment 1.1).
 
 Exports a versioned JSON snapshot (``workbench-snapshot/1``) from a real ThermalFEA
-:class:`~thermalfea.model.model.Model` (and optional :class:`~thermalfea.study.Study`),
-keeping engineering data, build-scoped geometry handles, study state and browser
-presentation cleanly separated with zero third-party web dependencies.
+:class:`~thermalfea.model.model.Model` (and optional study folder), keeping engineering
+data, build-scoped geometry handles, evidence-backed study state and browser presentation
+cleanly separated with zero third-party web dependencies.
+
+Nonmutating study inspection (WB-01)
+------------------------------------
+Opening a ``.tfstudy`` folder for Workbench export or HTTP serving reads ``study.json``
+and ``models/<sha>.tfea`` directly from disk without acquiring ``writer.lock``, creating
+a live :class:`~thermalfea.study.session.StudySession`, reconnecting or dispatching
+:class:`~thermalfea.study.jobs.JobQueue` workers, charging budgets, or writing files.
 
 Future concurrency note
 -----------------------
-Increment 1 runs ``api.build()`` synchronously inside one snapshot builder or single-user
+Increment 1.x runs ``api.build()`` synchronously inside one snapshot builder or single-user
 localhost server. Process-wide :class:`~thermalfea.geometry.gmsh_session.GmshSession`
 ownership and multi-request concurrency remain an open architectural item for later live
 server increments.
@@ -16,6 +23,7 @@ server increments.
 from __future__ import annotations
 
 import argparse
+import copy
 import http.server
 import json
 import logging
@@ -32,13 +40,16 @@ from pathlib import Path
 from typing import Any
 
 from .. import api
+from ..core.errors import ModelError
 from ..core.functions import Constant
 from ..geometry.builder import BuiltGeometry
 from ..geometry.loops import surface_loops
 from ..model.identity import ensure_ids
 from ..model.model import Model
+from ..model.serialize import from_json, to_json
 from . import Study, authority, inspect, open_study
-from .record import now
+from .record import SCHEMA as STUDY_SCHEMA
+from .record import now, physical_digest
 from .samples import SAMPLES, build_sample
 
 log = logging.getLogger(__name__)
@@ -50,9 +61,11 @@ _BC_COLORS = {
     "HeatFlux": "#d96b27",
     "HeatFlow": "#d96b27",
     "Convection": "#2c7fb8",
-    "Adiabatic": "#5e7a8a",
+    "Adiabatic": "#2d6073",
     "Radiation": "#a64d79",
 }
+_BLOCKED_RUN_STATES = ("timeout", "interrupted", "failed", "error", "cancelled")
+_ACTIVE_RUN_STATES = ("queued", "running")
 
 
 def _repo_web_dir() -> Path:
@@ -128,15 +141,107 @@ def _safe_preview(model: Model, built: BuiltGeometry, selection_name: str) -> di
         return {"state": "stale", "dim": sel.dim, "tags": [], "issues": [str(exc)]}
 
 
+def _readonly_budget_state(study_data: dict[str, Any]) -> dict[str, Any]:
+    """Compute budget summary directly from study JSON without mutating ``study_data``."""
+    budget = study_data.get("budget") or {}
+    limits = {**authority.DEFAULT_BUDGET, **(budget.get("limits") or {})}
+    used = {k: 0 for k in authority.DEFAULT_BUDGET} | (budget.get("used") or {})
+    remaining = {k: limits[k] - used.get(k, 0) for k in limits}
+    return {
+        "limits": limits,
+        "used": used,
+        "remaining": remaining,
+        "exhausted": [k for k, v in remaining.items() if v <= 0],
+        "stopped": budget.get("stopped"),
+    }
+
+
+def _read_study_readonly(path: Path) -> tuple[Model, dict[str, Any], dict[str, Any], int]:
+    """Read a ``.tfstudy`` folder strictly read-only (zero writes, locks, or job calls).
+
+    Returns ``(model, model_json, study_data, baseline_revision)``.
+    """
+    study_file = path / "study.json"
+    if not study_file.is_file():
+        raise ModelError(f"study manifest not found: {study_file}")
+    try:
+        data = json.loads(study_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ModelError(f"cannot read study manifest {study_file}: {exc}") from None
+    if not isinstance(data, dict) or data.get("schema") != STUDY_SCHEMA:
+        raise ModelError(f"unsupported or corrupt study manifest in {path}")
+
+    revs = [r for r in (data.get("revisions") or []) if isinstance(r, dict)]
+    baseline_revs = [r for r in revs if r.get("variant") is None]
+    revision = max((int(r.get("revision", 0)) for r in baseline_revs), default=0)
+
+    model_hash = None
+    for entry in reversed(baseline_revs):
+        if entry.get("model_hash"):
+            model_hash = str(entry["model_hash"])
+            break
+    if not model_hash:
+        model_hash = (data.get("baseline") or {}).get("model_hash")
+    if not model_hash:
+        raise ModelError(f"study {path.name!r} has no stored baseline model snapshot")
+
+    model_file = path / "models" / f"{model_hash}.tfea"
+    if not model_file.is_file():
+        raise ModelError(f"stored model snapshot missing: {model_file.name}")
+    try:
+        model_json = json.loads(model_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ModelError(f"cannot read stored model snapshot {model_file.name}: {exc}") from None
+
+    model = from_json(copy.deepcopy(model_json))
+    return model, model_json, data, revision
+
+
+def _proposal_resistance(target: dict[str, Any]) -> dict[str, Any]:
+    """Compute contact resistance R = 1/(hA) [K/W] only with positive resolved area and h."""
+    area = None
+    pa = target.get("physical_area")
+    if isinstance(pa, dict):
+        area = _const_float(pa.get("value"))
+    curr_h = _const_float(target.get("current_W_m2K"))
+    prop_h = _const_float(target.get("proposed_W_m2K"))
+    if curr_h is None or prop_h is None:
+        return {}
+    if area is None or area <= 0:
+        return {
+            "current_R_K_W": None,
+            "proposed_R_K_W": None,
+            "resistance_unavailable_reason": "Resolved positive contact area is unavailable.",
+        }
+    if curr_h <= 0 or prop_h <= 0:
+        return {
+            "current_R_K_W": None,
+            "proposed_R_K_W": None,
+            "resistance_unavailable_reason": "Positive finite constant conductance is required.",
+        }
+    return {
+        "current_R_K_W": round(1.0 / (curr_h * area), 6),
+        "proposed_R_K_W": round(1.0 / (prop_h * area), 6),
+        "resistance_basis": (
+            "Calculated contact property R = 1/(hA). Total wall resistance, heat rate, "
+            "and temperature jump require a finite-element solve."
+        ),
+    }
+
+
 def _study_state(
     model: Model,
-    built: BuiltGeometry,
-    study: Study | None,
+    study_data: dict[str, Any] | None,
+    model_json: dict[str, Any],
+    revision: int | None,
     audit_issues: list[dict[str, Any]],
     contact_uid_by_name: dict[str, str],
+    *,
+    has_stale_assignments: bool = False,
+    uncovered_count: int = 0,
 ) -> dict[str, Any]:
-    """Build a Qt-free study and workflow projection from actual backend state."""
-    if study is None:
+    """Build a strictly nonmutating, evidence-backed study and workflow projection (WB-02)."""
+    if study_data is None:
         return {
             "present": False,
             "read_only": True,
@@ -146,96 +251,203 @@ def _study_state(
             "objective": None,
             "plan": [],
             "proposals": [],
+            "open_proposals": [],
+            "stale_proposals": [],
             "decisions": [],
             "runs": [],
+            "historical_runs": [],
             "verdicts": [],
+            "historical_verdicts": [],
+            "dispositions": [],
             "budget": None,
             "audit_issues": audit_issues,
             "workflow": _derive_workflow(
                 present=False,
+                has_parts=bool(model.parts),
                 status="standalone",
-                proposals=[],
-                decisions=[],
-                runs=[],
-                verdicts=[],
+                open_proposals=[],
+                stale_proposals=[],
+                open_decisions=[],
+                current_runs=[],
+                current_verdicts=[],
+                dispositions=[],
+                audit_issues=audit_issues,
+                has_stale_assignments=has_stale_assignments,
+                uncovered_count=uncovered_count,
             ),
         }
 
-    data = study.record.data
-    session = study.session
-    current = {None: session.current_digest(None)}
-    for vname in data.get("variants", {}):
-        current[vname] = session.current_digest(vname)
+    baseline_rev = int(revision or 0)
+    variant_revs: dict[str | None, int] = {None: baseline_rev}
+    current_digests: dict[str | None, str | None] = {None: physical_digest(model_json)}
+    for vname, vinfo in (study_data.get("variants") or {}).items():
+        if isinstance(vinfo, dict):
+            variant_revs[vname] = int(vinfo.get("revision", 0))
+            current_digests[vname] = vinfo.get("physical")
 
-    proposals_out = []
-    for p in sorted(data["proposals"].values(), key=lambda x: x.get("created", 0.0))[-25:]:
+    # Collect ALL unresolved proposals before trimming display history (WB-02).
+    raw_props = list((study_data.get("proposals") or {}).values())
+    raw_props.sort(key=lambda x: float(x.get("created") or 0.0))
+
+    def _serialize_proposal(p: dict[str, Any]) -> dict[str, Any]:
+        var = p.get("variant")
+        target_rev = variant_revs.get(var)
+        p_status = str(p.get("status") or "proposed")
+        base_rev = p.get("base_revision")
+        applicable = (
+            p_status == "proposed"
+            and target_rev is not None
+            and base_rev is not None
+            and int(base_rev) == int(target_rev)
+        )
+        effective_status = (
+            "stale" if (p_status == "proposed" and not applicable) else p_status
+        )
+        stale_reason = p.get("stale_reason")
+        if effective_status == "stale" and not stale_reason and p_status == "proposed":
+            stale_reason = (
+                f"Built on revision r{base_rev}; current model is at r{target_rev}."
+            )
         targets = []
         for t in p.get("targets") or []:
             tcopy = dict(t)
             cname = tcopy.get("contact")
             if cname and cname in contact_uid_by_name:
                 tcopy["object_id"] = contact_uid_by_name[cname]
+            tcopy.update(_proposal_resistance(tcopy))
             targets.append(tcopy)
-        proposals_out.append({
+        return {
             "id": p.get("id"),
             "tool": p.get("tool"),
             "title": p.get("title"),
-            "status": p.get("status"),
-            "variant": p.get("variant"),
-            "base_revision": p.get("base_revision"),
+            "status": effective_status,
+            "recorded_status": p_status,
+            "applicable": applicable,
+            "variant": var,
+            "base_revision": base_rev,
             "changes": p.get("changes"),
             "targets": targets,
             "assumptions": p.get("assumptions") or [],
             "invalidates": p.get("invalidates") or [],
             "authority": p.get("authority"),
-            "stale_reason": p.get("stale_reason"),
-            "needs": session.requirement(p),
-        })
+            "stale_reason": stale_reason,
+            "created": p.get("created"),
+        }
 
-    runs_out = [
-        {
+    all_serialized = [_serialize_proposal(p) for p in raw_props]
+    open_proposals = [p for p in all_serialized if p["status"] == "proposed"]
+    stale_proposals = [p for p in all_serialized if p["status"] == "stale"]
+    non_open = [p for p in all_serialized if p["status"] != "proposed"]
+    trimmed_history = non_open[-25:]
+    seen_ids: set[str] = set()
+    proposals_out: list[dict[str, Any]] = []
+    for p in [*trimmed_history, *open_proposals]:
+        pid = str(p.get("id") or "")
+        if pid and pid in seen_ids:
+            continue
+        if pid:
+            seen_ids.add(pid)
+        proposals_out.append(p)
+    proposals_out.sort(key=lambda x: float(x.get("created") or 0.0))
+
+    # Open decisions: collect ALL applicable open decisions before any trimming.
+    open_decisions = [
+        d for d in (study_data.get("decisions") or {}).values()
+        if isinstance(d, dict) and d.get("status") == "open"
+    ]
+
+    # Runs: preserve chronological order, distinguish current vs historical by physical digest.
+    raw_runs = list((study_data.get("runs") or {}).values())
+    raw_runs.sort(
+        key=lambda r: float(
+            r.get("completed") or r.get("updated") or r.get("submitted") or r.get("time") or 0.0
+        )
+    )
+    runs_out: list[dict[str, Any]] = []
+    for r in raw_runs:
+        var = r.get("variant")
+        expected_phys = current_digests.get(var)
+        is_current = bool(expected_phys and r.get("basis_physical") == expected_phys)
+        runs_out.append({
             "run_id": r["run_id"],
             "label": r.get("label"),
-            "variant": r.get("variant"),
+            "variant": var,
+            "revision": r.get("revision"),
             "state": r.get("state"),
             "progress": r.get("progress"),
-            "current": r.get("basis_physical") == current.get(r.get("variant")),
+            "current": is_current,
             "error": r.get("error") or r.get("reason"),
-        }
-        for r in data.get("runs", {}).values()
+            "time": r.get("completed") or r.get("submitted") or r.get("time"),
+        })
+
+    current_runs = [r for r in runs_out if r["current"]]
+    historical_runs = [r for r in runs_out if not r["current"]]
+    current_complete_ids = {r["run_id"] for r in current_runs if r.get("state") == "complete"}
+    run_labels = {r["run_id"]: r.get("label") for r in runs_out}
+
+    # Verdicts: match strictly by run_id to current complete runs (WB-02).
+    latest_verdict_by_run: dict[str, dict[str, Any]] = {}
+    for v in study_data.get("verdicts") or []:
+        if isinstance(v, dict) and v.get("run_id"):
+            latest_verdict_by_run[str(v["run_id"])] = v
+
+    dispositions = [
+        d for d in (study_data.get("dispositions") or []) if isinstance(d, dict)
     ]
-    verdicts_out = [
-        {
+    disp_by_verdict = {
+        str(d["verdict_id"]): d for d in dispositions if d.get("verdict_id")
+    }
+
+    current_verdicts: list[dict[str, Any]] = []
+    historical_verdicts: list[dict[str, Any]] = []
+    for rid, v in latest_verdict_by_run.items():
+        entry = {
             "verdict_id": v["id"],
-            "run_id": v["run_id"],
-            "label": data.get("runs", {}).get(v["run_id"], {}).get("label"),
+            "run_id": rid,
+            "label": run_labels.get(rid),
             "overall": v.get("overall"),
             "rows": v.get("rows") or [],
+            "current": rid in current_complete_ids,
+            "disposition": disp_by_verdict.get(str(v["id"])),
         }
-        for v in data.get("verdicts", [])
-    ]
-    open_decisions = [d for d in data.get("decisions", {}).values() if d.get("status") == "open"]
+        if entry["current"]:
+            current_verdicts.append(entry)
+        else:
+            historical_verdicts.append(entry)
+
     workflow = _derive_workflow(
         present=True,
-        status=str(data.get("status") or "draft"),
-        proposals=proposals_out,
-        decisions=open_decisions,
-        runs=runs_out,
-        verdicts=verdicts_out,
+        has_parts=bool(model.parts),
+        status=str(study_data.get("status") or "draft"),
+        open_proposals=open_proposals,
+        stale_proposals=stale_proposals,
+        open_decisions=open_decisions,
+        current_runs=current_runs,
+        current_verdicts=current_verdicts,
+        dispositions=dispositions,
+        audit_issues=audit_issues,
+        has_stale_assignments=has_stale_assignments,
+        uncovered_count=uncovered_count,
     )
     return {
         "present": True,
         "read_only": True,
-        "title": data.get("title") or model.name,
-        "status": data.get("status"),
-        "revision": session.revision(),
-        "objective": (data.get("objective") or {}).get("current"),
-        "plan": (data.get("plan") or {}).get("steps") or [],
+        "title": study_data.get("title") or model.name,
+        "status": study_data.get("status"),
+        "revision": baseline_rev,
+        "objective": (study_data.get("objective") or {}).get("current"),
+        "plan": (study_data.get("plan") or {}).get("steps") or [],
         "proposals": proposals_out,
+        "open_proposals": open_proposals,
+        "stale_proposals": stale_proposals,
         "decisions": open_decisions,
         "runs": runs_out,
-        "verdicts": verdicts_out,
-        "budget": authority.budget_state(study.record),
+        "current_runs": current_runs,
+        "historical_runs": historical_runs,
+        "verdicts": current_verdicts,
+        "historical_verdicts": historical_verdicts,
+        "dispositions": dispositions,
+        "budget": _readonly_budget_state(study_data),
         "audit_issues": audit_issues,
         "workflow": workflow,
     }
@@ -244,100 +456,240 @@ def _study_state(
 def _derive_workflow(
     *,
     present: bool,
+    has_parts: bool,
     status: str,
-    proposals: list[dict[str, Any]],
-    decisions: list[dict[str, Any]],
-    runs: list[dict[str, Any]],
-    verdicts: list[dict[str, Any]],
+    open_proposals: list[dict[str, Any]],
+    stale_proposals: list[dict[str, Any]],
+    open_decisions: list[dict[str, Any]],
+    current_runs: list[dict[str, Any]],
+    current_verdicts: list[dict[str, Any]],
+    dispositions: list[dict[str, Any]],
+    audit_issues: list[dict[str, Any]],
+    has_stale_assignments: bool,
+    uncovered_count: int,
 ) -> dict[str, Any]:
-    """Derive honest workflow stage and responsibility from actual study state."""
-    open_props = [p for p in proposals if p.get("status") == "proposed"]
-    stale_props = [p for p in proposals if p.get("status") == "stale"]
-    active_runs = [r for r in runs if r.get("state") in ("queued", "running")]
-    current_complete = [r for r in runs if r.get("state") == "complete" and r.get("current")]
-    failed_runs = [r for r in runs if r.get("state") in ("failed", "error", "cancelled")]
+    """Derive active stage and per-stage states strictly from current evidence (WB-02)."""
+    has_errors = any(i.get("severity") == "error" for i in audit_issues)
 
+    # Standalone model: zero implied study history.
     if not present:
-        stage = "inspect"
-        owner = "Engineer (read-only)"
-        tone = "teal"
-        headline = "Inspecting standalone model"
-        summary = "Loaded real backend geometry and assignments. No study session is attached."
-    elif active_runs:
-        stage = "solve"
+        inspect_note = (
+            "Attention" if (has_errors or has_stale_assignments or uncovered_count > 0)
+            else "Current"
+        )
+        stages = [
+            {"id": "define", "label": "Define", "state": "complete" if has_parts else "upcoming",
+             "note": "Model loaded" if has_parts else "Empty"},
+            {"id": "inspect", "label": "Inspect", "state": "current", "note": inspect_note},
+            {"id": "review", "label": "Review", "state": "upcoming", "note": "No study"},
+            {"id": "solve", "label": "Solve", "state": "upcoming", "note": "No study"},
+            {"id": "evaluate", "label": "Evaluate", "state": "upcoming", "note": "No study"},
+        ]
+        return {
+            "active_stage": "inspect",
+            "owner": "Your inspection",
+            "tone": (
+                "amber"
+                if (has_errors or has_stale_assignments or uncovered_count > 0)
+                else "teal"
+            ),
+            "headline": "Inspect standalone model",
+            "summary": "Review geometry, materials, interfaces, and boundary coverage.",
+            "next_action": "Open this model inside a ThermalFEA study to propose or solve changes.",
+            "stages": stages,
+        }
+
+    # Baseline runs determine current solve status; latest run supersedes earlier failures.
+    baseline_runs = [r for r in current_runs if r.get("variant") is None]
+    active_runs = [r for r in current_runs if r.get("state") in _ACTIVE_RUN_STATES]
+    latest_baseline = baseline_runs[-1] if baseline_runs else (
+        current_runs[-1] if current_runs else None
+    )
+    latest_state = str(latest_baseline.get("state") or "") if latest_baseline else ""
+    latest_verdict = (
+        next((v for v in current_verdicts if v["run_id"] == latest_baseline["run_id"]), None)
+        if latest_baseline and latest_state == "complete"
+        else None
+    )
+    latest_disp = latest_verdict.get("disposition") if latest_verdict else None
+
+    # Determine active stage, owner, tone, headline, summary, next_action.
+    if active_runs:
+        active_stage = "solve"
         owner = "Solver active"
         tone = "blue"
-        headline = f"Solver running ({len(active_runs)} active job)"
-        summary = "Solver execution is managed by the Python backend."
-    elif open_props or decisions:
-        stage = "review"
-        owner = "Engineer review required (read-only here)"
+        st_word = "queued" if all(r.get("state") == "queued" for r in active_runs) else "running"
+        headline = f"Solve {st_word} ({len(active_runs)} job)"
+        summary = "A solver job is recorded on the current revision."
+        next_action = "Wait for the job to finish in ThermalFEA, then refresh."
+    elif open_proposals or open_decisions:
+        active_stage = "review"
+        owner = "Your review"
         tone = "amber"
-        headline = open_props[0]["title"] if open_props else "Open analyst decision"
-        summary = (
-            "Approval and application stay in the Python desktop/CLI backend during "
-            "Increment 1."
-        )
-    elif current_complete and verdicts:
-        stage = "evaluate"
-        owner = "Engineer evaluation"
-        tone = "teal"
-        headline = "Current solved evidence available"
-        summary = f"{len(current_complete)} current run(s) and {len(verdicts)} verdict(s) recorded."
-    elif current_complete:
-        stage = "evaluate"
-        owner = "Engineer evaluation"
-        tone = "teal"
-        headline = "Current run complete (unverified)"
-        summary = "Run finished on the current revision; formal verification is not yet recorded."
-    elif stale_props:
-        stage = "review"
-        owner = "Blocked (stale proposal)"
-        tone = "red"
-        headline = "Proposal out of date"
-        summary = "A newer model revision invalidated an earlier proposal."
-    elif failed_runs:
-        stage = "solve"
-        owner = "Blocked (run failed)"
-        tone = "red"
-        headline = "No current solved result"
-        summary = "Latest solve did not complete; do not rely on historical results."
-    elif status == "confirmed":
-        stage = "solve"
-        owner = "Ready for analysis (read-only here)"
-        tone = "teal"
-        headline = "Confirmed baseline ready"
-        summary = "Model is confirmed with no pending proposals. Solver dispatch is deferred."
-    else:
-        stage = "inspect"
-        owner = "Engineer inspection (draft)"
-        tone = "teal"
-        headline = "Draft model inspection"
-        summary = "Verify geometry, materials, interfaces and boundary conditions."
-
-    order = ["define", "inspect", "review", "solve", "evaluate"]
-    active_idx = order.index(stage)
-    stages = []
-    for idx, key in enumerate(order):
-        if idx < active_idx:
-            st = "complete"
-            note = "Recorded"
-        elif idx == active_idx:
-            st = "current"
-            note = owner
+        if open_proposals:
+            headline = "Review the proposed change"
+            summary = open_proposals[0].get("title") or "A model change awaits review."
         else:
-            st = "upcoming"
-            note = "Deferred / pending"
-        stages.append({"id": key, "label": key.title(), "state": st, "note": note})
+            headline = "Analyst decision needed"
+            summary = open_decisions[0].get("question") or "An open study decision awaits input."
+        next_action = (
+            "Review the highlighted interface here. Use the desktop application to decide."
+        )
+    elif latest_state in _BLOCKED_RUN_STATES:
+        active_stage = "solve"
+        tone = "red"
+        state_copy = {
+            "timeout": ("Blocked · timed out", "Latest run timed out"),
+            "interrupted": ("Blocked · interrupted", "Latest run was interrupted"),
+            "cancelled": ("Paused · cancelled", "Latest run was cancelled"),
+            "failed": ("Blocked · run failed", "Latest run failed"),
+            "error": ("Blocked · run error", "Latest run failed with an error"),
+        }
+        owner, headline = state_copy.get(latest_state, ("Blocked", "Latest run did not complete"))
+        err_msg = latest_baseline.get("error") if latest_baseline else None
+        summary = (
+            f"{err_msg} Do not rely on older results for this revision."
+            if err_msg
+            else "No valid solved result exists for the current revision."
+        )
+        next_action = "Inspect the error and rerun from the desktop application."
+    elif latest_state == "complete":
+        active_stage = "evaluate"
+        if latest_verdict is None:
+            owner = "Your evaluation"
+            tone = "teal"
+            headline = "Solve complete · not yet verified"
+            summary = (
+                "A solved run exists for the current revision, with no requirement verdict yet."
+            )
+            next_action = "Run verification and requirement checks before accepting the result."
+        else:
+            overall = latest_verdict.get("overall") or {}
+            failed = bool(overall.get("failed") or overall.get("status") == "failed")
+            if latest_disp:
+                dec = str(latest_disp.get("decision") or "recorded").replace("_", " ")
+                owner = "Reviewed"
+                tone = "teal"
+                headline = f"Judgment recorded ({dec})"
+                summary = "Solved, verified against requirements, and reviewed by an analyst."
+                next_action = "Study evidence is complete for this revision."
+            elif failed:
+                owner = "Checks failed"
+                tone = "red"
+                headline = "Requirements not met"
+                summary = "The current run was evaluated and failed one or more requirements."
+                next_action = "Inspect failed checks and revise the design in ThermalFEA."
+            else:
+                owner = "Your judgment"
+                tone = "teal"
+                headline = "Requirements evaluated · acceptance pending"
+                summary = "Automated checks passed on the current run; human acceptance is pending."
+                next_action = (
+                    "Review the evidence and record your judgment in the desktop application."
+                )
+    elif stale_proposals:
+        active_stage = "review"
+        owner = "Out of date"
+        tone = "red"
+        headline = "Previous proposal is out of date"
+        summary = stale_proposals[-1].get("stale_reason") or "The model changed after the proposal."
+        next_action = "Inspect the current model and create a fresh proposal in ThermalFEA."
+    elif status == "confirmed":
+        active_stage = "solve"
+        owner = "Idle · ready"
+        tone = "teal"
+        headline = "Confirmed baseline · unsolved"
+        summary = "No pending proposals and no solver run on the current revision."
+        next_action = "Run a solve from the desktop application when ready."
+    else:
+        active_stage = "inspect"
+        owner = "Draft model"
+        tone = "amber" if (has_errors or has_stale_assignments or uncovered_count > 0) else "teal"
+        headline = "Inspect draft model"
+        summary = "Confirm geometry, materials, and boundary conditions before solving."
+        next_action = "Confirm the baseline in ThermalFEA once inputs are verified."
+
+    # Compute each stage independently from actual evidence (never infer from active_stage!).
+    define_state = "complete" if has_parts else "upcoming"
+    define_note = "Complete" if has_parts else "Empty"
+
+    if has_errors or has_stale_assignments:
+        inspect_state = "current" if active_stage == "inspect" else "complete"
+        inspect_note = "Issues"
+    elif uncovered_count > 0:
+        inspect_state = "current" if active_stage == "inspect" else "complete"
+        inspect_note = "Uncovered edge"
+    else:
+        inspect_state = "current" if active_stage == "inspect" else "complete"
+        inspect_note = "Complete" if active_stage != "inspect" else owner
+
+    if open_proposals or open_decisions:
+        review_state, review_note = "current", "Your review"
+    elif stale_proposals and active_stage == "review":
+        review_state, review_note = "current", "Out of date"
+    elif status == "confirmed":
+        review_state, review_note = "complete", "Confirmed"
+    else:
+        review_state, review_note = "upcoming", "Pending"
+
+    if active_runs:
+        solve_state, solve_note = "current", "Active"
+    elif latest_state in _BLOCKED_RUN_STATES:
+        solve_state, solve_note = "current", "Blocked"
+    elif latest_state == "complete":
+        solve_state, solve_note = "complete", "Complete"
+    elif active_stage == "solve":
+        solve_state, solve_note = "current", "Pending"
+    else:
+        solve_state, solve_note = "upcoming", "Pending"
+
+    if latest_state == "complete" and latest_disp:
+        eval_state, eval_note = "complete", "Reviewed"
+    elif latest_state == "complete" and latest_verdict:
+        overall = latest_verdict.get("overall") or {}
+        failed = bool(overall.get("failed") or overall.get("status") == "failed")
+        eval_state, eval_note = "current", ("Failed" if failed else "Evaluated")
+    elif latest_state == "complete":
+        eval_state, eval_note = "current", "Unverified"
+    else:
+        eval_state, eval_note = "upcoming", "Pending"
+
+    stages = [
+        {"id": "define", "label": "Define", "state": define_state, "note": define_note},
+        {"id": "inspect", "label": "Inspect", "state": inspect_state, "note": inspect_note},
+        {"id": "review", "label": "Review", "state": review_state, "note": review_note},
+        {"id": "solve", "label": "Solve", "state": solve_state, "note": solve_note},
+        {"id": "evaluate", "label": "Evaluate", "state": eval_state, "note": eval_note},
+    ]
 
     return {
-        "active_stage": stage,
+        "active_stage": active_stage,
         "owner": owner,
         "tone": tone,
         "headline": headline,
         "summary": summary,
+        "next_action": next_action,
         "stages": stages,
     }
+
+
+def _edge_side_label(curve: dict[str, Any], bbox: list[float]) -> str:
+    pts = curve.get("points") or []
+    if not pts:
+        return "Exterior"
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    tol_x = max(1e-6, 1e-3 * (bbox[2] - bbox[0]))
+    tol_y = max(1e-6, 1e-3 * (bbox[3] - bbox[1]))
+    if all(abs(y - bbox[3]) <= tol_y for y in ys):
+        return "Top"
+    if all(abs(y - bbox[1]) <= tol_y for y in ys):
+        return "Bottom"
+    if all(abs(x - bbox[0]) <= tol_x for x in xs):
+        return "Left"
+    if all(abs(x - bbox[2]) <= tol_x for x in xs):
+        return "Right"
+    return "Exterior"
 
 
 def build_workbench_snapshot(
@@ -345,25 +697,21 @@ def build_workbench_snapshot(
     built: BuiltGeometry | None = None,
     *,
     study: Study | None = None,
+    study_data: dict[str, Any] | None = None,
+    model_json: dict[str, Any] | None = None,
+    revision: int | None = None,
     source: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Export a versioned, JSON-serializable Workbench snapshot from real backend data.
-
-    Parameters
-    ----------
-    model : Model
-        Authoritative ThermalFEA model (SI units internally, temperatures in K).
-    built : BuiltGeometry, optional
-        Pre-built OpenCASCADE/Gmsh geometry; built automatically via :func:`api.build`
-        if omitted.
-    study : Study, optional
-        Optional study session supplying real revisions, proposals, runs and budget.
-    source : dict, optional
-        Metadata describing where the model came from (sample key or file path).
-    """
+    """Export a versioned, JSON-serializable Workbench snapshot from real backend data."""
     ensure_ids(model)
     if built is None:
         built = api.build(model)
+    if model_json is None:
+        model_json = to_json(model)
+    if study is not None and study_data is None:
+        study_data = study.record.data
+        if revision is None:
+            revision = study.session.revision()
 
     facts = api.inspect_geometry(model, built)
     summary = inspect.model_summary(model)
@@ -385,7 +733,6 @@ def build_workbench_snapshot(
     boundary_by_tag = {int(b["tag"]): b for b in facts.get("boundaries", [])}
     region_by_sel = {r.selection: r for r in model.regions}
 
-    # Map surface tags -> part uid / name / material
     part_color: dict[str, str] = {}
     surf_owner: dict[int, dict[str, Any]] = {}
     for idx, part in enumerate(model.parts):
@@ -403,25 +750,35 @@ def build_workbench_snapshot(
                     ),
                 }
 
-    # Build geometry payload (SI meters, build-scoped tags)
     surfaces_geo = []
     for stag in sorted(built.surfaces):
         d = domain_by_tag.get(stag, {})
         fp = built.surfaces[stag]
         own = surf_owner.get(stag, {})
+        loops = loops_by_surf.get(stag, [])
+        pts = [pt for lp in loops for pt in lp]
+        if pts:
+            s_bbox = [
+                min(p[0] for p in pts),
+                min(p[1] for p in pts),
+                max(p[0] for p in pts),
+                max(p[1] for p in pts),
+            ]
+        else:
+            s_bbox = [float(fp.bbox[0]), float(fp.bbox[1]), float(fp.bbox[3]), float(fp.bbox[4])]
         surfaces_geo.append({
             "tag": int(stag),
-            "loops": loops_by_surf.get(stag, []),
+            "loops": loops,
             "area_m2": float(fp.measure),
             "center_m": [float(fp.center[0]), float(fp.center[1])],
-            "bbox_m": [float(fp.bbox[0]), float(fp.bbox[1]),
-                       float(fp.bbox[3]), float(fp.bbox[4])],
+            "bbox_m": s_bbox,
             "part_uid": own.get("part_uid"),
             "part_name": own.get("part_name") or d.get("part_name"),
             "material": own.get("material"),
         })
 
     curves_geo = []
+    curve_geo_by_tag: dict[int, dict[str, Any]] = {}
     for ctag in sorted(built.curves):
         b = boundary_by_tag.get(ctag, {})
         poly = built.curve_polylines.get(ctag)
@@ -434,7 +791,7 @@ def build_workbench_snapshot(
         owners = [s.get("part_name") or "unowned" for s in sides]
         area = float(sides[0]["area"]) if sides and sides[0].get("area") is not None else None
         shared = len(b.get("domains", [])) > 1
-        curves_geo.append({
+        c_entry = {
             "tag": int(ctag),
             "points": pts,
             "length_m": float(built.curves[ctag].measure),
@@ -442,12 +799,31 @@ def build_workbench_snapshot(
             "kind": "shared" if shared else "exterior",
             "owners": owners,
             "domain_tags": [int(dt) for dt in b.get("domains", [])],
-        })
+        }
+        curves_geo.append(c_entry)
+        curve_geo_by_tag[int(ctag)] = c_entry
+
+    all_pts = [pt for c in curves_geo for pt in c["points"]]
+    if all_pts:
+        geo_bbox = [
+            min(p[0] for p in all_pts),
+            min(p[1] for p in all_pts),
+            max(p[0] for p in all_pts),
+            max(p[1] for p in all_pts),
+        ]
+    else:
+        geo_bbox = [
+            float(built.bbox[0]),
+            float(built.bbox[1]),
+            float(built.bbox[3]),
+            float(built.bbox[4]),
+        ]
 
     objects: list[dict[str, Any]] = []
     surface_entity_map: dict[str, list[str]] = {}
     curve_entity_map: dict[str, list[str]] = {}
     contact_uid_by_name: dict[str, str] = {}
+    has_stale_assignments = False
 
     def _register_entity(dim: int, tags: list[int], obj_id: str) -> None:
         target_map = surface_entity_map if dim == 2 else curve_entity_map
@@ -475,6 +851,8 @@ def build_workbench_snapshot(
             "resolved" if all_tags else
             "empty" if "empty" in statuses else "not_evaluated"
         )
+        if part_status in ("stale", "empty"):
+            has_stale_assignments = True
         loop_pts = [
             pt
             for t in all_tags
@@ -506,14 +884,14 @@ def build_workbench_snapshot(
         fields = [
             _field("Dimensions (x × y)", dim_text, reason="Geometry not resolved"),
             _field(
-                "Out-of-plane depth",
+                "Depth",
                 round(part_depths[0] * 1000.0, 6) if len(part_depths) == 1 else None,
                 unit="mm",
                 kind="number",
                 reason="Axisymmetric model" if model.axisymmetric else "Not uniformly assigned",
             ),
             _field(
-                "Cross-section area",
+                "Section area",
                 round(section_area, 9) if section_area is not None else None,
                 unit="m²",
                 kind="number",
@@ -545,11 +923,13 @@ def build_workbench_snapshot(
         })
         _register_entity(2, all_tags, part.uid)
 
-    # 2. Interfaces / Contacts (persistent Contact.uid)
+    # 2. Interfaces / Contacts (persistent Contact.uid — highest curve priority)
     for contact in model.contacts:
         contact_uid_by_name[contact.name] = contact.uid
         prev = _safe_preview(model, built, contact.selection)
         cstatus = _selection_status(prev)
+        if cstatus in ("stale", "empty"):
+            has_stale_assignments = True
         tags = sorted(int(t) for t in (prev or {}).get("tags", []))
         entries = [boundary_by_tag[t] for t in tags if t in boundary_by_tag]
         markers = inspect.side_markers(facts, entries) if entries else []
@@ -558,7 +938,7 @@ def build_workbench_snapshot(
         area_val = None
         if cstatus == "resolved":
             if prev and isinstance(prev.get("physical_area"), dict):
-                area_val = prev["physical_area"].get("value")
+                area_val = _const_float(prev["physical_area"].get("value"))
             elif entries:
                 s0 = entries[0].get("sides") or []
                 if s0 and s0[0].get("area") is not None:
@@ -572,13 +952,13 @@ def build_workbench_snapshot(
         )
         fields = [
             _field(
-                "Between",
+                "Connected parts",
                 " ↔ ".join(between) if between else None,
                 reason="Sides not declared",
             ),
             _field(
                 "Physical area",
-                round(float(area_val), 9) if area_val is not None else None,
+                round(float(area_val), 9) if (area_val is not None and area_val > 0) else None,
                 unit="m²",
                 kind="number",
                 reason="Area unavailable for unresolved interface",
@@ -591,7 +971,7 @@ def build_workbench_snapshot(
                 reason="Non-constant conductance function",
             ),
             _field(
-                "Interface resistance 1/(hA)",
+                "Joint resistance 1/(hA)",
                 round(r_val, 6) if r_val is not None else None,
                 unit="K/W",
                 kind="number",
@@ -606,7 +986,8 @@ def build_workbench_snapshot(
             "group": "Interfaces",
             "name": contact.name,
             "kind": "Contact",
-            "subtitle": f"{h_val:g} W/(m²·K)" if h_val is not None else "expression",
+            "subtitle": f"{h_val:,.0f} W/(m²·K)" if (h_val is not None and h_val >= 100)
+            else (f"{h_val:g} W/(m²·K)" if h_val is not None else "expression"),
             "swatch_color": "#d29210",
             "status": cstatus,
             "geometry_ref": {
@@ -619,16 +1000,21 @@ def build_workbench_snapshot(
         })
         _register_entity(1, tags, contact.uid)
 
-    # 3. Explicit Boundary Conditions (persistent BC.uid — including explicit Adiabatic!)
-    bc_priority_ids: list[tuple[list[int], str]] = []
+    # 3. Explicit Boundary Conditions (active vs suppressed separated for WB-03!)
+    active_bc_refs: list[tuple[list[int], str]] = []
+    suppressed_bc_refs: list[tuple[list[int], str]] = []
     for bc in model.bcs:
         kind_cls = type(bc).__name__
         prev = _safe_preview(model, built, bc.selection)
-        bstatus = _selection_status(prev)
+        raw_status = _selection_status(prev)
+        is_active = bool(bc.active)
+        bstatus = raw_status if is_active else ("stale" if raw_status == "stale" else "suppressed")
+        if raw_status in ("stale", "empty") and is_active:
+            has_stale_assignments = True
         tags = sorted(int(t) for t in (prev or {}).get("tags", []))
         area_val = (
-            prev["physical_area"].get("value")
-            if (bstatus == "resolved" and prev and isinstance(prev.get("physical_area"), dict))
+            _const_float(prev["physical_area"].get("value"))
+            if (raw_status == "resolved" and prev and isinstance(prev.get("physical_area"), dict))
             else None
         )
         owners = (prev or {}).get("owner_names") or []
@@ -644,18 +1030,18 @@ def build_workbench_snapshot(
 
         fields = [
             _field("Assignment type", kind_label),
-            _field("Active", "Yes" if bc.active else "Suppressed"),
+            _field("Status", "Active" if is_active else "Suppressed (not applied to model)"),
             _field("Owners", ", ".join(owners) if owners else None, reason="Unresolved selection"),
             _field(
                 "Physical area",
-                round(float(area_val), 9) if area_val is not None else None,
+                round(float(area_val), 9) if (area_val is not None and area_val > 0) else None,
                 unit="m²",
                 kind="number",
                 reason="Area unavailable for unresolved boundary",
             ),
         ]
         subtitle = kind_label
-        bc_meta: dict[str, Any] = {"bc_kind": kind_cls, "active": bool(bc.active)}
+        bc_meta: dict[str, Any] = {"bc_kind": kind_cls, "active": is_active}
 
         if kind_cls == "FixedTemperature":
             t_val = _const_float(bc.T)
@@ -678,7 +1064,9 @@ def build_workbench_snapshot(
             fields.append(
                 _field(
                     "Thermal basis",
-                    "Explicitly assigned adiabatic boundary condition (q = 0 W/m²)",
+                    "Explicitly assigned adiabatic condition (q = 0 W/m²)"
+                    if is_active
+                    else "Suppressed explicit adiabatic assignment (currently inactive)",
                 )
             )
             subtitle = "explicit q = 0"
@@ -687,11 +1075,13 @@ def build_workbench_snapshot(
             fields.append(_field("Heat flux", q_val, unit="W/m²", kind="number",
                                  reason="Non-constant heat flux"))
             subtitle = f"{q_val:g} W/m²" if q_val is not None else "q(x,y)"
+            bc_meta["flux_W_m2"] = q_val
         elif kind_cls == "HeatFlow":
             p_val = _const_float(bc.P)
             fields.append(_field("Total heat flow", p_val, unit="W", kind="number",
                                  reason="Non-constant heat flow"))
             subtitle = f"{p_val:g} W" if p_val is not None else "P(t)"
+            bc_meta["power_W"] = p_val
         elif kind_cls == "Convection":
             h_val = _const_float(bc.h)
             tinf = _const_float(bc.T_inf)
@@ -702,15 +1092,16 @@ def build_workbench_snapshot(
             subtitle = f"{h_val:g} W/(m²·K)" if h_val is not None else "convection"
 
         fields.append(_field("Selection", bc.selection))
-        fields.append(_field("Resolution", bstatus))
+        fields.append(_field("Resolution", raw_status))
         objects.append({
             "id": bc.uid,
             "id_kind": "persistent_uid",
             "group": "Loads & conditions",
             "name": bc.name,
             "kind": kind_label,
-            "subtitle": subtitle if bstatus == "resolved" else bstatus,
-            "swatch_color": color,
+            "subtitle": "suppressed" if not is_active
+            else (subtitle if raw_status == "resolved" else raw_status),
+            "swatch_color": "#9aa8b4" if not is_active else color,
             "status": bstatus,
             "meta": bc_meta,
             "geometry_ref": {
@@ -720,34 +1111,49 @@ def build_workbench_snapshot(
             },
             "inspector": fields,
         })
-        bc_priority_ids.append((tags, bc.uid))
+        if is_active and raw_status == "resolved":
+            active_bc_refs.append((tags, bc.uid))
+        elif tags:
+            suppressed_bc_refs.append((tags, bc.uid))
 
-    for tags, uid in bc_priority_ids:
+    # WB-03: Register ACTIVE BCs before uncovered exteriors, and SUPPRESSED BCs AFTER!
+    for tags, uid in active_bc_refs:
         _register_entity(1, tags, uid)
 
-    # 4. Uncovered exteriors (implicit zero-flux — strictly separate from explicit Adiabatic!)
+    # 4. Uncovered exteriors (implicit zero-flux — effective when no active BC covers the curve!)
+    uncovered_sides: set[str] = set()
     for idx, uncov in enumerate(cov.get("uncovered_exteriors", []), start=1):
         ctag = int(uncov["curve"]) if "curve" in uncov else None
         if ctag is None and isinstance(uncov.get("subject"), str):
-            # coverage_audit subjects look like "curve 4"
             parts_s = uncov["subject"].split()
             if len(parts_s) >= 2 and parts_s[-1].isdigit():
                 ctag = int(parts_s[-1])
         uid = f"uncovered:exterior:{ctag if ctag is not None else idx}"
-        area_val = uncov.get("area")
-        owner_name = uncov.get("owner_name")
+        area_val = _const_float(uncov.get("area"))
+        owner_name = uncov.get("owner_name") or uncov.get("part_name")
         if not owner_name and ctag is not None and ctag in boundary_by_tag:
             sides = boundary_by_tag[ctag].get("sides") or []
             if sides and sides[0].get("part_name"):
                 owner_name = sides[0]["part_name"]
         owner_name = owner_name or "unowned"
+        side_label = (
+            _edge_side_label(curve_geo_by_tag[ctag], geo_bbox)
+            if ctag is not None and ctag in curve_geo_by_tag
+            else "Exterior"
+        )
+        uncovered_sides.add(side_label)
+        display_name = (
+            f"{side_label} · {owner_name} (c{ctag})" if ctag is not None
+            else f"{side_label} · {owner_name}"
+        )
         fields = [
-            _field("Thermal treatment", "Implicit zero-flux (no BC assigned)"),
-            _field("Warning", "Not an explicitly assigned adiabatic boundary condition"),
+            _field("Thermal treatment", "Implicit zero-flux (no active BC assigned)"),
+            _field("Caution", "Not an explicitly assigned adiabatic condition"),
             _field("Owner part", owner_name),
+            _field("Location", f"{side_label} exterior"),
             _field(
                 "Physical area",
-                round(float(area_val), 9) if isinstance(area_val, (int, float)) else None,
+                round(float(area_val), 9) if (area_val is not None and area_val > 0) else None,
                 unit="m²",
                 kind="number",
                 reason="Area unavailable",
@@ -758,12 +1164,12 @@ def build_workbench_snapshot(
             "id": uid,
             "id_kind": "derived",
             "group": "Uncovered exteriors",
-            "name": f"Uncovered exterior ({owner_name}, curve {ctag})" if ctag is not None
-            else f"Uncovered exterior {idx}",
+            "name": display_name,
             "kind": "Uncovered exterior (implicit zero-flux)",
             "subtitle": "implicit q = 0",
             "swatch_color": "#d97706",
             "status": "implicit_zero_flux",
+            "meta": {"side": side_label, "owner": owner_name},
             "geometry_ref": {
                 "build_id": built.build_id,
                 "dim": 1,
@@ -774,6 +1180,10 @@ def build_workbench_snapshot(
         if ctag is not None:
             _register_entity(1, [ctag], uid)
 
+    # Register suppressed BCs last so they never overshadow active BCs or uncovered exteriors.
+    for tags, uid in suppressed_bc_refs:
+        _register_entity(1, tags, uid)
+
     # 5. Named regions / Selections (persistent Selection.uid)
     for sel_name, sel in model.selections.items():
         if sel_name == "all":
@@ -783,7 +1193,7 @@ def build_workbench_snapshot(
         tags = sorted(int(t) for t in (prev or {}).get("tags", []))
         uses = [str(u) for u in (prev or {}).get("uses", [])]
         area_val = (
-            prev["physical_area"].get("value")
+            _const_float(prev["physical_area"].get("value"))
             if (sstatus == "resolved" and prev and isinstance(prev.get("physical_area"), dict))
             else None
         )
@@ -793,7 +1203,7 @@ def build_workbench_snapshot(
             _field("Resolved members", len(tags) if sstatus == "resolved" else 0, kind="number"),
             _field(
                 "Physical area",
-                round(float(area_val), 9) if area_val is not None else None,
+                round(float(area_val), 9) if (area_val is not None and area_val > 0) else None,
                 unit="m²",
                 kind="number",
                 reason="Not applicable or unavailable",
@@ -847,8 +1257,9 @@ def build_workbench_snapshot(
             ],
         })
 
-    # 7. Setup & Results (honest unavailable status when not generated/solved)
+    # 7. Setup & Results
     depth_val = next(iter(depths)) if len(depths) == 1 else None
+    uncov_count = len(cov.get("uncovered_exteriors", []))
     objects.append({
         "id": "setup:analysis",
         "id_kind": "derived",
@@ -885,7 +1296,7 @@ def build_workbench_snapshot(
         "status": "unavailable",
         "geometry_ref": None,
         "inspector": [
-            _field("Mesh status", None, reason="Mesh display is deferred in Increment 1"),
+            _field("Mesh status", None, reason="No finite-element mesh is loaded in this view"),
             _field("Global target size", model.mesh_settings.global_size * 1000.0, unit="mm",
                    kind="number"),
             _field("Element shape", model.mesh_settings.element_shape),
@@ -901,17 +1312,15 @@ def build_workbench_snapshot(
         "name": "Model audit",
         "kind": "Validation",
         "subtitle": f"{err_count} errors · {warn_count} warnings",
-        "swatch_color": "#c4452b" if err_count else ("#d97706" if warn_count else "#008577"),
+        "swatch_color": "#c4452b" if err_count else ("#d97706" if (warn_count or uncov_count)
+                                                    else "#008577"),
         "status": "resolved",
         "geometry_ref": None,
         "inspector": [
             _field("Validation errors", err_count, kind="number"),
             _field("Validation warnings", warn_count, kind="number"),
-            _field(
-                "Uncovered exteriors",
-                len(cov.get("uncovered_exteriors", [])),
-                kind="number",
-            ),
+            _field("Uncovered exterior segments", uncov_count, kind="number"),
+            _field("Uncovered physical edges", len(uncovered_sides), kind="number"),
             _field(
                 "Implicit zero-flux area",
                 round(float(cov["global"].get("implicit_zero_flux_area_m2", 0.0)), 9),
@@ -921,49 +1330,46 @@ def build_workbench_snapshot(
         ],
     })
 
-    study_payload = _study_state(model, built, study, audit_issues, contact_uid_by_name)
+    study_payload = _study_state(
+        model,
+        study_data,
+        model_json,
+        revision,
+        audit_issues,
+        contact_uid_by_name,
+        has_stale_assignments=has_stale_assignments,
+        uncovered_count=uncov_count,
+    )
     runs = study_payload["runs"]
+    current_complete = [r for r in runs if r.get("current") and r.get("state") == "complete"]
     objects.append({
         "id": "results:summary",
         "id_kind": "derived",
         "group": "Results",
         "name": "FEM results",
         "kind": "Results",
-        "subtitle": f"{len(runs)} run(s)" if runs else "Unavailable",
-        "swatch_color": "#008577" if runs else "#658392",
-        "status": "resolved" if runs else "unavailable",
+        "subtitle": f"{len(current_complete)} current" if current_complete
+        else (f"{len(runs)} historical" if runs else "Unavailable"),
+        "swatch_color": "#008577" if current_complete else "#658392",
+        "status": "resolved" if current_complete else "unavailable",
         "geometry_ref": None,
         "inspector": [
             _field(
-                "Solved runs",
-                len(runs) if runs else None,
+                "Current solved runs",
+                len(current_complete) if current_complete else None,
                 kind="number",
-                reason="No FEM solve recorded; browser execution is deferred in Increment 1",
+                reason="No completed finite-element run exists for the current revision",
             ),
             _field(
                 "Field visualization",
                 None,
-                reason="Temperature contour rendering from HDF5 results is deferred",
+                reason="Temperature contour rendering requires a loaded HDF5 result file",
             ),
         ],
     })
 
-    all_pts = [pt for c in curves_geo for pt in c["points"]]
-    if all_pts:
-        geo_bbox = [
-            min(p[0] for p in all_pts),
-            min(p[1] for p in all_pts),
-            max(p[0] for p in all_pts),
-            max(p[1] for p in all_pts),
-        ]
-    else:
-        geo_bbox = [
-            float(built.bbox[0]),
-            float(built.bbox[1]),
-            float(built.bbox[3]),
-            float(built.bbox[4]),
-        ]
-
+    active_bcs = sum(1 for bc in model.bcs if bc.active)
+    suppressed_bcs = sum(1 for bc in model.bcs if not bc.active)
     return {
         "meta": {
             "schema_version": SCHEMA_VERSION,
@@ -980,7 +1386,10 @@ def build_workbench_snapshot(
                 "parts": len(model.parts),
                 "contacts": len(model.contacts),
                 "bcs": len(model.bcs),
-                "uncovered_exteriors": len(cov.get("uncovered_exteriors", [])),
+                "active_bcs": active_bcs,
+                "suppressed_bcs": suppressed_bcs,
+                "uncovered_exteriors": uncov_count,
+                "uncovered_edge_groups": len(uncovered_sides),
             },
         },
         "geometry": {
@@ -1045,20 +1454,18 @@ def export_model_file_snapshot(path: str | Path) -> dict[str, Any]:
 
 
 def export_study_snapshot(path: str | Path) -> dict[str, Any]:
-    """Open an existing ``.tfstudy`` folder read-only and export its snapshot."""
+    """Read an existing ``.tfstudy`` folder strictly read-only without mutating it (WB-01)."""
     p = Path(path).resolve()
-    st = open_study(p, create=False, actor="analyst", client="workbench_readonly")
-    try:
-        model, _rev = st.session.snapshot()
-        built = st.session.built(model)
-        return build_workbench_snapshot(
-            model,
-            built,
-            study=st,
-            source={"kind": "tfstudy", "label": p.name, "path": str(p)},
-        )
-    finally:
-        st.close()
+    model, model_json, study_data, revision = _read_study_readonly(p)
+    built = api.build(model)
+    return build_workbench_snapshot(
+        model,
+        built,
+        study_data=study_data,
+        model_json=model_json,
+        revision=revision,
+        source={"kind": "tfstudy", "label": p.name, "path": str(p)},
+    )
 
 
 class _ReusableTCPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
@@ -1073,24 +1480,16 @@ def create_workbench_server(
     port: int = 0,
     web_dir: Path | None = None,
     available_samples: list[dict[str, str]] | None = None,
+    default_sample: str | None = None,
 ) -> _ReusableTCPServer:
-    """Create a localhost-only stdlib HTTP server serving ``web/workbench`` and ``/api/snapshot``.
-
-    Parameters
-    ----------
-    snapshot_loader : callable
-        Receives optional ``sample`` query parameter and returns a snapshot dict.
-    host : str
-        Bind address; defaults to ``127.0.0.1`` (loopback only).
-    port : int
-        TCP port (``0`` picks an ephemeral free port).
-    web_dir : Path, optional
-        Static asset directory; defaults to ``web/workbench``.
-    available_samples : list of dict, optional
-        Optional sample catalog exposed at ``GET /api/samples``.
-    """
+    """Create a localhost-only stdlib HTTP server for ``web/workbench`` and ``/api/snapshot``."""
     static_root = (web_dir or _repo_web_dir()).resolve()
     samples_payload = available_samples or []
+    sample_keys = {s.get("key") for s in samples_payload if s.get("key")}
+    effective_default = (
+        default_sample if (default_sample in sample_keys)
+        else (samples_payload[0]["key"] if samples_payload else None)
+    )
     build_lock = threading.Lock()
 
     class Handler(http.server.BaseHTTPRequestHandler):
@@ -1112,6 +1511,10 @@ def create_workbench_server(
         def do_GET(self) -> None:  # noqa: N802
             parsed = urllib.parse.urlparse(self.path)
             route = parsed.path
+            if route == "/favicon.ico":
+                self.send_response(204)
+                self.end_headers()
+                return
             if route == "/api/snapshot":
                 qs = urllib.parse.parse_qs(parsed.query)
                 sample_q = qs.get("sample", [None])[0]
@@ -1124,7 +1527,10 @@ def create_workbench_server(
                     self._send_json(500, {"error": str(exc)})
                 return
             if route == "/api/samples":
-                self._send_json(200, {"samples": samples_payload})
+                self._send_json(
+                    200,
+                    {"samples": samples_payload, "default_sample": effective_default},
+                )
                 return
             rel = "index.html" if route in ("", "/") else route.lstrip("/")
             target = (static_root / rel).resolve()
@@ -1164,6 +1570,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-open", action="store_true", help="Do not auto-open the browser.")
     args = parser.parse_args(argv)
 
+    is_sample_mode = not (args.model or args.study)
+
     def _load(sample_override: str | None = None) -> dict[str, Any]:
         if args.model:
             return export_model_file_snapshot(args.model)
@@ -1185,7 +1593,7 @@ def main(argv: list[str] | None = None) -> int:
         sample_list = (
             [{"key": k, "label": v["label"], "description": v["description"]}
              for k, v in SAMPLES.items()]
-            if not (args.model or args.study)
+            if is_sample_mode
             else []
         )
         server = create_workbench_server(
@@ -1193,9 +1601,14 @@ def main(argv: list[str] | None = None) -> int:
             host="127.0.0.1",
             port=args.port,
             available_samples=sample_list,
+            default_sample=args.sample if is_sample_mode else None,
         )
         host, port = server.server_address[:2]
-        url = f"http://{host}:{port}/"
+        url = (
+            f"http://{host}:{port}/?sample={urllib.parse.quote(args.sample)}"
+            if is_sample_mode
+            else f"http://{host}:{port}/"
+        )
         sys.stdout.write(f"ThermalFEA Workbench (read-only) serving at {url}\n")
         sys.stdout.write("Press Ctrl+C to stop.\n")
         sys.stdout.flush()
