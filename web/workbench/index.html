@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ThermalFEA Workbench</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="app-header">
+    <div class="brand">
+      <i class="mark" aria-hidden="true"></i>
+      <strong>ThermalFEA</strong>
+      <span class="optional">Workbench</span>
+    </div>
+
+    <div class="source-controls">
+      <select id="sample-select" aria-label="Model sample" hidden></select>
+      <span id="source-label" class="source-pill" hidden></span>
+      <span id="revision-badge" class="rev-badge"></span>
+      <span class="readonly-badge" title="Browser viewer is read-only in Increment 1">Read-only · Increment 1</span>
+    </div>
+
+    <div class="grow"></div>
+
+    <div class="header-actions">
+      <label class="sr-only" for="unit-select">Temperature units</label>
+      <select id="unit-select" aria-label="Temperature units" title="Display temperature units (differences ΔT and coefficients stay in K)">
+        <option value="K">K</option>
+        <option value="°C">°C</option>
+      </select>
+      <button id="refresh-btn" type="button" title="Re-fetch snapshot from backend">↻ Refresh</button>
+      <button id="help-btn" type="button" title="Workbench guide">?</button>
+    </div>
+  </header>
+
+  <nav id="steps" aria-label="Investigation workflow"></nav>
+
+  <main id="workspace">
+    <section id="left" aria-label="Model explorer">
+      <div class="top row">
+        <h3>Model explorer</h3>
+        <button id="collapse-left" type="button" class="plain right" title="Collapse model explorer">«</button>
+      </div>
+      <div class="search-wrap">
+        <input id="find-input" type="search" placeholder="Find model objects…" aria-label="Find model objects">
+      </div>
+      <div class="tree scroll" id="tree"></div>
+      <details id="inspector" open>
+        <summary>Object inspector</summary>
+        <div id="props"></div>
+      </details>
+    </section>
+
+    <div class="drag l" id="drag-left" data-side="l" title="Resize explorer" role="separator" aria-orientation="vertical" tabindex="0"></div>
+
+    <section id="canvas" aria-label="Engineering viewport">
+      <div class="top row canvas-bar">
+        <button id="toggle-left" type="button" class="plain" title="Toggle model explorer">☰</button>
+        <div class="tabs" id="views" role="tablist" aria-label="Viewport mode"></div>
+        <div class="grow"></div>
+        <div class="layers-wrap">
+          <button id="layers-btn" type="button" class="plain" aria-expanded="false" aria-controls="layers-popover">Layers ⌄</button>
+          <div id="layers-popover" class="popover" role="dialog" aria-label="Display layers" hidden></div>
+        </div>
+        <button id="toggle-right" type="button" class="plain" title="Toggle study panel">◫</button>
+      </div>
+
+      <div id="drawing">
+        <svg id="graphic" viewBox="0 0 600 500" aria-label="Engineering geometry viewport"></svg>
+
+        <div id="mode-banner" class="mode-banner" hidden role="status"></div>
+
+        <div id="tools" role="toolbar" aria-label="Viewport controls">
+          <select id="filter-select" aria-label="Selection filter">
+            <option value="Smart select">Smart select</option>
+            <option value="Parts">Parts</option>
+            <option value="Boundaries">Boundaries</option>
+            <option value="Contact">Contact</option>
+            <option value="Pan">Pan</option>
+          </select>
+          <button id="zoom-out" type="button" title="Zoom out">−</button>
+          <button id="zoom-in" type="button" title="Zoom in">＋</button>
+          <button id="fit-btn" type="button" title="Fit view (F)">Fit</button>
+          <button id="scale-btn" type="button" title="Toggle true scale vs display stretch">True scale</button>
+          <button id="clear-sel" type="button" title="Clear selection (Esc)">×</button>
+        </div>
+
+        <div id="legend" aria-live="polite"></div>
+      </div>
+
+      <div id="readout" aria-label="Physical summary"></div>
+    </section>
+
+    <div class="drag r" id="drag-right" data-side="r" title="Resize study panel" role="separator" aria-orientation="vertical" tabindex="0"></div>
+
+    <section id="right" aria-label="Study and proposal">
+      <div class="top row">
+        <h3>Study &amp; Proposal</h3>
+        <span class="ro-pill right">Read-only</span>
+      </div>
+      <div id="action" aria-live="polite"></div>
+      <div id="study-scroll" class="scroll study-body"></div>
+      <div id="study-footer" class="ro-notice"></div>
+    </section>
+  </main>
+
+  <footer class="foot">
+    <b id="status">● Connecting…</b>
+    <span id="basis-summary" class="grow"></span>
+    <button id="under-hood-btn" type="button" class="plain">Under the hood</button>
+  </footer>
+
+  <dialog id="modal" aria-labelledby="modal-title">
+    <div class="row top modal-head">
+      <h2 id="modal-title"></h2>
+      <button id="modal-close" type="button" class="plain right" aria-label="Close">✕</button>
+    </div>
+    <div id="modal-body"></div>
+  </dialog>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

@@ -48,7 +48,23 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("confirm")
     sub.add_parser("stop")
     sub.add_parser("resume")
+    wb = sub.add_parser("export-workbench", help="Export or serve a read-only Workbench snapshot")
+    wb.add_argument("--out", help="Write JSON snapshot to this file")
+    wb.add_argument("--serve", action="store_true", help="Serve the read-only viewer on 127.0.0.1")
+    wb.add_argument("--port", type=int, default=8765, help="Localhost port (default: 8765)")
+    wb.add_argument("--no-open", action="store_true", help="Do not auto-open the browser")
     args = p.parse_args(argv)
+    if args.cmd == "export-workbench":
+        from . import workbench
+
+        wb_argv = ["--study", args.study, "--port", str(args.port)]
+        if args.out:
+            wb_argv += ["--out", args.out]
+        if args.serve:
+            wb_argv.append("--serve")
+        if args.no_open:
+            wb_argv.append("--no-open")
+        return workbench.main(wb_argv)
     study = open_study(args.study, actor="analyst", client="cli")
     try:
         s = study.session

@@ -19,4 +19,6 @@ For a first learning session, follow a request to change the thermal contact con
 
 Optional later work includes a guided wall exercise, OpenRouter integration and a small model comparison, each requested separately. One known edge case is a search starting with fewer remaining solves than estimated. Revisit if it affects a demonstration. Preserve the solve limits.
 
+**Workbench Increment 1 backlog note (`workbench-web`):** Before adding live multi-request mutations or solver runs to a browser server (Increment 2+), investigate process-wide `GmshSession` ownership and concurrency (how geometry builds serialize across HTTP threads, background jobs, and any concurrent desktop process). Increment 1 remains read-only and single-user on `127.0.0.1`.
+
 The [previous handoff](CONTINUE-spec02.md) is a historical snapshot. Its task lists and spending figures are inactive.
