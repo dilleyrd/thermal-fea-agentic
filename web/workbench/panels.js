@@ -678,25 +678,26 @@ export function renderReadout(dom, state) {
       const pct = comparison.pctHeatRate;
       const sign = pct >= 0 ? "+" : "";
       const assumeNote = comparison.topEdgeAssumed
-        ? '<span class="pill pill-implicit">Demo assumption: top edge insulated (source still 1 uncovered edge)</span>'
+        ? '<span class="pill pill-implicit">1D steady formulation assumes zero flux on unassigned top edge (implicit q = 0; not assigned insulation)</span>'
         : "";
+      const revTag = comparison.sourceRevision != null ? `r${comparison.sourceRevision}` : "baseline";
       bodyHtml = `
         <div class="ev-body">
           <div class="m">
             <div class="m-cell">
               <small>Heat rate</small>
               <b><span class="val-unit">${esc(a.Q_W.toFixed(2))} W</span></b>
-              <small class="delta-sub">Was ${esc(b.Q_W.toFixed(2))} W (${esc(`${sign}${pct.toFixed(1)}%`)})</small>
+              <small class="delta-sub">Baseline (${esc(revTag)}): ${esc(b.Q_W.toFixed(2))} W (${esc(`${sign}${pct.toFixed(1)}%`)})</small>
             </div>
             <div class="m-cell">
               <small>Joint drop ΔT</small>
               <b><span class="val-unit">${esc(a.dT_joint_K.toFixed(2))} K</span></b>
-              <small class="delta-sub">Was ${esc(b.dT_joint_K.toFixed(2))} K</small>
+              <small class="delta-sub">Baseline (${esc(revTag)}): ${esc(b.dT_joint_K.toFixed(2))} K</small>
             </div>
             <div class="m-cell">
               <small>Total resistance</small>
               <b><span class="val-unit">${esc(a.R_total_K_W.toFixed(3))} K/W</span></b>
-              <small class="delta-sub">Was ${esc(b.R_total_K_W.toFixed(3))} K/W</small>
+              <small class="delta-sub">Baseline (${esc(revTag)}): ${esc(b.R_total_K_W.toFixed(3))} K/W</small>
             </div>
           </div>
           <svg id="ev-chart" class="ev-chart" aria-label="Analytical temperature profile versus physical distance"></svg>
@@ -709,6 +710,10 @@ export function renderReadout(dom, state) {
       `;
     } else if (analytical) {
       const baseCalc = compute1DConduction(analytical, analytical.baseline_h_W_m2K);
+      const uncovAssumptionLine =
+        uncovCount > 0
+          ? '<small class="delta-sub warn-note">Assumes zero flux on unassigned top edge (1D steady formulation; implicit q = 0, not assigned insulation)</small>'
+          : "";
       bodyHtml = `
         <div class="ev-body">
           <div class="m">
@@ -723,6 +728,7 @@ export function renderReadout(dom, state) {
             <div class="m-cell">
               <small>Baseline analytical · 1D</small>
               <b><span class="val-unit">${esc(baseCalc.Q_W.toFixed(2))} W</span> <span class="val-unit sub-val">· ΔT ${esc(baseCalc.dT_joint_K.toFixed(2))} K</span></b>
+              ${uncovAssumptionLine}
             </div>
           </div>
           <div class="sel-measure-bar">
@@ -1097,18 +1103,18 @@ function buildDemoDecisionCardHtml(demo, snapshot) {
     const pct = demo.comparison.pctHeatRate;
     const dir = c.Q_W >= b.Q_W ? "increased" : "decreased";
     const topNote = demo.comparison.topEdgeAssumed
-      ? '<p class="calc-note">Demo assumption: top edge treated as insulated for 1D comparison; real source model still has 1 uncovered edge (2 segments).</p>'
+      ? '<p class="calc-note">Current 1D steady conduction formulation assumes zero flux along the unassigned top edge (analyst-confirmed demo assumption; real source model retains 1 uncovered edge across 2 segments with implicit q = 0, not assigned insulation).</p>'
       : "";
     return `
       <div id="active-decision-card" class="decision-card good">
-        <div class="kicker">Analytical · 1D steady conduction (demo)</div>
+        <div class="kicker">Analytical · 1D steady conduction (demo vs. baseline ${esc(revLabel)})</div>
         <h3>Heat rate ${esc(dir)} ${esc(Math.abs(pct).toFixed(1))}%</h3>
         <table class="compare-table" aria-label="Analytical comparison before and after">
           <thead>
             <tr>
               <th>Quantity</th>
-              <th class="num">Baseline</th>
-              <th class="num">Comparison</th>
+              <th class="num">Baseline (${esc(formatNumber(b.h_W_m2K, 6))})</th>
+              <th class="num">Comparison (${esc(formatNumber(c.h_W_m2K, 6))})</th>
             </tr>
           </thead>
           <tbody>
@@ -1453,6 +1459,7 @@ export function renderStudyPane(dom, state) {
   if (dom.assistantDock) dom.assistantDock.hidden = false;
 
   const objectiveText = extractObjectiveText(study);
+  const currentQuestion = demo.currentQuestion ? String(demo.currentQuestion).trim() : "";
   const revLabel = study.revision != null ? `r${study.revision}` : "baseline";
   dom.action.innerHTML = `
     <div class="assistant-context-bar">
@@ -1460,7 +1467,8 @@ export function renderStudyPane(dom, state) {
         <span class="pill pill-demo">Guided demo · no live AI</span>
         <span class="sub right">Source ${esc(revLabel)} unchanged</span>
       </div>
-      ${objectiveText ? `<div class="context-objective"><b>Objective:</b> ${esc(objectiveText)}</div>` : ""}
+      ${objectiveText ? `<div class="context-objective"><b>Sample objective:</b> ${esc(objectiveText)}</div>` : ""}
+      ${currentQuestion ? `<div class="context-question"><b>Current question:</b> ${esc(currentQuestion)}</div>` : ""}
     </div>
   `;
 
@@ -1481,7 +1489,11 @@ export function renderStudyPane(dom, state) {
           </div>`;
         }
         const extras = [];
-        if (m.showMethodLink) {
+        if (m.calculation) {
+          extras.push(
+            `<button type="button" class="link" data-action="open-method" data-calc-id="${esc(m.calculation.id)}">Show calculation ↗</button>`,
+          );
+        } else if (m.showMethodLink) {
           extras.push('<button type="button" class="link" data-action="open-method">Show calculation ↗</button>');
         }
         if (m.offerExamples) {
@@ -1633,33 +1645,77 @@ export function openModal(dom, title, bodyHtml) {
   dom.modal.scrollTop = 0;
 }
 
-export function buildMethodModalContent(snapshot, demo, tempUnit) {
-  const a = demo?.analytical || extractAnalyticalModel(snapshot);
-  if (!a) {
-    return {
-      title: "Analytical method",
-      html: "<p>Analytical 1D steady conduction is unavailable for this model because required resolved geometry, constant conductivity, or opposite fixed-temperature faces are not present.</p>",
-    };
+export function buildMethodModalContent(snapshot, demo, tempUnit, explicitEvidence = null) {
+  let evidence = explicitEvidence;
+
+  // When no message-specific evidence is supplied (e.g. Evidence panel Method ↗),
+  // describe the currently displayed evidence: active comparison or current baseline.
+  if (!evidence) {
+    if (demo?.comparison?.evidence) {
+      evidence = demo.comparison.evidence;
+    } else {
+      const a = demo?.analytical || extractAnalyticalModel(snapshot);
+      if (!a) {
+        return {
+          title: "Analytical method",
+          html: "<p>Analytical 1D steady conduction is unavailable for this model because required resolved geometry, constant conductivity, or opposite fixed-temperature faces are not present.</p>",
+        };
+      }
+      const baseCalc = compute1DConduction(a, a.baseline_h_W_m2K);
+      const rev = demo?.sourceRevision ?? snapshot?.study?.revision ?? null;
+      const revTag = rev != null ? `r${rev}` : "baseline";
+      const hasUnassignedEdge = a.uncoveredObjs.length > 0;
+      evidence = {
+        id: null,
+        kind: "baseline",
+        label: `Source baseline (${revTag}: h = ${formatNumber(baseCalc.h_W_m2K, 6)} W/(m²·K))`,
+        sourceRevision: rev,
+        inputs: {
+          leftPart: a.leftPart,
+          rightPart: a.rightPart,
+          contactName: a.contact.name,
+          area_m2: a.area_m2,
+          height_m: a.height_m,
+          depth_m: a.depth_m,
+          T_left_K: a.T_left_K,
+          T_right_K: a.T_right_K,
+          T_hot_K: a.T_hot_K,
+          T_cold_K: a.T_cold_K,
+          uncoveredCount: a.uncoveredObjs.length,
+          uncoveredEdgeGroups: a.uncoveredEdgeGroups,
+        },
+        assumptions: {
+          hasUnassignedEdge,
+          topEdgeAssumed: false,
+          boundaryBasis: hasUnassignedEdge
+            ? `Current 1D steady conduction formulation assumes zero heat flux along the ${plural(a.uncoveredEdgeGroups || 1, "unassigned physical edge")} (${plural(a.uncoveredObjs.length, "segment")}; implicit q = 0, not explicitly assigned insulation).`
+            : "Both horizontal edges have explicitly assigned adiabatic conditions (q = 0 W/m²).",
+        },
+        primary: baseCalc,
+        baseline: null,
+      };
+    }
   }
 
-  const baseCalc = compute1DConduction(a, a.baseline_h_W_m2K);
-  const activeComp = demo?.comparison || null;
-  const shown = activeComp ? activeComp.after : baseCalc;
-  const shownLabel = activeComp
-    ? `Demo comparison case (h = ${formatNumber(shown.h_W_m2K, 6)} W/(m²·K))`
-    : `Source baseline (h = ${formatNumber(shown.h_W_m2K, 6)} W/(m²·K))`;
-
-  const uncovLine =
-    a.uncoveredObjs.length > 0
-      ? `<p><b>Boundary coverage note:</b> The source model has ${esc(plural(a.uncoveredEdgeGroups || 1, "uncovered physical edge"))} (${esc(plural(a.uncoveredObjs.length, "segment"))}). This 1D calculation assumes zero heat flux along horizontal edges without modifying real model coverage.</p>`
-      : "<p>Both horizontal edges have explicit adiabatic conditions (q = 0 W/m²).</p>";
+  const inp = evidence.inputs;
+  const shown = evidence.primary;
+  const baseRef = evidence.baseline;
+  const revTag = evidence.sourceRevision != null ? `r${evidence.sourceRevision}` : "baseline";
+  const provenanceNote = explicitEvidence
+    ? `<p class="sub"><b>Recorded evidence:</b> Opened from its original conversation message (source ${esc(revTag)}; independent of any later proposal, comparison, or selection).</p>`
+    : "";
+  const baselineRefNote = baseRef
+    ? `<p><b>Compared against source baseline (${esc(revTag)}):</b> h = ${esc(formatNumber(baseRef.h_W_m2K, 6))} W/(m²·K), Q = ${esc(baseRef.Q_W.toFixed(2))} W, ΔT_joint = ${esc(baseRef.dT_joint_K.toFixed(2))} K, R_total = ${esc(baseRef.R_total_K_W.toFixed(6))} K/W.</p>`
+    : "";
 
   return {
     title: "Analytical · 1D steady conduction",
     html: `
       <p>${esc(formatAnalyticalUnitsNote())}</p>
-      ${uncovLine}
-      <p><b>Displayed values:</b> ${esc(shownLabel)}</p>
+      ${provenanceNote}
+      <p><b>Boundary assumption:</b> ${esc(evidence.assumptions.boundaryBasis)}</p>
+      <p><b>Displayed calculation:</b> ${esc(evidence.label)}</p>
+      ${baselineRefNote}
       <pre class="formula-box">A = height × depth
 R_joint = 1 / (h × A)
 R_total = L_hot / (k_hot × A) + R_joint + L_cold / (k_cold × A)
@@ -1667,16 +1723,17 @@ Q = (T_hot − T_cold) / R_total
 ΔT_joint = Q × R_joint</pre>
       <table>
         <tr><th>Quantity</th><th>Value</th></tr>
-        <tr><td>Flow area A</td><td>${esc(formatMeasure(a.area_m2, "m²"))} (${esc(formatNumber(a.height_m * 1000, 4))} × ${esc(formatNumber(a.depth_m * 1000, 4))} mm)</td></tr>
-        <tr><td>${esc(a.leftPart.name)} resistance L/(kA)</td><td>${esc(shown.R_left_K_W.toFixed(6))} K/W (L = ${esc(formatNumber(a.leftPart.width_m * 1000, 4))} mm, k = ${esc(formatNumber(a.leftPart.k_W_mK, 4))} W/(m·K))</td></tr>
-        <tr><td>${esc(a.contact.name)} resistance 1/(hA)</td><td>${esc(shown.R_joint_K_W.toFixed(6))} K/W (h = ${esc(formatNumber(shown.h_W_m2K, 6))} W/(m²·K))</td></tr>
-        <tr><td>${esc(a.rightPart.name)} resistance L/(kA)</td><td>${esc(shown.R_right_K_W.toFixed(6))} K/W (L = ${esc(formatNumber(a.rightPart.width_m * 1000, 4))} mm, k = ${esc(formatNumber(a.rightPart.k_W_mK, 4))} W/(m·K))</td></tr>
+        <tr><td>Boundary temperatures</td><td>${esc(formatTemp(inp.T_left_K, tempUnit))} → ${esc(formatTemp(inp.T_right_K, tempUnit))} (ΔT = ${esc(formatNumber(Math.abs(inp.T_left_K - inp.T_right_K), 4))} K)</td></tr>
+        <tr><td>Flow area A</td><td>${esc(formatMeasure(inp.area_m2, "m²"))} (${esc(formatNumber(inp.height_m * 1000, 4))} × ${esc(formatNumber(inp.depth_m * 1000, 4))} mm)</td></tr>
+        <tr><td>${esc(inp.leftPart.name)} resistance L/(kA)</td><td>${esc(shown.R_left_K_W.toFixed(6))} K/W (L = ${esc(formatNumber(inp.leftPart.width_m * 1000, 4))} mm, k = ${esc(formatNumber(inp.leftPart.k_W_mK, 4))} W/(m·K))</td></tr>
+        <tr><td>${esc(inp.contactName)} resistance 1/(hA)</td><td>${esc(shown.R_joint_K_W.toFixed(6))} K/W (h = ${esc(formatNumber(shown.h_W_m2K, 6))} W/(m²·K))</td></tr>
+        <tr><td>${esc(inp.rightPart.name)} resistance L/(kA)</td><td>${esc(shown.R_right_K_W.toFixed(6))} K/W (L = ${esc(formatNumber(inp.rightPart.width_m * 1000, 4))} mm, k = ${esc(formatNumber(inp.rightPart.k_W_mK, 4))} W/(m·K))</td></tr>
         <tr><td>Total wall resistance R_total</td><td><b>${esc(shown.R_total_K_W.toFixed(6))} K/W</b></td></tr>
         <tr><td>Heat rate Q</td><td><b>${esc(shown.Q_W.toFixed(2))} W</b></td></tr>
         <tr><td>Interface temperatures</td><td>${esc(formatTemp(shown.T_left_joint_K, tempUnit))} → ${esc(formatTemp(shown.T_right_joint_K, tempUnit))}</td></tr>
         <tr><td>Joint temperature drop ΔT</td><td><b>${esc(shown.dT_joint_K.toFixed(2))} K</b></td></tr>
       </table>
-      <p class="sub" style="margin-top:10px">All inputs are read in SI units from the active backend snapshot. Display temperature units convert absolute temperatures only; ΔT, resistance, and conductance remain in kelvin.</p>
+      <p class="sub" style="margin-top:10px">All inputs are stored in SI units from the active backend snapshot. Display temperature units convert absolute temperatures only; ΔT, resistance, and conductance remain in kelvin.</p>
     `,
   };
 }

@@ -969,6 +969,12 @@ input[type="text"] {
   font-variant-numeric: tabular-nums;
 }
 
+.m-cell .warn-note {
+  color: #9a4d00;
+  font-weight: 550;
+  line-height: 1.3;
+}
+
 .m-cell b {
   display: block;
   font-size: clamp(14px, 1.15vw, 17px);
@@ -1041,8 +1047,14 @@ input[type="text"] {
 }
 
 .context-objective {
+  font-size: 12.5px;
+  line-height: 1.38;
+  color: var(--muted);
+}
+
+.context-question {
   font-size: 13px;
-  line-height: 1.4;
+  line-height: 1.38;
   color: var(--ink);
 }
 

@@ -8,6 +8,7 @@ import {
   createInitialDemoState,
   declineDemoProposal,
   isDemoEligible,
+  resolveMessageCalculation,
   resolveTopEdgeCoverage,
   runDemoComparison,
   submitUserMessage,
@@ -764,7 +765,9 @@ function wireEvents(dom) {
     const methodBtn = e.target.closest('[data-action="open-method"]');
     if (methodBtn) {
       const s = store.getState();
-      const info = buildMethodModalContent(s.snapshot, s.demo, s.tempUnit);
+      const calcId = methodBtn.getAttribute("data-calc-id");
+      const evidence = calcId ? resolveMessageCalculation(s.demo, calcId) : null;
+      const info = buildMethodModalContent(s.snapshot, s.demo, s.tempUnit, evidence);
       openModal(dom, info.title, info.html);
       return;
     }

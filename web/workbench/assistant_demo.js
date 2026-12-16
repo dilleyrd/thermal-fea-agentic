@@ -353,6 +353,91 @@ function makeMessage(who, text, extra = {}) {
   return { who, text, ...extra };
 }
 
+function boundaryAssumptionNote(hasUnassignedEdge, topEdgeAssumed, uncoveredEdgeGroups, uncoveredCount) {
+  if (!hasUnassignedEdge) {
+    return "Both horizontal edges have explicitly assigned adiabatic conditions (q = 0 W/m²).";
+  }
+  const edgeText = `${uncoveredEdgeGroups || 1} unassigned physical edge (${uncoveredCount} segment${uncoveredCount === 1 ? "" : "s"})`;
+  if (topEdgeAssumed) {
+    return `Current 1D steady conduction formulation assumes zero heat flux along the ${edgeText} (analyst-confirmed demo assumption only; real boundary remains implicit q = 0, not assigned insulation).`;
+  }
+  return `Current 1D steady conduction formulation assumes zero heat flux along the ${edgeText} (implicit q = 0; not explicitly assigned insulation).`;
+}
+
+/**
+ * Snapshot an immutable analytical calculation record for a quantitative message
+ * or active comparison (WB-09). Temperatures are stored in SI kelvin so display
+ * unit toggles (K / °C) re-render historical evidence accurately.
+ */
+function buildCalculationEvidence({
+  id,
+  analytical,
+  sourceRevision = null,
+  kind,
+  primary,
+  baseline = null,
+  topEdgeAssumed = false,
+}) {
+  const revTag = sourceRevision != null ? `r${sourceRevision}` : "baseline";
+  const hasUnassignedEdge = analytical.uncoveredObjs.length > 0;
+  const label =
+    kind === "comparison" && baseline
+      ? `Demo comparison (${revTag}: h = ${formatNumber(baseline.h_W_m2K, 6)} → ${formatNumber(primary.h_W_m2K, 6)} ${CONDUCTANCE_UNIT})`
+      : `Source baseline (${revTag}: h = ${formatNumber(primary.h_W_m2K, 6)} ${CONDUCTANCE_UNIT})`;
+
+  return Object.freeze({
+    id,
+    kind,
+    label,
+    sourceRevision,
+    inputs: Object.freeze({
+      leftPart: Object.freeze({
+        name: analytical.leftPart.name,
+        width_m: analytical.leftPart.width_m,
+        k_W_mK: analytical.leftPart.k_W_mK,
+      }),
+      rightPart: Object.freeze({
+        name: analytical.rightPart.name,
+        width_m: analytical.rightPart.width_m,
+        k_W_mK: analytical.rightPart.k_W_mK,
+      }),
+      contactName: analytical.contact.name,
+      area_m2: analytical.area_m2,
+      height_m: analytical.height_m,
+      depth_m: analytical.depth_m,
+      T_left_K: analytical.T_left_K,
+      T_right_K: analytical.T_right_K,
+      T_hot_K: analytical.T_hot_K,
+      T_cold_K: analytical.T_cold_K,
+      uncoveredCount: analytical.uncoveredObjs.length,
+      uncoveredEdgeGroups: analytical.uncoveredEdgeGroups,
+    }),
+    assumptions: Object.freeze({
+      hasUnassignedEdge,
+      topEdgeAssumed: Boolean(topEdgeAssumed),
+      boundaryBasis: boundaryAssumptionNote(
+        hasUnassignedEdge,
+        topEdgeAssumed,
+        analytical.uncoveredEdgeGroups,
+        analytical.uncoveredObjs.length,
+      ),
+    }),
+    primary: Object.freeze({ ...primary }),
+    baseline: baseline ? Object.freeze({ ...baseline }) : null,
+  });
+}
+
+/**
+ * Look up an immutable historical calculation record by its stable ID on a message (WB-09).
+ */
+export function resolveMessageCalculation(demoState, calcId) {
+  if (!demoState || !calcId || !Array.isArray(demoState.messages)) return null;
+  for (const m of demoState.messages) {
+    if (m?.calculation?.id === calcId) return m.calculation;
+  }
+  return null;
+}
+
 /**
  * Create the initial scripted demo state for a built-in sample snapshot.
  * Never mutates the source snapshot.
@@ -376,6 +461,8 @@ export function createInitialDemoState(snapshot, { seeded = true } = {}) {
     editing: false,
     editError: null,
     topEdgeAssumption: hasUncovered ? "pending" : "not_needed",
+    currentQuestion: null,
+    nextCalcSeq: 1,
     pendingProposal: null,
     demoApplied: null,
     comparison: null,
@@ -413,6 +500,7 @@ export function createInitialDemoState(snapshot, { seeded = true } = {}) {
     const segCount = analytical.uncoveredObjs.length;
     const edgeCount = analytical.uncoveredEdgeGroups || 1;
     baseState.phase = "coverage";
+    baseState.currentQuestion = "Check steel–ceramic joint proposal and unassigned boundaries";
     baseState.pendingProposal = {
       targetId: analytical.contact.id,
       targetName: analytical.contact.name,
@@ -443,6 +531,7 @@ export function createInitialDemoState(snapshot, { seeded = true } = {}) {
 
   // Reference wall: start with the real sample proposal visible in the flow
   baseState.phase = "review";
+  baseState.currentQuestion = "Would doubling the joint conductance reduce heat loss?";
   baseState.pendingProposal = {
     targetId: analytical.contact.id,
     targetName: analytical.contact.name,
@@ -688,11 +777,12 @@ export function generateAssistantReply({
     const baseCalc = compute1DConduction(analytical, baselineH);
     const uncovNote =
       analytical.uncoveredObjs.length > 0
-        ? " This analytical estimate assumes zero flux on the unassigned top edge (real model coverage remains uncovered)."
+        ? " This 1D steady conduction formulation assumes zero flux along the unassigned top edge (implicit q = 0, not explicitly assigned insulation)."
         : "";
     return {
       kind: "explain_heat",
       showMethodLink: true,
+      baselineCalc: baseCalc,
       text: `Baseline analytical estimate (1D steady conduction): heat rate is ${baseCalc.Q_W.toFixed(2)} W across a ${formatNumber(analytical.T_hot_K - analytical.T_cold_K, 4)} K temperature difference, with total resistance ${baseCalc.R_total_K_W.toFixed(3)} K/W and joint temperature drop ${baseCalc.dT_joint_K.toFixed(2)} K.${uncovNote}`,
     };
   }
@@ -720,6 +810,17 @@ export function generateAssistantReply({
   };
 }
 
+function buildComparisonClearedTransition(demoState) {
+  if (!demoState?.comparison) return null;
+  const revTag = demoState.sourceRevision != null ? `r${demoState.sourceRevision}` : "baseline";
+  const b = demoState.comparison.before;
+  const a = demoState.comparison.after;
+  return {
+    notice: `Cleared active comparison (h = ${formatNumber(a.h_W_m2K, 6)} ${CONDUCTANCE_UNIT}, ${a.Q_W.toFixed(2)} W vs. source baseline ${revTag} at ${formatNumber(b.h_W_m2K, 6)} ${CONDUCTANCE_UNIT}) to begin a new investigation. Earlier “Show calculation” links still open their original results.`,
+    activity: `Cleared active comparison (h = ${formatNumber(a.h_W_m2K, 6)} ${CONDUCTANCE_UNIT} vs. source baseline ${revTag} at ${formatNumber(b.h_W_m2K, 6)} ${CONDUCTANCE_UNIT}); historical calculation links preserved.`,
+  };
+}
+
 /**
  * Apply the result of `generateAssistantReply()` to `demoState`, returning a new state.
  */
@@ -744,26 +845,58 @@ export function submitUserMessage(
     tempUnit,
   });
 
+  let nextCalcSeq = Number(demoState.nextCalcSeq || 1);
+  let msgCalculation = null;
+  if (reply.kind === "explain_heat" && reply.baselineCalc && demoState.analytical) {
+    msgCalculation = buildCalculationEvidence({
+      id: `calc-${nextCalcSeq++}`,
+      analytical: demoState.analytical,
+      sourceRevision: demoState.sourceRevision,
+      kind: "baseline",
+      primary: reply.baselineCalc,
+      baseline: null,
+      topEdgeAssumed: false,
+    });
+  }
+
+  const startsNewInvestigation =
+    reply.kind === "clarify" || (reply.kind === "prepare_proposal" && Boolean(demoState.analytical));
+  const clearedTransition = startsNewInvestigation
+    ? buildComparisonClearedTransition(demoState)
+    : null;
+
+  const appendedMessages = [
+    makeMessage("user", userDisplay, {
+      attachedName: attachedObject ? attachedObject.name : null,
+    }),
+  ];
+  if (clearedTransition) {
+    appendedMessages.push(makeMessage("notice", clearedTransition.notice));
+  }
+  appendedMessages.push(
+    makeMessage("assistant", reply.text, {
+      showMethodLink: Boolean(reply.showMethodLink || msgCalculation),
+      calculation: msgCalculation,
+      offerExamples: Boolean(reply.offerExamples),
+    }),
+  );
+
   const next = {
     ...demoState,
     editing: false,
     editError: null,
-    messages: [
-      ...demoState.messages,
-      makeMessage("user", userDisplay, {
-        attachedName: attachedObject ? attachedObject.name : null,
-      }),
-      makeMessage("assistant", reply.text, {
-        showMethodLink: Boolean(reply.showMethodLink),
-        offerExamples: Boolean(reply.offerExamples),
-      }),
+    nextCalcSeq,
+    messages: [...demoState.messages, ...appendedMessages],
+    activity: [
+      ...demoState.activity,
+      ...(clearedTransition ? [makeActivity("System", clearedTransition.activity)] : []),
     ],
-    activity: [...demoState.activity],
   };
 
   if (reply.kind === "clarify") {
-    // WB-07: Starting a new investigation clears any prior demo comparison state.
+    // WB-07 & WB-10: Starting a new investigation clears active comparison while keeping history.
     next.phase = "clarify";
+    next.currentQuestion = trimmed;
     next.pendingProposal = null;
     next.demoApplied = null;
     next.comparison = null;
@@ -786,7 +919,8 @@ export function submitUserMessage(
       sampleProposalId: isSample ? sampleProp.proposalId : null,
       baseRevision: sampleProp.baseRevision,
     };
-    // WB-07: Starting a new proposal preview clears any prior applied/compared demo state.
+    // WB-07 & WB-10: Starting a new proposal preview clears active comparison while keeping history.
+    next.currentQuestion = trimmed;
     next.pendingProposal = draft;
     next.demoApplied = null;
     next.comparison = null;
@@ -816,6 +950,9 @@ export function submitUserMessage(
     return next;
   }
 
+  if (reply.kind === "explain_heat" || reply.kind === "explain_object") {
+    next.currentQuestion = userDisplay;
+  }
   next.activity.push(
     makeActivity("You", `Asked: “${userDisplay}”`),
   );
@@ -851,10 +988,14 @@ export function chooseClarificationGoal(demoState, snapshot, goal) {
     analytical.uncoveredObjs.length > 0 &&
     demoState.topEdgeAssumption !== "assumed_insulated";
 
+  const clearedTransition = buildComparisonClearedTransition(demoState);
   return {
     ...demoState,
     editing: false,
     editError: null,
+    currentQuestion: isBetterContact
+      ? "Improve the joint (better thermal contact)"
+      : "Improve the joint (less heat loss)",
     pendingProposal: draft,
     demoApplied: null,
     comparison: null,
@@ -863,10 +1004,12 @@ export function chooseClarificationGoal(demoState, snapshot, goal) {
     messages: [
       ...demoState.messages,
       makeMessage("user", userText),
+      ...(clearedTransition ? [makeMessage("notice", clearedTransition.notice)] : []),
       makeMessage("assistant", replyText),
     ],
     activity: [
       ...demoState.activity,
+      ...(clearedTransition ? [makeActivity("System", clearedTransition.activity)] : []),
       makeActivity(
         "You",
         `Clarified goal (${isBetterContact ? "better contact" : "less heat loss"}) → preview ${formatNumber(targetH, 6)} ${CONDUCTANCE_UNIT}.`,
@@ -996,32 +1139,47 @@ export function runDemoComparison(demoState) {
 
   const pctQ = ((after.Q_W - before.Q_W) / before.Q_W) * 100;
   const dirWord = after.Q_W >= before.Q_W ? "increased" : "decreased";
+  const revTag = demoState.sourceRevision != null ? `r${demoState.sourceRevision}` : "baseline";
   const topNote = demoState.demoApplied.topEdgeAssumed
-    ? " Using explicit demo assumption that the unassigned top edge is insulated (real model coverage unchanged)."
+    ? " This 1D steady conduction formulation assumes zero flux along the unassigned top edge (analyst-confirmed demo assumption; real coverage remains implicit q = 0, not assigned insulation)."
     : "";
+
+  const nextCalcSeq = Number(demoState.nextCalcSeq || 1);
+  const evidence = buildCalculationEvidence({
+    id: `calc-${nextCalcSeq}`,
+    analytical: demoState.analytical,
+    sourceRevision: demoState.sourceRevision,
+    kind: "comparison",
+    primary: after,
+    baseline: before,
+    topEdgeAssumed: demoState.demoApplied.topEdgeAssumed,
+  });
 
   return {
     ...demoState,
     phase: "compared",
+    nextCalcSeq: nextCalcSeq + 1,
     comparison: {
       before,
       after,
       pctHeatRate: pctQ,
       topEdgeAssumed: demoState.demoApplied.topEdgeAssumed,
+      sourceRevision: demoState.sourceRevision,
+      evidence,
     },
     messages: [
       ...demoState.messages,
       makeMessage(
         "assistant",
-        `Analytical 1D steady conduction comparison complete: heat rate ${dirWord} from ${before.Q_W.toFixed(2)} W to ${after.Q_W.toFixed(2)} W (${pctQ >= 0 ? "+" : ""}${pctQ.toFixed(1)}%), and joint temperature drop moved from ${before.dT_joint_K.toFixed(2)} K to ${after.dT_joint_K.toFixed(2)} K.${topNote}`,
-        { showMethodLink: true },
+        `Analytical 1D steady conduction comparison complete (vs. source baseline ${revTag} at ${formatNumber(before.h_W_m2K, 6)} ${CONDUCTANCE_UNIT}): heat rate ${dirWord} from ${before.Q_W.toFixed(2)} W to ${after.Q_W.toFixed(2)} W (${pctQ >= 0 ? "+" : ""}${pctQ.toFixed(1)}%), and joint temperature drop moved from ${before.dT_joint_K.toFixed(2)} K to ${after.dT_joint_K.toFixed(2)} K.${topNote}`,
+        { showMethodLink: true, calculation: evidence },
       ),
     ],
     activity: [
       ...demoState.activity,
       makeActivity(
         "You",
-        `Ran analytical 1D comparison (${before.Q_W.toFixed(2)} W → ${after.Q_W.toFixed(2)} W; no FEM solver dispatched).`,
+        `Ran analytical 1D comparison (${formatNumber(before.h_W_m2K, 6)} → ${formatNumber(after.h_W_m2K, 6)} ${CONDUCTANCE_UNIT}: ${before.Q_W.toFixed(2)} W → ${after.Q_W.toFixed(2)} W; no FEM solver dispatched).`,
       ),
     ],
   };

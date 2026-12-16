@@ -18,6 +18,7 @@ import {
   extractAnalyticalModel,
   generateAssistantReply,
   isDemoEligible,
+  resolveMessageCalculation,
   resolveTopEdgeCoverage,
   runDemoComparison,
   submitUserMessage,
@@ -25,6 +26,7 @@ import {
   updateDraftConductance,
   validateConductanceInput,
 } from "../../web/workbench/assistant_demo.js";
+import { buildMethodModalContent } from "../../web/workbench/panels.js";
 
 function approx(actual, expected, tol = 1e-4, label = "") {
   assert.ok(
@@ -535,4 +537,154 @@ test("asymmetric wall enforces top-edge boundary assumption without altering sou
   assert.equal(st.phase, "ready");
   assert.equal(st.demoApplied, null);
   assert.equal(st.comparison, null);
+});
+
+test("WB-09: historical message calculation links resolve original immutable evidence", () => {
+  const snap = makeWallSnapshot();
+  let st = createInitialDemoState(snap, { seeded: true });
+
+  // 1. Complete first comparison at h = 2000 -> 400.00 W
+  st = applyDemoProposal(st);
+  st = runDemoComparison(st);
+  const msg400 = st.messages.findLast((m) => m.calculation?.kind === "comparison");
+  assert.ok(msg400?.calculation?.id);
+  const calc400Id = msg400.calculation.id;
+  approx(msg400.calculation.primary.Q_W, 400.0, 1e-6, "400 W evidence");
+  assert.equal(Object.isFrozen(msg400.calculation), true);
+
+  // 2. Ask "Explain the current heat rate" WHILE the 2000 comparison is active
+  //    Baseline message link must open 333.33 W, while Evidence panel Method opens active 400.00 W
+  st = submitUserMessage(st, { message: "Explain the current heat rate", snapshot: snap });
+  const msgBase = st.messages.findLast((m) => m.calculation?.kind === "baseline");
+  assert.ok(msgBase?.calculation?.id);
+  const calcBaseId = msgBase.calculation.id;
+
+  const baseEv = resolveMessageCalculation(st, calcBaseId);
+  approx(baseEv.primary.Q_W, 333.333333, 1e-4, "baseline message link during active comparison");
+  const baseModal = buildMethodModalContent(snap, st, "K", baseEv);
+  assert.ok(baseModal.html.includes("333.33 W"));
+  assert.ok(!baseModal.html.includes("400.00 W"));
+
+  const activePanelModal = buildMethodModalContent(snap, st, "K", null);
+  assert.ok(activePanelModal.html.includes("400.00 W"));
+
+  // 3. Enter "Set h to 1500" and decline -> active comparison clears, but 400 W link STILL opens 400 W
+  st = submitUserMessage(st, { message: "Set h to 1500", snapshot: snap });
+  assert.equal(st.comparison, null);
+  st = declineDemoProposal(st);
+  assert.equal(st.comparison, null);
+
+  const ev400AfterDecline = resolveMessageCalculation(st, calc400Id);
+  assert.ok(ev400AfterDecline);
+  approx(ev400AfterDecline.primary.Q_W, 400.0, 1e-6, "400 W link after subsequent decline");
+  const modal400AfterDecline = buildMethodModalContent(snap, st, "K", ev400AfterDecline);
+  assert.ok(modal400AfterDecline.html.includes("400.00 W"));
+  assert.ok(modal400AfterDecline.html.includes("20.00 K"));
+  assert.ok(modal400AfterDecline.html.includes("Compared against source baseline (r6)"));
+
+  // Evidence panel Method (explicitEvidence = null) now describes current baseline (333.33 W)
+  const panelAfterDecline = buildMethodModalContent(snap, st, "K", null);
+  assert.ok(panelAfterDecline.html.includes("333.33 W"));
+
+  // 4. Complete a second comparison at h = 1500 -> 375.00 W
+  //    Original 400 W link STILL opens 400 W; new 375 W link opens 375 W
+  st = submitUserMessage(st, { message: "Set h to 1500", snapshot: snap });
+  st = applyDemoProposal(st);
+  st = runDemoComparison(st);
+  const msg375 = st.messages.findLast((m) => m.calculation?.kind === "comparison");
+  const calc375Id = msg375.calculation.id;
+  assert.notEqual(calc375Id, calc400Id);
+
+  const modal400After375 = buildMethodModalContent(
+    snap,
+    st,
+    "K",
+    resolveMessageCalculation(st, calc400Id),
+  );
+  assert.ok(modal400After375.html.includes("400.00 W"));
+  assert.ok(modal400After375.html.includes("0.250000 K/W"));
+
+  const modal375 = buildMethodModalContent(
+    snap,
+    st,
+    "K",
+    resolveMessageCalculation(st, calc375Id),
+  );
+  assert.ok(modal375.html.includes("375.00 W"));
+  assert.ok(modal375.html.includes("25.00 K"));
+
+  // 5. Temperature unit toggle (°C) converts absolute temperatures in historical evidence
+  //    while keeping ΔT (20.00 K), R_total, and Q (400.00 W) unchanged
+  const modal400C = buildMethodModalContent(
+    snap,
+    st,
+    "°C",
+    resolveMessageCalculation(st, calc400Id),
+  );
+  assert.ok(modal400C.html.includes("126.85 °C"));
+  assert.ok(modal400C.html.includes("26.85 °C"));
+  assert.ok(modal400C.html.includes("86.85 °C"));
+  assert.ok(modal400C.html.includes("66.85 °C"));
+  assert.ok(modal400C.html.includes("400.00 W"));
+  assert.ok(modal400C.html.includes("20.00 K"));
+});
+
+test("WB-10: transition notice, current question, and asymmetric boundary assumptions persist", () => {
+  // Reference wall transition clarity + currentQuestion distinct from sample objective
+  const snapRef = makeWallSnapshot();
+  let st = createInitialDemoState(snapRef, { seeded: true });
+  assert.equal(st.currentQuestion, "Would doubling the joint conductance reduce heat loss?");
+
+  st = applyDemoProposal(st);
+  st = runDemoComparison(st);
+  const calc1Id = st.messages.findLast((m) => m.calculation)?.calculation.id;
+
+  // Replacing active comparison records explicit notice naming original baseline and clears active comparison
+  st = submitUserMessage(st, { message: "Set h to 1500", snapshot: snapRef });
+  assert.equal(st.comparison, null);
+  assert.equal(st.currentQuestion, "Set h to 1500");
+  assert.ok(resolveMessageCalculation(st, calc1Id), "historical evidence preserved across transition");
+
+  const transitionNotice = st.messages.find(
+    (m) => m.who === "notice" && m.text.includes("Cleared active comparison"),
+  );
+  assert.ok(transitionNotice, "conversation records explicit transition notice");
+  assert.ok(transitionNotice.text.includes("source baseline r6"));
+  assert.ok(transitionNotice.text.includes("1,000"));
+  assert.ok(
+    st.activity.some((a) => a.text.includes("Cleared active comparison")),
+    "activity log records transition",
+  );
+
+  // Asymmetric wall retains original boundary assumptions distinctly on both baseline & comparison evidence
+  const snapAsym = makeAsymmetricSnapshot();
+  let ast = createInitialDemoState(snapAsym, { seeded: true });
+  ast = submitUserMessage(ast, { message: "Explain the current heat rate", snapshot: snapAsym });
+  const asymBaseCalc = ast.messages.findLast((m) => m.calculation?.kind === "baseline")?.calculation;
+  assert.ok(asymBaseCalc);
+  assert.equal(asymBaseCalc.assumptions.hasUnassignedEdge, true);
+  assert.equal(asymBaseCalc.assumptions.topEdgeAssumed, false);
+  assert.ok(asymBaseCalc.assumptions.boundaryBasis.includes("steady conduction formulation"));
+  assert.ok(asymBaseCalc.assumptions.boundaryBasis.includes("not explicitly assigned insulation"));
+
+  ast = resolveTopEdgeCoverage(ast, snapAsym, true);
+  ast = applyDemoProposal(ast);
+  ast = runDemoComparison(ast);
+  const asymCompCalc = ast.messages.findLast((m) => m.calculation?.kind === "comparison")?.calculation;
+  assert.ok(asymCompCalc);
+  assert.equal(asymCompCalc.assumptions.hasUnassignedEdge, true);
+  assert.equal(asymCompCalc.assumptions.topEdgeAssumed, true);
+  assert.ok(asymCompCalc.assumptions.boundaryBasis.includes("not assigned insulation"));
+
+  // Clearing active comparison later does NOT alter either historical boundary assumption record
+  ast = submitUserMessage(ast, { message: "Set h to 900", snapshot: snapAsym });
+  assert.equal(ast.comparison, null);
+  assert.equal(
+    resolveMessageCalculation(ast, asymBaseCalc.id).assumptions.topEdgeAssumed,
+    false,
+  );
+  assert.equal(
+    resolveMessageCalculation(ast, asymCompCalc.id).assumptions.topEdgeAssumed,
+    true,
+  );
 });

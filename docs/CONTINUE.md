@@ -21,4 +21,6 @@ Optional later work includes a guided wall exercise, OpenRouter integration and 
 
 **Workbench Increment 1 backlog note (`workbench-web`):** Before adding live multi-request mutations or solver runs to a browser server (Increment 2+), investigate process-wide `GmshSession` ownership and concurrency (how geometry builds serialize across HTTP threads, background jobs, and any concurrent desktop process). Increment 1 remains read-only and single-user on `127.0.0.1`.
 
+**Workbench Increment 2A minor visual backlog (`workbench-web`):** At `1366×768`, `Insulated edge 1` slightly elides in Model Explorer next to `explicit q = 0` (fits cleanly at `1920×1080` or wider splitter), and `Return to review ↓` remains visible in the composer status bar even when the active decision card is already scrolled into view. Both are non-blocking and deferred until Increment 2B/2C.
+
 The [previous handoff](CONTINUE-spec02.md) is a historical snapshot. Its task lists and spending figures are inactive.
