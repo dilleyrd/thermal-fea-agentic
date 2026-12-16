@@ -19,7 +19,8 @@
       <select id="sample-select" aria-label="Model sample" hidden></select>
       <span id="source-label" class="source-pill" hidden></span>
       <span id="revision-badge" class="rev-badge" hidden></span>
-      <span class="readonly-badge" title="Browser workbench inspects models and studies without modifying files">Read-only</span>
+      <span id="demo-badge" class="demo-badge" hidden title="Scripted local walkthrough — no live AI model">Guided demo · no live AI</span>
+      <span id="readonly-badge" class="readonly-badge" title="Browser workbench inspects models and studies without modifying files">Read-only</span>
     </div>
 
     <div class="grow"></div>
@@ -30,6 +31,7 @@
         <option value="K">K</option>
         <option value="°C">°C</option>
       </select>
+      <button id="start-over-btn" type="button" hidden title="Reset the guided conversation without altering the loaded model">↺ Start over</button>
       <button id="refresh-btn" type="button" title="Re-fetch snapshot from backend">↻ Refresh</button>
       <button id="help-btn" type="button" title="Workbench guide">?</button>
     </div>
@@ -58,14 +60,15 @@
 
     <section id="canvas" aria-label="Engineering viewport">
       <div class="top row canvas-bar">
-        <button id="toggle-left" type="button" class="plain" title="Toggle model explorer">☰</button>
+        <button id="toggle-left" type="button" class="plain" title="Toggle model explorer" aria-label="Toggle model explorer">☰</button>
         <div class="tabs" id="views" role="tablist" aria-label="Viewport mode"></div>
         <div class="grow"></div>
         <div class="layers-wrap">
           <button id="layers-btn" type="button" class="plain" aria-expanded="false" aria-controls="layers-popover">Layers ⌄</button>
           <div id="layers-popover" class="popover" role="dialog" aria-label="Display layers" hidden></div>
         </div>
-        <button id="toggle-right" type="button" class="plain" title="Toggle study review">◫</button>
+        <button id="focus-btn" type="button" class="plain" title="Expand or restore engineering drawing (Esc to exit)">⛶ <span class="optional-label">Focus</span></button>
+        <button id="toggle-right" type="button" class="plain" title="Toggle study assistant" aria-label="Toggle study assistant">◫</button>
       </div>
 
       <div class="tools-bar">
@@ -93,18 +96,35 @@
 
       <div id="legend" aria-live="polite"></div>
 
-      <div id="readout" aria-label="Engineering summary"></div>
+      <div id="readout" aria-label="Engineering evidence"></div>
     </section>
 
-    <div class="drag r" id="drag-right" data-side="r" title="Resize study review" role="separator" aria-orientation="vertical" tabindex="0"></div>
+    <div class="drag r" id="drag-right" data-side="r" title="Resize study assistant" role="separator" aria-orientation="vertical" tabindex="0"></div>
 
-    <section id="right" aria-label="Study review">
-      <div class="top row">
-        <h3>Study review</h3>
+    <section id="right" aria-label="Study assistant">
+      <div class="top row right-header">
+        <h3 id="right-title">Study review</h3>
+        <span id="right-demo-pill" class="pill pill-demo" hidden>No live AI</span>
+        <button id="activity-btn" type="button" class="link right" hidden>Activity ↗</button>
       </div>
       <div id="right-scroll" class="scroll right-scroll">
         <div id="action" aria-live="polite"></div>
+        <div id="chat-feed" class="chat-feed" hidden></div>
         <div id="study-scroll" class="study-body"></div>
+      </div>
+      <div id="assistant-dock" class="assistant-dock" hidden>
+        <div id="dock-status" class="dock-status row" role="status">
+          <span id="dock-status-text" class="grow"></span>
+          <button id="return-review-btn" type="button" class="link" hidden>Return to review ↓</button>
+        </div>
+        <div id="compose-box" class="compose-box">
+          <textarea id="ask-input" rows="2" placeholder="Ask about the wall or type “Set h to 1500”…" aria-label="Ask the guided assistant"></textarea>
+          <div class="compose-actions row">
+            <button id="attach-chip" type="button" class="attach-chip" title="Attach selected model object to your question"></button>
+            <button id="examples-btn" type="button" class="plain" title="Show supported scripted requests">Examples</button>
+            <button id="send-btn" type="button" class="p right">Send ↑</button>
+          </div>
+        </div>
       </div>
     </section>
   </main>

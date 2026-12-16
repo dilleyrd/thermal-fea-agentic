@@ -556,14 +556,21 @@ def _derive_workflow(
 
     # Standalone model: zero implied study history.
     if not present:
+        inspect_attention = bool(has_errors or has_stale_assignments or uncovered_count > 0)
         inspect_note = (
-            "Attention" if (has_errors or has_stale_assignments or uncovered_count > 0)
-            else "Current"
+            "Issues" if (has_errors or has_stale_assignments)
+            else ("Uncovered edge" if uncovered_count > 0 else "Current")
         )
         stages = [
             {"id": "define", "label": "Define", "state": "complete" if has_parts else "upcoming",
              "note": "Model loaded" if has_parts else "Empty"},
-            {"id": "inspect", "label": "Inspect", "state": "current", "note": inspect_note},
+            {
+                "id": "inspect",
+                "label": "Inspect",
+                "state": "current",
+                "note": inspect_note,
+                "attention": inspect_attention,
+            },
             {"id": "review", "label": "Review", "state": "upcoming", "note": "No study"},
             {"id": "solve", "label": "Solve", "state": "upcoming", "note": "No study"},
             {"id": "evaluate", "label": "Evaluate", "state": "upcoming", "note": "No study"},
@@ -740,6 +747,7 @@ def _derive_workflow(
     define_state = "complete" if has_parts else "upcoming"
     define_note = "Complete" if has_parts else "Empty"
 
+    inspect_attention = bool(has_errors or has_stale_assignments or uncovered_count > 0)
     if has_errors or has_stale_assignments:
         inspect_state = "current" if active_stage == "inspect" else "complete"
         inspect_note = "Issues"
@@ -791,7 +799,13 @@ def _derive_workflow(
 
     stages = [
         {"id": "define", "label": "Define", "state": define_state, "note": define_note},
-        {"id": "inspect", "label": "Inspect", "state": inspect_state, "note": inspect_note},
+        {
+            "id": "inspect",
+            "label": "Inspect",
+            "state": inspect_state,
+            "note": inspect_note,
+            "attention": inspect_attention,
+        },
         {"id": "review", "label": "Review", "state": review_state, "note": review_note},
         {"id": "solve", "label": "Solve", "state": solve_state, "note": solve_note},
         {"id": "evaluate", "label": "Evaluate", "state": eval_state, "note": eval_note},
@@ -1040,6 +1054,23 @@ def build_workbench_snapshot(
             _field("Selections", ", ".join(part.selections) if part.selections else None,
                    reason="No selections"),
         ]
+        single_mat = mats[0] if len(mats) == 1 else None
+        single_k = (
+            _const_float(model.materials[single_mat].k)
+            if (single_mat and single_mat in model.materials)
+            else None
+        )
+        part_meta: dict[str, Any] = {
+            "width_m": round(x1 - x0, 9) if loop_pts else None,
+            "height_m": round(y1 - y0, 9) if loop_pts else None,
+            "bbox_m": [round(x0, 9), round(y0, 9), round(x1, 9), round(y1, 9)]
+            if loop_pts
+            else None,
+            "depth_m": part_depths[0] if len(part_depths) == 1 else None,
+            "section_area_m2": round(section_area, 9) if section_area is not None else None,
+            "material": single_mat,
+            "k_W_mK": single_k,
+        }
         objects.append({
             "id": part.uid,
             "id_kind": "persistent_uid",
@@ -1049,6 +1080,7 @@ def build_workbench_snapshot(
             "subtitle": f"{dx_mm:g} mm" if loop_pts else part_status,
             "swatch_color": part_color[part.uid],
             "status": part_status,
+            "meta": part_meta,
             "geometry_ref": {
                 "build_id": built.build_id,
                 "dim": 2,
@@ -1115,6 +1147,16 @@ def build_workbench_snapshot(
             _field("Selection", contact.selection),
             _field("Resolution", cstatus),
         ]
+        contact_meta: dict[str, Any] = {
+            "conductance_W_m2K": h_val,
+            "area_m2": (
+                round(float(area_val), 9)
+                if (area_val is not None and area_val > 0)
+                else None
+            ),
+            "resistance_K_W": round(r_val, 9) if r_val is not None else None,
+            "between": between,
+        }
         objects.append({
             "id": contact.uid,
             "id_kind": "persistent_uid",
@@ -1125,6 +1167,7 @@ def build_workbench_snapshot(
             else (f"{h_val:g} W/(m²·K)" if h_val is not None else "expression"),
             "swatch_color": "#d29210",
             "status": cstatus,
+            "meta": contact_meta,
             "geometry_ref": {
                 "build_id": built.build_id,
                 "dim": 1,
@@ -1176,7 +1219,22 @@ def build_workbench_snapshot(
             ),
         ]
         subtitle = kind_label
-        bc_meta: dict[str, Any] = {"bc_kind": kind_cls, "active": is_active}
+        bc_sides = {
+            _edge_side_label(curve_geo_by_tag[t], geo_bbox)
+            for t in tags
+            if t in curve_geo_by_tag
+        }
+        bc_meta: dict[str, Any] = {
+            "bc_kind": kind_cls,
+            "active": is_active,
+            "area_m2": (
+                round(float(area_val), 9)
+                if (area_val is not None and area_val > 0)
+                else None
+            ),
+            "owners": owners,
+            "side": next(iter(bc_sides)) if len(bc_sides) == 1 else None,
+        }
 
         if kind_cls == "FixedTemperature":
             t_val = _const_float(bc.T)
@@ -1366,11 +1424,28 @@ def build_workbench_snapshot(
         })
 
     # 6. Materials
+    is_steady = str(model.solution.kind).lower() == "steady"
     for mname, mat in sorted(model.materials.items()):
         kv = _const_float(mat.k)
         rhov = _const_float(mat.rho)
         cpv = _const_float(mat.cp)
         users = sorted({r.name or r.selection for r in model.regions if r.material == mname})
+        mat_fields = [
+            _field("Thermal conductivity k", kv, unit="W/(m·K)", kind="number",
+                   reason="Temperature-dependent or expression"),
+            _field("Density ρ", rhov, unit="kg/m³", kind="number",
+                   reason="Non-constant or unspecified"),
+            _field("Specific heat c_p", cpv, unit="J/(kg·K)", kind="number",
+                   reason="Non-constant or unspecified"),
+            _field("Assigned parts", ", ".join(users) if users else "Unused"),
+        ]
+        if is_steady and (rhov is not None or cpv is not None):
+            mat_fields.append(
+                _field(
+                    "Steady conduction note",
+                    "Illustrative ρ and c_p are unused in steady conduction",
+                )
+            )
         objects.append({
             "id": f"material:{mname}",
             "id_kind": "derived",
@@ -1380,16 +1455,14 @@ def build_workbench_snapshot(
             "subtitle": f"{kv:g} W/(m·K)" if kv is not None else "non-constant",
             "swatch_color": "#7a71ad",
             "status": "resolved",
+            "meta": {
+                "k_W_mK": kv,
+                "rho_kg_m3": rhov,
+                "cp_J_kgK": cpv,
+                "steady_unused_rho_cp": is_steady,
+            },
             "geometry_ref": None,
-            "inspector": [
-                _field("Thermal conductivity k", kv, unit="W/(m·K)", kind="number",
-                       reason="Temperature-dependent or expression"),
-                _field("Density ρ", rhov, unit="kg/m³", kind="number",
-                       reason="Non-constant or unspecified"),
-                _field("Specific heat c_p", cpv, unit="J/(kg·K)", kind="number",
-                       reason="Non-constant or unspecified"),
-                _field("Assigned parts", ", ".join(users) if users else "Unused"),
-            ],
+            "inspector": mat_fields,
         })
 
     # 7. Setup & Results
@@ -1446,7 +1519,10 @@ def build_workbench_snapshot(
         "group": "Setup",
         "name": "Model audit",
         "kind": "Validation",
-        "subtitle": f"{err_count} errors · {warn_count} warnings",
+        "subtitle": (
+            f"{err_count} error{'' if err_count == 1 else 's'} · "
+            f"{warn_count} warning{'' if warn_count == 1 else 's'}"
+        ),
         "swatch_color": "#c4452b" if err_count else ("#d97706" if (warn_count or uncov_count)
                                                     else "#008577"),
         "status": "resolved",

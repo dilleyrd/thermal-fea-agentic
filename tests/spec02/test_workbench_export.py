@@ -1066,3 +1066,71 @@ def test_wb05_variant_run_does_not_mark_unsolved_baseline_solved_or_verified(
     assert fem_obj["subtitle"] == "1 variant"
     assert _field(fem_obj, "Current solved runs")["unavailable"] is True
     assert "unsolved" in _field(fem_obj, "Current solved runs")["reason"].lower()
+
+
+def test_2a_numeric_metadata_steady_material_note_and_inspect_attention() -> None:
+    snap_wall = export_sample_snapshot("wall")
+    assert snap_wall["meta"]["schema_version"] == SCHEMA_VERSION
+    assert snap_wall["meta"]["source"]["kind"] == "sample"
+    assert snap_wall["meta"]["source"]["sample_key"] == "wall"
+
+    hot = _obj(snap_wall, name="HotSlab", group="Parts")
+    assert hot["meta"]["width_m"] == pytest.approx(0.01)
+    assert hot["meta"]["height_m"] == pytest.approx(0.1)
+    assert hot["meta"]["depth_m"] == pytest.approx(0.1)
+    assert hot["meta"]["k_W_mK"] == pytest.approx(10.0)
+
+    joint = _obj(snap_wall, name="Joint", group="Interfaces")
+    assert joint["meta"]["conductance_W_m2K"] == pytest.approx(1000.0)
+    assert joint["meta"]["area_m2"] == pytest.approx(0.01)
+    assert joint["meta"]["resistance_K_W"] == pytest.approx(0.1)
+
+    hot_bc = _obj(snap_wall, name="Hot face", group="Loads & conditions")
+    assert hot_bc["meta"]["temperature_K"] == pytest.approx(400.0)
+    assert hot_bc["meta"]["side"] == "Left"
+    assert hot_bc["meta"]["area_m2"] == pytest.approx(0.01)
+
+    mat = _obj(snap_wall, name="Slab k10", group="Materials")
+    assert mat["meta"]["steady_unused_rho_cp"] is True
+    steady_note = _field(mat, "Steady conduction note")
+    assert "unused in steady conduction" in steady_note["value"].lower()
+
+    wall_stages = {s["id"]: s for s in snap_wall["study"]["workflow"]["stages"]}
+    assert wall_stages["inspect"]["attention"] is False
+
+    # Asymmetric wall: valid model (0 errors) still flags Inspect attention for uncovered top edge
+    snap_asym = export_sample_snapshot("wall_asymmetric")
+    assert snap_asym["meta"]["source"]["kind"] == "sample"
+    assert snap_asym["meta"]["source"]["sample_key"] == "wall_asymmetric"
+    asym_stages = {s["id"]: s for s in snap_asym["study"]["workflow"]["stages"]}
+    assert asym_stages["inspect"]["attention"] is True
+    assert asym_stages["inspect"]["note"] == "Uncovered edge"
+    assert snap_asym["meta"]["counts"]["uncovered_edge_groups"] == 1
+    assert snap_asym["meta"]["counts"]["uncovered_exteriors"] == 2
+
+    steel = _obj(snap_asym, name="HotSlab", group="Parts")
+    ceramic = _obj(snap_asym, name="ColdSlab", group="Parts")
+    assert steel["meta"]["width_m"] == pytest.approx(0.015)
+    assert steel["meta"]["k_W_mK"] == pytest.approx(45.0)
+    assert ceramic["meta"]["width_m"] == pytest.approx(0.025)
+    assert ceramic["meta"]["k_W_mK"] == pytest.approx(2.5)
+
+
+def test_2a_imported_file_cannot_acquire_sample_source_by_name(tmp_path: Path) -> None:
+    study_path = tmp_path / "Two slabs.tfstudy"
+    st = open_study(study_path, create=True, title="Reference wall")
+    try:
+        build_two_slab_wall(st, name="Reference wall", confirm=True)
+        model, _rev = st.session.snapshot()
+    finally:
+        st.close()
+
+    snap_study = export_study_snapshot(study_path)
+    assert snap_study["meta"]["source"]["kind"] == "tfstudy"
+    assert "sample_key" not in snap_study["meta"]["source"]
+
+    tfea_path = tmp_path / "wall.tfea"
+    api.save(model, tfea_path)
+    snap_tfea = export_model_file_snapshot(tfea_path)
+    assert snap_tfea["meta"]["source"]["kind"] == "tfea"
+    assert "sample_key" not in snap_tfea["meta"]["source"]

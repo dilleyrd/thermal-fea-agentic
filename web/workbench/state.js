@@ -64,6 +64,13 @@ export const store = createStore({
   hideLeft: false,
   hideRight: false,
   layersOpen: false,
+  demo: null,
+  attachedId: null,
+  attachedName: null,
+  evidenceCollapsed: false,
+  focusMode: false,
+  focusSaved: null,
+  feedVersion: 0,
 });
 
 /**

@@ -1,9 +1,17 @@
 /**
  * DOM rendering for Header, 5-stage Stepper, Model Explorer, Object Inspector,
- * Task-focused Readout, Study Review pane, Footer, and Modals.
- * All backend strings are HTML-escaped via `esc()`.
+ * Collapsible Evidence Panel (with 1D analytical temperature profile),
+ * Unified Study Assistant / Read-only Study Review pane, Persistent Composer Dock,
+ * Footer, and Modals.
+ * All backend strings and user messages are HTML-escaped via `esc()`.
  */
 
+import {
+  SCRIPTED_EXAMPLES,
+  compute1DConduction,
+  extractAnalyticalModel,
+  formatAnalyticalUnitsNote,
+} from "./assistant_demo.js";
 import {
   extractObjectiveText,
   formatInspectorField,
@@ -36,6 +44,9 @@ const TECHNICAL_FIELD_LABELS = new Set([
 ]);
 
 let _renderingTree = false;
+let _lastInspectorId = null;
+let _lastFeedRenderKey = "";
+let _lastScrolledFeedVersion = -1;
 
 /**
  * Return true while `dom.tree` is being rebuilt so async browser toggle events
@@ -43,6 +54,19 @@ let _renderingTree = false;
  */
 export function isTreeRendering() {
   return _renderingTree;
+}
+
+/**
+ * Reset cached UI tracking keys (e.g., on sample switch or full reload).
+ */
+export function resetPanelRenderCache() {
+  _lastInspectorId = null;
+  _lastFeedRenderKey = "";
+  _lastScrolledFeedVersion = -1;
+}
+
+function plural(n, singular, pluralWord = `${singular}s`) {
+  return `${n} ${n === 1 ? singular : pluralWord}`;
 }
 
 function statusPill(status) {
@@ -69,7 +93,7 @@ function statusPill(status) {
 }
 
 export function renderHeader(dom, state) {
-  const { samples, selectedSample, snapshot, tempUnit } = state;
+  const { samples, selectedSample, snapshot, tempUnit, demo } = state;
 
   if (Array.isArray(samples) && samples.length > 0) {
     dom.sampleSelect.hidden = false;
@@ -102,31 +126,119 @@ export function renderHeader(dom, state) {
     dom.revisionBadge.textContent = "";
   }
 
+  const inDemo = Boolean(demo);
+  if (dom.demoBadge) dom.demoBadge.hidden = !inDemo;
+  if (dom.startOverBtn) dom.startOverBtn.hidden = !inDemo;
+  if (dom.readonlyBadge) {
+    dom.readonlyBadge.title = inDemo
+      ? "Source study files are never modified; demo choices stay in a temporary comparison case"
+      : "Browser workbench inspects models and studies without modifying files";
+  }
+
   dom.unitSelect.value = tempUnit;
 }
 
 export function renderStepper(dom, state) {
-  const stages = state.snapshot?.study?.workflow?.stages || [];
-  const tone = state.snapshot?.study?.workflow?.tone || "teal";
-  if (!stages.length) {
+  const rawStages = state.snapshot?.study?.workflow?.stages || [];
+  const baseTone = state.snapshot?.study?.workflow?.tone || "teal";
+  if (!rawStages.length) {
     dom.steps.innerHTML = "";
     return;
   }
 
-  dom.steps.innerHTML = stages
+  const demo = state.demo;
+  const demoPhase = demo?.phase || null;
+
+  dom.steps.innerHTML = rawStages
     .map((stage, idx) => {
-      const isComplete = stage.state === "complete";
-      const isCurrent = stage.state === "current";
-      const cls = isComplete
-        ? "complete"
-        : isCurrent
-          ? `current tone-${esc(tone)}`
-          : "";
-      return `<button type="button" class="${cls}" data-stage-index="${idx}">
-        <span class="dot">${isComplete ? "✓" : idx + 1}</span>
+      const id = stage.id;
+      let isComplete = stage.state === "complete";
+      let isCurrent = stage.state === "current";
+      let isAttention = Boolean(stage.attention);
+      let tone = baseTone;
+      let note = stage.note || stage.state;
+      let demoTag = false;
+
+      // Never mark FEM Solve or Evaluate complete from an analytical demo comparison.
+      if (demo && demoPhase) {
+        if (demoPhase === "coverage" || demoPhase === "coverage_stopped") {
+          if (id === "inspect") {
+            isCurrent = true;
+            isComplete = false;
+            isAttention = true;
+            tone = "amber";
+            note = demoPhase === "coverage_stopped" ? "Demo: Stopped" : "Demo: 1 open edge";
+            demoTag = true;
+          } else if (id === "review") {
+            isCurrent = false;
+          }
+        } else if (id === "review") {
+          if (demoPhase === "clarify") {
+            isCurrent = true;
+            isComplete = false;
+            tone = "amber";
+            note = "Demo: Clarify";
+            demoTag = true;
+          } else if (demoPhase === "review") {
+            isCurrent = true;
+            isComplete = false;
+            tone = "amber";
+            note =
+              demo.pendingProposal?.origin === "demo_alternative"
+                ? "Demo: Modified"
+                : "Demo: Review";
+            demoTag = true;
+          } else if (demoPhase === "applied" || demoPhase === "compared") {
+            isCurrent = false;
+            note = "Demo: Applied";
+            demoTag = true;
+          } else if (demoPhase === "declined") {
+            isCurrent = false;
+            note = "Demo: Declined";
+            demoTag = true;
+          }
+        } else if (id === "solve") {
+          if (demoPhase === "applied") {
+            isCurrent = true;
+            isComplete = false;
+            tone = "teal";
+            note = "Demo: Compare ready";
+            demoTag = true;
+          } else if (demoPhase === "compared") {
+            isCurrent = false;
+            isComplete = false;
+            note = "Demo: Analytical (no FEM)";
+            demoTag = true;
+          }
+        } else if (id === "evaluate" && demoPhase === "compared") {
+          isCurrent = true;
+          isComplete = false;
+          tone = "teal";
+          note = "Demo: Analytical compare";
+          demoTag = true;
+        }
+      }
+
+      // Separate validation from coverage: Inspect with attention never shows a green checkmark.
+      const clsParts = [];
+      let dotText = String(idx + 1);
+      if (isCurrent) {
+        clsParts.push("current", `tone-${isAttention ? "amber" : tone}`);
+        dotText = isAttention ? "!" : String(idx + 1);
+      } else if (isAttention) {
+        clsParts.push("attention");
+        dotText = "!";
+      } else if (isComplete) {
+        clsParts.push("complete");
+        dotText = "✓";
+      }
+      if (demoTag) clsParts.push("demo-step");
+
+      return `<button type="button" class="${clsParts.join(" ")}" data-stage-index="${idx}">
+        <span class="dot" aria-hidden="true">${dotText}</span>
         <div class="grow">
           <span class="step-title">${esc(stage.label)}</span>
-          <small>${esc(stage.note || stage.state)}</small>
+          <small>${esc(note)}</small>
         </div>
       </button>`;
     })
@@ -143,6 +255,11 @@ export function renderViewTabsAndLayers(dom, state) {
     .join("");
 
   dom.filterSelect.value = state.selectionFilter;
+
+  if (dom.focusBtn) {
+    dom.focusBtn.classList.toggle("sel", Boolean(state.focusMode));
+    dom.focusBtn.setAttribute("aria-pressed", String(Boolean(state.focusMode)));
+  }
 
   dom.layersPopover.hidden = !state.layersOpen;
   dom.layersBtn.setAttribute("aria-expanded", String(state.layersOpen));
@@ -161,7 +278,7 @@ export function renderViewTabsAndLayers(dom, state) {
       <h4>Overlays</h4>
       <label><input type="checkbox" data-layer-toggle="showLabels" ${state.showLabels ? "checked" : ""}> Part labels &amp; dimensions</label>
       <label><input type="checkbox" data-layer-toggle="showLoads" ${state.showLoads ? "checked" : ""}> Boundary indicators &amp; values</label>
-      <label><input type="checkbox" data-layer-toggle="showContactMarkers" ${state.showContactMarkers ? "checked" : ""}> Contact side markers</label>
+      <label><input type="checkbox" data-layer-toggle="showContactMarkers" ${state.showContactMarkers ? "checked" : ""}> Always show contact sides</label>
       <label><input type="checkbox" data-layer-toggle="showGrid" ${state.showGrid ? "checked" : ""}> Dotted background grid</label>
     `;
   }
@@ -287,12 +404,15 @@ function renderFieldRow(field, tempUnit) {
 }
 
 export function renderInspector(dom, state) {
-  const { index, selectedId, tempUnit } = state;
+  const { index, selectedId, tempUnit, demo } = state;
   const obj = selectedId && index ? index.objectsById.get(selectedId) : null;
+  const selectionChanged = selectedId !== _lastInspectorId;
+  _lastInspectorId = selectedId;
 
   if (!obj) {
     dom.props.innerHTML =
       '<p class="sub">Select a part, interface, boundary condition, or region in the tree or viewport.</p>';
+    if (selectionChanged) dom.inspector.scrollTop = 0;
     return;
   }
 
@@ -323,7 +443,13 @@ export function renderInspector(dom, state) {
 
   const techFieldsHtml = techFields.map((f) => renderFieldRow(f, tempUnit)).join("");
   const primaryFieldsHtml = primaryFields.map((f) => renderFieldRow(f, tempUnit)).join("");
+  const askButton = demo
+    ? '<button type="button" class="p" data-action="ask-about">Ask about this</button>'
+    : "";
+  const locateCls = demo ? "" : "p";
 
+  // Preserve inspector scroll on unrelated redraws; reset to top only when selectedId changes.
+  const prevScroll = dom.inspector.scrollTop;
   dom.props.innerHTML = `
     <div class="insp-head">
       <div>
@@ -334,7 +460,8 @@ export function renderInspector(dom, state) {
     </div>
     <div class="insp-fields">${primaryFieldsHtml}</div>
     <div class="buttons">
-      <button type="button" class="p" data-action="locate" ${hasGeo ? "" : 'disabled title="This object has no spatial geometry tags"'}>Locate</button>
+      ${askButton}
+      <button type="button" class="${locateCls}" data-action="locate" ${hasGeo ? "" : 'disabled title="This object has no spatial geometry tags"'}>Locate</button>
     </div>
     <details class="tech-details">
       <summary>Technical details</summary>
@@ -351,6 +478,7 @@ export function renderInspector(dom, state) {
       </div>
     </details>
   `;
+  dom.inspector.scrollTop = selectionChanged ? 0 : prevScroll;
 }
 
 function summarizeGeometryForReadout(snapshot) {
@@ -367,7 +495,6 @@ function summarizeGeometryForReadout(snapshot) {
         ? "axisymmetric"
         : "varied depth";
 
-  // Check if contiguous horizontal slabs share y-height
   const valid = surfaces.filter((s) => Array.isArray(s.bbox_m) && s.bbox_m.length === 4);
   let slabWidthsText = "";
   if (valid.length >= 2 && valid.length === surfaces.length) {
@@ -404,8 +531,93 @@ function summarizeGeometryForReadout(snapshot) {
   return { dxMm, dyMm, depthText, dimsShort, wallGeometryText };
 }
 
+/**
+ * Render an inline SVG 1D physical-distance temperature profile for analytical comparison.
+ */
+export function renderComparisonChart(svgEl, analytical, comparison, tempUnit) {
+  if (!svgEl || !analytical || !comparison) return;
+  const w = Math.max(260, svgEl.clientWidth || 460);
+  const h = Math.max(82, svgEl.clientHeight || 104);
+  svgEl.setAttribute("viewBox", `0 0 ${w} ${h}`);
+
+  const padL = tempUnit === "°C" ? 72 : 56;
+  const padR = 14;
+  const padT = 14;
+  const padB = 22;
+  const plotW = Math.max(80, w - padL - padR);
+  const plotH = Math.max(36, h - padT - padB);
+
+  const totalW = analytical.totalWidth_m;
+  const tMin = Math.min(analytical.T_left_K, analytical.T_right_K);
+  const tMax = Math.max(analytical.T_left_K, analytical.T_right_K);
+  const tSpan = Math.max(tMax - tMin, 1e-6);
+
+  const xOf = (xM) => padL + (xM / totalW) * plotW;
+  const yOf = (tK) => padT + ((tMax - tK) / tSpan) * plotH;
+  const xJoint = xOf(analytical.leftPart.width_m);
+
+  const parts = [];
+  // Horizontal reference lines for T_hot and T_cold
+  for (const tVal of [tMax, tMin]) {
+    const yy = yOf(tVal);
+    parts.push(
+      `<line x1="${padL}" y1="${yy.toFixed(1)}" x2="${(padL + plotW).toFixed(1)}" y2="${yy.toFixed(1)}" stroke="#dce6ec" stroke-width="1" />`,
+    );
+    parts.push(
+      `<text x="${padL - 6}" y="${(yy + 3.5).toFixed(1)}" text-anchor="end" font-size="11" fill="#4b6375">${esc(formatTemp(tVal, tempUnit))}</text>`,
+    );
+  }
+
+  // Vertical joint line + x-axis labels (physical mm)
+  parts.push(
+    `<line x1="${xJoint.toFixed(1)}" y1="${padT - 4}" x2="${xJoint.toFixed(1)}" y2="${(padT + plotH + 3).toFixed(1)}" stroke="#99b0be" stroke-width="1" stroke-dasharray="3 3" />`,
+  );
+  const axisY = h - 5;
+  parts.push(
+    `<text x="${padL}" y="${axisY}" text-anchor="start" font-size="11" fill="#4b6375">0 mm</text>`,
+  );
+  parts.push(
+    `<text x="${xJoint.toFixed(1)}" y="${axisY}" text-anchor="middle" font-size="11" fill="#4b6375">Joint · ${esc(formatNumber(analytical.leftPart.width_m * 1000, 4))} mm</text>`,
+  );
+  parts.push(
+    `<text x="${(padL + plotW).toFixed(1)}" y="${axisY}" text-anchor="end" font-size="11" fill="#4b6375">${esc(formatNumber(totalW * 1000, 4))} mm</text>`,
+  );
+
+  const drawCurve = (res, isBefore) => {
+    const xs = res.profile_x_m.map(xOf);
+    const ys = res.profile_T_K.map(yOf);
+    const colors = isBefore
+      ? ["#7b90a0", "#7b90a0", "#7b90a0"]
+      : ["#cf6340", "#c27808", "#227aad"];
+    const sw = isBefore ? 2 : 3;
+    const dash = isBefore ? ' stroke-dasharray="5 4"' : "";
+    for (let i = 0; i < 3; i++) {
+      parts.push(
+        `<line x1="${xs[i].toFixed(1)}" y1="${ys[i].toFixed(1)}" x2="${xs[i + 1].toFixed(1)}" y2="${ys[i + 1].toFixed(1)}" stroke="${colors[i]}" stroke-width="${sw}"${dash} stroke-linecap="round" />`,
+      );
+    }
+    if (!isBefore) {
+      parts.push(
+        `<circle cx="${xs[1].toFixed(1)}" cy="${ys[1].toFixed(1)}" r="3.6" fill="#c27808" stroke="#ffffff" stroke-width="1.5" />`,
+      );
+      parts.push(
+        `<circle cx="${xs[2].toFixed(1)}" cy="${ys[2].toFixed(1)}" r="3.6" fill="#c27808" stroke="#ffffff" stroke-width="1.5" />`,
+      );
+    }
+  };
+
+  drawCurve(comparison.before, true);
+  drawCurve(comparison.after, false);
+
+  parts.push(
+    `<text x="${(padL + plotW).toFixed(1)}" y="${padT + 1}" text-anchor="end" font-size="10.5" fill="#50687a">Dashed: baseline · Solid: comparison</text>`,
+  );
+
+  svgEl.innerHTML = parts.join("");
+}
+
 export function renderReadout(dom, state) {
-  const { snapshot, index, selectedId, tempUnit } = state;
+  const { snapshot, index, selectedId, tempUnit, demo, evidenceCollapsed } = state;
   if (!snapshot) {
     dom.readout.innerHTML = "";
     return;
@@ -415,16 +627,8 @@ export function renderReadout(dom, state) {
   const counts = meta.counts || {};
   const runsCount = (snapshot.study?.runs || []).length;
   const geom = summarizeGeometryForReadout(snapshot);
-
-  const openProposal = (snapshot.study?.proposals || []).find(
-    (p) => p.status === "proposed",
-  );
-  const propTarget = openProposal?.targets?.[0] || null;
-  const isContactProposal =
-    openProposal &&
-    propTarget &&
-    propTarget.current_W_m2K != null &&
-    propTarget.proposed_W_m2K != null;
+  const analytical = demo ? demo.analytical || extractAnalyticalModel(snapshot) : null;
+  const comparison = demo?.comparison || null;
 
   const uncovCount = Number(counts.uncovered_exteriors ?? 0);
   const uncovGroups = Number(counts.uncovered_edge_groups ?? 0);
@@ -432,9 +636,9 @@ export function renderReadout(dom, state) {
   const coverageText =
     uncovCount > 0
       ? uncovGroups > 0
-        ? `⚠ ${uncovGroups} uncovered edge (${uncovCount} segment${uncovCount === 1 ? "" : "s"})`
-        : `⚠ ${uncovCount} uncovered exterior${uncovCount === 1 ? "" : "s"}`
-      : `${bcsCount} explicit BC${bcsCount === 1 ? "" : "s"} · 0 uncovered`;
+        ? `⚠ ${plural(uncovGroups, "uncovered edge")} (${plural(uncovCount, "segment")})`
+        : `⚠ ${plural(uncovCount, "uncovered exterior")}`
+      : `${plural(bcsCount, "explicit BC")} · 0 uncovered`;
 
   const selectedObj =
     selectedId && index ? index.objectsById.get(selectedId) : null;
@@ -454,90 +658,125 @@ export function renderReadout(dom, state) {
     `;
   }
 
-  if (isContactProposal) {
-    const curH = formatNumber(propTarget.current_W_m2K, 6);
-    const propH = formatNumber(propTarget.proposed_W_m2K, 6);
-    const curR =
-      propTarget.current_R_K_W != null
-        ? formatMeasure(propTarget.current_R_K_W, "K/W")
-        : "Unavailable";
-    const propR =
-      propTarget.proposed_R_K_W != null
-        ? formatMeasure(propTarget.proposed_R_K_W, "K/W")
-        : "Unavailable";
-    const rText =
-      propTarget.current_R_K_W != null && propTarget.proposed_R_K_W != null
-        ? `${curR.replace(" K/W", "")} → ${propR}`
-        : `${curR} → ${propR}`;
-    const tagRight = runsCount
-      ? `Calculated contact property · ${runsCount} FEM run(s)`
-      : "Calculated contact property · No FEM solve yet";
+  const methodBtn = analytical
+    ? '<button type="button" class="link" data-action="open-method">Method ↗</button>'
+    : "";
+  const chevron = evidenceCollapsed ? "⌃" : "⌄";
+  const headerTitle = comparison
+    ? "Before & after · Analytical 1D steady conduction (demo)"
+    : demo && demo.phase === "applied"
+      ? "Simulated demo case ready · Comparison not yet run"
+      : analytical
+        ? `${meta.model_name || "Wall"} · Baseline geometry & analytical check`
+        : meta.model_name || "Model summary";
 
-    dom.readout.innerHTML = `
-      <div class="row">
-        <b>${esc(meta.model_name || "Model summary")}</b>
-        <small class="right">${esc(tagRight)}</small>
-      </div>
-      <div class="m">
-        <div class="m-cell">
-          <small>Conductance</small>
-          <b>${esc(curH)} → ${esc(propH)} W/(m²·K)</b>
+  let bodyHtml = "";
+  if (!evidenceCollapsed) {
+    if (comparison && analytical) {
+      const b = comparison.before;
+      const a = comparison.after;
+      const pct = comparison.pctHeatRate;
+      const sign = pct >= 0 ? "+" : "";
+      const assumeNote = comparison.topEdgeAssumed
+        ? '<span class="pill pill-implicit">Demo assumption: top edge insulated (source still 1 uncovered edge)</span>'
+        : "";
+      bodyHtml = `
+        <div class="ev-body">
+          <div class="m">
+            <div class="m-cell">
+              <small>Heat rate</small>
+              <b><span class="val-unit">${esc(a.Q_W.toFixed(2))} W</span></b>
+              <small class="delta-sub">Was ${esc(b.Q_W.toFixed(2))} W (${esc(`${sign}${pct.toFixed(1)}%`)})</small>
+            </div>
+            <div class="m-cell">
+              <small>Joint drop ΔT</small>
+              <b><span class="val-unit">${esc(a.dT_joint_K.toFixed(2))} K</span></b>
+              <small class="delta-sub">Was ${esc(b.dT_joint_K.toFixed(2))} K</small>
+            </div>
+            <div class="m-cell">
+              <small>Total resistance</small>
+              <b><span class="val-unit">${esc(a.R_total_K_W.toFixed(3))} K/W</span></b>
+              <small class="delta-sub">Was ${esc(b.R_total_K_W.toFixed(3))} K/W</small>
+            </div>
+          </div>
+          <svg id="ev-chart" class="ev-chart" aria-label="Analytical temperature profile versus physical distance"></svg>
+          <div class="sel-measure-bar">
+            <span class="pill pill-demo">Analytical · 1D steady conduction · no FEM solve</span>
+            ${assumeNote}
+            <span class="sub right">${esc(formatNumber(b.h_W_m2K, 6))} → ${esc(formatNumber(a.h_W_m2K, 6))} W/(m²·K)</span>
+          </div>
         </div>
-        <div class="m-cell">
-          <small>Joint resistance</small>
-          <b>${esc(rText)}</b>
+      `;
+    } else if (analytical) {
+      const baseCalc = compute1DConduction(analytical, analytical.baseline_h_W_m2K);
+      bodyHtml = `
+        <div class="ev-body">
+          <div class="m">
+            <div class="m-cell">
+              <small>Wall geometry</small>
+              <b>${esc(geom.wallGeometryText)}</b>
+            </div>
+            <div class="m-cell ${uncovCount > 0 ? "warn" : ""}">
+              <small>Boundary coverage</small>
+              <b>${esc(coverageText)}</b>
+            </div>
+            <div class="m-cell">
+              <small>Baseline analytical · 1D</small>
+              <b><span class="val-unit">${esc(baseCalc.Q_W.toFixed(2))} W</span> <span class="val-unit sub-val">· ΔT ${esc(baseCalc.dT_joint_K.toFixed(2))} K</span></b>
+            </div>
+          </div>
+          <div class="sel-measure-bar">
+            ${selectionChip}
+            <span class="sub right">${runsCount ? `${plural(runsCount, "FEM run")} recorded` : "No FEM solve yet"}</span>
+          </div>
         </div>
-        <div class="m-cell">
-          <small>Wall geometry</small>
-          <b title="${esc(geom.wallGeometryText)}">${esc(geom.wallGeometryText)}</b>
+      `;
+    } else {
+      const basisLabel = `${meta.analysis || "planar"} · ${meta.solution_kind || "steady"}`;
+      bodyHtml = `
+        <div class="ev-body">
+          <div class="m">
+            <div class="m-cell">
+              <small>Dimensions</small>
+              <b>${esc(geom.dimsShort)}</b>
+            </div>
+            <div class="m-cell">
+              <small>Depth / Basis</small>
+              <b>${esc(geom.depthText)} · ${esc(basisLabel)}</b>
+            </div>
+            <div class="m-cell ${uncovCount > 0 ? "warn" : ""}">
+              <small>Boundary coverage</small>
+              <b>${esc(coverageText)}</b>
+            </div>
+          </div>
+          <div class="sel-measure-bar">
+            ${selectionChip}
+            <span class="sub right">${runsCount ? `${plural(runsCount, "FEM run")} recorded` : "No FEM solve yet"}</span>
+          </div>
         </div>
-      </div>
-      <div class="sel-measure-bar">
-        ${
-          uncovCount > 0
-            ? `<span class="pill pill-implicit">${esc(coverageText)}</span>`
-            : `<span class="sub">${esc(coverageText)}</span>`
-        }
-        <span class="sep-dot">·</span>
-        ${selectionChip}
-        <button type="button" class="link right" data-action="open-hood">Model counts</button>
-      </div>
-    `;
-    return;
+      `;
+    }
   }
 
-  const basisLabel = `${meta.analysis || "planar"} · ${meta.solution_kind || "steady"}`;
-  const tagRight = runsCount
-    ? `Real boundary geometry · ${runsCount} FEM run(s)`
-    : "Real boundary geometry · No FEM solve yet";
-
   dom.readout.innerHTML = `
-    <div class="row">
-      <b>${esc(meta.model_name || "Model summary")}</b>
-      <small class="right">${esc(tagRight)}</small>
-    </div>
-    <div class="m">
-      <div class="m-cell">
-        <small>Dimensions</small>
-        <b>${esc(geom.dimsShort)}</b>
-      </div>
-      <div class="m-cell">
-        <small>Depth / Basis</small>
-        <b>${esc(geom.depthText)} · ${esc(basisLabel)}</b>
-      </div>
-      <div class="m-cell ${uncovCount > 0 ? "warn" : ""}">
-        <small>Boundary coverage</small>
-        <b>${esc(coverageText)}</b>
+    <div class="row ev-head">
+      <b class="ev-title">${esc(headerTitle)}</b>
+      <div class="ev-actions right row">
+        ${methodBtn}
+        <button type="button" class="link" data-action="open-hood">Model counts</button>
+        <button type="button" class="plain ev-toggle" data-action="toggle-evidence" aria-expanded="${!evidenceCollapsed}" title="${evidenceCollapsed ? "Expand evidence panel" : "Collapse evidence panel"}">${chevron}</button>
       </div>
     </div>
-    <div class="sel-measure-bar">
-      ${selectionChip}
-      <button type="button" class="link right" data-action="open-hood">Model counts</button>
-    </div>
+    ${bodyHtml}
   `;
+
+  if (!evidenceCollapsed && comparison && analytical) {
+    const chartEl = dom.readout.querySelector("#ev-chart");
+    renderComparisonChart(chartEl, analytical, comparison, tempUnit);
+  }
 }
 
-function buildProposalCardHtml(openProposal, wf, index) {
+function buildReadOnlyProposalCardHtml(openProposal, wf, index) {
   const t = (openProposal.targets && openProposal.targets[0]) || {};
   const targetId = t.object_id || "";
   const targetName = t.contact || t.load || t.part || t.selection || "target";
@@ -594,9 +833,8 @@ function buildProposalCardHtml(openProposal, wf, index) {
       t.resistance_basis ||
       "Calculated contact property R = 1/(hA). Total wall resistance, heat rate, and ΔT require a separate thermal analysis (analytical or finite-element).";
 
-    const locateLabel = targetName.toLowerCase() === "joint"
-      ? "Locate joint"
-      : `Locate ${targetName}`;
+    const locateLabel =
+      targetName.toLowerCase() === "joint" ? "Locate joint" : `Locate ${targetName}`;
 
     return `
       <div class="tag ${esc(wf.tone || "amber")}">${esc(wf.owner || "Your review")}</div>
@@ -617,13 +855,13 @@ function buildProposalCardHtml(openProposal, wf, index) {
           <tbody>
             <tr>
               <td>Contact conductance</td>
-              <td class="num">${esc(curCond)}</td>
-              <td class="num">${esc(propCond)}</td>
+              <td class="num"><span class="val-unit">${esc(curCond)}</span></td>
+              <td class="num"><span class="val-unit">${esc(propCond)}</span></td>
             </tr>
             <tr>
               <td>Joint resistance</td>
-              <td class="num">${curRHtml}</td>
-              <td class="num">${propRHtml}</td>
+              <td class="num"><span class="val-unit">${curRHtml}</span></td>
+              <td class="num"><span class="val-unit">${propRHtml}</span></td>
             </tr>
           </tbody>
         </table>
@@ -642,7 +880,6 @@ function buildProposalCardHtml(openProposal, wf, index) {
     `;
   }
 
-  // Generic open proposal fallback
   const changesHtml =
     Array.isArray(openProposal.changes) && openProposal.changes.length
       ? `<ul class="clean-list">${openProposal.changes.map((c) => `<li>${esc(normalizeUnits(c))}</li>`).join("")}</ul>`
@@ -666,61 +903,259 @@ function buildProposalCardHtml(openProposal, wf, index) {
   `;
 }
 
-export function renderStudyPane(dom, state) {
-  const { snapshot } = state;
-  if (!snapshot) {
-    dom.action.innerHTML = "";
-    dom.studyScroll.innerHTML = "";
-    return;
-  }
+function buildDemoDecisionCardHtml(demo, snapshot) {
+  if (!demo || !demo.analytical) return "";
+  const a = demo.analytical;
+  const revLabel = demo.sourceRevision != null ? `r${demo.sourceRevision}` : "baseline";
+  const phase = demo.phase;
 
-  const study = snapshot.study || {};
-  const wf = study.workflow || {
-    tone: "teal",
-    owner: "Inspect",
-    headline: "Model inspection",
-    summary: "",
-  };
-
-  const proposals = study.proposals || [];
-  const openProposals = study.open_proposals || proposals.filter((p) => p.status === "proposed");
-  const openProposal = openProposals[0] || null;
-  const staleProposals = study.stale_proposals || proposals.filter((p) => p.status === "stale");
-
-  if (openProposal) {
-    dom.action.innerHTML = buildProposalCardHtml(openProposal, wf, state.index);
-  } else {
-    dom.action.innerHTML = `
-      <div class="tag ${esc(wf.tone || "teal")}">${esc(wf.owner || "Inspect")}</div>
-      <h2>${esc(wf.headline || "Inspecting model")}</h2>
-      ${wf.summary ? `<p class="summary-text">${esc(normalizeUnits(wf.summary))}</p>` : ""}
-      ${wf.next_action ? `<div class="next-step">${esc(wf.next_action)}</div>` : ""}
+  if (phase === "ready" || phase === "declined") {
+    return `
+      <div id="active-decision-card" class="starter-choices">
+        <div class="starter-label">Try a guided question</div>
+        <button type="button" class="choice-btn" data-demo-prompt="Would doubling the joint conductance reduce heat loss?">Would doubling the joint conductance reduce heat loss?</button>
+        <button type="button" class="choice-btn" data-demo-prompt="Improve the joint">Improve the joint…</button>
+        <button type="button" class="choice-btn" data-demo-prompt="Explain the current heat rate">Explain the current heat rate</button>
+      </div>
     `;
   }
 
-  const sections = [];
-
-  // 1. Real study objective (UX-09)
-  const objectiveText = extractObjectiveText(study);
-  const planHtml =
-    Array.isArray(study.plan) && study.plan.length
-      ? `<div class="plan-list">${study.plan.map((s, i) => `<div>${i + 1}. ${esc(typeof s === "string" ? s : s.title || "")}</div>`).join("")}</div>`
-      : "";
-  if (study.present || objectiveText || planHtml) {
-    sections.push(`
-      <div class="study-section">
-        <h4>Objective</h4>
+  if (phase === "coverage") {
+    const firstUncov = a.uncoveredObjs[0];
+    const segCount = a.uncoveredObjs.length;
+    const edgeCount = a.uncoveredEdgeGroups || 1;
+    return `
+      <div id="active-decision-card" class="decision-card">
+        <div class="kicker">Demo assumption · unassigned boundary</div>
+        <h3>Is the top edge insulated?</h3>
+        <p class="card-copy">
+          ${esc(plural(edgeCount, "unassigned physical top edge"))} (${esc(plural(segCount, "segment"))}) has no explicit boundary condition.
+          A solver defaults to implicit zero flux. Confirm whether to treat it as insulated for this analytical comparison only.
+        </p>
         ${
-          objectiveText
-            ? `<p class="obj-text">${esc(objectiveText)}</p>`
-            : '<p class="sub">No objective recorded.</p>'
+          firstUncov
+            ? `<button type="button" class="link" data-locate-id="${esc(firstUncov.id)}">Locate top edge ↗</button>`
+            : ""
         }
-        ${planHtml}
+        <p class="calc-note">Neither choice alters real model coverage in the source study (${esc(revLabel)}).</p>
+        <div class="buttons">
+          <button type="button" class="p" data-demo-action="assume-insulated">Assume insulation for this comparison</button>
+          <button type="button" data-demo-action="leave-unresolved">Leave unresolved</button>
+        </div>
       </div>
-    `);
+    `;
   }
 
-  // 2. Immediate blockers, stale assignments & uncovered exterior warnings (UX-10)
+  if (phase === "coverage_stopped") {
+    const firstUncov = a.uncoveredObjs[0];
+    return `
+      <div id="active-decision-card" class="decision-card">
+        <div class="kicker">Guided comparison stopped</div>
+        <h3>Top edge left unresolved</h3>
+        <p class="card-copy">
+          The unassigned top-edge warning remains active and this guided conductance comparison will not proceed until the boundary assumption is addressed.
+        </p>
+        <div class="buttons">
+          ${
+            firstUncov
+              ? `<button type="button" data-locate-id="${esc(firstUncov.id)}">Locate top edge ↗</button>`
+              : ""
+          }
+          <button type="button" class="p" data-demo-action="assume-insulated">Assume insulation for this comparison</button>
+        </div>
+      </div>
+    `;
+  }
+
+  if (phase === "clarify") {
+    return `
+      <div id="active-decision-card" class="decision-card">
+        <div class="kicker">Clarification needed</div>
+        <h3>What should improve?</h3>
+        <p class="card-copy">
+          With fixed hot and cold face temperatures, reducing heat loss and improving thermal contact move joint conductance in opposite directions.
+        </p>
+        <div class="buttons">
+          <button type="button" class="p" data-demo-action="clarify-better-contact">Better contact (higher h)</button>
+          <button type="button" data-demo-action="clarify-less-heat">Less heat loss (lower h)</button>
+        </div>
+      </div>
+    `;
+  }
+
+  if (phase === "review" && demo.pendingProposal) {
+    const prop = demo.pendingProposal;
+    const curCalc = compute1DConduction(a, prop.current_h);
+    const propCalc = compute1DConduction(a, prop.proposed_h);
+    const pctR = ((propCalc.R_joint_K_W - curCalc.R_joint_K_W) / curCalc.R_joint_K_W) * 100;
+    const rDir = propCalc.R_joint_K_W < curCalc.R_joint_K_W ? "falls" : "rises";
+    const qDir = prop.proposed_h > prop.current_h ? "increases" : "decreases";
+    const kicker =
+      prop.origin === "demo_alternative"
+        ? `Demo alternative · modified preview (${revLabel})`
+        : `Demo review · based on sample proposal (${revLabel})`;
+    const betweenText = (a.contact.between || []).join(" ↔ ");
+    const hasSampleDetails =
+      prop.origin === "sample" && Boolean(snapshot?.study?.open_proposals?.length);
+
+    const formOrActions = demo.editing
+      ? `
+        <form id="demo-modify-form" class="modify-form">
+          <label for="demo-h-input">New demo conductance in W/(m²·K)</label>
+          <div class="row wrap" style="margin-top:5px">
+            <input id="demo-h-input" type="text" inputmode="decimal" value="${esc(String(prop.proposed_h))}" aria-label="New conductance in W/(m²·K)" />
+            <button type="submit" class="p">Preview</button>
+            <button type="button" data-demo-action="cancel-modify">Cancel</button>
+          </div>
+          ${demo.editError ? `<div class="form-error" role="alert">${esc(demo.editError)}</div>` : ""}
+        </form>
+      `
+      : `
+        <div class="buttons">
+          <button type="button" class="p" data-demo-action="apply-demo">Apply in demo</button>
+          <button type="button" data-demo-action="start-modify">Modify</button>
+          <button type="button" data-demo-action="decline-demo">Decline</button>
+          ${hasSampleDetails ? '<button type="button" data-action="proposal-details">Details</button>' : ""}
+        </div>
+      `;
+
+    return `
+      <div id="active-decision-card" class="decision-card">
+        <div class="kicker">${esc(kicker)}</div>
+        <h3>Review ${esc(prop.targetName.toLowerCase())} conductance</h3>
+        <div class="row wrap target-row">
+          <button type="button" class="link" data-locate-id="${esc(prop.targetId)}">Locate ${esc(prop.targetName.toLowerCase())} ↗</button>
+          <small>${esc(betweenText)} · ${esc(formatMeasure(a.area_m2, "m²"))}</small>
+        </div>
+        <table class="compare-table" aria-label="Current vs proposed joint conductance">
+          <thead>
+            <tr>
+              <th>Quantity</th>
+              <th class="num">Current</th>
+              <th class="num">Proposed</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Conductance<br><small>W/(m²·K)</small></td>
+              <td class="num"><span class="val-unit">${esc(formatNumber(prop.current_h, 6))}</span></td>
+              <td class="num"><span class="val-unit">${esc(formatNumber(prop.proposed_h, 6))}</span></td>
+            </tr>
+            <tr>
+              <td>Joint resistance<br><small>K/W</small></td>
+              <td class="num"><span class="val-unit">${esc(curCalc.R_joint_K_W.toFixed(3))}</span></td>
+              <td class="num"><span class="val-unit">${esc(propCalc.R_joint_K_W.toFixed(3))}</span></td>
+            </tr>
+          </tbody>
+        </table>
+        <p class="card-copy">
+          Joint resistance ${esc(rDir)} by ${esc(Math.abs(pctR).toFixed(1))}%. Under fixed face temperatures, heat rate ${esc(qDir)}.
+        </p>
+        <p class="calc-note">Simulated demo action only — original baseline (${esc(revLabel)}) remains unchanged.</p>
+        ${formOrActions}
+      </div>
+    `;
+  }
+
+  if (phase === "applied" && demo.demoApplied) {
+    const app = demo.demoApplied;
+    return `
+      <div id="active-decision-card" class="decision-card good">
+        <div class="kicker">Simulated demo case · source ${esc(revLabel)} unchanged</div>
+        <h3>Ready for analytical comparison</h3>
+        <p class="card-copy">
+          Comparison case uses <b>${esc(formatNumber(app.applied_h, 6))} W/(m²·K)</b> on ${esc(app.targetName)}.
+          The source model in Model Explorer still holds the baseline ${esc(formatNumber(app.baseline_h, 6))} W/(m²·K).
+        </p>
+        <div class="buttons">
+          <button type="button" class="p" data-demo-action="run-comparison">Run analytical comparison</button>
+          <button type="button" data-demo-action="undo-demo">Undo demo change</button>
+        </div>
+      </div>
+    `;
+  }
+
+  if (phase === "compared" && demo.comparison) {
+    const b = demo.comparison.before;
+    const c = demo.comparison.after;
+    const pct = demo.comparison.pctHeatRate;
+    const dir = c.Q_W >= b.Q_W ? "increased" : "decreased";
+    const topNote = demo.comparison.topEdgeAssumed
+      ? '<p class="calc-note">Demo assumption: top edge treated as insulated for 1D comparison; real source model still has 1 uncovered edge (2 segments).</p>'
+      : "";
+    return `
+      <div id="active-decision-card" class="decision-card good">
+        <div class="kicker">Analytical · 1D steady conduction (demo)</div>
+        <h3>Heat rate ${esc(dir)} ${esc(Math.abs(pct).toFixed(1))}%</h3>
+        <table class="compare-table" aria-label="Analytical comparison before and after">
+          <thead>
+            <tr>
+              <th>Quantity</th>
+              <th class="num">Baseline</th>
+              <th class="num">Comparison</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Heat rate (W)</td>
+              <td class="num"><span class="val-unit">${esc(b.Q_W.toFixed(2))}</span></td>
+              <td class="num"><span class="val-unit">${esc(c.Q_W.toFixed(2))}</span></td>
+            </tr>
+            <tr>
+              <td>Joint drop (K)</td>
+              <td class="num"><span class="val-unit">${esc(b.dT_joint_K.toFixed(2))}</span></td>
+              <td class="num"><span class="val-unit">${esc(c.dT_joint_K.toFixed(2))}</span></td>
+            </tr>
+            <tr>
+              <td>Total R (K/W)</td>
+              <td class="num"><span class="val-unit">${esc(b.R_total_K_W.toFixed(3))}</span></td>
+              <td class="num"><span class="val-unit">${esc(c.R_total_K_W.toFixed(3))}</span></td>
+            </tr>
+          </tbody>
+        </table>
+        <p class="card-copy">
+          With fixed face temperatures, ${c.Q_W >= b.Q_W ? "lower joint resistance allows more heat through the wall while reducing the temperature jump across the interface." : "higher joint resistance reduces heat flow through the wall while widening the interface temperature jump."}
+        </p>
+        ${topNote}
+        <p class="calc-note">Analytical 1D estimate only — no finite-element solve, verification, or analyst acceptance was recorded.</p>
+        <div class="buttons">
+          <button type="button" class="p" data-action="open-method">Method &amp; equations ↗</button>
+          <button type="button" data-demo-action="undo-demo">Undo demo change</button>
+        </div>
+      </div>
+    `;
+  }
+
+  return "";
+}
+
+function buildStudyDisclosureSections(snapshot, state, { includeObjective, includeUncovered }) {
+  const study = snapshot.study || {};
+  const proposals = study.proposals || [];
+  const staleProposals = study.stale_proposals || proposals.filter((p) => p.status === "stale");
+  const sections = [];
+
+  if (includeObjective) {
+    const objectiveText = extractObjectiveText(study);
+    const planHtml =
+      Array.isArray(study.plan) && study.plan.length
+        ? `<div class="plan-list">${study.plan.map((s, i) => `<div>${i + 1}. ${esc(typeof s === "string" ? s : s.title || "")}</div>`).join("")}</div>`
+        : "";
+    if (study.present || objectiveText || planHtml) {
+      sections.push(`
+        <div class="study-section">
+          <h4>Objective</h4>
+          ${
+            objectiveText
+              ? `<p class="obj-text">${esc(objectiveText)}</p>`
+              : '<p class="sub">No objective recorded.</p>'
+          }
+          ${planHtml}
+        </div>
+      `);
+    }
+  }
+
   const auditIssues = study.audit_issues || [];
   const uncoveredObjs = (snapshot.objects || []).filter(
     (o) => o.group === "Uncovered exteriors",
@@ -769,12 +1204,12 @@ export function renderStudyPane(dom, state) {
       </div>
     `);
   }
-  if (uncoveredObjs.length > 0) {
+  if (includeUncovered && uncoveredObjs.length > 0) {
     const edgeGroups = Number(snapshot.meta?.counts?.uncovered_edge_groups || 0);
     const heading =
       edgeGroups > 0
-        ? `${edgeGroups} uncovered physical edge (${uncoveredObjs.length} segment${uncoveredObjs.length === 1 ? "" : "s"})`
-        : `${uncoveredObjs.length} uncovered exterior${uncoveredObjs.length === 1 ? "" : "s"}`;
+        ? `${plural(edgeGroups, "uncovered physical edge")} (${plural(uncoveredObjs.length, "segment")})`
+        : plural(uncoveredObjs.length, "uncovered exterior");
     const segButtons = uncoveredObjs
       .map((uo) => {
         const areaField = (uo.inspector || []).find((f) => f.label === "Physical area");
@@ -803,7 +1238,25 @@ export function renderStudyPane(dom, state) {
     `);
   }
 
-  // 3. Current runs & verdicts (only shown prominently when present on current revision)
+  // Keep additional real pending proposals reachable (beyond primary proposal shown in flow)
+  const openProps = study.open_proposals || proposals.filter((p) => p.status === "proposed");
+  if (openProps.length > 1) {
+    sections.push(`
+      <div class="study-section">
+        <h4>Other pending proposals (${openProps.length - 1})</h4>
+        ${openProps
+          .slice(1)
+          .map(
+            (p) => `<div class="prop-hist-item">
+              <span>${esc(normalizeUnits(p.title || p.id))}</span>
+              <span class="pill pill-implicit">proposed · r${esc(p.base_revision ?? "?")}</span>
+            </div>`,
+          )
+          .join("")}
+      </div>
+    `);
+  }
+
   const verdicts = study.verdicts || [];
   if (currentRuns.length > 0 || verdicts.length > 0) {
     const runRows = currentRuns
@@ -831,18 +1284,17 @@ export function renderStudyPane(dom, state) {
     `);
   }
 
-  // 4. Collapsed disclosure for routine audit status, budget, and history (UX-10)
   const hasAnyErrorOrStale =
     auditIssues.some((i) => i.severity === "error") ||
     staleProposals.length > 0 ||
     staleObjects.length > 0;
   let auditSummaryText;
   if (!hasAnyErrorOrStale && auditIssues.length === 0 && uncoveredObjs.length === 0) {
-    auditSummaryText = "Validation checks passed (0 errors, 0 stale assignments, 0 uncovered exteriors).";
+    auditSummaryText = "0 validation errors · 0 stale assignments · 0 uncovered exteriors.";
   } else if (!hasAnyErrorOrStale && auditIssues.length === 0 && uncoveredObjs.length > 0) {
-    auditSummaryText = `0 validation errors · ${uncoveredObjs.length} uncovered exterior segment(s) noted above.`;
+    auditSummaryText = `0 validation errors · ${plural(uncoveredObjs.length, "uncovered exterior segment")} (implicit q = 0).`;
   } else {
-    auditSummaryText = `${auditIssues.length} audit issue(s) · ${staleObjects.length + staleProposals.length} stale item(s) noted above.`;
+    auditSummaryText = `${plural(auditIssues.length, "audit issue")} · ${plural(staleObjects.length + staleProposals.length, "stale item")}.`;
   }
 
   const counts = snapshot.meta?.counts || {};
@@ -911,11 +1363,231 @@ export function renderStudyPane(dom, state) {
     </div>
   `);
 
+  return sections;
+}
+
+export function renderStudyPane(dom, state) {
+  const { snapshot, demo } = state;
+  if (!snapshot) {
+    dom.action.innerHTML = "";
+    if (dom.chatFeed) {
+      dom.chatFeed.innerHTML = "";
+      dom.chatFeed.hidden = true;
+    }
+    if (dom.assistantDock) dom.assistantDock.hidden = true;
+    dom.studyScroll.innerHTML = "";
+    return;
+  }
+
+  const study = snapshot.study || {};
+  const wf = study.workflow || {
+    tone: "teal",
+    owner: "Inspect",
+    headline: "Model inspection",
+    summary: "",
+  };
+
+  // Non-demo path: loaded .tfea / .tfstudy files (strictly read-only, no fake transcript or dead composer)
+  if (!demo) {
+    if (dom.rightTitle) dom.rightTitle.textContent = "Study review";
+    if (dom.rightDemoPill) dom.rightDemoPill.hidden = true;
+    if (dom.activityBtn) dom.activityBtn.hidden = true;
+    if (dom.chatFeed) {
+      dom.chatFeed.hidden = true;
+      dom.chatFeed.innerHTML = "";
+    }
+    if (dom.assistantDock) dom.assistantDock.hidden = true;
+
+    const proposals = study.proposals || [];
+    const openProposals = study.open_proposals || proposals.filter((p) => p.status === "proposed");
+    const openProposal = openProposals[0] || null;
+
+    if (openProposal) {
+      dom.action.innerHTML = buildReadOnlyProposalCardHtml(openProposal, wf, state.index);
+    } else {
+      dom.action.innerHTML = `
+        <div class="tag ${esc(wf.tone || "teal")}">${esc(wf.owner || "Inspect")}</div>
+        <h2>${esc(wf.headline || "Inspecting model")}</h2>
+        ${wf.summary ? `<p class="summary-text">${esc(normalizeUnits(wf.summary))}</p>` : ""}
+        ${wf.next_action ? `<div class="next-step">${esc(wf.next_action)}</div>` : ""}
+      `;
+    }
+
+    const fileNote = `
+      <div class="study-section">
+        <div class="info-banner">
+          <b>Read-only file inspection</b>
+          <span>Guided conversation is available on the built-in samples (<span class="mono">--sample wall</span> or <span class="mono">--sample wall_asymmetric</span>). Imported <span class="mono">.tfea</span> and <span class="mono">.tfstudy</span> files do not run demo decisions or scripted transcripts.</span>
+        </div>
+      </div>
+    `;
+    const sections = buildStudyDisclosureSections(snapshot, state, {
+      includeObjective: true,
+      includeUncovered: true,
+    });
+    dom.studyScroll.innerHTML = `${fileNote}${sections.join("")}`;
+    return;
+  }
+
+  // Built-in sample: Unified Study Assistant conversational workspace
+  if (dom.rightTitle) dom.rightTitle.textContent = "✧ Study assistant";
+  if (dom.rightDemoPill) dom.rightDemoPill.hidden = false;
+  if (dom.activityBtn) dom.activityBtn.hidden = false;
+  if (dom.chatFeed) dom.chatFeed.hidden = false;
+  if (dom.assistantDock) dom.assistantDock.hidden = false;
+
+  const objectiveText = extractObjectiveText(study);
+  const revLabel = study.revision != null ? `r${study.revision}` : "baseline";
+  dom.action.innerHTML = `
+    <div class="assistant-context-bar">
+      <div class="row wrap">
+        <span class="pill pill-demo">Guided demo · no live AI</span>
+        <span class="sub right">Source ${esc(revLabel)} unchanged</span>
+      </div>
+      ${objectiveText ? `<div class="context-objective"><b>Objective:</b> ${esc(objectiveText)}</div>` : ""}
+    </div>
+  `;
+
+  // Rebuild chronological chat feed ONLY when conversation/card state or unit changes,
+  // preserving scroll position and inline inputs during unrelated selection/resizing.
+  const feedKey = `${state.feedVersion}|${state.tempUnit}|${demo.editing ? 1 : 0}|${demo.editError || ""}|${snapshot.geometry?.build_id || ""}`;
+  if (feedKey !== _lastFeedRenderKey) {
+    _lastFeedRenderKey = feedKey;
+    const msgHtml = demo.messages
+      .map((m) => {
+        if (m.who === "notice") {
+          return `<div class="chat-notice">${esc(m.text)}</div>`;
+        }
+        if (m.who === "user") {
+          return `<div class="chat-bubble user">
+            <div class="chat-author">You</div>
+            <div class="chat-text">${esc(m.text)}</div>
+          </div>`;
+        }
+        const extras = [];
+        if (m.showMethodLink) {
+          extras.push('<button type="button" class="link" data-action="open-method">Show calculation ↗</button>');
+        }
+        if (m.offerExamples) {
+          extras.push(
+            `<div class="inline-examples">${SCRIPTED_EXAMPLES.slice(0, 3)
+              .map(
+                (ex) =>
+                  `<button type="button" class="chip-prompt" data-demo-prompt="${esc(ex)}">${esc(ex)}</button>`,
+              )
+              .join("")}</div>`,
+          );
+        }
+        return `<div class="chat-bubble assistant">
+          <div class="chat-author">✧ Guided assistant</div>
+          <div class="chat-text">${esc(m.text)}</div>
+          ${extras.join("")}
+        </div>`;
+      })
+      .join("");
+
+    const cardHtml = buildDemoDecisionCardHtml(demo, snapshot);
+    dom.chatFeed.innerHTML = `${msgHtml}${cardHtml}`;
+
+    if (demo.editing) {
+      const hInput = dom.chatFeed.querySelector("#demo-h-input");
+      if (hInput) hInput.focus();
+    }
+
+    if (state.feedVersion !== _lastScrolledFeedVersion) {
+      _lastScrolledFeedVersion = state.feedVersion;
+      if (dom.rightScroll) {
+        const card = dom.chatFeed.querySelector("#active-decision-card");
+        if (card) {
+          card.scrollIntoView({ block: "nearest" });
+        } else {
+          dom.rightScroll.scrollTop = dom.rightScroll.scrollHeight;
+        }
+      }
+    }
+  }
+
+  // Keep real unresolved warnings and Study details & budget reachable below the feed
+  // (avoid duplicating the active top-edge coverage card when it is already front-and-center).
+  const sections = buildStudyDisclosureSections(snapshot, state, {
+    includeObjective: false,
+    includeUncovered: demo.phase !== "coverage",
+  });
   dom.studyScroll.innerHTML = sections.join("");
+
+  renderComposerDock(dom, state);
+}
+
+/**
+ * Surgically update the persistent composer dock status and selection attachment chip
+ * WITHOUT replacing `#ask-input` or disturbing typed drafts, height, or focus.
+ */
+export function renderComposerDock(dom, state) {
+  if (!dom.assistantDock || !state.demo) return;
+  const demo = state.demo;
+  const statusMap = {
+    ready: { text: "Your turn · ask about the model or preview a conductance", wait: false },
+    coverage: { text: "Your turn · confirm the unassigned top-edge assumption", wait: true },
+    coverage_stopped: { text: "Stopped · top edge left unresolved", wait: true },
+    clarify: { text: "Your turn · clarify your goal", wait: true },
+    review: { text: "Your turn · review demo proposal (source unchanged)", wait: true },
+    applied: { text: "Your turn · run analytical comparison or undo", wait: false },
+    compared: { text: "Analytical comparison ready · inspect results or undo", wait: false },
+    declined: { text: "Declined in demo · ask another question", wait: false },
+  };
+  const info = statusMap[demo.phase] || statusMap.ready;
+
+  if (dom.dockStatus) {
+    dom.dockStatus.classList.toggle("wait", Boolean(info.wait));
+  }
+  if (dom.dockStatusText) {
+    dom.dockStatusText.textContent = info.text;
+  }
+  if (dom.returnReviewBtn) {
+    const hasDecision = !["ready", "declined"].includes(demo.phase);
+    dom.returnReviewBtn.hidden = !hasDecision;
+    dom.returnReviewBtn.textContent =
+      demo.phase === "review"
+        ? "Return to review ↓"
+        : demo.phase === "coverage"
+          ? "Show warning ↓"
+          : demo.phase === "clarify"
+            ? "Show question ↓"
+            : "Show decision ↓";
+  }
+
+  // Resolve attachedId strictly against active snapshot index (never substitute by name)
+  if (dom.attachChip) {
+    const attachedObj =
+      state.attachedId && state.index
+        ? state.index.objectsById.get(state.attachedId) || null
+        : null;
+    const selectedObj =
+      state.selectedId && state.index
+        ? state.index.objectsById.get(state.selectedId) || null
+        : null;
+
+    if (attachedObj) {
+      dom.attachChip.disabled = false;
+      dom.attachChip.classList.add("attached");
+      dom.attachChip.textContent = `Attached: ${attachedObj.name} ×`;
+      dom.attachChip.title = `Attached object: ${attachedObj.name} (click to remove)`;
+    } else if (selectedObj) {
+      dom.attachChip.disabled = false;
+      dom.attachChip.classList.remove("attached");
+      dom.attachChip.textContent = `+ Attach ${selectedObj.name}`;
+      dom.attachChip.title = `Attach ${selectedObj.name} to your next question`;
+    } else {
+      dom.attachChip.disabled = true;
+      dom.attachChip.classList.remove("attached");
+      dom.attachChip.textContent = "+ Select an object to attach";
+      dom.attachChip.title = "Select an object in the drawing or explorer to attach it";
+    }
+  }
 }
 
 export function renderFooter(dom, state) {
-  const { snapshot } = state;
+  const { snapshot, demo } = state;
   if (!snapshot) {
     dom.status.textContent = state.error
       ? "● Snapshot error"
@@ -925,14 +1597,17 @@ export function renderFooter(dom, state) {
   }
   const meta = snapshot.meta || {};
   const buildShort = shortBuildId(snapshot.geometry?.build_id);
-  dom.status.textContent = `● Live snapshot · build ${buildShort}`;
+  dom.status.textContent = demo
+    ? `● Guided demo · build ${buildShort}`
+    : `● Live snapshot · build ${buildShort}`;
 
   const depthText =
     meta.depth_m != null
       ? `${formatNumber(meta.depth_m * 1000, 4)} mm depth`
       : "Axisymmetric";
   const cap = (s) => (s ? s.charAt(0).toUpperCase() + s.slice(1) : "");
-  dom.basisSummary.textContent = `${cap(meta.analysis || "planar")} · ${depthText} · ${cap(meta.solution_kind || "steady")} · ${meta.internal_units || "SI"}`;
+  const modeSuffix = demo ? " · No live AI · No FEM solve" : "";
+  dom.basisSummary.textContent = `${cap(meta.analysis || "planar")} · ${depthText} · ${cap(meta.solution_kind || "steady")} · ${meta.internal_units || "SI"}${modeSuffix}`;
 }
 
 export function openModal(dom, title, bodyHtml) {
@@ -940,6 +1615,93 @@ export function openModal(dom, title, bodyHtml) {
   dom.modalBody.innerHTML = bodyHtml;
   if (!dom.modal.open) dom.modal.showModal();
   dom.modal.scrollTop = 0;
+}
+
+export function buildMethodModalContent(snapshot, demo, tempUnit) {
+  const a = demo?.analytical || extractAnalyticalModel(snapshot);
+  if (!a) {
+    return {
+      title: "Analytical method",
+      html: "<p>Analytical 1D steady conduction is unavailable for this model because required resolved geometry, constant conductivity, or opposite fixed-temperature faces are not present.</p>",
+    };
+  }
+
+  const baseCalc = compute1DConduction(a, a.baseline_h_W_m2K);
+  const activeComp = demo?.comparison || null;
+  const shown = activeComp ? activeComp.after : baseCalc;
+  const shownLabel = activeComp
+    ? `Demo comparison case (h = ${formatNumber(shown.h_W_m2K, 6)} W/(m²·K))`
+    : `Source baseline (h = ${formatNumber(shown.h_W_m2K, 6)} W/(m²·K))`;
+
+  const uncovLine =
+    a.uncoveredObjs.length > 0
+      ? `<p><b>Boundary coverage note:</b> The source model has ${esc(plural(a.uncoveredEdgeGroups || 1, "uncovered physical edge"))} (${esc(plural(a.uncoveredObjs.length, "segment"))}). This 1D calculation assumes zero heat flux along horizontal edges without modifying real model coverage.</p>`
+      : "<p>Both horizontal edges have explicit adiabatic conditions (q = 0 W/m²).</p>";
+
+  return {
+    title: "Analytical · 1D steady conduction",
+    html: `
+      <p>${esc(formatAnalyticalUnitsNote())}</p>
+      ${uncovLine}
+      <p><b>Displayed values:</b> ${esc(shownLabel)}</p>
+      <pre class="formula-box">A = height × depth
+R_joint = 1 / (h × A)
+R_total = L_hot / (k_hot × A) + R_joint + L_cold / (k_cold × A)
+Q = (T_hot − T_cold) / R_total
+ΔT_joint = Q × R_joint</pre>
+      <table>
+        <tr><th>Quantity</th><th>Value</th></tr>
+        <tr><td>Flow area A</td><td>${esc(formatMeasure(a.area_m2, "m²"))} (${esc(formatNumber(a.height_m * 1000, 4))} × ${esc(formatNumber(a.depth_m * 1000, 4))} mm)</td></tr>
+        <tr><td>${esc(a.leftPart.name)} resistance L/(kA)</td><td>${esc(shown.R_left_K_W.toFixed(6))} K/W (L = ${esc(formatNumber(a.leftPart.width_m * 1000, 4))} mm, k = ${esc(formatNumber(a.leftPart.k_W_mK, 4))} W/(m·K))</td></tr>
+        <tr><td>${esc(a.contact.name)} resistance 1/(hA)</td><td>${esc(shown.R_joint_K_W.toFixed(6))} K/W (h = ${esc(formatNumber(shown.h_W_m2K, 6))} W/(m²·K))</td></tr>
+        <tr><td>${esc(a.rightPart.name)} resistance L/(kA)</td><td>${esc(shown.R_right_K_W.toFixed(6))} K/W (L = ${esc(formatNumber(a.rightPart.width_m * 1000, 4))} mm, k = ${esc(formatNumber(a.rightPart.k_W_mK, 4))} W/(m·K))</td></tr>
+        <tr><td>Total wall resistance R_total</td><td><b>${esc(shown.R_total_K_W.toFixed(6))} K/W</b></td></tr>
+        <tr><td>Heat rate Q</td><td><b>${esc(shown.Q_W.toFixed(2))} W</b></td></tr>
+        <tr><td>Interface temperatures</td><td>${esc(formatTemp(shown.T_left_joint_K, tempUnit))} → ${esc(formatTemp(shown.T_right_joint_K, tempUnit))}</td></tr>
+        <tr><td>Joint temperature drop ΔT</td><td><b>${esc(shown.dT_joint_K.toFixed(2))} K</b></td></tr>
+      </table>
+      <p class="sub" style="margin-top:10px">All inputs are read in SI units from the active backend snapshot. Display temperature units convert absolute temperatures only; ΔT, resistance, and conductance remain in kelvin.</p>
+    `,
+  };
+}
+
+export function buildActivityModalContent(demo, snapshot) {
+  if (!demo) {
+    return { title: "Study activity", html: "<p>No guided session activity recorded.</p>" };
+  }
+  const revLabel = snapshot?.study?.revision != null ? `r${snapshot.study.revision}` : "baseline";
+  const rows = (demo.activity || [])
+    .map(
+      (item, idx) =>
+        `<tr><td>${idx + 1}</td><td><span class="pill ${item.actor === "You" ? "pill-resolved" : "pill-unavail"}">${esc(item.actor)}</span></td><td>${esc(item.text)}</td></tr>`,
+    )
+    .join("");
+  return {
+    title: "Guided session activity",
+    html: `
+      <p>Observable actions recorded in this local guided session. Choices marked <b>You</b> were triggered by explicit user input or button clicks; source study <b>${esc(revLabel)}</b> was never mutated.</p>
+      <table>
+        <tr><th>#</th><th>Actor</th><th>Action</th></tr>
+        ${rows}
+      </table>
+    `,
+  };
+}
+
+export function buildExamplesModalContent() {
+  return {
+    title: "Supported scripted requests",
+    html: `
+      <p>Choose an example to fill the composer, edit it if you wish, and press <b>Send ↑</b>. Only explicit decision buttons can apply demo choices or run comparisons.</p>
+      <div class="examples-list">
+        ${SCRIPTED_EXAMPLES.map(
+          (ex) =>
+            `<button type="button" class="choice-btn" data-fill-prompt="${esc(ex)}">${esc(ex)}</button>`,
+        ).join("")}
+      </div>
+      <p class="sub" style="margin-top:10px">Tip: Select any object in the drawing or Model Explorer and click <b>+ Attach</b> or <b>Ask about this</b> to bind it to your question.</p>
+    `,
+  };
 }
 
 export function buildProposalDetailsModal(snapshot, proposal) {
@@ -951,12 +1713,14 @@ export function buildProposalDetailsModal(snapshot, proposal) {
   const areaVal = t.physical_area?.value;
   const areaText =
     areaVal != null ? formatMeasure(areaVal, t.physical_area?.unit || "m²") : "Unavailable";
-  const changesList = Array.isArray(proposal.changes) && proposal.changes.length
-    ? `<ul>${proposal.changes.map((c) => `<li>${esc(normalizeUnits(c))}</li>`).join("")}</ul>`
-    : "<p class=\"sub\">No change summary listed.</p>";
-  const assumptionsList = Array.isArray(proposal.assumptions) && proposal.assumptions.length
-    ? `<ul>${proposal.assumptions.map((a) => `<li>${esc(a.subject || "")}: ${esc(a.value ?? a.source ?? "")}</li>`).join("")}</ul>`
-    : "<p class=\"sub\">None recorded.</p>";
+  const changesList =
+    Array.isArray(proposal.changes) && proposal.changes.length
+      ? `<ul>${proposal.changes.map((c) => `<li>${esc(normalizeUnits(c))}</li>`).join("")}</ul>`
+      : '<p class="sub">No change summary listed.</p>';
+  const assumptionsList =
+    Array.isArray(proposal.assumptions) && proposal.assumptions.length
+      ? `<ul>${proposal.assumptions.map((a) => `<li>${esc(a.subject || "")}: ${esc(a.value ?? a.source ?? "")}</li>`).join("")}</ul>`
+      : '<p class="sub">None recorded.</p>';
 
   return {
     title: `Proposal · ${normalizeUnits(proposal.title || proposal.id || "")}`,
@@ -979,7 +1743,7 @@ export function buildProposalDetailsModal(snapshot, proposal) {
   };
 }
 
-export function buildStageModalContent(snapshot, stageIndex) {
+export function buildStageModalContent(snapshot, stageIndex, demo = null) {
   const stages = snapshot?.study?.workflow?.stages || [];
   const stage = stages[stageIndex];
   if (!stage) return null;
@@ -994,7 +1758,7 @@ export function buildStageModalContent(snapshot, stageIndex) {
 
   const detailById = {
     define: `Model <b>${esc(snapshot.meta?.model_name || "—")}</b> (${esc(snapshot.meta?.analysis || "planar")}, ${esc(snapshot.meta?.solution_kind || "steady")}). ${objectiveText ? `Objective: ${esc(objectiveText)}` : "No objective recorded."}`,
-    inspect: `Geometry build <span class="mono">${esc(shortBuildId(snapshot.geometry?.build_id))}</span> contains <b>${Number(counts.parts ?? 0)}</b> part(s), <b>${Number(counts.contacts ?? 0)}</b> contact(s), <b>${Number(counts.bcs ?? 0)}</b> explicit BC(s), and <b>${Number(counts.uncovered_exteriors ?? 0)}</b> uncovered exterior(s).`,
+    inspect: `Geometry build <span class="mono">${esc(shortBuildId(snapshot.geometry?.build_id))}</span> contains <b>${Number(counts.parts ?? 0)}</b> part(s), <b>${Number(counts.contacts ?? 0)}</b> contact(s), <b>${Number(counts.bcs ?? 0)}</b> explicit BC(s), and <b>${Number(counts.uncovered_exteriors ?? 0)}</b> uncovered exterior segment(s).`,
     review: openProps.length
       ? `<b>${openProps.length}</b> open proposal(s) awaiting analyst decision: <i>${esc(normalizeUnits(openProps[0].title))}</i>.`
       : "No open proposals pending review in this snapshot.",
@@ -1004,15 +1768,20 @@ export function buildStageModalContent(snapshot, stageIndex) {
     evaluate:
       (snapshot.study?.verdicts || []).length > 0
         ? `${snapshot.study.verdicts.length} verification verdict(s) recorded.`
-        : "No solved results or verification verdicts recorded yet.",
+        : "No solved FEM results or verification verdicts recorded yet.",
   };
+
+  const demoNote = demo
+    ? `<p><b>Guided demo status:</b> Phase is <span class="mono">${esc(demo.phase)}</span> (simulated comparison only; does not mark FEM Solve, verification, or analyst acceptance complete).</p>`
+    : "";
 
   return {
     title: `${stage.label} · ${stage.note || stage.state}`,
     html: `
-      <p><b>Stage status:</b> ${esc(stage.state)} (${esc(stage.note || "—")})</p>
-      <p><b>Current owner:</b> ${esc(wf.owner || "Read-only")}</p>
+      <p><b>Recorded study status:</b> ${esc(stage.state)} (${esc(stage.note || "—")})${stage.attention ? " · attention flagged" : ""}</p>
+      <p><b>Current study owner:</b> ${esc(wf.owner || "Read-only")}</p>
       <p>${detailById[stage.id] || ""}</p>
+      ${demoNote}
       <p class="sub">Viewing a workflow stage is informational only and does not modify the study.</p>
     `,
   };
@@ -1061,9 +1830,9 @@ export function buildUnderTheHoodContent(snapshot) {
       <h3>Model counts &amp; metadata</h3>
       <table>
         <tr><th>Field</th><th>Value</th></tr>
-        <tr><td>Parts / Contacts</td><td>${Number(counts.parts ?? 0)} parts · ${Number(counts.contacts ?? 0)} contacts</td></tr>
+        <tr><td>Parts / Contacts</td><td>${esc(plural(Number(counts.parts ?? 0), "part"))} · ${esc(plural(Number(counts.contacts ?? 0), "contact"))}</td></tr>
         <tr><td>Explicit BCs</td><td>${Number(counts.bcs ?? 0)} total (${Number(counts.active_bcs ?? counts.bcs ?? 0)} active, ${Number(counts.suppressed_bcs ?? 0)} suppressed)</td></tr>
-        <tr><td>Uncovered exteriors</td><td>${Number(counts.uncovered_exteriors ?? 0)} segments (${Number(counts.uncovered_edge_groups ?? 0)} physical edge groups)</td></tr>
+        <tr><td>Uncovered exteriors</td><td>${esc(plural(Number(counts.uncovered_exteriors ?? 0), "segment"))} (${esc(plural(Number(counts.uncovered_edge_groups ?? 0), "physical edge group"))})</td></tr>
         <tr><td>Schema version</td><td class="mono">${esc(meta.schema_version)}</td></tr>
         <tr><td>Read-only</td><td>${String(Boolean(meta.read_only))}</td></tr>
         <tr><td>Exported at</td><td class="mono">${esc(exportedAt)}</td></tr>
@@ -1092,21 +1861,33 @@ export function buildUnderTheHoodContent(snapshot) {
   };
 }
 
-export function buildHelpContent() {
+export function buildHelpContent(inDemo = false) {
+  const demoTips = inDemo
+    ? `
+      <h3>Guided demo walkthrough</h3>
+      <ul>
+        <li><b>No live AI:</b> Replies in Study Assistant are local scripted responses on the two built-in wall samples.</li>
+        <li><b>Attach context:</b> Click any part or edge in the drawing, then click <b>Ask about this</b> or <b>+ Attach</b>. Later clicks change selection without changing your attachment or proposal target.</li>
+        <li><b>Explicit demo actions:</b> Typed text such as “approve” cannot trigger changes. Use <b>Modify</b>, <b>Apply in demo</b>, <b>Run analytical comparison</b>, and <b>Undo demo change</b>.</li>
+        <li><b>Analytical comparison:</b> Uses 1D steady conduction on actual backend SI inputs. Original study data and FEM availability remain untouched.</li>
+      </ul>
+    `
+    : "";
   return {
     title: "ThermalFEA Workbench · Guide",
     html: `
-      <p>This read-only browser workbench visualizes ThermalFEA models, boundary conditions, and study proposals using live OpenCASCADE/Gmsh geometry.</p>
-      <h3>Using the workbench</h3>
+      <p>This browser workbench inspects ThermalFEA models, boundary conditions, and study proposals using live OpenCASCADE/Gmsh geometry without modifying source files.</p>
+      ${demoTips}
+      <h3>Viewport &amp; inspection controls</h3>
       <ul>
         <li><b>Synchronized selection:</b> Click parts, contacts, boundary conditions, or uncovered exteriors in the Model Explorer or directly on the geometry canvas.</li>
         <li><b>Schematic stretch vs True scale:</b> Slender models apply a labeled display stretch for legibility while keeping all physical areas and dimensions unchanged.</li>
         <li><b>Boundary clarity:</b> Explicit adiabatic conditions use dashed hatched edges; uncovered exteriors without an assigned condition are highlighted in amber as <i>implicit q = 0</i>.</li>
         <li><b>Temperature units:</b> Switch header units between <b>K</b> and <b>°C</b> for absolute temperatures; temperature differences and coefficients remain in K.</li>
-        <li><b>Live refresh:</b> Click <b>↻ Refresh</b> after making changes in the desktop application to reload the latest snapshot without mutating the study.</li>
+        <li><b>Focus mode:</b> Click <b>⛶ Focus</b> to expand the engineering drawing (press <span class="mono">Esc</span> or click again to restore).</li>
       </ul>
       <h3>Shortcuts</h3>
-      <p><span class="mono">F</span> fits the viewport · <span class="mono">Esc</span> clears selection or closes dialogs · Mouse wheel zooms · Drag empty canvas or choose <b>Pan</b> to move.</p>
+      <p><span class="mono">Enter</span> sends · <span class="mono">Shift+Enter</span> adds a newline · <span class="mono">F</span> fits the viewport · <span class="mono">Esc</span> exits Focus, clears selection, or closes dialogs.</p>
     `,
   };
 }

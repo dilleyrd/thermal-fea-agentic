@@ -417,6 +417,11 @@ export function renderViewport(dom, state) {
     return;
   }
 
+  const drawW = dom.drawing?.clientWidth || SVG_W;
+  const drawH = dom.drawing?.clientHeight || SVG_H;
+  const compact = drawW < 460 || drawH < 300;
+  const tight = drawW < 360 || drawH < 240;
+
   const proj = computeProjection(snapshot, state.stretchMode);
   const { project, bbox } = proj;
   const [geoXmin, geoYmin, geoXmax, geoYmax] = bbox;
@@ -475,11 +480,22 @@ export function renderViewport(dom, state) {
 
     const fillOpacity = state.colorBy === "None" ? "1" : "0.34";
     const stroke = selected ? "#006c76" : "#4b6275";
-    const strokeW = selected ? 3.5 : 1.3;
+    const strokeW = selected ? 3.8 : 1.3;
 
+    if (selected) {
+      // High-contrast outer halo independent of hot/cold fill colors
+      partsSvg.push(
+        `<path d="${pathD}" fill="none" stroke="#ffffff" stroke-opacity="0.92" stroke-width="7.5" stroke-linejoin="round" pointer-events="none" />`,
+      );
+    }
     partsSvg.push(
       `<path d="${pathD}" fill="${esc(fill)}" fill-opacity="${fillOpacity}" fill-rule="evenodd" stroke="${stroke}" stroke-width="${strokeW}" stroke-linejoin="round" data-hit="surface" data-tag="${Number(surf.tag)}" data-obj-ids="${esc(objIds.join(","))}" pointer-events="${surfPointerEvents}" />`,
     );
+    if (selected) {
+      partsSvg.push(
+        `<path d="${pathD}" fill="none" stroke="#006c76" stroke-width="2.2" stroke-dasharray="6 3" stroke-linejoin="round" pointer-events="none" />`,
+      );
+    }
 
     if (state.showLabels && Array.isArray(surf.center_m) && surf.part_name) {
       const [cx, cy] = project(surf.center_m[0], surf.center_m[1]);
@@ -488,23 +504,25 @@ export function renderViewport(dom, state) {
       const [bx1, syTop] = project(sb[2], sb[3]);
       const renderedW = Math.abs(bx1 - bx0);
       const renderedH = Math.abs(syBot - syTop);
-      const matLen = surf.material ? surf.material.length * 5.8 : 0;
-      const nameLen = surf.part_name.length * 7.6;
+      const showMatSub = Boolean(surf.material) && !compact;
+      const matLen = showMatSub ? surf.material.length * 5.8 : 0;
+      const nameLen = surf.part_name.length * (compact ? 8.4 : 7.6);
       const neededW = Math.max(nameLen, matLen) + 14;
+      const partFontSize = compact ? 15 : 13;
 
       if (renderedW >= Math.max(76, neededW) && renderedH >= 64) {
         const labelY = syTop + Math.min(renderedH * 0.22, 40);
         const boxW = Math.max(nameLen, matLen);
-        placedBoxes.push(makeBox(cx, labelY + 6, boxW, 30, "middle"));
+        placedBoxes.push(makeBox(cx, labelY + 6, boxW, showMatSub ? 30 : 18, "middle"));
         partLabelsSvg.push(
-          `<text x="${cx.toFixed(1)}" y="${labelY.toFixed(1)}" text-anchor="middle" font-size="13" font-weight="700" fill="#102c42">${esc(surf.part_name)}</text>`,
+          `<text x="${cx.toFixed(1)}" y="${labelY.toFixed(1)}" text-anchor="middle" font-size="${partFontSize}" font-weight="700" fill="#102c42">${esc(surf.part_name)}</text>`,
         );
-        if (surf.material) {
+        if (showMatSub) {
           partLabelsSvg.push(
             `<text x="${cx.toFixed(1)}" y="${(labelY + 15).toFixed(1)}" text-anchor="middle" font-size="10.5" font-weight="550" fill="#355066">${esc(surf.material)}</text>`,
           );
         }
-      } else {
+      } else if (!tight) {
         // Narrow part (e.g. True scale): clean side callout in upper third with subtle leader
         const isLeftHalf = cx <= (wallLeftX + wallRightX) / 2;
         const anchor = isLeftHalf ? "end" : "start";
@@ -517,7 +535,7 @@ export function renderViewport(dom, state) {
           rawX,
           rawY,
           boxW,
-          surf.material ? 28 : 16,
+          showMatSub ? 28 : 16,
           isLeftHalf ? -1 : 1,
           -1,
           anchor,
@@ -530,9 +548,9 @@ export function renderViewport(dom, state) {
           `<circle cx="${cx.toFixed(1)}" cy="${targetY.toFixed(1)}" r="2.2" fill="#355066" pointer-events="none" />`,
         );
         partLabelsSvg.push(
-          `<text x="${lx.toFixed(1)}" y="${ly.toFixed(1)}" text-anchor="${anchor}" font-size="12" font-weight="700" fill="#102c42">${esc(surf.part_name)}</text>`,
+          `<text x="${lx.toFixed(1)}" y="${ly.toFixed(1)}" text-anchor="${anchor}" font-size="${compact ? 14 : 12}" font-weight="700" fill="#102c42">${esc(surf.part_name)}</text>`,
         );
-        if (surf.material) {
+        if (showMatSub) {
           partLabelsSvg.push(
             `<text x="${lx.toFixed(1)}" y="${(ly + 13).toFixed(1)}" text-anchor="${anchor}" font-size="10" font-weight="550" fill="#355066">${esc(surf.material)}</text>`,
           );
@@ -568,9 +586,17 @@ export function renderViewport(dom, state) {
     const [nx, ny] = mid ? outwardNormal(curve, mid, index, project) : [0, -1];
 
     if (cls.category === "contact") {
-      const haloW = selected ? 10 : 5;
+      if (selected) {
+        contactsSvg.push(
+          `<path d="${pathD}" fill="none" stroke="#ffffff" stroke-width="13" stroke-linecap="round" pointer-events="none" />`,
+        );
+        contactsSvg.push(
+          `<path d="${pathD}" fill="none" stroke="#006c76" stroke-width="10.5" stroke-linecap="round" pointer-events="none" />`,
+        );
+      }
+      const haloW = selected ? 7.5 : 5;
       const seamColor = selected ? "#ffcf48" : "#d29210";
-      const seamW = selected ? 5 : 2.6;
+      const seamW = selected ? 4.2 : 2.6;
       contactsSvg.push(
         `<path d="${pathD}" fill="none" stroke="#103850" stroke-width="${haloW}" stroke-linecap="round" pointer-events="none" />`,
       );
@@ -588,11 +614,19 @@ export function renderViewport(dom, state) {
     }
 
     if (cls.category === "uncovered") {
+      if (selected) {
+        curvesSvg.push(
+          `<path d="${pathD}" fill="none" stroke="#ffffff" stroke-width="14" stroke-linecap="round" pointer-events="none" />`,
+        );
+        curvesSvg.push(
+          `<path d="${pathD}" fill="none" stroke="#006c76" stroke-width="10.5" stroke-linecap="round" pointer-events="none" />`,
+        );
+      }
       curvesSvg.push(
-        `<path d="${pathD}" fill="none" stroke="#fde68a" stroke-opacity="0.75" stroke-width="${selected ? 11 : 8}" stroke-linecap="round" pointer-events="none" />`,
+        `<path d="${pathD}" fill="none" stroke="#fde68a" stroke-opacity="0.82" stroke-width="${selected ? 8 : 8}" stroke-linecap="round" pointer-events="none" />`,
       );
       curvesSvg.push(
-        `<path d="${pathD}" fill="none" stroke="${selected ? "#006c76" : "#d97706"}" stroke-width="${selected ? 6.5 : 4.5}" stroke-dasharray="3 4.5" stroke-linecap="round" data-hit="curve" data-tag="${Number(curve.tag)}" data-obj-ids="${hitAttr}" pointer-events="${ptr}" />`,
+        `<path d="${pathD}" fill="none" stroke="#d97706" stroke-width="${selected ? 5 : 4.5}" stroke-dasharray="3 4.5" stroke-linecap="round" data-hit="curve" data-tag="${Number(curve.tag)}" data-obj-ids="${hitAttr}" pointer-events="${ptr}" />`,
       );
       curvesSvg.push(
         `<path d="${pathD}" fill="none" stroke="transparent" stroke-width="16" data-hit="curve" data-tag="${Number(curve.tag)}" data-obj-ids="${hitAttr}" pointer-events="${ptr}" />`,
@@ -613,9 +647,17 @@ export function renderViewport(dom, state) {
     }
 
     if (cls.category === "adiabatic") {
-      const stroke = selected ? "#006c76" : cls.color;
+      if (selected) {
+        curvesSvg.push(
+          `<path d="${pathD}" fill="none" stroke="#ffffff" stroke-width="12" stroke-linecap="round" pointer-events="none" />`,
+        );
+        curvesSvg.push(
+          `<path d="${pathD}" fill="none" stroke="#006c76" stroke-width="8.5" stroke-linecap="round" pointer-events="none" />`,
+        );
+      }
+      const stroke = cls.color;
       curvesSvg.push(
-        `<path d="${pathD}" fill="none" stroke="${stroke}" stroke-width="${selected ? 6 : 3.5}" stroke-dasharray="7 4" data-hit="curve" data-tag="${Number(curve.tag)}" data-obj-ids="${hitAttr}" pointer-events="${ptr}" />`,
+        `<path d="${pathD}" fill="none" stroke="${stroke}" stroke-width="${selected ? 4.5 : 3.5}" stroke-dasharray="7 4" data-hit="curve" data-tag="${Number(curve.tag)}" data-obj-ids="${hitAttr}" pointer-events="${ptr}" />`,
       );
       curvesSvg.push(
         `<path d="${pathD}" fill="none" stroke="transparent" stroke-width="15" data-hit="curve" data-tag="${Number(curve.tag)}" data-obj-ids="${hitAttr}" pointer-events="${ptr}" />`,
@@ -654,9 +696,18 @@ export function renderViewport(dom, state) {
       cls.category === "convection" ||
       cls.category === "other_bc"
     ) {
-      const stroke = selected ? "#006c76" : cls.color;
+      if (selected) {
+        // High-contrast selection outline independent of hot (red) / cold (blue) colors
+        curvesSvg.push(
+          `<path d="${pathD}" fill="none" stroke="#ffffff" stroke-width="13" stroke-linecap="round" pointer-events="none" />`,
+        );
+        curvesSvg.push(
+          `<path d="${pathD}" fill="none" stroke="#006c76" stroke-width="9.5" stroke-linecap="round" pointer-events="none" />`,
+        );
+      }
+      const stroke = cls.color;
       curvesSvg.push(
-        `<path d="${pathD}" fill="none" stroke="${stroke}" stroke-width="${selected ? 7.5 : 5.5}" stroke-linecap="round" data-hit="curve" data-tag="${Number(curve.tag)}" data-obj-ids="${hitAttr}" pointer-events="${ptr}" />`,
+        `<path d="${pathD}" fill="none" stroke="${stroke}" stroke-width="${selected ? 5 : 5.5}" stroke-linecap="round" data-hit="curve" data-tag="${Number(curve.tag)}" data-obj-ids="${hitAttr}" pointer-events="${ptr}" />`,
       );
       curvesSvg.push(
         `<path d="${pathD}" fill="none" stroke="transparent" stroke-width="16" data-hit="curve" data-tag="${Number(curve.tag)}" data-obj-ids="${hitAttr}" pointer-events="${ptr}" />`,
@@ -734,8 +785,9 @@ export function renderViewport(dom, state) {
     const { obj, color, nx, ny, category } = entry;
 
     if (category === "adiabatic") {
-      const text = `${obj.name} · explicit q = 0`;
-      const boxW = Math.max(132, text.length * 6.1 + 14);
+      if (tight && ny > 0) continue; // Keep hatch marks; omit redundant bottom pill in tight panes
+      const text = compact ? "Insulated · q = 0" : `${obj.name} · explicit q = 0`;
+      const boxW = Math.max(compact ? 108 : 132, text.length * (compact ? 6.6 : 6.1) + 14);
       const [lx, ly] = placeLabelBox(
         placedBoxes,
         avgX + nx * 24,
@@ -749,7 +801,7 @@ export function renderViewport(dom, state) {
         `<rect x="${(lx - boxW / 2).toFixed(1)}" y="${(ly - 10).toFixed(1)}" width="${boxW.toFixed(1)}" height="20" rx="4" fill="#f3f7f9" stroke="#adc0cc" stroke-width="1" pointer-events="none" />`,
       );
       overlaySvg.push(
-        `<text x="${lx.toFixed(1)}" y="${(ly + 3.5).toFixed(1)}" text-anchor="middle" font-size="10.5" font-weight="600" fill="${color}">${esc(text)}</text>`,
+        `<text x="${lx.toFixed(1)}" y="${(ly + 3.5).toFixed(1)}" text-anchor="middle" font-size="${compact ? 11.5 : 10.5}" font-weight="600" fill="${color}">${esc(text)}</text>`,
       );
     } else {
       const valueText =
@@ -762,14 +814,26 @@ export function renderViewport(dom, state) {
       const offsetY = category === "heat_flux" ? 44 : 26;
       const rawX = avgX + nx * (anchor === "middle" ? 18 : offsetX);
       const rawY = avgY + ny * (anchor === "middle" ? offsetY : 0);
-      const boxW = Math.max(valueText.length * 8.6, obj.name.length * 6.5) + 6;
-      const [lx, ly] = placeLabelBox(placedBoxes, rawX, rawY, boxW, 30, nx, ny, anchor);
-      overlaySvg.push(
-        `<text x="${lx.toFixed(1)}" y="${(ly - 2).toFixed(1)}" text-anchor="${anchor}" font-size="15" font-weight="750" fill="${color}">${esc(valueText)}</text>`,
+      const showSubName = !tight;
+      const boxW = Math.max(valueText.length * 8.6, showSubName ? obj.name.length * 6.5 : 0) + 6;
+      const [lx, ly] = placeLabelBox(
+        placedBoxes,
+        rawX,
+        rawY,
+        boxW,
+        showSubName ? 30 : 18,
+        nx,
+        ny,
+        anchor,
       );
       overlaySvg.push(
-        `<text x="${lx.toFixed(1)}" y="${(ly + 13).toFixed(1)}" text-anchor="${anchor}" font-size="11.5" font-weight="600" fill="${color}">${esc(obj.name)}</text>`,
+        `<text x="${lx.toFixed(1)}" y="${(ly - (showSubName ? 2 : -4)).toFixed(1)}" text-anchor="${anchor}" font-size="${compact ? 16 : 15}" font-weight="750" fill="${color}">${esc(valueText)}</text>`,
       );
+      if (showSubName) {
+        overlaySvg.push(
+          `<text x="${lx.toFixed(1)}" y="${(ly + 13).toFixed(1)}" text-anchor="${anchor}" font-size="${compact ? 12 : 11.5}" font-weight="600" fill="${color}">${esc(obj.name)}</text>`,
+        );
+      }
     }
   }
 
@@ -828,8 +892,10 @@ export function renderViewport(dom, state) {
       cls.obj.id === openPropTargetId;
     if (showBadge) {
       const subText = normalizeUnits(cls.obj.subtitle || "Contact");
-      const badgeText = `${cls.obj.name} · ${subText}`;
-      const boxW = Math.max(136, badgeText.length * 6.5 + 18);
+      const badgeText = compact
+        ? `${cls.obj.name} · ${subText.replace(/\s*W\/\(m²·K\)/, "")}`
+        : `${cls.obj.name} · ${subText}`;
+      const boxW = Math.max(compact ? 104 : 136, badgeText.length * (compact ? 7.2 : 6.5) + 18);
       const boxH = 24;
       const anchorY = showMarkers ? mid.y + 22 : mid.y;
 
