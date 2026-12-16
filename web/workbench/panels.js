@@ -987,6 +987,22 @@ function buildDemoDecisionCardHtml(demo, snapshot) {
     const prop = demo.pendingProposal;
     const curCalc = compute1DConduction(a, prop.current_h);
     const propCalc = compute1DConduction(a, prop.proposed_h);
+    if (!curCalc || !propCalc) {
+      return `
+        <div id="active-decision-card" class="decision-card">
+          <div class="kicker">Preview unavailable</div>
+          <h3>Analytical preview could not be computed</h3>
+          <p class="card-copy">
+            The requested conductance value is outside the evaluable 1D steady-conduction range.
+            Modify the value or decline to return to the baseline.
+          </p>
+          <div class="buttons">
+            <button type="button" class="p" data-demo-action="start-modify">Modify</button>
+            <button type="button" data-demo-action="decline-demo">Decline</button>
+          </div>
+        </div>
+      `;
+    }
     const pctR = ((propCalc.R_joint_K_W - curCalc.R_joint_K_W) / curCalc.R_joint_K_W) * 100;
     const rDir = propCalc.R_joint_K_W < curCalc.R_joint_K_W ? "falls" : "rises";
     const qDir = prop.proposed_h > prop.current_h ? "increases" : "decreases";

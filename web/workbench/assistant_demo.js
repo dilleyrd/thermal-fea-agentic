@@ -20,7 +20,16 @@ import {
 
 const ELIGIBLE_SAMPLE_KEYS = new Set(["wall", "wall_asymmetric"]);
 const CONDUCTANCE_UNIT = "W/(m²·K)";
+const MIN_CONDUCTANCE = 1e-3;
 const MAX_CONDUCTANCE = 1e6;
+
+// Strict numeric format: optional sign, either plain digits or standard 3-digit comma grouping,
+// optional decimal part, optional scientific exponent. Rejects ambiguous forms such as "1,5".
+const STRICT_NUMBER_RE = /^[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:e[+-]?\d+)?$/i;
+
+// Explicitly supported conductance unit spellings in W/(m²·K) only (case-sensitive W so kW/mW fail).
+const SUPPORTED_CONDUCTANCE_UNIT_RE =
+  /^W\s*\/\s*(?:\(\s*m(?:\^?2|²)\s*[·*.\s]?\s*K\s*\)|m(?:\^?2|²)\s*[·*.\s]?\s*K)$/;
 
 export const SCRIPTED_EXAMPLES = [
   "Would doubling the joint conductance reduce heat loss?",
@@ -214,6 +223,18 @@ export function compute1DConduction(model, h_W_m2K) {
   const T_left_joint = model.T_left_K - Q_signed * R_left;
   const T_right_joint = model.T_right_K + Q_signed * R_right;
 
+  if (
+    !isPosFinite(R_left) ||
+    !isPosFinite(R_right) ||
+    !isPosFinite(R_joint) ||
+    !isFiniteNum(Q_W) ||
+    !isFiniteNum(dT_joint_K) ||
+    !isFiniteNum(T_left_joint) ||
+    !isFiniteNum(T_right_joint)
+  ) {
+    return null;
+  }
+
   return {
     h_W_m2K,
     area_m2: A,
@@ -241,33 +262,50 @@ export function compute1DConduction(model, h_W_m2K) {
 }
 
 /**
- * Validate a proposed conductance value against positive finite bounds and baseline.
+ * Validate a proposed conductance value against strict numeric format, positive
+ * finite bounds, analytical evaluability, and baseline difference (WB-06, WB-08).
  */
-export function validateConductanceInput(rawInput, baselineH) {
-  const cleaned = String(rawInput ?? "").trim().replaceAll(",", "");
-  if (!cleaned) {
+export function validateConductanceInput(rawInput, baselineH, analyticalModel = null) {
+  const raw = String(rawInput ?? "").trim();
+  if (!raw) {
     return {
       ok: false,
       error: `Enter a positive finite conductance in ${CONDUCTANCE_UNIT}.`,
     };
   }
+  if (!STRICT_NUMBER_RE.test(raw)) {
+    const commaHint = raw.includes(",")
+      ? " Use a decimal point (e.g. 1.5) or standard thousands commas (e.g. 1,500)."
+      : "";
+    return {
+      ok: false,
+      error: `"${raw}" is not a valid conductance number.${commaHint} Enter a value in ${CONDUCTANCE_UNIT}.`,
+    };
+  }
+  const cleaned = raw.replaceAll(",", "");
   const value = Number(cleaned);
   if (!Number.isFinite(value)) {
     return {
       ok: false,
-      error: `"${cleaned}" is not a finite number. Enter a positive conductance in ${CONDUCTANCE_UNIT}.`,
+      error: `"${raw}" is not a finite number. Enter a positive conductance in ${CONDUCTANCE_UNIT}.`,
     };
   }
   if (value <= 0) {
     return {
       ok: false,
-      error: `Conductance must be strictly positive (> 0 ${CONDUCTANCE_UNIT}); got ${cleaned}.`,
+      error: `Conductance must be strictly positive (> 0 ${CONDUCTANCE_UNIT}); got ${raw}.`,
     };
   }
-  if (value > MAX_CONDUCTANCE) {
+  if (value < MIN_CONDUCTANCE || value > MAX_CONDUCTANCE) {
     return {
       ok: false,
-      error: `Enter a conductance up to ${formatNumber(MAX_CONDUCTANCE, 7)} ${CONDUCTANCE_UNIT}.`,
+      error: `Enter a conductance between ${MIN_CONDUCTANCE} and ${formatNumber(MAX_CONDUCTANCE, 7)} ${CONDUCTANCE_UNIT}; got ${raw}.`,
+    };
+  }
+  if (analyticalModel && !compute1DConduction(analyticalModel, value)) {
+    return {
+      ok: false,
+      error: `Conductance ${raw} ${CONDUCTANCE_UNIT} cannot be evaluated cleanly in the 1D analytical model. Enter a value between ${MIN_CONDUCTANCE} and ${formatNumber(MAX_CONDUCTANCE, 7)} ${CONDUCTANCE_UNIT}.`,
     };
   }
   if (isPosFinite(baselineH) && Math.abs(value - baselineH) <= Math.max(1e-9, baselineH * 1e-9)) {
@@ -478,23 +516,34 @@ function findMentionedObject(textLower, snapshot) {
   return null;
 }
 
+/**
+ * Parse only explicitly supported conductance preview requests with omitted or
+ * W/(m²·K) units (WB-06). Returns `{ token }` on an explicit conductance request
+ * with valid/omitted unit, or `null` for unsupported targets/units so callers
+ * fall back cleanly.
+ */
 function extractSetConductanceToken(rawText) {
-  const lower = rawText.toLowerCase();
-  const explicitMatch = lower.match(
-    /(?:\bset\b|\bchange\b|\btry\b|\bmodify\b|\bpreview\b)\s+(?:joint\s+)?(?:conductance|h)\s*(?:to|=|:)?\s*([^\s;?!]+)/i,
+  const trimmed = String(rawText ?? "").trim().replace(/[.?!]+$/, "").trim();
+  const explicitMatch = trimmed.match(
+    /^(?:set|change|try|modify|preview)\s+(?:the\s+)?(?:(?:joint|contact)\s+)?(?:conductance(?:\s+h)?|h)\s*(?:to|=|:)\s*(.+)$/i,
   );
-  if (explicitMatch) {
-    return explicitMatch[1].replace(/[.,]+$/, "");
+  const eqMatch = trimmed.match(/^h\s*=\s*(.+)$/i);
+  const rhs = (explicitMatch ? explicitMatch[1] : eqMatch ? eqMatch[1] : "").trim();
+  if (!rhs) return null;
+
+  const parts = rhs.match(/^([^\s]+)(?:\s+(.+))?$/);
+  if (!parts) return null;
+  const valueToken = parts[1];
+  const unitPart = (parts[2] || "").trim();
+
+  if (unitPart && !SUPPORTED_CONDUCTANCE_UNIT_RE.test(unitPart)) {
+    return { unsupportedUnit: true };
   }
-  const eqMatch = lower.match(/\bh\s*=\s*([^\s;?!]+)/i);
-  if (eqMatch) {
-    return eqMatch[1].replace(/[.,]+$/, "");
+  // Reject glued non-W/(m²·K) unit suffixes (e.g. "1.5kW/(m²·K)", "320K", "15mm")
+  if (!unitPart && /[a-z°µ]/i.test(valueToken) && !/^(?:nan|inf|infinity|[+-]?(?:\d+(?:\.\d+)?)e[+-]?\d+)$/i.test(valueToken)) {
+    return { unsupportedUnit: true };
   }
-  const numMatch = rawText.match(/[+-]?\d[\d,]*(?:\.\d+)?/);
-  if (numMatch && /\b(conductance|w\/\(m|set|try|change|h\b)/i.test(rawText)) {
-    return numMatch[0];
-  }
-  return null;
+  return { token: valueToken };
 }
 
 /**
@@ -533,6 +582,7 @@ export function generateAssistantReply({
     /\b(explain|what\s+is|describe|tell\s+me\s+about|inspect|this|selection|part|attached|property|properties)\b/i.test(
       lower,
     ) &&
+    !/^\s*(?:set|change|modify|update|make|adjust)\b/i.test(lower) &&
     !/\b(set\s+h|conductance\s+to|improve\s+the\s+joint|doubl|halv)\b/i.test(lower)
   ) {
     const extraNote =
@@ -547,19 +597,27 @@ export function generateAssistantReply({
     };
   }
 
-  // 3. Explicit numeric conductance request ("Set h to 1500", "Set h to -50", "Set h to NaN", etc.)
-  const token = extractSetConductanceToken(trimmed);
-  if (token !== null) {
+  // 3. Explicit numeric conductance request ("Set h to 1500", "Set h to 1500 W/(m²·K)", etc.)
+  const parsedCond = extractSetConductanceToken(trimmed);
+  if (parsedCond?.unsupportedUnit) {
+    return {
+      kind: "unsupported",
+      offerExamples: true,
+      text: "This is a guided demo with scripted replies (no live AI). Conductance previews accept values in W/(m²·K) only (for example, “Set h to 1500” or “Set h to 1500 W/(m²·K)”).",
+    };
+  }
+  if (parsedCond?.token != null) {
     if (!analytical) {
       return {
         kind: "unavailable",
         text: "Cannot prepare a conductance preview because analytical 1D inputs are unavailable on this model.",
       };
     }
-    const check = validateConductanceInput(token, baselineH);
+    const check = validateConductanceInput(parsedCond.token, baselineH, analytical);
     if (!check.ok) {
       return {
         kind: "validation_error",
+        offerExamples: true,
         text: check.error,
       };
     }
@@ -639,11 +697,13 @@ export function generateAssistantReply({
     };
   }
 
-  // 7. Explain attached/mentioned/selected object
-  const targetObj =
-    attachedObject ||
-    findMentionedObject(lower, snapshot) ||
-    (/\b(select|this|explain|inspect|part|object)\b/i.test(lower) ? selectedObject : null);
+  // 7. Explain attached/mentioned/selected object (never treat unsupported edit commands as explanations)
+  const isUnsupportedEditCommand = /^\s*(?:set|change|modify|update|make|adjust)\b/i.test(trimmed);
+  const targetObj = isUnsupportedEditCommand
+    ? null
+    : attachedObject ||
+      findMentionedObject(lower, snapshot) ||
+      (/\b(select|this|explain|inspect|part|object)\b/i.test(lower) ? selectedObject : null);
 
   if (targetObj) {
     return {
@@ -702,7 +762,11 @@ export function submitUserMessage(
   };
 
   if (reply.kind === "clarify") {
+    // WB-07: Starting a new investigation clears any prior demo comparison state.
     next.phase = "clarify";
+    next.pendingProposal = null;
+    next.demoApplied = null;
+    next.comparison = null;
     next.activity.push(makeActivity("You", `Asked: “${trimmed}” — requested clarification.`));
     return next;
   }
@@ -722,7 +786,10 @@ export function submitUserMessage(
       sampleProposalId: isSample ? sampleProp.proposalId : null,
       baseRevision: sampleProp.baseRevision,
     };
+    // WB-07: Starting a new proposal preview clears any prior applied/compared demo state.
     next.pendingProposal = draft;
+    next.demoApplied = null;
+    next.comparison = null;
 
     // Asymmetric wall: require explicit top-edge assumption before conductance review
     if (
@@ -789,6 +856,8 @@ export function chooseClarificationGoal(demoState, snapshot, goal) {
     editing: false,
     editError: null,
     pendingProposal: draft,
+    demoApplied: null,
+    comparison: null,
     phase: needsCoverage ? "coverage" : "review",
     topEdgeAssumption: needsCoverage ? "pending" : demoState.topEdgeAssumption,
     messages: [
@@ -809,12 +878,20 @@ export function chooseClarificationGoal(demoState, snapshot, goal) {
 export function updateDraftConductance(demoState, rawValue) {
   if (!demoState || !demoState.pendingProposal || !demoState.analytical) return demoState;
   const baseH = demoState.analytical.baseline_h_W_m2K;
-  const check = validateConductanceInput(rawValue, baseH);
+  const check = validateConductanceInput(rawValue, baseH, demoState.analytical);
   if (!check.ok) {
     return {
       ...demoState,
       editing: true,
       editError: check.error,
+    };
+  }
+  const previewCalc = compute1DConduction(demoState.analytical, check.value);
+  if (!previewCalc) {
+    return {
+      ...demoState,
+      editing: true,
+      editError: `Conductance ${rawValue} ${CONDUCTANCE_UNIT} cannot be evaluated cleanly in the 1D analytical model.`,
     };
   }
   const nextProp = {
@@ -832,7 +909,7 @@ export function updateDraftConductance(demoState, rawValue) {
       ...demoState.messages,
       makeMessage(
         "assistant",
-        `Demo preview updated to ${formatNumber(check.value, 6)} ${CONDUCTANCE_UNIT}. Joint resistance changes to ${(1 / (check.value * demoState.analytical.area_m2)).toFixed(3)} K/W; heat rate would ${dir}. Source study remains unchanged.`,
+        `Demo preview updated to ${formatNumber(check.value, 6)} ${CONDUCTANCE_UNIT}. Joint resistance changes to ${previewCalc.R_joint_K_W.toFixed(3)} K/W; heat rate would ${dir}. Source study remains unchanged.`,
       ),
     ],
     activity: [
@@ -893,6 +970,8 @@ export function declineDemoProposal(demoState) {
     editing: false,
     editError: null,
     pendingProposal: null,
+    demoApplied: null,
+    comparison: null,
     messages: [
       ...demoState.messages,
       makeMessage(

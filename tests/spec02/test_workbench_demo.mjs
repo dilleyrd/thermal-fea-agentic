@@ -1,0 +1,538 @@
+/**
+ * Dependency-free Node regression tests for ThermalFEA Workbench Increment 2A
+ * (`web/workbench/assistant_demo.js`).
+ *
+ * Run with:
+ *   node --test tests/spec02/test_workbench_demo.mjs
+ */
+
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import {
+  applyDemoProposal,
+  chooseClarificationGoal,
+  compute1DConduction,
+  createInitialDemoState,
+  declineDemoProposal,
+  extractAnalyticalModel,
+  generateAssistantReply,
+  isDemoEligible,
+  resolveTopEdgeCoverage,
+  runDemoComparison,
+  submitUserMessage,
+  undoDemoChange,
+  updateDraftConductance,
+  validateConductanceInput,
+} from "../../web/workbench/assistant_demo.js";
+
+function approx(actual, expected, tol = 1e-4, label = "") {
+  assert.ok(
+    typeof actual === "number" && Number.isFinite(actual) && Math.abs(actual - expected) <= tol,
+    `${label}: expected ${expected} ± ${tol}, got ${actual}`,
+  );
+}
+
+function makeWallSnapshot({
+  sourceKind = "sample",
+  sampleKey = "wall",
+  modelName = "Two slabs",
+  revision = 6,
+  wLeft = 0.01,
+  wRight = 0.01,
+  height = 0.1,
+  depth = 0.1,
+  kLeft = 10.0,
+  kRight = 10.0,
+  matLeft = "Slab k10",
+  matRight = "Slab k10",
+  tHot = 400.0,
+  tCold = 300.0,
+  h = 1000.0,
+  proposedH = 2000.0,
+  uncoveredTop = false,
+} = {}) {
+  const area = height * depth;
+  const source =
+    sourceKind === "sample"
+      ? { kind: "sample", sample_key: sampleKey, label: modelName }
+      : { kind: sourceKind, label: modelName, path: `C:/tmp/${modelName}.tfea` };
+
+  const objects = [
+    {
+      id: "part-hot-uid",
+      group: "Parts",
+      name: "HotSlab",
+      kind: "Part",
+      status: "resolved",
+      meta: {
+        width_m: wLeft,
+        height_m: height,
+        depth_m: depth,
+        bbox_m: [0, 0, wLeft, height],
+        section_area_m2: wLeft * height,
+        material: matLeft,
+        k_W_mK: kLeft,
+      },
+      inspector: [
+        { label: "Dimensions (x × y)", value: `${wLeft * 1000} × ${height * 1000} mm` },
+        { label: "Material", value: `${matLeft} (${kLeft} W/(m·K))` },
+      ],
+    },
+    {
+      id: "part-cold-uid",
+      group: "Parts",
+      name: "ColdSlab",
+      kind: "Part",
+      status: "resolved",
+      meta: {
+        width_m: wRight,
+        height_m: height,
+        depth_m: depth,
+        bbox_m: [wLeft, 0, wLeft + wRight, height],
+        section_area_m2: wRight * height,
+        material: matRight,
+        k_W_mK: kRight,
+      },
+      inspector: [
+        { label: "Dimensions (x × y)", value: `${wRight * 1000} × ${height * 1000} mm` },
+        { label: "Material", value: `${matRight} (${kRight} W/(m·K))` },
+      ],
+    },
+    {
+      id: "contact-joint-uid",
+      group: "Interfaces",
+      name: "Joint",
+      kind: "Contact",
+      status: "resolved",
+      meta: {
+        conductance_W_m2K: h,
+        area_m2: area,
+        resistance_K_W: 1 / (h * area),
+        between: ["HotSlab", "ColdSlab"],
+      },
+      inspector: [
+        { label: "Connected parts", value: "HotSlab ↔ ColdSlab" },
+        { label: "Physical area", value: area, unit: "m²", kind: "number" },
+        { label: "Conductance h", value: h, unit: "W/(m²·K)", kind: "number" },
+      ],
+    },
+    {
+      id: "bc-hot-uid",
+      group: "Loads & conditions",
+      name: "Hot face",
+      kind: "Fixed temperature",
+      status: "resolved",
+      meta: {
+        bc_kind: "FixedTemperature",
+        active: true,
+        temperature_K: tHot,
+        area_m2: area,
+        owners: ["HotSlab"],
+        side: "Left",
+      },
+      inspector: [{ label: "Temperature", value: tHot, si_K: tHot, unit: "K", kind: "temperature" }],
+    },
+    {
+      id: "bc-cold-uid",
+      group: "Loads & conditions",
+      name: "Cold face",
+      kind: "Fixed temperature",
+      status: "resolved",
+      meta: {
+        bc_kind: "FixedTemperature",
+        active: true,
+        temperature_K: tCold,
+        area_m2: area,
+        owners: ["ColdSlab"],
+        side: "Right",
+      },
+      inspector: [
+        { label: "Temperature", value: tCold, si_K: tCold, unit: "K", kind: "temperature" },
+      ],
+    },
+    {
+      id: "bc-bot-uid",
+      group: "Loads & conditions",
+      name: "Insulated edge 1",
+      kind: "Explicit adiabatic",
+      status: "resolved",
+      meta: {
+        bc_kind: "Adiabatic",
+        active: true,
+        area_m2: (wLeft + wRight) * depth,
+        owners: ["HotSlab", "ColdSlab"],
+        side: "Bottom",
+      },
+      inspector: [{ label: "Heat flux", value: 0, unit: "W/m²", kind: "number" }],
+    },
+  ];
+
+  if (uncoveredTop) {
+    objects.push(
+      {
+        id: "uncovered:exterior:3",
+        group: "Uncovered exteriors",
+        name: "Top · HotSlab (c3)",
+        kind: "Uncovered exterior (implicit zero-flux)",
+        status: "implicit_zero_flux",
+        meta: { side: "Top", owner: "HotSlab" },
+        inspector: [{ label: "Thermal treatment", value: "Implicit zero-flux (no active BC assigned)" }],
+      },
+      {
+        id: "uncovered:exterior:7",
+        group: "Uncovered exteriors",
+        name: "Top · ColdSlab (c7)",
+        kind: "Uncovered exterior (implicit zero-flux)",
+        status: "implicit_zero_flux",
+        meta: { side: "Top", owner: "ColdSlab" },
+        inspector: [{ label: "Thermal treatment", value: "Implicit zero-flux (no active BC assigned)" }],
+      },
+    );
+  } else {
+    objects.push({
+      id: "bc-top-uid",
+      group: "Loads & conditions",
+      name: "Insulated edge 2",
+      kind: "Explicit adiabatic",
+      status: "resolved",
+      meta: {
+        bc_kind: "Adiabatic",
+        active: true,
+        area_m2: (wLeft + wRight) * depth,
+        owners: ["HotSlab", "ColdSlab"],
+        side: "Top",
+      },
+      inspector: [{ label: "Heat flux", value: 0, unit: "W/m²", kind: "number" }],
+    });
+  }
+
+  return {
+    meta: {
+      schema_version: "workbench-snapshot/1",
+      model_name: modelName,
+      analysis: "planar",
+      solution_kind: "steady",
+      depth_m: depth,
+      source,
+      counts: {
+        parts: 2,
+        contacts: 1,
+        bcs: uncoveredTop ? 3 : 4,
+        uncovered_exteriors: uncoveredTop ? 2 : 0,
+        uncovered_edge_groups: uncoveredTop ? 1 : 0,
+      },
+    },
+    geometry: { build_id: "build-test-0001" },
+    objects,
+    study: {
+      present: sourceKind !== "tfea",
+      revision,
+      open_proposals:
+        sourceKind === "tfea"
+          ? []
+          : [
+              {
+                id: "prop-sample-1",
+                title: `Change Joint conductance ${h} -> ${proposedH} W/(m^2 K)`,
+                status: "proposed",
+                base_revision: revision,
+                targets: [
+                  {
+                    object_id: "contact-joint-uid",
+                    contact: "Joint",
+                    current_W_m2K: h,
+                    proposed_W_m2K: proposedH,
+                  },
+                ],
+              },
+            ],
+      proposals: [],
+    },
+  };
+}
+
+function makeAsymmetricSnapshot() {
+  return makeWallSnapshot({
+    sourceKind: "sample",
+    sampleKey: "wall_asymmetric",
+    modelName: "Asymmetric wall",
+    revision: 5,
+    wLeft: 0.015,
+    wRight: 0.025,
+    height: 0.08,
+    depth: 0.05,
+    kLeft: 45.0,
+    kRight: 2.5,
+    matLeft: "Carbon steel",
+    matRight: "Ceramic tile",
+    tHot: 450.0,
+    tCold: 290.0,
+    h: 600.0,
+    proposedH: 1200.0,
+    uncoveredTop: true,
+  });
+}
+
+test("analytical 1D reference calculations match independent checks for both walls", () => {
+  const mRef = extractAnalyticalModel(makeWallSnapshot());
+  const mAsym = extractAnalyticalModel(makeAsymmetricSnapshot());
+  assert.ok(mRef, "reference analytical model extracted");
+  assert.ok(mAsym, "asymmetric analytical model extracted");
+
+  // Reference wall: baseline (1000), modified (1500), doubled (2000)
+  const r1000 = compute1DConduction(mRef, 1000);
+  approx(r1000.R_joint_K_W, 0.1, 1e-6, "ref 1000 R_joint");
+  approx(r1000.R_total_K_W, 0.3, 1e-6, "ref 1000 R_total");
+  approx(r1000.Q_W, 333.333333, 1e-4, "ref 1000 Q");
+  approx(r1000.dT_joint_K, 33.333333, 1e-4, "ref 1000 dT");
+
+  const r1500 = compute1DConduction(mRef, 1500);
+  approx(r1500.R_joint_K_W, 0.066667, 1e-5, "ref 1500 R_joint");
+  approx(r1500.R_total_K_W, 0.266667, 1e-5, "ref 1500 R_total");
+  approx(r1500.Q_W, 375.0, 1e-6, "ref 1500 Q");
+  approx(r1500.dT_joint_K, 25.0, 1e-6, "ref 1500 dT");
+
+  const r2000 = compute1DConduction(mRef, 2000);
+  approx(r2000.R_joint_K_W, 0.05, 1e-6, "ref 2000 R_joint");
+  approx(r2000.R_total_K_W, 0.25, 1e-6, "ref 2000 R_total");
+  approx(r2000.Q_W, 400.0, 1e-6, "ref 2000 Q");
+  approx(r2000.dT_joint_K, 20.0, 1e-6, "ref 2000 dT");
+
+  // Asymmetric wall: baseline (600), doubled (1200)
+  const a600 = compute1DConduction(mAsym, 600);
+  approx(a600.R_joint_K_W, 0.416667, 1e-5, "asym 600 R_joint");
+  approx(a600.R_total_K_W, 3.0, 1e-6, "asym 600 R_total");
+  approx(a600.Q_W, 53.333333, 1e-4, "asym 600 Q");
+  approx(a600.dT_joint_K, 22.222222, 1e-4, "asym 600 dT");
+
+  const a1200 = compute1DConduction(mAsym, 1200);
+  approx(a1200.R_joint_K_W, 0.208333, 1e-5, "asym 1200 R_joint");
+  approx(a1200.R_total_K_W, 2.791667, 1e-5, "asym 1200 R_total");
+  approx(a1200.Q_W, 57.313433, 1e-3, "asym 1200 Q");
+  approx(a1200.dT_joint_K, 11.940299, 1e-3, "asym 1200 dT");
+});
+
+test("demo eligibility is gated strictly on built-in sample metadata", () => {
+  assert.equal(isDemoEligible(makeWallSnapshot()), true);
+  assert.equal(isDemoEligible(makeAsymmetricSnapshot()), true);
+
+  const importedTfea = makeWallSnapshot({
+    sourceKind: "tfea",
+    modelName: "Reference wall",
+  });
+  const importedStudy = makeWallSnapshot({
+    sourceKind: "tfstudy",
+    modelName: "Reference wall",
+  });
+  assert.equal(isDemoEligible(importedTfea), false);
+  assert.equal(isDemoEligible(importedStudy), false);
+  assert.equal(createInitialDemoState(importedTfea), null);
+});
+
+test("WB-06: rejects unsupported targets, mismatched units, and ambiguous commas", () => {
+  const snap = makeWallSnapshot();
+  const demo = createInitialDemoState(snap, { seeded: false });
+  const coldFace = snap.objects.find((o) => o.name === "Cold face");
+
+  const unsupportedCases = [
+    "Set cold face to 320 K",
+    "Set the wall thickness to 15 mm",
+    "Set h to 1.5 kW/(m²·K)",
+    "Set h to 1.5kW/(m²·K)",
+    "Set h to 320 K",
+    "Set this to 320 K",
+  ];
+  for (const prompt of unsupportedCases) {
+    const reply = generateAssistantReply({
+      message: prompt,
+      attachedObject: coldFace,
+      selectedObject: coldFace,
+      snapshot: snap,
+      demoState: demo,
+    });
+    assert.equal(reply.kind, "unsupported", `expected unsupported for "${prompt}", got ${reply.kind}`);
+    const after = submitUserMessage(demo, {
+      message: prompt,
+      attachedObject: coldFace,
+      selectedObject: coldFace,
+      snapshot: snap,
+    });
+    assert.equal(after.pendingProposal, null, `"${prompt}" must not create a conductance preview`);
+    assert.equal(after.phase, "ready");
+  }
+
+  // Ambiguous decimal comma "1,5" must never become 15
+  assert.equal(validateConductanceInput("1,5", 1000, demo.analytical).ok, false);
+  const commaReply = generateAssistantReply({
+    message: "Set h to 1,5",
+    snapshot: snap,
+    demoState: demo,
+  });
+  assert.equal(commaReply.kind, "validation_error");
+  const afterComma = submitUserMessage(demo, { message: "Set h to 1,5", snapshot: snap });
+  assert.equal(afterComma.pendingProposal, null);
+
+  // Explicitly supported conductance requests and W/(m²·K) units succeed as preview only
+  for (const goodPrompt of [
+    "Set h to 1500",
+    "Set h to 1,500",
+    "Set h to 1500 W/(m²·K)",
+    "Set joint conductance to 1500 W/(m^2 K)",
+    "h = 1500",
+  ]) {
+    const reply = generateAssistantReply({
+      message: goodPrompt,
+      snapshot: snap,
+      demoState: demo,
+    });
+    assert.equal(reply.kind, "prepare_proposal", `expected preview for "${goodPrompt}"`);
+    assert.equal(reply.proposed_h, 1500);
+  }
+});
+
+test("WB-07: starting a new investigation clears previous analytical comparison state", () => {
+  const snap = makeWallSnapshot();
+  let st = createInitialDemoState(snap, { seeded: true });
+
+  // 1. Apply 2000 conductance proposal and run comparison
+  st = applyDemoProposal(st);
+  st = runDemoComparison(st);
+  assert.equal(st.phase, "compared");
+  assert.ok(st.demoApplied);
+  assert.ok(st.comparison);
+  approx(st.comparison.after.Q_W, 400.0, 1e-6, "initial 2000 comparison");
+
+  // Read-only question while compared keeps active comparison intact
+  const coldObj = snap.objects.find((o) => o.name === "ColdSlab");
+  const stAfterExplain = submitUserMessage(st, {
+    message: "Explain this selection",
+    attachedObject: coldObj,
+    selectedObject: coldObj,
+    snapshot: snap,
+  });
+  assert.equal(stAfterExplain.phase, "compared");
+  assert.ok(stAfterExplain.comparison);
+
+  // 2. Request "Set h to 1500" -> previous comparison and demoApplied must clear immediately
+  st = submitUserMessage(st, { message: "Set h to 1500", snapshot: snap });
+  assert.equal(st.phase, "review");
+  assert.equal(st.pendingProposal?.proposed_h, 1500);
+  assert.equal(st.demoApplied, null);
+  assert.equal(st.comparison, null);
+
+  // 3. Decline the new proposal -> no orphaned comparison or applied state remains
+  st = declineDemoProposal(st);
+  assert.equal(st.phase, "declined");
+  assert.equal(st.pendingProposal, null);
+  assert.equal(st.demoApplied, null);
+  assert.equal(st.comparison, null);
+
+  // Clarification ("Improve the joint") after a comparison also clears prior comparison
+  st = submitUserMessage(st, { message: "Set h to 2000", snapshot: snap });
+  st = applyDemoProposal(st);
+  st = runDemoComparison(st);
+  assert.ok(st.comparison);
+  st = submitUserMessage(st, { message: "Improve the joint", snapshot: snap });
+  assert.equal(st.phase, "clarify");
+  assert.equal(st.demoApplied, null);
+  assert.equal(st.comparison, null);
+});
+
+test("WB-08: extreme numerical inputs cannot produce a null analytical preview", () => {
+  const snap = makeWallSnapshot();
+  const st = createInitialDemoState(snap, { seeded: true });
+
+  for (const extreme of ["1e-310", "1e-20", "1e-4", "0", "-50", "NaN", "Infinity", "1e9"]) {
+    const check = validateConductanceInput(extreme, 1000, st.analytical);
+    assert.equal(check.ok, false, `expected validation rejection for ${extreme}`);
+
+    const afterMod = updateDraftConductance(st, extreme);
+    assert.equal(afterMod.editing, true, `Modify should stay in edit mode for ${extreme}`);
+    assert.ok(afterMod.editError, `Modify should show clear error for ${extreme}`);
+    assert.equal(afterMod.pendingProposal.proposed_h, 2000, `draft must remain valid for ${extreme}`);
+
+    const afterChat = submitUserMessage(createInitialDemoState(snap, { seeded: false }), {
+      message: `Set h to ${extreme}`,
+      snapshot: snap,
+    });
+    assert.equal(afterChat.pendingProposal, null, `chat must not create preview for ${extreme}`);
+  }
+
+  // Valid low conductance within bounds evaluates cleanly
+  const validLow = validateConductanceInput("0.01", 1000, st.analytical);
+  assert.equal(validLow.ok, true);
+  const calcLow = compute1DConduction(st.analytical, validLow.value);
+  assert.ok(calcLow && Number.isFinite(calcLow.R_joint_K_W) && Number.isFinite(calcLow.Q_W));
+});
+
+test("attachment independence and text-approval guardrails hold", () => {
+  const snap = makeWallSnapshot();
+  const st = createInitialDemoState(snap, { seeded: true });
+  const coldObj = snap.objects.find((o) => o.name === "ColdSlab");
+  const hotObj = snap.objects.find((o) => o.name === "HotSlab");
+
+  // Attached ColdSlab stays distinct from selected HotSlab and proposal target Joint
+  const reply = generateAssistantReply({
+    message: "Explain this selection",
+    attachedObject: coldObj,
+    selectedObject: hotObj,
+    snapshot: snap,
+    demoState: st,
+  });
+  assert.equal(reply.kind, "explain_object");
+  assert.ok(reply.text.includes("ColdSlab"));
+  assert.ok(!reply.text.includes("HotSlab"));
+  assert.equal(st.pendingProposal.targetName, "Joint");
+
+  // Typed approval / apply / decline / run comparison cannot mutate demo state
+  for (const cmd of ["approve", "apply", "accept", "decline", "run comparison", "undo"]) {
+    const guard = generateAssistantReply({
+      message: cmd,
+      snapshot: snap,
+      demoState: st,
+    });
+    assert.equal(guard.kind, "guardrail", `expected guardrail for "${cmd}"`);
+    const next = submitUserMessage(st, { message: cmd, snapshot: snap });
+    assert.equal(next.phase, "review");
+    assert.equal(next.demoApplied, null);
+    assert.equal(next.pendingProposal.proposed_h, 2000);
+  }
+});
+
+test("asymmetric wall enforces top-edge boundary assumption without altering source coverage", () => {
+  const snap = makeAsymmetricSnapshot();
+  let st = createInitialDemoState(snap, { seeded: true });
+
+  assert.equal(st.phase, "coverage");
+  assert.equal(st.topEdgeAssumption, "pending");
+  assert.equal(st.analytical.uncoveredObjs.length, 2);
+
+  // Leave unresolved stops guided comparison
+  st = resolveTopEdgeCoverage(st, snap, false);
+  assert.equal(st.phase, "coverage_stopped");
+  assert.equal(st.pendingProposal, null);
+  assert.equal(st.comparison, null);
+
+  // Clarifying goal while unresolved still routes through coverage first
+  st = chooseClarificationGoal(st, snap, "better_contact");
+  assert.equal(st.phase, "coverage");
+
+  // Assume insulation for this comparison proceeds, marks comparison assumption, leaves source uncovered
+  st = resolveTopEdgeCoverage(st, snap, true);
+  assert.equal(st.phase, "review");
+  assert.equal(st.topEdgeAssumption, "assumed_insulated");
+  st = applyDemoProposal(st);
+  st = runDemoComparison(st);
+  assert.equal(st.phase, "compared");
+  assert.equal(st.comparison.topEdgeAssumed, true);
+  approx(st.comparison.after.Q_W, 57.313433, 1e-3, "asymmetric comparison Q");
+  assert.equal(snap.meta.counts.uncovered_exteriors, 2);
+  assert.equal(snap.meta.counts.uncovered_edge_groups, 1);
+
+  // Undo restores clean ready state
+  st = undoDemoChange(st);
+  assert.equal(st.phase, "ready");
+  assert.equal(st.demoApplied, null);
+  assert.equal(st.comparison, null);
+});
