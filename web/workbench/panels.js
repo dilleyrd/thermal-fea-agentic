@@ -592,7 +592,7 @@ function buildProposalCardHtml(openProposal, wf, index) {
 
     const basisNote =
       t.resistance_basis ||
-      "Calculated contact property R = 1/(hA). Total wall resistance, heat rate, and ΔT require a finite-element solve.";
+      "Calculated contact property R = 1/(hA). Total wall resistance, heat rate, and ΔT require a separate thermal analysis (analytical or finite-element).";
 
     const locateLabel = targetName.toLowerCase() === "joint"
       ? "Locate joint"
@@ -809,7 +809,7 @@ export function renderStudyPane(dom, state) {
     const runRows = currentRuns
       .map(
         (r) => `<div class="prop-hist-item">
-          <span>${esc(r.label || r.run_id)}</span>
+          <span>${esc(r.label || r.run_id)}${r.variant ? ` (variant: ${esc(r.variant)})` : ""}</span>
           <span class="pill ${r.state === "complete" ? "pill-resolved" : "pill-unavail"}">${esc(r.state)}</span>
         </div>`,
       )

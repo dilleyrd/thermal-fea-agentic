@@ -224,7 +224,8 @@ def _proposal_resistance(target: dict[str, Any]) -> dict[str, Any]:
         "proposed_R_K_W": round(1.0 / (prop_h * area), 6),
         "resistance_basis": (
             "Calculated contact property R = 1/(hA). Total wall resistance, heat rate, "
-            "and temperature jump require a finite-element solve."
+            "and temperature jump require a separate thermal analysis (analytical or "
+            "finite-element)."
         ),
     }
 
@@ -453,6 +454,88 @@ def _study_state(
     }
 
 
+def _interpret_verdict(overall: Any) -> dict[str, str]:
+    """Map ``checks.overall_recommendation()`` status vocabulary conservatively (WB-05)."""
+    status = ""
+    if isinstance(overall, dict):
+        status = str(overall.get("status") or "").strip()
+    elif isinstance(overall, str):
+        status = overall.strip()
+
+    if status == "supported_within_evaluated_domain":
+        return {
+            "status": status,
+            "label": "supported within evaluated domain",
+            "owner": "Your judgment",
+            "tone": "teal",
+            "headline": "Requirements supported · acceptance pending",
+            "summary": (
+                "Automated checks are supported within the evaluated domain; "
+                "engineering acceptance is reserved for the analyst."
+            ),
+            "next_action": (
+                "Review the evidence and record your judgment in the desktop application."
+            ),
+            "eval_note": "Supported",
+        }
+    if status == "criterion_exceeded":
+        return {
+            "status": status,
+            "label": "criterion exceeded",
+            "owner": "Criterion exceeded",
+            "tone": "red",
+            "headline": "Requirement criterion exceeded",
+            "summary": "One or more evaluated requirements failed on the current baseline run.",
+            "next_action": "Inspect exceeded criteria and revise the design in ThermalFEA.",
+            "eval_note": "Exceeded",
+        }
+    if status == "insufficient_evidence":
+        return {
+            "status": status,
+            "label": "insufficient evidence",
+            "owner": "Insufficient evidence",
+            "tone": "amber",
+            "headline": "Insufficient verification evidence",
+            "summary": (
+                "Required checks, measurements, or verification evidence are missing, "
+                "failed, or unresolved."
+            ),
+            "next_action": (
+                "Resolve missing or failed verification evidence before accepting the result."
+            ),
+            "eval_note": "Insufficient",
+        }
+    if status == "nominal_only":
+        return {
+            "status": status,
+            "label": "nominal only",
+            "owner": "Nominal only",
+            "tone": "amber",
+            "headline": "Nominal pass · margin unresolved",
+            "summary": (
+                "Nominal values meet limits, but numerical uncertainty leaves margin unresolved."
+            ),
+            "next_action": (
+                "Reduce numerical uncertainty or review the unresolved margin in ThermalFEA."
+            ),
+            "eval_note": "Nominal only",
+        }
+    shown = status or "missing"
+    return {
+        "status": shown,
+        "label": f"unrecognized ({shown})",
+        "owner": "Unverified verdict",
+        "tone": "amber",
+        "headline": "Verdict status unrecognized",
+        "summary": (
+            f"Recorded verdict status {shown!r} is not recognized; treat the automated "
+            "evaluation as unverified."
+        ),
+        "next_action": "Inspect the verdict record in ThermalFEA before accepting.",
+        "eval_note": "Unverified",
+    }
+
+
 def _derive_workflow(
     *,
     present: bool,
@@ -499,12 +582,11 @@ def _derive_workflow(
             "stages": stages,
         }
 
-    # Baseline runs determine current solve status; latest run supersedes earlier failures.
+    # Only baseline runs (variant is None) establish baseline solve/evaluation status (WB-05).
     baseline_runs = [r for r in current_runs if r.get("variant") is None]
-    active_runs = [r for r in current_runs if r.get("state") in _ACTIVE_RUN_STATES]
-    latest_baseline = baseline_runs[-1] if baseline_runs else (
-        current_runs[-1] if current_runs else None
-    )
+    variant_runs = [r for r in current_runs if r.get("variant") is not None]
+    active_baseline_runs = [r for r in baseline_runs if r.get("state") in _ACTIVE_RUN_STATES]
+    latest_baseline = baseline_runs[-1] if baseline_runs else None
     latest_state = str(latest_baseline.get("state") or "") if latest_baseline else ""
     latest_verdict = (
         next((v for v in current_verdicts if v["run_id"] == latest_baseline["run_id"]), None)
@@ -512,15 +594,20 @@ def _derive_workflow(
         else None
     )
     latest_disp = latest_verdict.get("disposition") if latest_verdict else None
+    verdict_info = _interpret_verdict(latest_verdict.get("overall")) if latest_verdict else None
 
     # Determine active stage, owner, tone, headline, summary, next_action.
-    if active_runs:
+    if active_baseline_runs:
         active_stage = "solve"
         owner = "Solver active"
         tone = "blue"
-        st_word = "queued" if all(r.get("state") == "queued" for r in active_runs) else "running"
-        headline = f"Solve {st_word} ({len(active_runs)} job)"
-        summary = "A solver job is recorded on the current revision."
+        st_word = (
+            "queued"
+            if all(r.get("state") == "queued" for r in active_baseline_runs)
+            else "running"
+        )
+        headline = f"Solve {st_word} ({len(active_baseline_runs)} job)"
+        summary = "A solver job is recorded on the current baseline revision."
         next_action = "Wait for the job to finish in ThermalFEA, then refresh."
     elif open_proposals or open_decisions:
         active_stage = "review"
@@ -550,43 +637,77 @@ def _derive_workflow(
         summary = (
             f"{err_msg} Do not rely on older results for this revision."
             if err_msg
-            else "No valid solved result exists for the current revision."
+            else "No valid solved result exists for the current baseline revision."
         )
         next_action = "Inspect the error and rerun from the desktop application."
     elif latest_state == "complete":
         active_stage = "evaluate"
-        if latest_verdict is None:
+        if latest_verdict is None or verdict_info is None:
             owner = "Your evaluation"
             tone = "teal"
             headline = "Solve complete · not yet verified"
             summary = (
-                "A solved run exists for the current revision, with no requirement verdict yet."
+                "A solved baseline run exists for the current revision, with no requirement "
+                "verdict yet."
             )
             next_action = "Run verification and requirement checks before accepting the result."
-        else:
-            overall = latest_verdict.get("overall") or {}
-            failed = bool(overall.get("failed") or overall.get("status") == "failed")
-            if latest_disp:
-                dec = str(latest_disp.get("decision") or "recorded").replace("_", " ")
-                owner = "Reviewed"
-                tone = "teal"
-                headline = f"Judgment recorded ({dec})"
-                summary = "Solved, verified against requirements, and reviewed by an analyst."
-                next_action = "Study evidence is complete for this revision."
-            elif failed:
-                owner = "Checks failed"
-                tone = "red"
-                headline = "Requirements not met"
-                summary = "The current run was evaluated and failed one or more requirements."
-                next_action = "Inspect failed checks and revise the design in ThermalFEA."
-            else:
-                owner = "Your judgment"
-                tone = "teal"
-                headline = "Requirements evaluated · acceptance pending"
-                summary = "Automated checks passed on the current run; human acceptance is pending."
-                next_action = (
-                    "Review the evidence and record your judgment in the desktop application."
+        elif latest_disp:
+            raw_dec = str(latest_disp.get("decision") or "").strip()
+            vlabel = verdict_info["label"]
+            if raw_dec == "accepted":
+                owner = "Accepted"
+                tone = (
+                    "teal"
+                    if verdict_info["status"] == "supported_within_evaluated_domain"
+                    else "amber"
                 )
+                headline = "Analyst accepted result"
+                summary = (
+                    f"Analyst recorded acceptance; automated recommendation was {vlabel}."
+                )
+                next_action = "Analyst disposition is recorded for this baseline revision."
+            elif raw_dec == "accepted_with_deviation":
+                owner = "Accepted with deviation"
+                tone = "amber"
+                headline = "Analyst accepted with deviation"
+                summary = (
+                    f"Analyst accepted with a recorded deviation; automated recommendation "
+                    f"was {vlabel}."
+                )
+                next_action = "Review the recorded deviation rationale in ThermalFEA."
+            elif raw_dec == "rejected":
+                owner = "Rejected"
+                tone = "red"
+                headline = "Analyst rejected result"
+                summary = (
+                    f"Analyst rejected this evaluation; automated recommendation was {vlabel}."
+                )
+                next_action = "Revise the model or investigation in ThermalFEA."
+            elif raw_dec == "needs_more_work":
+                owner = "Needs more work"
+                tone = "amber"
+                headline = "Analyst requested more work"
+                summary = (
+                    f"Analyst marked this evaluation as needing more work; automated "
+                    f"recommendation was {vlabel}."
+                )
+                next_action = "Complete the requested follow-up work in ThermalFEA."
+            else:
+                shown_dec = raw_dec or "unrecognized"
+                owner = "Disposition recorded"
+                tone = "amber"
+                headline = f"Analyst disposition unrecognized ({shown_dec})"
+                summary = (
+                    f"Recorded disposition {shown_dec!r} is unrecognized; automated "
+                    f"recommendation was {vlabel}."
+                )
+                next_action = "Inspect the analyst disposition in ThermalFEA."
+        else:
+            owner = verdict_info["owner"]
+            tone = verdict_info["tone"]
+            headline = verdict_info["headline"]
+            summary = verdict_info["summary"]
+            next_action = verdict_info["next_action"]
     elif stale_proposals:
         active_stage = "review"
         owner = "Out of date"
@@ -599,8 +720,14 @@ def _derive_workflow(
         owner = "Idle · ready"
         tone = "teal"
         headline = "Confirmed baseline · unsolved"
-        summary = "No pending proposals and no solver run on the current revision."
-        next_action = "Run a solve from the desktop application when ready."
+        if variant_runs:
+            summary = (
+                f"Baseline is unsolved ({len(variant_runs)} variant run(s) exist separately "
+                "and do not verify the baseline)."
+            )
+        else:
+            summary = "No pending proposals and no solver run on the current baseline revision."
+        next_action = "Run a baseline solve from the desktop application when ready."
     else:
         active_stage = "inspect"
         owner = "Draft model"
@@ -632,7 +759,7 @@ def _derive_workflow(
     else:
         review_state, review_note = "upcoming", "Pending"
 
-    if active_runs:
+    if active_baseline_runs:
         solve_state, solve_note = "current", "Active"
     elif latest_state in _BLOCKED_RUN_STATES:
         solve_state, solve_note = "current", "Blocked"
@@ -644,11 +771,19 @@ def _derive_workflow(
         solve_state, solve_note = "upcoming", "Pending"
 
     if latest_state == "complete" and latest_disp:
-        eval_state, eval_note = "complete", "Reviewed"
-    elif latest_state == "complete" and latest_verdict:
-        overall = latest_verdict.get("overall") or {}
-        failed = bool(overall.get("failed") or overall.get("status") == "failed")
-        eval_state, eval_note = "current", ("Failed" if failed else "Evaluated")
+        raw_dec = str(latest_disp.get("decision") or "").strip()
+        if raw_dec == "accepted":
+            eval_state, eval_note = "complete", "Accepted"
+        elif raw_dec == "accepted_with_deviation":
+            eval_state, eval_note = "complete", "With deviation"
+        elif raw_dec == "rejected":
+            eval_state, eval_note = "current", "Rejected"
+        elif raw_dec == "needs_more_work":
+            eval_state, eval_note = "current", "More work"
+        else:
+            eval_state, eval_note = "current", "Unverified"
+    elif latest_state == "complete" and verdict_info is not None:
+        eval_state, eval_note = "current", verdict_info["eval_note"]
     elif latest_state == "complete":
         eval_state, eval_note = "current", "Unverified"
     else:
@@ -1341,7 +1476,16 @@ def build_workbench_snapshot(
         uncovered_count=uncov_count,
     )
     runs = study_payload["runs"]
-    current_complete = [r for r in runs if r.get("current") and r.get("state") == "complete"]
+    current_complete = [
+        r
+        for r in runs
+        if r.get("current") and r.get("variant") is None and r.get("state") == "complete"
+    ]
+    variant_complete = [
+        r
+        for r in runs
+        if r.get("current") and r.get("variant") is not None and r.get("state") == "complete"
+    ]
     objects.append({
         "id": "results:summary",
         "id_kind": "derived",
@@ -1349,7 +1493,8 @@ def build_workbench_snapshot(
         "name": "FEM results",
         "kind": "Results",
         "subtitle": f"{len(current_complete)} current" if current_complete
-        else (f"{len(runs)} historical" if runs else "Unavailable"),
+        else (f"{len(variant_complete)} variant" if variant_complete
+              else (f"{len(runs)} historical" if runs else "Unavailable")),
         "swatch_color": "#008577" if current_complete else "#658392",
         "status": "resolved" if current_complete else "unavailable",
         "geometry_ref": None,
@@ -1358,7 +1503,11 @@ def build_workbench_snapshot(
                 "Current solved runs",
                 len(current_complete) if current_complete else None,
                 kind="number",
-                reason="No completed finite-element run exists for the current revision",
+                reason=(
+                    f"Baseline is unsolved ({len(variant_complete)} variant run(s) recorded)"
+                    if variant_complete
+                    else "No completed finite-element run exists for the current baseline revision"
+                ),
             ),
             _field(
                 "Field visualization",

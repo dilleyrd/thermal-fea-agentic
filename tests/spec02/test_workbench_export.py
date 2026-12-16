@@ -19,7 +19,7 @@ from thermalfea.core.functions import Constant, Expression
 from thermalfea.model.bcs import Adiabatic
 from thermalfea.model.selections import Fingerprint, Selection
 from thermalfea.model.serialize import to_json
-from thermalfea.study import cli, jobs, open_study, record, workbench
+from thermalfea.study import checks, cli, jobs, open_study, record, workbench
 from thermalfea.study.record import physical_digest
 from thermalfea.study.samples import SAMPLES, build_sample, build_two_slab_wall
 from thermalfea.study.workbench import (
@@ -534,12 +534,13 @@ def test_wb02_workflow_and_evidence_honesty(tmp_path: Path) -> None:
             "completed": 20.0,
         },
     }
+    old_rows = [{"requirement": "Energy balance", "status": "passed"}]
     sd_c["verdicts"] = [
         {
             "id": "ver-old",
             "run_id": "run-old",
-            "overall": {"status": "passed", "failed": False},
-            "rows": [{"name": "Energy balance", "passed": True}],
+            "overall": checks.overall_recommendation(old_rows),
+            "rows": old_rows,
         }
     ]
     snap_c = build_workbench_snapshot(
@@ -757,6 +758,8 @@ def test_ux08_and_ux09_calculated_resistance_and_objectives(tmp_path: Path) -> N
     assert target_wall["current_R_K_W"] == pytest.approx(0.1)
     assert target_wall["proposed_R_K_W"] == pytest.approx(0.05)
     assert isinstance(target_wall["resistance_basis"], str) and target_wall["resistance_basis"]
+    assert "analytical or finite-element" in target_wall["resistance_basis"]
+    assert "require a finite-element solve" not in target_wall["resistance_basis"].lower()
 
     snap_asym = export_sample_snapshot("wall_asymmetric")
     obj_asym = snap_asym["study"]["objective"]
@@ -765,6 +768,8 @@ def test_ux08_and_ux09_calculated_resistance_and_objectives(tmp_path: Path) -> N
     assert target_asym["current_R_K_W"] == pytest.approx(1.0 / (600.0 * 0.004), abs=1e-5)
     assert target_asym["proposed_R_K_W"] == pytest.approx(1.0 / (1200.0 * 0.004), abs=1e-5)
     assert isinstance(target_asym["resistance_basis"], str) and target_asym["resistance_basis"]
+    assert "analytical or finite-element" in target_asym["resistance_basis"]
+    assert "require a finite-element solve" not in target_asym["resistance_basis"].lower()
 
     # Study without set_objective preserves objective=None (never fabricated)
     no_obj_study = tmp_path / "no_objective.tfstudy"
@@ -777,3 +782,287 @@ def test_ux08_and_ux09_calculated_resistance_and_objectives(tmp_path: Path) -> N
     snap_no_obj = export_study_snapshot(no_obj_study)
     assert snap_no_obj["study"]["present"] is True
     assert snap_no_obj["study"]["objective"] is None
+
+
+def _wb05_confirmed_wall(tmp_path: Path) -> tuple[Any, Any, str, str]:
+    st = open_study(tmp_path / "wb05.tfstudy", create=True, title="WB-05 Study")
+    try:
+        build_two_slab_wall(st, confirm=True)
+        model, _rev = st.session.snapshot()
+        built = st.session.built(model)
+    finally:
+        st.close()
+    model_json = to_json(model)
+    phys = physical_digest(model_json)
+    return model, built, model_json, phys
+
+
+def test_wb05_verdict_statuses_from_real_overall_recommendation(tmp_path: Path) -> None:
+    model, built, model_json, phys = _wb05_confirmed_wall(tmp_path)
+
+    def _snap_with_overall(overall: Any, rows: list[dict[str, Any]]) -> dict[str, Any]:
+        sd: dict[str, Any] = {
+            "title": "WB-05 Study",
+            "status": "confirmed",
+            "baseline_revision": 2,
+            "variants": {},
+            "proposals": {},
+            "decisions": {},
+            "runs": {
+                "run-base": {
+                    "run_id": "run-base",
+                    "label": "Baseline run",
+                    "variant": None,
+                    "revision": 2,
+                    "basis_physical": phys,
+                    "state": "complete",
+                    "completed": 10.0,
+                },
+            },
+            "verdicts": [
+                {
+                    "id": "ver-1",
+                    "run_id": "run-base",
+                    "overall": overall,
+                    "rows": rows,
+                },
+            ],
+            "dispositions": [],
+            "budgets": {"active": None, "history": []},
+            "objective": {"current": None, "history": []},
+            "plan": {"steps": []},
+        }
+        return build_workbench_snapshot(
+            model, built, study_data=sd, model_json=model_json, revision=2
+        )
+
+    # 1. supported_within_evaluated_domain -> only unqualified successful automated evaluation
+    rows_ok = [{"requirement": "T_max", "status": "passed"}]
+    ov_ok = checks.overall_recommendation(rows_ok)
+    assert ov_ok["status"] == "supported_within_evaluated_domain"
+    wf_ok = _snap_with_overall(ov_ok, rows_ok)["study"]["workflow"]
+    stages_ok = {s["id"]: s for s in wf_ok["stages"]}
+    assert wf_ok["active_stage"] == "evaluate"
+    assert wf_ok["tone"] == "teal"
+    assert stages_ok["evaluate"]["state"] == "current"
+    assert stages_ok["evaluate"]["note"] == "Supported"
+    assert "supported" in wf_ok["headline"].lower()
+    assert "acceptance" in wf_ok["headline"].lower()
+
+    # 2. criterion_exceeded -> red, exceeded (never "passed")
+    rows_fail = [{"requirement": "T_max", "status": "failed"}]
+    ov_fail = checks.overall_recommendation(rows_fail)
+    assert ov_fail["status"] == "criterion_exceeded"
+    wf_fail = _snap_with_overall(ov_fail, rows_fail)["study"]["workflow"]
+    stages_fail = {s["id"]: s for s in wf_fail["stages"]}
+    assert wf_fail["active_stage"] == "evaluate"
+    assert wf_fail["tone"] == "red"
+    assert stages_fail["evaluate"]["state"] == "current"
+    assert stages_fail["evaluate"]["note"] == "Exceeded"
+    assert "exceeded" in wf_fail["headline"].lower()
+    assert "passed" not in wf_fail["summary"].lower()
+
+    # 3. insufficient_evidence (empty rows AND failed verification finding) -> amber
+    for rows_ins, findings_ins in (
+        ([], ()),
+        (
+            rows_ok,
+            ({"category": "conservation", "test": "energy_balance", "status": "failed"},),
+        ),
+    ):
+        ov_ins = checks.overall_recommendation(rows_ins, findings=findings_ins)
+        assert ov_ins["status"] == "insufficient_evidence"
+        wf_ins = _snap_with_overall(ov_ins, rows_ins)["study"]["workflow"]
+        stages_ins = {s["id"]: s for s in wf_ins["stages"]}
+        assert wf_ins["active_stage"] == "evaluate"
+        assert wf_ins["tone"] == "amber"
+        assert stages_ins["evaluate"]["state"] == "current"
+        assert stages_ins["evaluate"]["note"] == "Insufficient"
+        assert "insufficient" in wf_ins["headline"].lower()
+        assert "passed" not in wf_ins["summary"].lower()
+
+    # 4. nominal_only -> amber, margin unresolved (never unqualified pass)
+    rows_nom = [{"requirement": "T_max", "status": "margin_unresolved"}]
+    ov_nom = checks.overall_recommendation(rows_nom)
+    assert ov_nom["status"] == "nominal_only"
+    wf_nom = _snap_with_overall(ov_nom, rows_nom)["study"]["workflow"]
+    stages_nom = {s["id"]: s for s in wf_nom["stages"]}
+    assert wf_nom["active_stage"] == "evaluate"
+    assert wf_nom["tone"] == "amber"
+    assert stages_nom["evaluate"]["state"] == "current"
+    assert stages_nom["evaluate"]["note"] == "Nominal only"
+    assert "nominal" in wf_nom["headline"].lower()
+    assert "unresolved" in wf_nom["summary"].lower()
+    assert "passed" not in wf_nom["summary"].lower()
+
+    # 5. Unknown / missing / non-canonical statuses handled conservatively
+    for unknown_ov in ({"status": "unexpected_future_state"}, {"status": "passed"}, {}, None):
+        wf_unk = _snap_with_overall(unknown_ov, rows_ok)["study"]["workflow"]
+        stages_unk = {s["id"]: s for s in wf_unk["stages"]}
+        assert wf_unk["active_stage"] == "evaluate"
+        assert wf_unk["tone"] == "amber"
+        assert stages_unk["evaluate"]["state"] == "current"
+        assert stages_unk["evaluate"]["note"] == "Unverified"
+        assert "unrecognized" in wf_unk["headline"].lower()
+        assert "not recognized" in wf_unk["summary"].lower()
+        assert "unverified" in wf_unk["summary"].lower()
+        assert "automated checks passed" not in wf_unk["summary"].lower()
+
+
+def test_wb05_analyst_dispositions_remain_distinct_from_verdicts(tmp_path: Path) -> None:
+    model, built, model_json, phys = _wb05_confirmed_wall(tmp_path)
+    rows_ok = [{"requirement": "T_max", "status": "passed"}]
+    ov_ok = checks.overall_recommendation(rows_ok)
+    rows_fail = [{"requirement": "T_max", "status": "failed"}]
+    ov_fail = checks.overall_recommendation(rows_fail)
+
+    def _snap(overall: dict[str, Any], rows: list[dict[str, Any]], decision: str) -> dict[str, Any]:
+        sd: dict[str, Any] = {
+            "title": "WB-05 Dispositions",
+            "status": "confirmed",
+            "baseline_revision": 2,
+            "variants": {},
+            "proposals": {},
+            "decisions": {},
+            "runs": {
+                "run-base": {
+                    "run_id": "run-base",
+                    "label": "Baseline run",
+                    "variant": None,
+                    "revision": 2,
+                    "basis_physical": phys,
+                    "state": "complete",
+                    "completed": 10.0,
+                },
+            },
+            "verdicts": [
+                {"id": "ver-1", "run_id": "run-base", "overall": overall, "rows": rows},
+            ],
+            "dispositions": [
+                {
+                    "id": "disp-1",
+                    "verdict_id": "ver-1",
+                    "decision": decision,
+                    "rationale": "Analyst review note",
+                },
+            ],
+            "budgets": {"active": None, "history": []},
+            "objective": {"current": None, "history": []},
+            "plan": {"steps": []},
+        }
+        return build_workbench_snapshot(
+            model, built, study_data=sd, model_json=model_json, revision=2
+        )
+
+    # accepted + supported_within_evaluated_domain -> complete, teal
+    wf_acc = _snap(ov_ok, rows_ok, "accepted")["study"]["workflow"]
+    st_acc = {s["id"]: s for s in wf_acc["stages"]}
+    assert wf_acc["tone"] == "teal"
+    assert st_acc["evaluate"]["state"] == "complete"
+    assert st_acc["evaluate"]["note"] == "Accepted"
+    assert "supported within evaluated domain" in wf_acc["summary"].lower()
+
+    # accepted + criterion_exceeded -> amber warning preserving automated verdict distinction
+    wf_acc_fail = _snap(ov_fail, rows_fail, "accepted")["study"]["workflow"]
+    assert wf_acc_fail["tone"] == "amber"
+    assert "criterion exceeded" in wf_acc_fail["summary"].lower()
+
+    # accepted_with_deviation -> complete, amber
+    wf_dev = _snap(ov_ok, rows_ok, "accepted_with_deviation")["study"]["workflow"]
+    st_dev = {s["id"]: s for s in wf_dev["stages"]}
+    assert wf_dev["tone"] == "amber"
+    assert st_dev["evaluate"]["state"] == "complete"
+    assert st_dev["evaluate"]["note"] == "With deviation"
+
+    # rejected -> NOT complete, red, never implies acceptance
+    wf_rej = _snap(ov_ok, rows_ok, "rejected")["study"]["workflow"]
+    st_rej = {s["id"]: s for s in wf_rej["stages"]}
+    assert wf_rej["tone"] == "red"
+    assert st_rej["evaluate"]["state"] == "current"
+    assert st_rej["evaluate"]["note"] == "Rejected"
+    assert "rejected" in wf_rej["headline"].lower()
+    assert "accepted" not in wf_rej["headline"].lower()
+    assert "supported within evaluated domain" in wf_rej["summary"].lower()
+
+    # needs_more_work -> NOT complete, amber, never implies acceptance
+    wf_nmw = _snap(ov_ok, rows_ok, "needs_more_work")["study"]["workflow"]
+    st_nmw = {s["id"]: s for s in wf_nmw["stages"]}
+    assert wf_nmw["tone"] == "amber"
+    assert st_nmw["evaluate"]["state"] == "current"
+    assert st_nmw["evaluate"]["note"] == "More work"
+    assert "more work" in wf_nmw["headline"].lower()
+    assert "accepted" not in wf_nmw["headline"].lower()
+
+    # unknown disposition -> conservative, NOT complete, amber
+    wf_unk = _snap(ov_ok, rows_ok, "deferred_unknown")["study"]["workflow"]
+    st_unk = {s["id"]: s for s in wf_unk["stages"]}
+    assert wf_unk["tone"] == "amber"
+    assert st_unk["evaluate"]["state"] == "current"
+    assert st_unk["evaluate"]["note"] == "Unverified"
+
+
+def test_wb05_variant_run_does_not_mark_unsolved_baseline_solved_or_verified(
+    tmp_path: Path,
+) -> None:
+    model, built, model_json, phys = _wb05_confirmed_wall(tmp_path)
+    var_json = model_json  # Same physical digest is valid for a cloned variant in this fixture
+    var_phys = physical_digest(var_json)
+    rows_ok = [{"requirement": "T_max", "status": "passed"}]
+    ov_ok = checks.overall_recommendation(rows_ok)
+
+    sd: dict[str, Any] = {
+        "title": "WB-05 Variant Isolation",
+        "status": "confirmed",
+        "baseline_revision": 2,
+        "variants": {
+            "alt": {
+                "name": "alt",
+                "revision": 2,
+                "physical": var_phys,
+            },
+        },
+        "proposals": {},
+        "decisions": {},
+        "runs": {
+            "run-var": {
+                "run_id": "run-var",
+                "label": "Variant alt solve",
+                "variant": "alt",
+                "revision": 2,
+                "basis_physical": var_phys,
+                "state": "complete",
+                "completed": 10.0,
+            },
+        },
+        "verdicts": [
+            {"id": "ver-var", "run_id": "run-var", "overall": ov_ok, "rows": rows_ok},
+        ],
+        "dispositions": [
+            {"id": "disp-var", "verdict_id": "ver-var", "decision": "accepted"},
+        ],
+        "budgets": {"active": None, "history": []},
+        "objective": {"current": None, "history": []},
+        "plan": {"steps": []},
+    }
+    snap = build_workbench_snapshot(model, built, study_data=sd, model_json=model_json, revision=2)
+    assert any(
+        r["run_id"] == "run-var" and r["variant"] == "alt"
+        for r in snap["study"]["current_runs"]
+    )
+    wf = snap["study"]["workflow"]
+    stages = {s["id"]: s for s in wf["stages"]}
+
+    assert wf["active_stage"] == "solve"
+    assert wf["headline"] == "Confirmed baseline · unsolved"
+    assert "variant" in wf["summary"].lower()
+    assert "do not verify the baseline" in wf["summary"].lower()
+    assert stages["solve"]["state"] == "current"
+    assert stages["solve"]["note"] == "Pending"
+    assert stages["evaluate"]["state"] == "upcoming"
+    assert stages["evaluate"]["note"] == "Pending"
+
+    fem_obj = _obj(snap, name="FEM results", group="Results")
+    assert fem_obj["status"] == "unavailable"
+    assert fem_obj["subtitle"] == "1 variant"
+    assert _field(fem_obj, "Current solved runs")["unavailable"] is True
+    assert "unsolved" in _field(fem_obj, "Current solved runs")["reason"].lower()
