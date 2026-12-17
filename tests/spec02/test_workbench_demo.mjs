@@ -26,10 +26,12 @@ import {
   updateDraftConductance,
   validateConductanceInput,
 } from "../../web/workbench/assistant_demo.js";
+import { INSPECTOR_TABS, renderAgentInspector } from "../../web/workbench/inspector.js";
 import { renderSafeMarkdown } from "../../web/workbench/markdown.js";
 import {
   buildActivityModalContent,
   buildMethodModalContent,
+  renderReadout,
   renderStudyPane,
   resetPanelRenderCache,
 } from "../../web/workbench/panels.js";
@@ -1311,5 +1313,327 @@ test("2B.2 closeout: server token partial coverage and stopped-question incomple
   assert.ok(actModal.html.includes("1.45 s elapsed"));
   assert.ok(actModal.html.includes("Stopped locally while waiting for the server"));
   assert.ok(!actModal.html.includes("No provider calls were dispatched for this question."));
+});
+
+test("2C.0 C18: Agent Inspector depends strictly on structured records, never assistant prose or selection", () => {
+  const snap = makeWallSnapshot();
+  const fakeEl = () => ({
+    innerHTML: "",
+    textContent: "",
+    hidden: false,
+    className: "",
+    disabled: false,
+    classList: { toggle() {}, add() {}, remove() {} },
+    setAttribute() {},
+  });
+
+  const trace = {
+    request_id: "req-c18",
+    question: "Compare h = 500 equivalent joint conductance",
+    attached_objects: [{ id: "obj-hot", name: "HotSlab", group: "Parts" }],
+    source_revision: 6,
+    models_reported: ["offline-fixture/thermal-wall-sim"],
+    status: "answer_ready",
+    termination: "stop",
+    incomplete: false,
+    limits: { max_provider_calls: 3, max_tool_calls: 4, repeated_failure_guard: 3 },
+    counts: {
+      provider_calls: 2,
+      tool_attempts: 2,
+      tool_succeeded: 1,
+      tool_rejected: 1,
+      tool_skipped: 0,
+    },
+    profile_snapshot: {
+      profile_id: "prof-a",
+      name: "Eval A",
+      revision: 1,
+      settings: {
+        gateway: "openrouter",
+        model: "offline-fixture/thermal-wall-sim",
+        max_output_tokens: 4096,
+        history_mode: "full",
+        max_provider_calls_per_ask: 3,
+        max_tool_calls_per_ask: 4,
+        repeated_failure_guard: 3,
+      },
+    },
+    history_projection: {
+      history_mode: "full",
+      total_prior_questions: 1,
+      included_count: 1,
+      excluded_count: 0,
+      included_question_ids: ["req-prior"],
+      excluded_questions: [],
+    },
+    events: [
+      { seq: 1, type: "question_accepted", elapsed_ms: 0.1, payload: { model: "offline-fixture/thermal-wall-sim" } },
+      { seq: 2, type: "provider_started", elapsed_ms: 1.0, invocation_index: 1, payload: {} },
+      { seq: 3, type: "tool_rejected", elapsed_ms: 2.0, invocation_index: 1, call_id: "c1", payload: { tool: "compare_joint" } },
+      { seq: 4, type: "question_completed", elapsed_ms: 5.0, payload: { status: "answer_ready" } },
+    ],
+    summary: {
+      provider_time_ms: 120.5,
+      tool_time_ms: 3.2,
+      question_elapsed_ms: 125.0,
+      prompt_tokens: 1488,
+      prompt_tokens_calls: 2,
+      completion_tokens: 400,
+      completion_tokens_calls: 2,
+      reasoning_tokens: 112,
+      reasoning_tokens_calls: 2,
+      non_reasoning_completion_tokens: 288,
+      non_reasoning_calls: 2,
+      cost_usd: 0.0023,
+      cost_known_calls: 2,
+      cost_complete: true,
+      cost_approximate: true,
+    },
+    invocations: [
+      {
+        invocation_index: 1,
+        model: "offline-fixture/thermal-wall-sim",
+        requested_model: "offline-fixture/thermal-wall-sim",
+        finish_reason: "tool_calls",
+        elapsed_ms: 60.0,
+        prompt_tokens: 700,
+        completion_tokens: 150,
+        reasoning_tokens: 50,
+        non_reasoning_completion_tokens: 100,
+        cost_usd: 0.001,
+        input_context: {
+          reported_prompt_tokens: 700,
+          total_bytes: 2800,
+          categories: [{ key: "system_instructions", label: "System instructions", bytes: 1400, share_pct: 50.0, estimated_tokens: 350 }],
+          previews: [],
+        },
+        tool_attempts: [
+          {
+            attempt_index: 1,
+            invocation_index: 1,
+            tool: "compare_joint",
+            status: "rejected",
+            elapsed_ms: 0.5,
+            submitted_args: { h_W_m2K: 500, joint_id: "r6" },
+            omitted_defaults: [],
+            unsupported_keys: [],
+            error_message: "Unknown joint_id 'r6'",
+            result_lines: [],
+            recovery: { status: "corrected", label: "Followed by valid call #2" },
+          },
+        ],
+      },
+    ],
+  };
+
+  const calc = {
+    id: "live-calc-c18",
+    kind: "comparison",
+    executedCase: "ThermalFEA · Joint trial only · h = 500 W/(m²·K) · Both slabs 10 mm",
+    sourceRevision: 6,
+    primary: { h_W_m2K: 500, Q_W: 250.0, dT_joint_K: 50.0, R_total_K_W: 0.4 },
+    baseline: { h_W_m2K: 1000, Q_W: 333.3333, dT_joint_K: 33.3333, R_total_K_W: 0.3 },
+  };
+
+  const makeState = (proseText, selectedId) => ({
+    snapshot: snap,
+    selectedId,
+    tempUnit: "K",
+    assistantMode: "live",
+    liveStatus: {
+      authorized: true,
+      config: { configured: true, credentials_ready: true, model: "offline-fixture/thermal-wall-sim", is_fixture: true },
+      active_profile: trace.profile_snapshot,
+      tool_catalog: {
+        schema_version: "workbench-tools/1",
+        catalog_sha256: "abc123",
+        tools: [{ name: "inspect_wall", authority_class: "read_only", units: "SI", description: "Read wall", defaults: {} }],
+      },
+      usage: {
+        active_mode: "simulated",
+        real: { provider_calls: 0, reported_usd: 0, interrupted_questions: 0, unobserved_in_flight_calls: 0 },
+        simulated: { provider_calls: 2, reported_usd: 0.0023, prompt_tokens: 1488, completion_tokens: 400, interrupted_questions: 0, unobserved_in_flight_calls: 0 },
+      },
+      spending: { spent_usd: 0.0023, provider_calls: 2, spending_policy: "advisory_owner_managed" },
+      profiles_state: { ok: true, corrupt: false, profiles: [trace.profile_snapshot] },
+    },
+    liveSession: {
+      authorized: true,
+      conversationId: "conv-c18",
+      model: "offline-fixture/thermal-wall-sim",
+      isFixture: true,
+      busy: false,
+      messages: [
+        { who: "user", text: trace.question },
+        { who: "assistant", text: proseText, calculations: [calc], trace },
+      ],
+      calculationsById: new Map([[calc.id, calc]]),
+      traces: [trace],
+      activity: [],
+    },
+    inspector: {
+      open: true,
+      expanded: false,
+      tab: "Overview",
+      selectedRequestId: "req-c18",
+      selectedEventSeq: null,
+      liveEvents: trace.events,
+      profiles: [trace.profile_snapshot],
+      profileCorruptError: null,
+      draftProfileId: "prof-a",
+      draftForm: null,
+      dirtyDraft: false,
+      contextPreview: null,
+      exportPreview: null,
+    },
+  });
+
+  const renderAllTabs = (prose, selectedId) => {
+    const out = {};
+    for (const t of INSPECTOR_TABS) {
+      const el = fakeEl();
+      const st = makeState(prose, selectedId);
+      st.inspector.tab = t.id;
+      renderAgentInspector(el, st);
+      out[t.id] = el.innerHTML;
+    }
+    return out;
+  };
+
+  const baselineHtml = renderAllTabs(
+    "The equivalent h = 500 joint trial gives Q = 250 W and 50 K joint drop.",
+    "obj-hot",
+  );
+  const mutatedHtml = renderAllTabs(
+    "COMPLETELY FABRICATED PROSE: heat rate is 99999 W, tool failed 42 times, cost $999.00!",
+    "obj-cold",
+  );
+
+  for (const t of INSPECTOR_TABS) {
+    assert.equal(
+      mutatedHtml[t.id],
+      baselineHtml[t.id],
+      `Inspector tab '${t.id}' must be strictly invariant to assistant prose and viewport selection`,
+    );
+    assert.ok(
+      !mutatedHtml[t.id].includes("FABRICATED PROSE"),
+      `Inspector tab '${t.id}' must never parse or echo unverified prose`,
+    );
+  }
+  assert.ok(baselineHtml.Execution.includes("provider_started"));
+  assert.ok(baselineHtml.Execution.includes("tool_rejected"));
+  assert.ok(baselineHtml.Tools.includes("compare_joint"));
+  assert.ok(baselineHtml.Usage.includes("0.0023"));
+});
+
+test("2C.0: Multi-reference chips, advisory spending non-blocking Send, and Source QN link", () => {
+  const snap = makeWallSnapshot();
+  const fakeEl = () => ({
+    innerHTML: "",
+    textContent: "",
+    hidden: false,
+    className: "",
+    disabled: false,
+    placeholder: "",
+    title: "",
+    scrollTop: 0,
+    scrollHeight: 0,
+    classList: { toggle() {}, add() {}, remove() {} },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+  });
+  const dom = {
+    rightTitle: fakeEl(),
+    rightDemoPill: fakeEl(),
+    activityBtn: fakeEl(),
+    clearConvBtn: fakeEl(),
+    action: fakeEl(),
+    chatFeed: fakeEl(),
+    studyScroll: fakeEl(),
+    assistantDock: fakeEl(),
+    dockStatus: fakeEl(),
+    dockStatusText: fakeEl(),
+    stopBtn: fakeEl(),
+    returnReviewBtn: fakeEl(),
+    askInput: fakeEl(),
+    sendBtn: fakeEl(),
+    examplesBtn: fakeEl(),
+    attachChip: fakeEl(),
+    refChips: fakeEl(),
+    rightScroll: fakeEl(),
+    readout: fakeEl(),
+  };
+
+  const m = extractAnalyticalModel(snap);
+  const calc = {
+    id: "live-calc-q1",
+    kind: "comparison",
+    label: "ThermalFEA · Joint trial only · h = 2,000 W/(m²·K)",
+    sourceRevision: 6,
+    sourceQuestionId: "req-1",
+    sourceQuestionOrder: 1,
+    pctHeatRate: 20.0,
+    inputs: {
+      leftPart: m.leftPart,
+      rightPart: m.rightPart,
+      T_hot_K: m.T_hot_K,
+      T_cold_K: m.T_cold_K,
+      area_m2: m.area_m2,
+      uncoveredCount: 0,
+      uncoveredEdgeGroups: 0,
+    },
+    assumptions: { hasUnassignedEdge: false, boundaryBasis: "Explicit adiabatic." },
+    primary: compute1DConduction(m, 2000),
+    baseline: compute1DConduction(m, 1000),
+  };
+
+  resetPanelRenderCache();
+  const st = {
+    snapshot: snap,
+    index: null,
+    selectedId: "obj-cold",
+    tempUnit: "K",
+    assistantMode: "live",
+    demo: null,
+    attachedObjects: [
+      { id: "obj-hot", name: "HotSlab", group: "Parts" },
+      { id: "obj-joint", name: "Joint", group: "Contacts" },
+    ],
+    liveStatus: {
+      config: { configured: true, credentials_ready: true, model: "vendor/m", is_fixture: false },
+      spending: {
+        spending_policy: "advisory_owner_managed",
+        spent_usd: 0.002,
+        unknown_charge: true,
+        provider_calls: 1,
+      },
+    },
+    liveSession: {
+      authorized: true,
+      conversationId: "conv-multi",
+      model: "vendor/m",
+      status: "answer_ready",
+      busy: false,
+      messages: [
+        { who: "user", text: "Compare these two", attachedNames: ["HotSlab", "Joint"] },
+      ],
+      calculationsById: new Map([[calc.id, calc]]),
+      activeCalcId: calc.id,
+      traces: [{ request_id: "req-1", invocations: [{ tool_attempts: [{ calculation_id: calc.id }] }] }],
+      activity: [],
+      error: null,
+    },
+    feedVersion: 1,
+  };
+
+  renderStudyPane(dom, st);
+  assert.equal(dom.sendBtn.disabled, false);
+  assert.ok(dom.refChips.innerHTML.includes("HotSlab"));
+  assert.ok(dom.refChips.innerHTML.includes("Joint"));
+  assert.ok(dom.chatFeed.innerHTML.includes("HotSlab"));
+  assert.ok(dom.chatFeed.innerHTML.includes("Joint"));
+
+  renderReadout(dom, st);
+  assert.ok(dom.readout.innerHTML.includes("Source Q1"));
 });
 

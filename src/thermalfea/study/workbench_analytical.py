@@ -7,14 +7,18 @@ and no external network traffic occur here.
 
 from __future__ import annotations
 
+import copy
 import math
 from collections.abc import Callable
 from typing import Any
+
+from .record import digest
 
 MIN_CONDUCTANCE_W_M2K = 1e-3
 MAX_CONDUCTANCE_W_M2K = 1e6
 ELIGIBLE_SAMPLE_KEYS = frozenset({"wall", "wall_asymmetric"})
 ALLOWED_TOOLS = frozenset({"inspect_wall", "compare_joint"})
+TOOL_CATALOG_SCHEMA_VERSION = "workbench-tools/1"
 
 #: OpenAI / OpenRouter Chat Completions tool definitions (strict allowlist, B4).
 TOOL_SCHEMAS: list[dict[str, Any]] = [
@@ -81,6 +85,50 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         },
     },
 ]
+
+
+def build_tool_catalog_snapshot() -> dict[str, Any]:
+    """Return a deterministic, sanitized public tool catalog for Inspector and Export (2C.0)."""
+    schemas_copy = copy.deepcopy(TOOL_SCHEMAS)
+    catalog_hash = digest(schemas_copy)
+    tools_meta: list[dict[str, Any]] = []
+    for item in schemas_copy:
+        fn = item["function"]
+        name = str(fn["name"])
+        defaults: dict[str, Any] = (
+            {"object_id": None}
+            if name == "inspect_wall"
+            else {"h_W_m2K": None, "joint_id": None, "basis_note": None}
+        )
+        tools_meta.append({
+            "name": name,
+            "schema_id": f"{TOOL_CATALOG_SCHEMA_VERSION}:{name}",
+            "schema_version": TOOL_CATALOG_SCHEMA_VERSION,
+            "description": str(fn["description"]),
+            "definition": item,
+            "defaults": defaults,
+            "authority_class": "read_only",
+            "units": "SI (m, K, W)",
+            "restrictions": [
+                "Read-only against cached built-in sample wall snapshot",
+                "Cannot modify geometry, materials, boundaries, approvals, or solver runs",
+            ],
+            "sha256": digest(item),
+        })
+    return {
+        "catalog_id": f"cat-{catalog_hash[:12]}",
+        "schema_version": TOOL_CATALOG_SCHEMA_VERSION,
+        "sha256": catalog_hash,
+        "hash_algorithm": "sha256-canonical-json/1",
+        "authority_class": "read_only",
+        "units": "SI (m, K, W)",
+        "allowed_tools": sorted(ALLOWED_TOOLS),
+        "restrictions": [
+            "Built-in wall samples only (wall, wall_asymmetric)",
+            "No model edits, approvals, or finite-element solver dispatch",
+        ],
+        "tools": tools_meta,
+    }
 
 
 def _is_finite_num(value: Any) -> bool:

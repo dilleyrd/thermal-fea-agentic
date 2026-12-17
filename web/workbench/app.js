@@ -15,6 +15,7 @@ import {
   undoDemoChange,
   updateDraftConductance,
 } from "./assistant_demo.js";
+import { renderAgentInspector } from "./inspector.js";
 import {
   buildActivityModalContent,
   buildExamplesModalContent,
@@ -37,6 +38,7 @@ import {
   resetPanelRenderCache,
 } from "./panels.js";
 import {
+  createEmptyInspectorState,
   createEmptyLiveSession,
   indexSnapshot,
   pickInitialObjectId,
@@ -57,6 +59,8 @@ let _loadSeq = 0;
 let _activeAbort = null;
 let _liveAbort = null;
 let _liveEpoch = 0;
+let _pollTimer = null;
+let _pollAfterSeq = 0;
 
 function collectDom() {
   const byId = (id) => document.getElementById(id);
@@ -66,6 +70,7 @@ function collectDom() {
     revisionBadge: byId("revision-badge"),
     demoBadge: byId("demo-badge"),
     readonlyBadge: byId("readonly-badge"),
+    inspectorBtn: byId("inspector-btn"),
     unitSelect: byId("unit-select"),
     startOverBtn: byId("start-over-btn"),
     refreshBtn: byId("refresh-btn"),
@@ -97,6 +102,7 @@ function collectDom() {
     readout: byId("readout"),
     rightTitle: byId("right-title"),
     rightDemoPill: byId("right-demo-pill"),
+    clearConvBtn: byId("clear-conv-btn"),
     activityBtn: byId("activity-btn"),
     modeSwitch: byId("mode-switch"),
     rightScroll: byId("right-scroll"),
@@ -108,10 +114,12 @@ function collectDom() {
     dockStatusText: byId("dock-status-text"),
     stopBtn: byId("stop-btn"),
     returnReviewBtn: byId("return-review-btn"),
+    refChips: byId("ref-chips"),
     askInput: byId("ask-input"),
     attachChip: byId("attach-chip"),
     examplesBtn: byId("examples-btn"),
     sendBtn: byId("send-btn"),
+    agentInspector: byId("agent-inspector"),
     status: byId("status"),
     basisSummary: byId("basis-summary"),
     underHoodBtn: byId("under-hood-btn"),
@@ -127,6 +135,15 @@ function collectDom() {
 function renderAll(dom, state) {
   document.body.classList.toggle("hideL", state.hideLeft);
   document.body.classList.toggle("hideR", state.hideRight);
+  const inspMode = state.inspector?.mode || "closed";
+  const narrow = typeof window !== "undefined" && window.innerWidth <= 1120;
+  const effWide = inspMode === "wide" || (inspMode === "dock" && narrow);
+  document.body.classList.toggle("insp-dock", inspMode === "dock" && !narrow);
+  document.body.classList.toggle("insp-wide", effWide);
+  if (dom.inspectorBtn) {
+    dom.inspectorBtn.classList.toggle("on", inspMode !== "closed");
+    dom.inspectorBtn.setAttribute("aria-expanded", String(inspMode !== "closed"));
+  }
 
   if (state.error && !state.snapshot) {
     renderHeader(dom, state);
@@ -163,6 +180,7 @@ function renderAll(dom, state) {
   renderViewport(dom, state);
   renderReadout(dom, state);
   renderStudyPane(dom, state);
+  renderAgentInspector(dom.agentInspector, state);
   renderFooter(dom, state);
 
   dom.graphic.style.cursor =
@@ -230,6 +248,7 @@ function revokeLiveOnServer(conversationId = null) {
 
 function invalidateLiveSession(dom, { nextMode = null, restoreDemo = false } = {}) {
   _liveEpoch += 1;
+  stopLiveEventPoll();
   if (_liveAbort) {
     _liveAbort.abort();
     _liveAbort = null;
@@ -242,8 +261,18 @@ function invalidateLiveSession(dom, { nextMode = null, restoreDemo = false } = {
   if (dom.askInput) dom.askInput.value = "";
   const patch = {
     liveSession: createEmptyLiveSession(),
+    inspector: {
+      ...s.inspector,
+      selectedRequestId: null,
+      selectedEventSeq: null,
+      liveEvents: [],
+      liveEventSeq: 0,
+      contextPreview: null,
+      exportPreview: null,
+    },
     attachedId: null,
     attachedName: null,
+    attachedObjects: [],
     feedVersion: s.feedVersion + 1,
   };
   if (nextMode) patch.assistantMode = nextMode;
@@ -297,10 +326,21 @@ async function handleLiveAuthorize(dom) {
     fresh.status = "ready";
     store.setState((cur) => ({
       liveSession: fresh,
+      inspector: {
+        ...cur.inspector,
+        selectedRequestId: null,
+        selectedEventSeq: null,
+        liveEvents: [],
+        liveEventSeq: 0,
+        contextPreview: null,
+        exportPreview: null,
+      },
       attachedId: null,
       attachedName: null,
+      attachedObjects: [],
       feedVersion: cur.feedVersion + 1,
     }));
+    await fetchLiveStatus();
     if (dom.askInput) dom.askInput.focus();
   } catch (err) {
     if (epoch !== _liveEpoch) return;
@@ -315,18 +355,330 @@ async function handleLiveAuthorize(dom) {
   }
 }
 
+function stopLiveEventPoll() {
+  if (_pollTimer) {
+    clearTimeout(_pollTimer);
+    _pollTimer = null;
+  }
+}
+
+function mergeServerTrace(trace) {
+  if (!trace || !trace.request_id) return;
+  store.setState((cur) => {
+    const existing = Array.isArray(cur.liveSession.traces) ? cur.liveSession.traces : [];
+    const nextTraces = [
+      ...existing.filter((t) => t.request_id !== trace.request_id),
+      trace,
+    ];
+    return {
+      liveSession: {
+        ...cur.liveSession,
+        traces: nextTraces,
+      },
+    };
+  });
+}
+
+function startLiveEventPoll(conversationId, requestId, epoch) {
+  stopLiveEventPoll();
+  _pollAfterSeq = 0;
+  const tick = async () => {
+    const cur = store.getState();
+    if (epoch !== _liveEpoch || cur.liveSession?.conversationId !== conversationId) {
+      stopLiveEventPoll();
+      return;
+    }
+    try {
+      const { ok, data } = await postLiveApi("/api/live/events", {
+        conversation_id: conversationId,
+        request_id: requestId,
+        after_seq: _pollAfterSeq,
+      });
+      if (epoch !== _liveEpoch) return;
+      if (ok && data) {
+        if (typeof data.last_seq === "number" && data.last_seq > _pollAfterSeq) {
+          _pollAfterSeq = data.last_seq;
+        }
+        if (data.trace) mergeServerTrace(data.trace);
+        if (data.usage) {
+          store.setState((s) => ({
+            liveStatus: s.liveStatus ? { ...s.liveStatus, usage: data.usage } : s.liveStatus,
+          }));
+        }
+        if (data.terminal) {
+          stopLiveEventPoll();
+          return;
+        }
+      }
+    } catch {
+      // Transient poll error; retry until request completes
+    }
+    if (epoch === _liveEpoch && store.getState().liveSession?.busy) {
+      _pollTimer = setTimeout(tick, 260);
+    }
+  };
+  _pollTimer = setTimeout(tick, 180);
+}
+
+async function resyncConversationEvents() {
+  const s = store.getState();
+  const cid = s.liveSession?.conversationId;
+  if (!cid) return;
+  try {
+    const { ok, data } = await postLiveApi("/api/live/events", {
+      conversation_id: cid,
+      after_seq: 0,
+    });
+    if (ok && data && Array.isArray(data.traces)) {
+      store.setState((cur) => ({
+        liveSession: {
+          ...cur.liveSession,
+          traces: data.traces,
+        },
+        liveStatus: cur.liveStatus
+          ? {
+              ...cur.liveStatus,
+              transitions: Array.isArray(data.transitions)
+                ? data.transitions
+                : cur.liveStatus.transitions,
+              usage: data.usage || cur.liveStatus.usage,
+            }
+          : cur.liveStatus,
+      }));
+    }
+  } catch {
+    // Ignore transient sync error
+  }
+}
+
+async function refreshContextPreview(dom) {
+  const s = store.getState();
+  const handle = s.snapshot?.meta?.snapshot_handle;
+  if (!handle) return;
+  try {
+    const { ok, data } = await postLiveApi("/api/live/context_preview", {
+      conversation_id: s.liveSession?.conversationId || null,
+      snapshot_handle: handle,
+      question: String(dom?.askInput?.value || "").trim(),
+      attached_object_ids: (s.attachedObjects || []).map((r) => r.id),
+    });
+    if (ok && data) {
+      store.setState((cur) => ({
+        inspector: { ...cur.inspector, contextPreview: data },
+      }));
+    }
+  } catch {
+    // Ignore transient preview error
+  }
+}
+
+function makeDraftFromProfile(prof, seed = {}) {
+  const st = prof?.settings || seed || {};
+  return {
+    profile_id: prof && !prof.ad_hoc ? prof.profile_id : "",
+    revision: prof && !prof.ad_hoc ? prof.revision : null,
+    name: prof && !prof.ad_hoc ? prof.name : "",
+    model: st.model || "",
+    reasoning_effort: st.reasoning_effort || "",
+    max_output_tokens: st.max_output_tokens ?? 8192,
+    history_mode: st.history_mode || "full",
+    recent_exchanges: st.recent_exchanges ?? 6,
+    max_provider_calls_per_ask: st.max_provider_calls_per_ask ?? 20,
+    max_tool_calls_per_ask: st.max_tool_calls_per_ask ?? 50,
+    repeated_failure_guard: st.repeated_failure_guard ?? 3,
+    context_capacity_tokens: st.context_capacity_tokens ?? "",
+    advisory_cost_warning_usd: st.advisory_cost_warning_usd ?? "",
+  };
+}
+
+function openInspector(dom, { tab = null, requestId = null, mode = null, openerId = null } = {}) {
+  const s = store.getState();
+  const prev = s.inspector || createEmptyInspectorState();
+  const nextMode = mode || (prev.mode === "closed" ? "dock" : prev.mode);
+  const nextTab = tab || prev.tab || "Execution";
+  let nextDraft = prev.profileDraft;
+  if (!nextDraft && s.liveStatus) {
+    const saved = s.liveStatus.profiles_state?.profiles || [];
+    const lastDraftId = s.liveStatus.profiles_state?.last_selected_draft_id;
+    const picked =
+      saved.find((p) => p.profile_id === lastDraftId) ||
+      saved.find((p) => p.profile_id === s.liveStatus.active_profile?.profile_id) ||
+      saved[0] ||
+      null;
+    nextDraft = makeDraftFromProfile(picked, s.liveStatus.env_seed_defaults);
+  }
+  store.setState({
+    inspector: {
+      ...prev,
+      mode: nextMode,
+      tab: nextTab,
+      selectedRequestId: requestId || prev.selectedRequestId,
+      selectedEventSeq: requestId ? null : prev.selectedEventSeq,
+      profileDraft: nextDraft,
+      lastOpenerId: openerId || prev.lastOpenerId,
+    },
+  });
+  resyncConversationEvents();
+  if (nextTab === "Context") refreshContextPreview(dom);
+}
+
+function closeInspector(dom) {
+  const s = store.getState();
+  const openerId = s.inspector?.lastOpenerId;
+  store.setState({
+    inspector: { ...s.inspector, mode: "closed" },
+  });
+  if (openerId) {
+    const el = document.getElementById(openerId);
+    if (el && typeof el.focus === "function") el.focus();
+  }
+}
+
+function readProfileForm(container) {
+  const form = container?.querySelector("#insp-profile-form");
+  if (!form) return null;
+  const val = (n) => form.querySelector(`[name="${n}"]`)?.value ?? "";
+  const parseOptInt = (raw) => {
+    const t = String(raw ?? "").trim();
+    if (!t) return null;
+    const n = Number(t);
+    return Number.isInteger(n) ? n : Number.NaN;
+  };
+  const parseOptNum = (raw) => {
+    const t = String(raw ?? "").trim();
+    if (!t) return null;
+    return Number(t);
+  };
+  const curDraft = store.getState().inspector?.profileDraft || {};
+  return {
+    profile_id: curDraft.profile_id || "",
+    revision: curDraft.revision ?? null,
+    name: String(val("name")).trim(),
+    settings: {
+      gateway: "openrouter",
+      model: String(val("model")).trim(),
+      reasoning_effort: String(val("reasoning_effort")).trim() || null,
+      max_output_tokens: Number(val("max_output_tokens")),
+      history_mode: String(val("history_mode")).trim() || "full",
+      recent_exchanges: Number(val("recent_exchanges")),
+      retain_prior_tool_payloads: false,
+      max_provider_calls_per_ask: Number(val("max_provider_calls_per_ask")),
+      max_tool_calls_per_ask: Number(val("max_tool_calls_per_ask")),
+      repeated_failure_guard: Number(val("repeated_failure_guard")),
+      context_capacity_tokens: parseOptInt(val("context_capacity_tokens")),
+      advisory_cost_warning_usd: parseOptNum(val("advisory_cost_warning_usd")),
+    },
+  };
+}
+
+function openClearConversationModal(dom) {
+  const s = store.getState();
+  if (s.liveSession?.busy) return;
+  const qCount = (s.liveSession?.traces || []).length;
+  openModal(
+    dom,
+    "Clear conversation?",
+    `
+      <p>Clearing starts a fresh conversation thread with a new conversation ID.</p>
+      <ul class="clean-list">
+        <li><b>Removed:</b> Current transcript (${qCount} question${qCount === 1 ? "" : "s"}), pinned references, per-thread Activity, and thread calculations from future payloads and exports.</li>
+        <li><b>Kept:</b> Engineering source wall, saved Agent Profiles, active model selection, existing downloaded files, and content-free process usage totals.</li>
+      </ul>
+      <p class="sub" style="margin-top:8px">Data already transmitted to OpenRouter cannot be recalled.</p>
+      <div class="buttons" style="margin-top:12px">
+        <button type="button" data-modal-action="export-before-clear">Export JSON first</button>
+        <button type="button" data-modal-action="cancel-modal">Cancel</button>
+        <button type="button" class="stop-btn" data-modal-action="confirm-clear">Clear conversation</button>
+      </div>
+    `,
+  );
+}
+
+function openReviewApplyModal(dom, draftForm) {
+  const s = store.getState();
+  const active = s.liveStatus?.active_profile;
+  const oldModel = active?.settings?.model || "None";
+  const newModel = draftForm.settings.model || "None";
+  const qCount = (s.liveSession?.traces || []).length;
+  const isSaved = Boolean(draftForm.profile_id);
+  openModal(
+    dom,
+    `Review & apply ${isSaved ? draftForm.name : "explicit settings"}?`,
+    `
+      <p><b>Model transition:</b> <span class="mono">${esc(oldModel)}</span> → <b class="mono">${esc(newModel)}</b></p>
+      <p><b>History policy:</b> ${esc(draftForm.settings.history_mode)}${draftForm.settings.history_mode === "recent" ? ` (last ${draftForm.settings.recent_exchanges})` : ""} · <b>Max output:</b> ${draftForm.settings.max_output_tokens} · <b>Effort:</b> ${esc(draftForm.settings.reasoning_effort || "Provider default")}</p>
+      <p><b>Guards:</b> ${draftForm.settings.max_provider_calls_per_ask} model calls · ${draftForm.settings.max_tool_calls_per_ask} tool attempts · pause after ${draftForm.settings.repeated_failure_guard} identical failures.</p>
+      <p class="sub">Applying changes only future requests. Historical questions retain their original model, settings, and evidence. No provider call is made on apply.</p>
+      ${
+        s.liveSession?.authorized
+          ? `<label style="display:flex;align-items:center;gap:8px;margin-top:10px;font-weight:600">
+               <input id="apply-clear-chk" type="checkbox" style="width:auto">
+               Clear conversation when applying (drops ${qCount} question${qCount === 1 ? "" : "s"} &amp; pinned references)
+             </label>`
+          : ""
+      }
+      <div class="buttons" style="margin-top:12px">
+        <button type="button" data-modal-action="cancel-modal">Cancel</button>
+        <button type="button" class="p" id="confirm-apply-btn" data-modal-action="confirm-apply">Apply &amp; continue</button>
+      </div>
+    `,
+  );
+  dom.modalBody._pendingApply = draftForm;
+  const chk = dom.modalBody.querySelector("#apply-clear-chk");
+  const btn = dom.modalBody.querySelector("#confirm-apply-btn");
+  if (chk && btn) {
+    chk.addEventListener("change", () => {
+      btn.textContent = chk.checked ? "Apply & clear conversation" : "Apply & continue";
+      btn.classList.toggle("stop-btn", chk.checked);
+      btn.classList.toggle("p", !chk.checked);
+    });
+  }
+}
+
+async function triggerExportDownload(fmt) {
+  const s = store.getState();
+  const cid = s.liveSession?.conversationId;
+  if (!cid) return;
+  const { ok, data } = await postLiveApi("/api/live/export", {
+    conversation_id: cid,
+    format: fmt,
+    display_temp_unit: s.tempUnit || "K",
+  });
+  if (!ok || !data) return;
+  if (fmt === "preview") {
+    store.setState((cur) => ({
+      inspector: { ...cur.inspector, exportPreview: data.export || null },
+    }));
+    return;
+  }
+  const content =
+    fmt === "markdown" ? String(data.markdown || "") : JSON.stringify(data.export, null, 2);
+  const ext = fmt === "markdown" ? "md" : "json";
+  const mime = fmt === "markdown" ? "text/markdown;charset=utf-8" : "application/json;charset=utf-8";
+  const expId = data.export?.export?.export_id || data.export_id || "investigation";
+  const blob = new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `thermalfea-${expId}.${ext}`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 async function handleLiveSend(dom) {
   const s = store.getState();
   const ls = s.liveSession;
   if (s.assistantMode !== "live" || !ls?.authorized || ls.busy) return;
-  if (s.liveStatus?.spending?.unknown_charge) return;
 
   const question = String(dom.askInput?.value || "").trim();
   if (!question) return;
 
-  // Capture attached object strictly at Send time; later clicks cannot retarget.
-  const attachedObj =
-    s.attachedId && s.index ? s.index.objectsById.get(s.attachedId) || null : null;
+  // Capture ordered explicit references strictly at Send time; later selection clicks cannot retarget.
+  const pinnedRefs = (Array.isArray(s.attachedObjects) ? s.attachedObjects : [])
+    .map((r) => (s.index?.objectsById.get(r.id) ? r : r))
+    .filter((r) => r && r.id);
+  const refIds = pinnedRefs.map((r) => r.id);
+  const refNames = pinnedRefs.map((r) => r.name || r.id);
   const requestId = `req-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   const epoch = _liveEpoch;
 
@@ -334,12 +686,14 @@ async function handleLiveSend(dom) {
   const abortCtrl = new AbortController();
   _liveAbort = abortCtrl;
 
+  const prevMessages = ls.messages;
   const nextMessages = [
-    ...ls.messages,
+    ...prevMessages,
     {
       who: "user",
       text: question,
-      attachedName: attachedObj?.name || null,
+      attachedName: refNames[0] || null,
+      attachedNames: refNames,
     },
   ];
   if (dom.askInput) dom.askInput.value = "";
@@ -350,19 +704,25 @@ async function handleLiveSend(dom) {
       busy: true,
       activeRequestId: requestId,
       activeQuestion: question,
-      activeAttachedObj: attachedObj
-        ? { id: attachedObj.id, name: attachedObj.name, kind: attachedObj.kind }
-        : null,
+      activeAttachedObjs: pinnedRefs,
       activeStartedAt: Date.now(),
       status: "waiting",
       currentQuestion: question,
       messages: nextMessages,
       error: null,
     },
+    inspector: {
+      ...s.inspector,
+      selectedRequestId: requestId,
+      selectedEventSeq: null,
+    },
     attachedId: null,
     attachedName: null,
+    attachedObjects: [],
     feedVersion: s.feedVersion + 1,
   });
+
+  startLiveEventPoll(ls.conversationId, requestId, epoch);
 
   try {
     const { ok, data } = await postLiveApi(
@@ -372,11 +732,12 @@ async function handleLiveSend(dom) {
         snapshot_handle: ls.snapshotHandle,
         request_id: requestId,
         question,
-        attached_object_id: attachedObj?.id || null,
+        attached_object_ids: refIds,
       },
       { signal: abortCtrl.signal },
     );
 
+    stopLiveEventPoll();
     const cur = store.getState();
     if (
       epoch !== _liveEpoch ||
@@ -386,6 +747,31 @@ async function handleLiveSend(dom) {
       return;
     }
     _liveAbort = null;
+
+    if (!ok && !data?.trace) {
+      // Pre-send validation failure (e.g. context_budget_exceeded, invalid_attachment):
+      // restore typed draft AND pinned references cleanly without losing transcript (C08/C09)
+      if (dom.askInput && !dom.askInput.value.trim()) {
+        dom.askInput.value = question;
+      }
+      store.setState({
+        liveSession: {
+          ...cur.liveSession,
+          busy: false,
+          activeRequestId: null,
+          activeQuestion: null,
+          activeAttachedObjs: [],
+          activeStartedAt: null,
+          status: "error",
+          messages: prevMessages,
+          error: data?.error || "Request was rejected before sending.",
+        },
+        attachedObjects: pinnedRefs,
+        feedVersion: cur.feedVersion + 1,
+      });
+      await fetchLiveStatus();
+      return;
+    }
 
     const returnedCalcs = Array.isArray(data?.calculations) ? data.calculations : [];
     const nextMap = new Map(cur.liveSession.calculationsById);
@@ -408,6 +794,8 @@ async function handleLiveSend(dom) {
       data?.active_calculation_id && nextMap.has(data.active_calculation_id)
         ? data.active_calculation_id
         : cur.liveSession.activeCalcId;
+
+    await fetchLiveStatus();
 
     if (data?.status === "stopped") {
       const msgs = [
@@ -554,95 +942,38 @@ async function handleLiveStop(dom) {
   const s = store.getState();
   const reqId = s.liveSession?.activeRequestId;
   if (!s.liveSession?.busy) return;
+  stopLiveEventPoll();
+  try {
+    await postLiveApi("/api/live/stop", reqId ? { request_id: reqId } : {});
+  } catch {
+    // Continue stopping client wait even if stop request fails
+  }
   _liveEpoch += 1;
   if (_liveAbort) {
     _liveAbort.abort();
     _liveAbort = null;
   }
-  const elapsedMs =
-    typeof s.liveSession.activeStartedAt === "number"
-      ? Math.max(0, Date.now() - s.liveSession.activeStartedAt)
-      : null;
-  store.setState((cur) => {
-    const existingTraces = Array.isArray(cur.liveSession.traces) ? cur.liveSession.traces : [];
-    const stoppedTrace =
-      reqId && !existingTraces.some((t) => t.request_id === reqId)
-        ? {
-            request_id: reqId,
-            question:
-              cur.liveSession.activeQuestion ||
-              cur.liveSession.currentQuestion ||
-              "(stopped question)",
-            attached_object: cur.liveSession.activeAttachedObj || null,
-            sample_key: cur.snapshot?.meta?.source?.sample_key || "",
-            model_name: cur.snapshot?.meta?.model_name || "Wall",
-            source_revision: cur.snapshot?.study?.revision ?? null,
-            models_reported: cur.liveSession.model ? [cur.liveSession.model] : [],
-            status: "stopped",
-            termination: "stopped_client_abort",
-            error:
-              "Stopped while waiting for provider response; final server diagnostics were unavailable. Upstream execution or billing may still have occurred.",
-            limit_notice: null,
-            incomplete: true,
-            limits: {
-              max_provider_calls: cur.liveStatus?.config?.max_provider_calls_per_ask ?? 3,
-              max_tool_calls: cur.liveStatus?.config?.max_tool_calls_per_ask ?? 4,
-            },
-            counts: {
-              provider_calls: 0,
-              tool_attempts: 0,
-              tool_succeeded: 0,
-              tool_rejected: 0,
-              tool_skipped: 0,
-            },
-            summary: {
-              provider_time_ms: null,
-              tool_time_ms: null,
-              question_elapsed_ms: elapsedMs,
-              prompt_tokens: null,
-              prompt_tokens_calls: 0,
-              completion_tokens: null,
-              completion_tokens_calls: 0,
-              reasoning_tokens: null,
-              reasoning_tokens_calls: 0,
-              non_reasoning_completion_tokens: null,
-              non_reasoning_calls: 0,
-              cost_usd: null,
-              cost_known_calls: 0,
-              cost_complete: false,
-              cost_approximate: false,
-            },
-            cumulative_input_context: null,
-            invocations: [],
-          }
-        : null;
-    return {
-      liveSession: {
-        ...cur.liveSession,
-        busy: false,
-        activeRequestId: null,
-        activeQuestion: null,
-        activeAttachedObj: null,
-        activeStartedAt: null,
-        status: "stopped",
-        traces: stoppedTrace ? [...existingTraces, stoppedTrace] : existingTraces,
-        messages: [
-          ...cur.liveSession.messages,
-          {
-            who: "notice",
-            text: "Stopped waiting for provider response.",
-            requestId: reqId || null,
-          },
-        ],
-      },
-      feedVersion: cur.feedVersion + 1,
-    };
-  });
-  try {
-    await postLiveApi("/api/live/stop", reqId ? { request_id: reqId } : {});
-  } catch {
-    // Server status will resync on next status fetch
-  }
+  store.setState((cur) => ({
+    liveSession: {
+      ...cur.liveSession,
+      busy: false,
+      activeRequestId: null,
+      activeQuestion: null,
+      activeAttachedObjs: [],
+      activeStartedAt: null,
+      status: "stopped",
+      messages: [
+        ...cur.liveSession.messages,
+        {
+          who: "notice",
+          text: "Stopped waiting for provider response.",
+          requestId: reqId || null,
+        },
+      ],
+    },
+    feedVersion: cur.feedVersion + 1,
+  }));
+  await resyncConversationEvents();
   await fetchLiveStatus();
 }
 
@@ -1088,9 +1419,28 @@ function wireEvents(dom) {
     openModal(dom, info.title, info.html);
   });
 
+  if (dom.inspectorBtn) {
+    dom.inspectorBtn.addEventListener("click", () => {
+      const s = store.getState();
+      if (s.inspector?.mode && s.inspector.mode !== "closed") {
+        closeInspector(dom);
+      } else {
+        openInspector(dom, { openerId: "inspector-btn" });
+      }
+    });
+  }
+
+  if (dom.clearConvBtn) {
+    dom.clearConvBtn.addEventListener("click", () => openClearConversationModal(dom));
+  }
+
   if (dom.activityBtn) {
     dom.activityBtn.addEventListener("click", () => {
       const s = store.getState();
+      if (s.assistantMode === "live" && isDemoEligible(s.snapshot)) {
+        openInspector(dom, { tab: "Execution", openerId: "activity-btn" });
+        return;
+      }
       const info = buildActivityModalContent(s.demo, s.snapshot, {
         assistantMode: s.assistantMode,
         liveSession: s.liveSession,
@@ -1104,7 +1454,150 @@ function wireEvents(dom) {
   dom.modal.addEventListener("click", (e) => {
     if (e.target === dom.modal) dom.modal.close();
   });
-  dom.modalBody.addEventListener("click", (e) => {
+  dom.modalBody.addEventListener("click", async (e) => {
+    const mAct = e.target.closest("[data-modal-action]")?.getAttribute("data-modal-action");
+    if (mAct === "cancel-modal") {
+      dom.modal.close();
+      return;
+    }
+    if (mAct === "export-before-clear") {
+      await triggerExportDownload("json");
+      return;
+    }
+    if (mAct === "confirm-clear") {
+      dom.modal.close();
+      const s = store.getState();
+      const { ok, data } = await postLiveApi("/api/live/clear", {
+        conversation_id: s.liveSession?.conversationId || null,
+      });
+      if (ok && data) {
+        resetPanelRenderCache();
+        store.setState((cur) => ({
+          liveSession: {
+            ...createEmptyLiveSession(),
+            authorized: Boolean(cur.liveSession?.authorized),
+            conversationId: data.conversation_id || null,
+            snapshotHandle: cur.liveSession?.snapshotHandle || null,
+            sampleKey: cur.liveSession?.sampleKey || null,
+            model: data.active_profile?.settings?.model || cur.liveSession?.model || "",
+            isFixture: cur.liveSession?.isFixture || false,
+          },
+          inspector: {
+            ...cur.inspector,
+            selectedRequestId: null,
+            selectedEventSeq: null,
+            contextPreview: null,
+            exportPreview: null,
+          },
+          attachedId: null,
+          attachedName: null,
+          attachedObjects: [],
+          feedVersion: cur.feedVersion + 1,
+        }));
+        await fetchLiveStatus();
+      }
+      return;
+    }
+    if (mAct === "confirm-apply") {
+      const pending = dom.modalBody._pendingApply;
+      const clearConv = Boolean(dom.modalBody.querySelector("#apply-clear-chk")?.checked);
+      dom.modal.close();
+      if (!pending) return;
+      const s = store.getState();
+      const body = {
+        clear_conversation: clearConv,
+        expected_active_version: s.liveStatus?.active_profile_version,
+        conversation_id: s.liveSession?.conversationId || null,
+      };
+      if (pending.profile_id) {
+        body.profile_id = pending.profile_id;
+      } else {
+        body.ad_hoc_settings = pending.settings;
+        body.ad_hoc_name = pending.name || "Explicit settings";
+      }
+      const { ok, data } = await postLiveApi("/api/live/profiles/apply", body);
+      if (!ok || !data) {
+        store.setState((cur) => ({
+          inspector: {
+            ...cur.inspector,
+            profileMessage: data?.error || "Could not apply profile.",
+            profileError: true,
+          },
+        }));
+        return;
+      }
+      await fetchLiveStatus();
+      if (data.cleared) {
+        resetPanelRenderCache();
+        store.setState((cur) => ({
+          liveSession: {
+            ...createEmptyLiveSession(),
+            authorized: Boolean(cur.liveSession?.authorized),
+            conversationId: data.conversation_id || null,
+            snapshotHandle: cur.liveSession?.snapshotHandle || null,
+            sampleKey: cur.liveSession?.sampleKey || null,
+            model: data.active_profile?.settings?.model || "",
+            isFixture: cur.liveSession?.isFixture || false,
+          },
+          inspector: {
+            ...cur.inspector,
+            selectedRequestId: null,
+            selectedEventSeq: null,
+            profileMessage: `Applied ${data.active_profile?.name || "profile"} and cleared conversation.`,
+            profileError: false,
+          },
+          attachedObjects: [],
+          feedVersion: cur.feedVersion + 1,
+        }));
+      } else {
+        store.setState((cur) => ({
+          liveSession: {
+            ...cur.liveSession,
+            model: data.active_profile?.settings?.model || cur.liveSession?.model || "",
+            messages: data.transition
+              ? [
+                  ...cur.liveSession.messages,
+                  {
+                    who: "notice",
+                    text: `Switched model: ${data.transition.old_model || "none"} → ${data.transition.new_model} (conversation continued).`,
+                  },
+                ]
+              : cur.liveSession.messages,
+          },
+          inspector: {
+            ...cur.inspector,
+            profileMessage: `Applied ${data.active_profile?.name || "profile"} v${data.active_profile?.revision || 1}.`,
+            profileError: false,
+          },
+          feedVersion: cur.feedVersion + 1,
+        }));
+      }
+      return;
+    }
+    if (mAct === "confirm-delete-profile") {
+      const del = dom.modalBody._pendingDelete;
+      dom.modal.close();
+      if (!del?.profile_id) return;
+      const { ok, data } = await postLiveApi("/api/live/profiles/save", {
+        action: "delete",
+        profile_id: del.profile_id,
+        expected_revision: del.revision,
+      });
+      await fetchLiveStatus();
+      const st = store.getState();
+      const firstProf = st.liveStatus?.profiles_state?.profiles?.[0] || null;
+      store.setState((cur) => ({
+        inspector: {
+          ...cur.inspector,
+          profileDraft: makeDraftFromProfile(firstProf, st.liveStatus?.env_seed_defaults),
+          profileMessage: ok
+            ? `Deleted saved profile "${del.name}". Active/historical snapshots remain intact.`
+            : data?.error || "Could not delete profile.",
+          profileError: !ok,
+        },
+      }));
+      return;
+    }
     const methodBtn = e.target.closest('[data-action="open-method"]');
     if (methodBtn) {
       const s = store.getState();
@@ -1134,6 +1627,210 @@ function wireEvents(dom) {
       dom.askInput.focus();
     }
   });
+
+  // Agent Inspector delegated interactions
+  if (dom.agentInspector) {
+    dom.agentInspector.addEventListener("change", (e) => {
+      const qSel = e.target.closest("[data-insp-select-q]");
+      if (qSel) {
+        store.setState((cur) => ({
+          inspector: {
+            ...cur.inspector,
+            selectedRequestId: qSel.value || null,
+            selectedEventSeq: null,
+          },
+        }));
+      }
+    });
+    dom.agentInspector.addEventListener("click", async (e) => {
+      const tabBtn = e.target.closest("[data-insp-tab]");
+      if (tabBtn) {
+        const tab = tabBtn.getAttribute("data-insp-tab");
+        store.setState((cur) => ({
+          inspector: { ...cur.inspector, tab, profileMessage: null, profileError: false },
+        }));
+        if (tab === "Context") refreshContextPreview(dom);
+        return;
+      }
+      const evBtn = e.target.closest("[data-insp-event-seq]");
+      if (evBtn) {
+        const seq = Number(evBtn.getAttribute("data-insp-event-seq"));
+        store.setState((cur) => ({
+          inspector: { ...cur.inspector, selectedEventSeq: seq },
+        }));
+        return;
+      }
+      const methodBtn = e.target.closest('[data-action="open-method"]');
+      if (methodBtn) {
+        const s = store.getState();
+        const calcId = methodBtn.getAttribute("data-calc-id");
+        const evidence = resolveLiveCalculation(s.liveSession, calcId);
+        const info = buildMethodModalContent(s.snapshot, null, s.tempUnit, evidence, {
+          missingCalcId: calcId && !evidence ? calcId : null,
+        });
+        openModal(dom, info.title, info.html);
+        return;
+      }
+      const inspAct = e.target.closest("[data-insp-action]")?.getAttribute("data-insp-action");
+      if (inspAct === "close") {
+        closeInspector(dom);
+        return;
+      }
+      if (inspAct === "toggle-mode") {
+        store.setState((cur) => ({
+          inspector: {
+            ...cur.inspector,
+            mode: cur.inspector.mode === "wide" ? "dock" : "wide",
+          },
+        }));
+        return;
+      }
+      if (inspAct === "clear-conv") {
+        openClearConversationModal(dom);
+        return;
+      }
+      if (inspAct === "stop") {
+        handleLiveStop(dom);
+        return;
+      }
+      if (inspAct === "refresh-context") {
+        await refreshContextPreview(dom);
+        return;
+      }
+      if (inspAct === "export-json") {
+        await triggerExportDownload("json");
+        return;
+      }
+      if (inspAct === "export-md") {
+        await triggerExportDownload("markdown");
+        return;
+      }
+      if (inspAct === "preview-export") {
+        const s = store.getState();
+        const cid = s.liveSession?.conversationId;
+        if (!cid) return;
+        const { ok, data } = await postLiveApi("/api/live/export", {
+          conversation_id: cid,
+          format: "json",
+          display_temp_unit: s.tempUnit || "K",
+        });
+        if (ok && data?.export) {
+          store.setState((cur) => ({
+            inspector: { ...cur.inspector, exportPreview: data.export },
+          }));
+        }
+        return;
+      }
+      const profSel = e.target.closest("[data-prof-select]")?.getAttribute("data-prof-select");
+      if (profSel) {
+        const s = store.getState();
+        const saved = s.liveStatus?.profiles_state?.profiles || [];
+        const picked = saved.find((p) => p.profile_id === profSel);
+        if (picked) {
+          store.setState((cur) => ({
+            inspector: {
+              ...cur.inspector,
+              profileDraft: makeDraftFromProfile(picked),
+              profileMessage: `Loaded "${picked.name}" v${picked.revision} for preview/editing. Active model unchanged.`,
+              profileError: false,
+            },
+          }));
+          postLiveApi("/api/live/profiles/save", { action: "select_draft", profile_id: profSel }).catch(
+            () => {},
+          );
+        }
+        return;
+      }
+      const profAct = e.target.closest("[data-prof-action]")?.getAttribute("data-prof-action");
+      if (!profAct) return;
+      if (profAct === "new") {
+        const seed = store.getState().liveStatus?.env_seed_defaults || {};
+        store.setState((cur) => ({
+          inspector: {
+            ...cur.inspector,
+            profileDraft: makeDraftFromProfile(null, seed),
+            profileMessage: "Editing new profile draft. Active model unchanged.",
+            profileError: false,
+          },
+        }));
+        return;
+      }
+      const formVal = readProfileForm(dom.agentInspector);
+      if (!formVal) return;
+      if (profAct === "save") {
+        const payload = {
+          action: "save",
+          profile_id: formVal.profile_id || undefined,
+          expected_revision: formVal.profile_id ? formVal.revision : undefined,
+          name: formVal.name,
+          settings: formVal.settings,
+        };
+        const { ok, data } = await postLiveApi("/api/live/profiles/save", payload);
+        if (!ok || !data?.profile) {
+          store.setState((cur) => ({
+            inspector: {
+              ...cur.inspector,
+              profileDraft: { ...formVal.settings, ...formVal },
+              profileMessage: data?.error || "Could not save profile.",
+              profileError: true,
+            },
+          }));
+          return;
+        }
+        await fetchLiveStatus();
+        store.setState((cur) => ({
+          inspector: {
+            ...cur.inspector,
+            profileDraft: makeDraftFromProfile(data.profile),
+            profileMessage: `Saved "${data.profile.name}" v${data.profile.revision}. Active model unchanged.`,
+            profileError: false,
+          },
+        }));
+        return;
+      }
+      if (profAct === "duplicate" && formVal.profile_id) {
+        const { ok, data } = await postLiveApi("/api/live/profiles/save", {
+          action: "duplicate",
+          profile_id: formVal.profile_id,
+        });
+        await fetchLiveStatus();
+        store.setState((cur) => ({
+          inspector: {
+            ...cur.inspector,
+            profileDraft: ok && data?.profile ? makeDraftFromProfile(data.profile) : cur.inspector.profileDraft,
+            profileMessage: ok
+              ? `Duplicated as "${data.profile.name}" v1. Active model unchanged.`
+              : data?.error || "Could not duplicate profile.",
+            profileError: !ok,
+          },
+        }));
+        return;
+      }
+      if (profAct === "delete" && formVal.profile_id) {
+        openModal(
+          dom,
+          `Delete saved profile "${formVal.name}"?`,
+          `
+            <p>Deleting removes this saved profile from disk. Active and historical question snapshots remain intact (labeled as a detached snapshot if currently active).</p>
+            <div class="buttons" style="margin-top:12px">
+              <button type="button" data-modal-action="cancel-modal">Cancel</button>
+              <button type="button" class="stop-btn" data-modal-action="confirm-delete-profile">Delete saved profile</button>
+            </div>
+          `,
+        );
+        dom.modalBody._pendingDelete = {
+          profile_id: formVal.profile_id,
+          revision: formVal.revision,
+          name: formVal.name,
+        };
+        return;
+      }
+      if (profAct === "review-apply") {
+        // Persist draft edits first if editing an existing profile or validate ad-hoc before review modal
+        openReviewApplyModal(dom, formVal);
+      }
+    });
+  }
 
   // 5-stage horizontal stepper
   dom.steps.addEventListener("click", (e) => {
@@ -1195,13 +1892,28 @@ function wireEvents(dom) {
     ) {
       const obj = state.index?.objectsById.get(state.selectedId);
       if (!obj) return;
-      store.setState({
-        attachedId: obj.id,
-        attachedName: obj.name,
-        hideRight: false,
-        focusMode: false,
-        focusSaved: null,
-      });
+      if (state.assistantMode === "live") {
+        const curRefs = Array.isArray(state.attachedObjects) ? state.attachedObjects : [];
+        const nextRefs = curRefs.some((r) => r.id === obj.id)
+          ? curRefs
+          : [...curRefs, { id: obj.id, name: obj.name, kind: obj.kind }];
+        store.setState({
+          attachedObjects: nextRefs,
+          attachedId: nextRefs[0]?.id || null,
+          attachedName: nextRefs[0]?.name || null,
+          hideRight: false,
+          focusMode: false,
+          focusSaved: null,
+        });
+      } else {
+        store.setState({
+          attachedId: obj.id,
+          attachedName: obj.name,
+          hideRight: false,
+          focusMode: false,
+          focusSaved: null,
+        });
+      }
       if (dom.askInput) {
         if (!dom.askInput.value.trim() && state.assistantMode !== "live") {
           dom.askInput.value = "Explain this selection";
@@ -1319,6 +2031,9 @@ function wireEvents(dom) {
     if (action === "open-hood") {
       const info = buildUnderTheHoodContent(s.snapshot);
       openModal(dom, info.title, info.html);
+    } else if (action === "open-question-activity") {
+      const reqId = btn.getAttribute("data-request-id") || null;
+      openInspector(dom, { tab: "Execution", requestId: reqId, openerId: "inspector-btn" });
     } else if (action === "open-method") {
       const activeLiveEv =
         s.assistantMode === "live"
@@ -1365,10 +2080,20 @@ function wireEvents(dom) {
       return;
     }
 
+    const openProfBtn = e.target.closest('[data-action="open-inspector-profiles"]');
+    if (openProfBtn) {
+      openInspector(dom, { tab: "Profiles", openerId: "inspector-btn" });
+      return;
+    }
+
     const qActBtn = e.target.closest('[data-action="open-question-activity"]');
     if (qActBtn) {
       const s = store.getState();
       const reqId = qActBtn.getAttribute("data-request-id") || null;
+      if (s.assistantMode === "live" && isDemoEligible(s.snapshot)) {
+        openInspector(dom, { tab: "Execution", requestId: reqId, openerId: "inspector-btn" });
+        return;
+      }
       const info = buildActivityModalContent(s.demo, s.snapshot, {
         assistantMode: s.assistantMode,
         liveSession: s.liveSession,
@@ -1376,12 +2101,6 @@ function wireEvents(dom) {
         focusRequestId: reqId,
       });
       openModal(dom, info.title, info.html);
-      if (reqId && dom.modalBody) {
-        const targetEl = [...dom.modalBody.querySelectorAll(".act-q-group")].find(
-          (el) => el.getAttribute("data-request-id") === reqId,
-        );
-        if (targetEl) targetEl.scrollIntoView({ block: "nearest" });
-      }
       return;
     }
 
@@ -1533,10 +2252,37 @@ function wireEvents(dom) {
   if (dom.sendBtn) {
     dom.sendBtn.addEventListener("click", () => handleSendMessage(dom));
   }
+  if (dom.refChips) {
+    dom.refChips.addEventListener("click", (e) => {
+      const remBtn = e.target.closest("[data-remove-ref]");
+      if (!remBtn) return;
+      const rid = remBtn.getAttribute("data-remove-ref");
+      const s = store.getState();
+      const nextRefs = (s.attachedObjects || []).filter((r) => r.id !== rid);
+      store.setState({
+        attachedObjects: nextRefs,
+        attachedId: nextRefs[0]?.id || null,
+        attachedName: nextRefs[0]?.name || null,
+      });
+    });
+  }
   if (dom.attachChip) {
     dom.attachChip.addEventListener("click", () => {
       const s = store.getState();
-      if (s.attachedId) {
+      if (s.assistantMode === "live" && isDemoEligible(s.snapshot)) {
+        if (s.selectedId && s.index?.objectsById.has(s.selectedId)) {
+          const obj = s.index.objectsById.get(s.selectedId);
+          const curRefs = Array.isArray(s.attachedObjects) ? s.attachedObjects : [];
+          if (!curRefs.some((r) => r.id === obj.id)) {
+            const nextRefs = [...curRefs, { id: obj.id, name: obj.name, kind: obj.kind }];
+            store.setState({
+              attachedObjects: nextRefs,
+              attachedId: nextRefs[0]?.id || null,
+              attachedName: nextRefs[0]?.name || null,
+            });
+          }
+        }
+      } else if (s.attachedId) {
         store.setState({ attachedId: null, attachedName: null });
       } else if (s.selectedId && s.index?.objectsById.has(s.selectedId)) {
         const obj = s.index.objectsById.get(s.selectedId);
@@ -1608,6 +2354,8 @@ function wireEvents(dom) {
     if (e.key === "Escape") {
       if (dom.modal.open) {
         dom.modal.close();
+      } else if (store.getState().inspector?.mode && store.getState().inspector.mode !== "closed") {
+        closeInspector(dom);
       } else if (store.getState().layersOpen) {
         store.setState({ layersOpen: false });
       } else if (store.getState().focusMode) {

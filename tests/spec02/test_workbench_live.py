@@ -59,6 +59,13 @@ FAKE_KEY = "sk-or-v1-disposable-offline-test-secret-0000"
 FAKE_MODEL = "offline-test/wall-model"
 
 
+@pytest.fixture(autouse=True)
+def _isolate_profile_store(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Keep all tests isolated from the owner's real user config profile store."""
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+
+
 def _json_resp(obj: dict[str, Any], status: int = 200) -> tuple[int, dict[str, str], bytes]:
     return status, {"content-type": "application/json"}, json.dumps(obj).encode("utf-8")
 
@@ -461,8 +468,8 @@ def test_openrouter_tool_round_trip_and_clarification() -> None:
         assert st == 200
         auth = json.loads(araw.decode("utf-8"))
         conv_id = auth["conversation_id"]
-        assert wire_requests[0]["method"] == "GET"
-        assert wire_requests[0]["url"] == f"{OPENROUTER_API_BASE}/key"
+        # AD-01 / C01 / C10: authorize() does not probe GET /api/v1/key
+        assert wire_requests == []
 
         # Explicit increase 1,000 -> 2,000 with attached Joint
         st, _, qraw = _http_req(
@@ -765,9 +772,10 @@ def test_stop_cancellation_duplicate_send_and_spending_retention() -> None:
     assert res_rev["spending"]["spent_usd"] == pytest.approx(0.001)
     assert res_rev["spending"]["unknown_charge"] is True
 
-    # Re-authorization blocked until owner reconciles unknown charge
+    # AD-01 / C10: unknown_charge is advisory and does not block re-authorization
     st_reauth, res_reauth = ctrl.authorize(handle)
-    assert st_reauth == 402 and res_reauth["error_code"] == "unknown_charge"
+    assert st_reauth == 200 and res_reauth["authorized"] is True
+    assert res_reauth["spending"]["unknown_charge"] is True
 
     st_rec, res_rec = ctrl.reconcile_unknown_charge()
     assert st_rec == 200 and res_rec["spending"]["unknown_charge"] is False
@@ -872,13 +880,15 @@ def test_spending_unknown_cost_max_turns_and_provider_errors() -> None:
     assert r1["usage"]["cost_usd"] is None
     assert r1["spending"]["unknown_charge"] is True
 
+    # AD-01 / C10: omitted usage.cost marks unknown_charge advisory without blocking next ask
     st2, r2 = ctrl.ask(
         conversation_id=auth["conversation_id"],
         snapshot_handle=handle,
-        request_id="r-blocked",
+        request_id="r-advisory-followup",
         question="Another",
     )
-    assert st2 == 402 and r2["error_code"] == "unknown_charge"
+    assert st2 == 200 and r2["ok"] is True
+    assert r2["spending"]["unknown_charge"] is True
 
     # B. Timeout marks uncertain_charge=True and never leaks FAKE_KEY
     def _timeout_transport(method, url, headers, body, timeout_s):
@@ -1763,10 +1773,10 @@ def test_2b2_b2_configurable_execution_limits_and_skipped_calls() -> None:
         ("THERMALFEA_OPENROUTER_MAX_PROVIDER_CALLS_PER_ASK", "0"),
         ("THERMALFEA_OPENROUTER_MAX_PROVIDER_CALLS_PER_ASK", "-1"),
         ("THERMALFEA_OPENROUTER_MAX_PROVIDER_CALLS_PER_ASK", "1.5"),
-        ("THERMALFEA_OPENROUTER_MAX_PROVIDER_CALLS_PER_ASK", "13"),
+        ("THERMALFEA_OPENROUTER_MAX_PROVIDER_CALLS_PER_ASK", "51"),
         ("THERMALFEA_OPENROUTER_MAX_PROVIDER_CALLS_PER_ASK", "abc"),
         ("THERMALFEA_OPENROUTER_MAX_TOOL_CALLS_PER_ASK", "0"),
-        ("THERMALFEA_OPENROUTER_MAX_TOOL_CALLS_PER_ASK", "17"),
+        ("THERMALFEA_OPENROUTER_MAX_TOOL_CALLS_PER_ASK", "201"),
         ("THERMALFEA_OPENROUTER_MAX_TOOL_CALLS_PER_ASK", "bad"),
     ]:
         cfg_bad = load_openrouter_config({

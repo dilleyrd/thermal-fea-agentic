@@ -42,10 +42,10 @@ MIN_MAX_OUTPUT_TOKENS = 256
 MAX_MAX_OUTPUT_TOKENS = 32768
 DEFAULT_MAX_PROVIDER_CALLS_PER_ASK = 3
 MIN_MAX_PROVIDER_CALLS_PER_ASK = 1
-MAX_MAX_PROVIDER_CALLS_PER_ASK = 12
+MAX_MAX_PROVIDER_CALLS_PER_ASK = 50
 DEFAULT_MAX_TOOL_CALLS_PER_ASK = 4
 MIN_MAX_TOOL_CALLS_PER_ASK = 1
-MAX_MAX_TOOL_CALLS_PER_ASK = 16
+MAX_MAX_TOOL_CALLS_PER_ASK = 200
 VALID_REASONING_EFFORTS: tuple[str, ...] = (
     "none",
     "minimal",
@@ -54,6 +54,40 @@ VALID_REASONING_EFFORTS: tuple[str, ...] = (
     "high",
     "xhigh",
 )
+
+_ROUTING_MODEL_ALIASES: frozenset[str] = frozenset({
+    "openrouter/auto",
+    "openrouter/free",
+    "openrouter/bodybuilder",
+})
+_FORBIDDEN_MODEL_SUFFIXES: tuple[str, ...] = (":nitro", ":floor", ":online")
+
+
+def validate_concrete_model_id(raw_model: str) -> str | None:
+    """Return an error string if ``raw_model`` is not one concrete ``vendor/model`` ID (AD-04)."""
+    model = str(raw_model or "").strip()
+    if not model:
+        return "Model ID is required (enter a concrete vendor/model identifier)."
+    if len(model) > 140:
+        return "Model ID is too long (maximum 140 characters)."
+    if any(ch.isspace() for ch in model) or "," in model:
+        return "Enter a single concrete vendor/model ID (no spaces or fallback lists)."
+    lower = model.lower()
+    if lower.startswith(("http://", "https://")) or "sk-or-" in lower:
+        return "Model ID must not be a URL or credential."
+    if lower in _ROUTING_MODEL_ALIASES:
+        return (
+            f"Automatic routing alias {model!r} is not permitted; "
+            "choose a concrete vendor/model ID."
+        )
+    if any(lower.endswith(sfx) for sfx in _FORBIDDEN_MODEL_SUFFIXES):
+        return (
+            f"Routing modifier in {model!r} is not permitted; "
+            "choose a concrete vendor/model ID."
+        )
+    if not re.fullmatch(r"[A-Za-z0-9._-]+/[A-Za-z0-9._:-]+", model):
+        return "Model ID must use concrete 'vendor/model' format."
+    return None
 
 #: Outbound transport: (method, url, headers, body, timeout_s) -> (status, headers, body)
 HttpTransport = Callable[
@@ -102,17 +136,29 @@ def _parse_bounded_int_env(
 
 @dataclass(frozen=True)
 class OpenRouterConfig:
-    """Owner-supplied OpenRouter configuration loaded from environment variables."""
+    """Owner-supplied OpenRouter configuration loaded from environment variables (AD-01, AD-04).
+
+    ``max_usd`` is optional and purely advisory on the Workbench: OpenRouter is the owner's
+    billing reference, so an absent local USD amount never blocks authorization or asks.
+    """
 
     api_key: str | None
-    model: str | None
-    max_usd: float | None
+    model: str | None = None
+    max_usd: float | None = None
     max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS
     reasoning_effort: str | None = None
     max_provider_calls_per_ask: int = DEFAULT_MAX_PROVIDER_CALLS_PER_ASK
     max_tool_calls_per_ask: int = DEFAULT_MAX_TOOL_CALLS_PER_ASK
     config_errors: tuple[str, ...] = ()
     is_fixture: bool = False
+    env_max_output_tokens_set: bool = False
+    env_max_provider_calls_set: bool = False
+    env_max_tool_calls_set: bool = False
+
+    @property
+    def credentials_ready(self) -> bool:
+        """True when an API key (or offline fixture) is available server-side."""
+        return bool(self.api_key) and not self.config_errors
 
     @property
     def configured(self) -> bool:
@@ -132,12 +178,10 @@ class OpenRouterConfig:
         valid_effort = (
             self.reasoning_effort is None or self.reasoning_effort in VALID_REASONING_EFFORTS
         )
+        valid_model = bool(self.model) and validate_concrete_model_id(str(self.model)) is None
         return bool(
             self.api_key
-            and self.model
-            and self.max_usd is not None
-            and math.isfinite(self.max_usd)
-            and self.max_usd > 0.0
+            and valid_model
             and valid_tokens
             and valid_prov
             and valid_tools
@@ -150,9 +194,11 @@ class OpenRouterConfig:
         if not self.api_key:
             reasons.append("OPENROUTER_API_KEY is not set")
         if not self.model:
-            reasons.append("THERMALFEA_OPENROUTER_MODEL is not set")
-        if self.max_usd is None or not math.isfinite(self.max_usd) or self.max_usd <= 0.0:
-            reasons.append("THERMALFEA_OPENROUTER_MAX_USD must be a positive USD amount")
+            reasons.append("No concrete OpenRouter model ID selected (select/apply a profile)")
+        else:
+            m_err = validate_concrete_model_id(self.model)
+            if m_err is not None:
+                reasons.append(m_err)
         if not _is_int_in_range(
             self.max_output_tokens, MIN_MAX_OUTPUT_TOKENS, MAX_MAX_OUTPUT_TOKENS
         ):
@@ -193,9 +239,12 @@ class OpenRouterConfig:
         """Return safe configuration metadata for the browser (NEVER includes api_key)."""
         return {
             "configured": self.configured,
+            "credentials_ready": self.credentials_ready,
             "key_present": bool(self.api_key),
             "model": self.model or "",
             "max_usd": self.max_usd,
+            "advisory_max_usd": self.max_usd,
+            "spending_policy": "advisory_owner_managed",
             "max_output_tokens": self.max_output_tokens,
             "reasoning_effort": self.reasoning_effort,
             "max_provider_calls_per_ask": self.max_provider_calls_per_ask,
@@ -268,6 +317,15 @@ def load_openrouter_config(env: dict[str, str] | None = None) -> OpenRouterConfi
         max_tool_calls_per_ask=max_tool_calls,
         config_errors=tuple(errors),
         is_fixture=False,
+        env_max_output_tokens_set=bool(
+            str(src.get("THERMALFEA_OPENROUTER_MAX_OUTPUT_TOKENS") or "").strip()
+        ),
+        env_max_provider_calls_set=bool(
+            str(src.get("THERMALFEA_OPENROUTER_MAX_PROVIDER_CALLS_PER_ASK") or "").strip()
+        ),
+        env_max_tool_calls_set=bool(
+            str(src.get("THERMALFEA_OPENROUTER_MAX_TOOL_CALLS_PER_ASK") or "").strip()
+        ),
     )
 
 
@@ -304,6 +362,8 @@ class ChatTurn:
     usage: dict[str, Any] = field(default_factory=dict)
     cost_usd: float | None = None
     elapsed_s: float = 0.0
+    response_id: str | None = None
+    provider_name: str | None = None
 
 
 def _sanitize_error_detail(text: str, api_key: str | None) -> str:
@@ -594,14 +654,34 @@ def chat_completion(
                 "provider_rate_limited",
                 "OpenRouter rate-limited this request. Wait briefly and try again.",
             )
+        if status == 400 and any(
+            k in err_lower
+            for k in (
+                "context length",
+                "maximum context",
+                "context_length_exceeded",
+                "too many tokens",
+                "prompt is too long",
+            )
+        ):
+            raise OpenRouterError(
+                "context_overflow",
+                (
+                    "The model rejected the request because the assembled context exceeded "
+                    "its context window. Switch history to Recent exchanges or Current only, "
+                    "remove references, or clear the conversation."
+                ),
+            )
         if status in (400, 404) and any(
             k in err_lower for k in ("tool", "function", "model", "not found", "unsupported")
         ):
+            detail = _sanitize_error_detail(err_msg, api_key) if err_msg else ""
+            suffix = f" ({detail})" if detail else ""
             raise OpenRouterError(
                 "model_incompatible",
                 (
-                    "The configured OpenRouter model does not support the requested "
-                    "tool-calling interface or was not found."
+                    "The configured OpenRouter model rejected a requested parameter or does "
+                    f"not support the tool-calling interface{suffix}."
                 ),
             )
         if status >= 500:
@@ -794,6 +874,18 @@ def chat_completion(
     }
 
     resp_model = str(payload.get("model") or model)
+    resp_id_raw = payload.get("id")
+    resp_id = (
+        _sanitize_error_detail(str(resp_id_raw).strip(), api_key)[:96]
+        if isinstance(resp_id_raw, str) and resp_id_raw.strip()
+        else None
+    )
+    prov_raw = payload.get("provider")
+    provider_name = (
+        _sanitize_error_detail(str(prov_raw).strip(), api_key)[:80]
+        if isinstance(prov_raw, str) and prov_raw.strip()
+        else None
+    )
     return ChatTurn(
         text=text,
         tool_calls=parsed_calls,
@@ -804,4 +896,6 @@ def chat_completion(
         usage=usage,
         cost_usd=cost_usd,
         elapsed_s=elapsed_s,
+        response_id=resp_id,
+        provider_name=provider_name,
     )

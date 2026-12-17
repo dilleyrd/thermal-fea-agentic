@@ -1008,10 +1008,15 @@ export function renderReadout(dom, state) {
     }
   }
 
+  const sourceQBtn =
+    inLive && activeLiveEv?.sourceQuestionId
+      ? `<button type="button" class="link" data-action="open-question-activity" data-request-id="${esc(activeLiveEv.sourceQuestionId)}">Source Q${Number(activeLiveEv.sourceQuestionOrder || 1)} ↗</button>`
+      : "";
   dom.readout.innerHTML = `
     <div class="row ev-head">
       <b class="ev-title">${esc(headerTitle)}</b>
       <div class="ev-actions right row">
+        ${sourceQBtn}
         ${methodBtn}
         <button type="button" class="link" data-action="open-hood">Model counts</button>
         <button type="button" class="plain ev-toggle" data-action="toggle-evidence" aria-expanded="${!evidenceCollapsed}" title="${evidenceCollapsed ? "Expand evidence panel" : "Collapse evidence panel"}">${chevron}</button>
@@ -1647,19 +1652,19 @@ function buildLiveSettingsHtml(liveStatus, liveSession) {
       : "Not set";
   const capText =
     typeof cfg.max_usd === "number" && Number.isFinite(cfg.max_usd)
-      ? formatUsd(cfg.max_usd)
-      : "Not set";
+      ? `${formatUsd(cfg.max_usd)} (advisory warning only)`
+      : "Owner-managed on OpenRouter (advisory)";
   const maxOutText =
     typeof cfg.max_output_tokens === "number" && Number.isFinite(cfg.max_output_tokens)
       ? formatNumber(cfg.max_output_tokens, 6)
       : "4,096";
   const effortText = cfg.reasoning_effort ? String(cfg.reasoning_effort) : "Provider default";
   const maxProvCalls =
-    typeof cfg.max_provider_calls_per_ask === "number" ? cfg.max_provider_calls_per_ask : 3;
+    typeof cfg.max_provider_calls_per_ask === "number" ? cfg.max_provider_calls_per_ask : 20;
   const maxToolCalls =
-    typeof cfg.max_tool_calls_per_ask === "number" ? cfg.max_tool_calls_per_ask : 4;
+    typeof cfg.max_tool_calls_per_ask === "number" ? cfg.max_tool_calls_per_ask : 50;
   const spendText = spending.unknown_charge
-    ? "Unknown — reconcile required"
+    ? `${formatUsd(typeof spending.spent_usd === "number" ? spending.spent_usd : 0)} (partial · missing cost)`
     : formatUsd(typeof spending.spent_usd === "number" ? spending.spent_usd : 0);
   const keyRemRow =
     typeof spending.key_remaining_usd === "number" && typeof spending.key_limit_usd === "number"
@@ -1801,6 +1806,10 @@ function renderLiveStudyPane(dom, state) {
     dom.rightDemoPill.textContent = isFixture ? "Offline fixture" : "Live · Read-only";
     dom.rightDemoPill.className = isFixture ? "pill pill-fixture" : "pill pill-live";
   }
+  if (dom.clearConvBtn) {
+    dom.clearConvBtn.hidden = !liveSession?.authorized;
+    dom.clearConvBtn.disabled = Boolean(liveSession?.busy);
+  }
   if (dom.activityBtn) dom.activityBtn.hidden = false;
   if (dom.chatFeed) dom.chatFeed.hidden = false;
   if (dom.assistantDock) dom.assistantDock.hidden = false;
@@ -1851,17 +1860,15 @@ function renderLiveStudyPane(dom, state) {
           ? `<div class="form-error"><b>Configuration required:</b> ${esc(cfg.missing_reasons.join("; "))}.</div>`
           : "";
       const unknownBlock = spending.unknown_charge
-        ? `<div class="form-error">
-            ${esc(spending.unknown_charge_reason || "An earlier request ended with an unknown charge.")}
-            <div class="buttons" style="margin-top:6px">
-              <button type="button" class="p" data-live-action="reconcile">Acknowledge &amp; reconcile</button>
-            </div>
+        ? `<div class="calc-note" style="color:#8f4700">
+            <b>Advisory notice:</b> ${esc(spending.unknown_charge_reason || "An earlier request omitted usage.cost.")}
+            <button type="button" class="link" data-live-action="reconcile">Dismiss notice</button>
           </div>`
         : "";
       const errBlock = liveSession?.error
         ? `<div class="form-error" role="alert">${esc(liveSession.error)}</div>`
         : "";
-      const canAuthorize = Boolean(cfg.configured) && !spending.unknown_charge && !liveSession?.busy;
+      const canAuthorize = Boolean(cfg.configured) && !liveSession?.busy;
       dom.chatFeed.innerHTML = `
         <div class="decision-card ${isFixture ? "" : "good"}">
           <div class="kicker">${
@@ -1871,21 +1878,21 @@ function renderLiveStudyPane(dom, state) {
           }</div>
           <h3>Authorize read-only conversation</h3>
           <p class="card-copy">
-            Model: <span class="mono">${esc(cfg.model || "Not configured")}</span><br>
+            Model: <span class="mono">${esc(cfg.model || "Not selected — choose in Agent Inspector")}</span><br>
             Active wall: <b>${esc(sampleLabel)}</b> (${esc(revLabel)}, read-only)<br>
             Max output tokens: <b>${esc(typeof cfg.max_output_tokens === "number" ? formatNumber(cfg.max_output_tokens, 6) : "4,096")}</b> · Reasoning effort: <b>${esc(cfg.reasoning_effort || "Provider default")}</b><br>
-            Per-question limits: <b>${esc(`${cfg.max_provider_calls_per_ask ?? 3} model calls · ${cfg.max_tool_calls_per_ask ?? 4} tool attempts`)}</b><br>
-            Spending limit: <b>${esc(typeof cfg.max_usd === "number" ? formatUsd(cfg.max_usd) : "Not set")}</b>
+            History: <b>${esc(cfg.history_mode || "full")}</b> · Guards: <b>${esc(`${cfg.max_provider_calls_per_ask ?? 3} model calls · ${cfg.max_tool_calls_per_ask ?? 4} tool attempts`)}</b><br>
+            Spending: <b>Owner-managed on OpenRouter (advisory local display)</b>
           </p>
           <p class="card-copy">
             ${
               isFixture
                 ? "This isolated offline fixture exercises the real browser, HTTP handler, OpenRouter wire adapter, and Python analytical tools without contacting OpenRouter or spending funds."
-                : "Authorizing starts a fresh read-only conversation and verifies your dedicated capped OpenRouter key. Your messages, recent conversation, explicitly attached object properties, and read-only tool outputs may reach OpenRouter and its downstream inference provider."
+                : "Authorizing starts a fresh read-only conversation. Your messages, projected history, explicitly pinned references, and read-only tool outputs may reach OpenRouter and its downstream inference provider."
             }
           </p>
           <p class="calc-note">
-            No automatic greeting is sent. Source model files, proposals, and finite-element solves cannot be modified or dispatched from live chat. Use a dedicated OpenRouter account or workspace without configured BYOK credentials.
+            No automatic greeting or key probe is sent. Source model files, proposals, and finite-element solves cannot be modified or dispatched from live chat.
           </p>
           ${missingList}
           ${unknownBlock}
@@ -1894,6 +1901,7 @@ function renderLiveStudyPane(dom, state) {
             <button type="button" class="p" data-live-action="authorize" ${canAuthorize ? "" : "disabled"}>${
               isFixture ? "Authorize offline fixture" : "Authorize live session"
             }</button>
+            <button type="button" data-action="open-inspector-profiles">Profiles &amp; settings…</button>
           </div>
         </div>
       `;
@@ -1907,8 +1915,16 @@ function renderLiveStudyPane(dom, state) {
             return `<div class="chat-notice">${esc(m.text)}${actLink}</div>`;
           }
           if (m.who === "user") {
-            const attachTag = m.attachedName
-              ? `<div><span class="live-attach-tag">Attached: ${esc(m.attachedName)}</span></div>`
+            const refNames =
+              Array.isArray(m.attachedNames) && m.attachedNames.length
+                ? m.attachedNames
+                : m.attachedName
+                  ? [m.attachedName]
+                  : [];
+            const attachTag = refNames.length
+              ? `<div class="row wrap" style="gap:4px;margin-bottom:4px">${refNames
+                  .map((nm) => `<span class="live-attach-tag">Ref: ${esc(nm)}</span>`)
+                  .join("")}</div>`
               : "";
             return `<div class="chat-bubble user">
               <div class="chat-author">You</div>
@@ -2110,6 +2126,7 @@ export function renderStudyPane(dom, state) {
     dom.rightDemoPill.textContent = "No live AI";
     dom.rightDemoPill.className = "pill pill-demo";
   }
+  if (dom.clearConvBtn) dom.clearConvBtn.hidden = true;
   if (dom.activityBtn) dom.activityBtn.hidden = false;
   if (dom.chatFeed) dom.chatFeed.hidden = false;
   if (dom.assistantDock) dom.assistantDock.hidden = false;
@@ -2224,9 +2241,6 @@ export function renderComposerDock(dom, state) {
     } else if (ls.busy) {
       text = isFixture ? "Waiting for offline fixture…" : "Waiting for OpenRouter…";
       wait = true;
-    } else if (spending.unknown_charge) {
-      text = "Blocked · reconcile unknown charge in Live settings before sending";
-      wait = true;
     } else if (ls.status === "clarification_needed") {
       text = "Your clarification needed · reply below";
       wait = true;
@@ -2262,7 +2276,7 @@ export function renderComposerDock(dom, state) {
       dom.askInput.disabled = !ls.authorized;
     }
     if (dom.sendBtn) {
-      dom.sendBtn.disabled = !ls.authorized || Boolean(ls.busy) || Boolean(spending.unknown_charge);
+      dom.sendBtn.disabled = !ls.authorized || Boolean(ls.busy);
     }
     if (dom.examplesBtn) {
       dom.examplesBtn.disabled = !ls.authorized || Boolean(ls.busy);
@@ -2312,32 +2326,76 @@ export function renderComposerDock(dom, state) {
     }
   }
 
-  // Resolve attachedId strictly against active snapshot index (never substitute by name)
-  if (dom.attachChip) {
-    const attachedObj =
-      state.attachedId && state.index
-        ? state.index.objectsById.get(state.attachedId) || null
-        : null;
+  // Multi-reference chips in live mode (AD-09, AD-10, C09); single chip in Guided demo
+  if (inLive) {
+    const pinned = Array.isArray(state.attachedObjects) ? state.attachedObjects : [];
     const selectedObj =
       state.selectedId && state.index
         ? state.index.objectsById.get(state.selectedId) || null
         : null;
+    if (dom.refChips) {
+      if (pinned.length) {
+        dom.refChips.hidden = false;
+        dom.refChips.innerHTML = pinned
+          .map(
+            (r) =>
+              `<span class="ref-chip"><span>${esc(r.name)}</span><button type="button" class="ref-chip-x" data-remove-ref="${esc(r.id)}" aria-label="Remove reference ${esc(r.name)}">×</button></span>`,
+          )
+          .join("");
+      } else {
+        dom.refChips.hidden = true;
+        dom.refChips.innerHTML = "";
+      }
+    }
+    if (dom.attachChip) {
+      if (selectedObj) {
+        const already = pinned.some((r) => r.id === selectedObj.id);
+        dom.attachChip.disabled = already;
+        dom.attachChip.classList.toggle("attached", already);
+        dom.attachChip.textContent = already
+          ? `✓ Referenced: ${selectedObj.name}`
+          : `+ Add reference: ${selectedObj.name}`;
+        dom.attachChip.title = already
+          ? `${selectedObj.name} is already pinned for the next question`
+          : `Pin ${selectedObj.name} as an explicit reference (independent of later selection clicks)`;
+      } else {
+        dom.attachChip.disabled = true;
+        dom.attachChip.classList.remove("attached");
+        dom.attachChip.textContent = "+ Select an object to reference";
+        dom.attachChip.title = "Select an object in the drawing or explorer to add it as a reference";
+      }
+    }
+  } else {
+    if (dom.refChips) {
+      dom.refChips.hidden = true;
+      dom.refChips.innerHTML = "";
+    }
+    if (dom.attachChip) {
+      const attachedObj =
+        state.attachedId && state.index
+          ? state.index.objectsById.get(state.attachedId) || null
+          : null;
+      const selectedObj =
+        state.selectedId && state.index
+          ? state.index.objectsById.get(state.selectedId) || null
+          : null;
 
-    if (attachedObj) {
-      dom.attachChip.disabled = false;
-      dom.attachChip.classList.add("attached");
-      dom.attachChip.textContent = `Attached: ${attachedObj.name} ×`;
-      dom.attachChip.title = `Attached object: ${attachedObj.name} (click to remove)`;
-    } else if (selectedObj) {
-      dom.attachChip.disabled = false;
-      dom.attachChip.classList.remove("attached");
-      dom.attachChip.textContent = `+ Attach ${selectedObj.name}`;
-      dom.attachChip.title = `Attach ${selectedObj.name} to your next question`;
-    } else {
-      dom.attachChip.disabled = true;
-      dom.attachChip.classList.remove("attached");
-      dom.attachChip.textContent = "+ Select an object to attach";
-      dom.attachChip.title = "Select an object in the drawing or explorer to attach it";
+      if (attachedObj) {
+        dom.attachChip.disabled = false;
+        dom.attachChip.classList.add("attached");
+        dom.attachChip.textContent = `Attached: ${attachedObj.name} ×`;
+        dom.attachChip.title = `Attached object: ${attachedObj.name} (click to remove)`;
+      } else if (selectedObj) {
+        dom.attachChip.disabled = false;
+        dom.attachChip.classList.remove("attached");
+        dom.attachChip.textContent = `+ Attach ${selectedObj.name}`;
+        dom.attachChip.title = `Attach ${selectedObj.name} to your next question`;
+      } else {
+        dom.attachChip.disabled = true;
+        dom.attachChip.classList.remove("attached");
+        dom.attachChip.textContent = "+ Select an object to attach";
+        dom.attachChip.title = "Select an object in the drawing or explorer to attach it";
+      }
     }
   }
 }

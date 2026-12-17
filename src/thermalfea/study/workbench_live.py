@@ -1,52 +1,91 @@
-"""Server-side read-only Live OpenRouter session controller for Workbench 2B.
+"""Server-side read-only Live OpenRouter controller for Workbench 2C.0.
 
 Responsibilities:
   - Bounded opaque snapshot handle cache (no geometry rebuild inside chat turns).
-  - Server-held consent, conversation state, and process-wide spending ledger.
-  - Synchronous bounded ask loop (max 3 provider calls, max 4 tool calls, Stop flag).
-  - Isolated offline browser fixture transport (``--live-fixture``) for testing the
-    full browser -> HTTP -> adapter -> read-only tools -> evidence path with zero
-    remote network calls.
+  - Versioned local Agent Profile management and explicit model/settings activation.
+  - Server-owned conversation transcript, canonical context projection, multi-reference
+    validation, monotonic live event stream, and advisory real/simulated usage ledgers.
+  - Bounded read-only ask loop with Stop, repeated-failure guard, model-mismatch check,
+    and canonical ``thermalfea-investigation/1`` JSON/Markdown export.
 """
 
 from __future__ import annotations
 
+import copy
+import hashlib
 import json
 import math
-import re
 import secrets
 import threading
 import time
 from collections import OrderedDict
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from .openrouter_adapter import (
     DEFAULT_TIMEOUT_S,
-    OPENROUTER_API_BASE,
     HttpTransport,
     OpenRouterConfig,
     OpenRouterError,
     chat_completion,
-    check_key_limits,
     stdlib_https_transport,
 )
+from .record import canonical, new_id
 from .workbench_analytical import (
+    ALLOWED_TOOLS,
     TOOL_SCHEMAS,
+    build_tool_catalog_snapshot,
     extract_wall_model,
     is_live_eligible_snapshot,
     run_read_only_tool,
-    summarize_attached_object,
+)
+from .workbench_events import (
+    ConversationState,
+    QuestionRecord,
+    UsageLedger,
+    check_context_capacity,
+    project_history,
+    validate_references,
+)
+from .workbench_export import (
+    build_investigation_export,
+    render_investigation_markdown,
+)
+from .workbench_fixture import (
+    make_offline_fixture_config,
+    make_offline_fixture_transport,
+)
+from .workbench_profiles import (
+    DEFAULT_PROFILE_MAX_OUTPUT_TOKENS,
+    DEFAULT_PROFILE_MAX_PROVIDER_CALLS,
+    DEFAULT_PROFILE_MAX_TOOL_CALLS,
+    DEFAULT_PROFILE_REPEATED_FAILURE_GUARD,
+    CorruptProfileStoreError,
+    ProfileConflictError,
+    ProfileStore,
+    ProfileValidationError,
+    build_profile_snapshot,
+    is_model_id_mismatch,
+    validate_profile_settings,
 )
 from .workbench_trace import (
     build_sanitized_tool_attempt,
     estimate_input_context,
+    link_rejections_and_recoveries,
+    redact_text,
     summarize_question_trace,
+    utc_now_iso,
 )
 
-MAX_PROVIDER_CALLS_PER_ASK = 3
-MAX_TOOL_CALLS_PER_ASK = 4
-MAX_HISTORY_EXCHANGES = 6
+__all__ = [
+    "LiveWorkbenchController",
+    "SnapshotCache",
+    "WALL_SYSTEM_PROMPT",
+    "make_offline_fixture_config",
+    "make_offline_fixture_transport",
+]
+
 MAX_QUESTION_CHARS = 2000
 SNAPSHOT_TTL_S = 1800.0
 SNAPSHOT_CACHE_MAX = 8
@@ -79,6 +118,9 @@ and (e) any independently derived values. If you run an equivalent joint trial, 
 a short basis_note describing how it relates to the question. Use simple Markdown tables when \
 comparing cases.
 """
+
+_PROMPT_SHA256 = hashlib.sha256(WALL_SYSTEM_PROMPT.encode("utf-8")).hexdigest()
+_INSTRUCTION_ID = f"inst-{_PROMPT_SHA256[:12]}"
 
 
 @dataclass(frozen=True)
@@ -151,18 +193,6 @@ class SnapshotCache:
             return entry
 
 
-@dataclass
-class _Conversation:
-    conversation_id: str
-    snapshot_handle: str
-    sample_key: str
-    model: str
-    created_at: float
-    # Complete exchanges: list of (user_msg_dict, assistant_msg_dict)
-    exchanges: list[tuple[dict[str, Any], dict[str, Any]]] = field(default_factory=list)
-    next_calc_seq: int = 1
-
-
 def _build_truncation_notice(
     *,
     max_output_tokens: int,
@@ -195,20 +225,21 @@ def _build_truncation_notice(
         reason_part = " (reasoning-token usage not reported)"
 
     effort_hint = (
-        f" or lower THERMALFEA_OPENROUTER_REASONING_EFFORT (currently {reasoning_effort!r})"
+        f" or lower reasoning effort (currently {reasoning_effort!r})"
         if reasoning_effort
-        else " or set a lower THERMALFEA_OPENROUTER_REASONING_EFFORT"
+        else " or set a lower reasoning effort"
     )
     return (
         f"Response truncated (finish_reason=length): {used_part}{reason_part}. "
-        f"Increase THERMALFEA_OPENROUTER_MAX_OUTPUT_TOKENS{effort_hint} and restart "
-        "for longer explanations; completed calculations were preserved and no automatic "
+        f"Increase max output tokens (THERMALFEA_OPENROUTER_MAX_OUTPUT_TOKENS or Agent "
+        f"Inspector profile){effort_hint} (THERMALFEA_OPENROUTER_REASONING_EFFORT) for "
+        "longer explanations; completed calculations were preserved and no automatic "
         "retry was attempted."
     )
 
 
 class LiveWorkbenchController:
-    """Server-owned Live OpenRouter state, consent, spending ledger, and ask loop."""
+    """Server-owned Live OpenRouter state, profiles, event stream, usage, and ask loop."""
 
     def __init__(
         self,
@@ -220,108 +251,574 @@ class LiveWorkbenchController:
         max_output_tokens: int | None = None,
         max_provider_calls: int | None = None,
         max_tool_calls: int | None = None,
+        profile_store: ProfileStore | None = None,
+        profile_store_path: Path | None = None,
     ) -> None:
         self._config = config
         self._cache = snapshot_cache
         self._transport = transport
         self._timeout_s = timeout_s
-        self._max_output_tokens = (
-            int(max_output_tokens)
-            if max_output_tokens is not None
-            else int(config.max_output_tokens)
+        self._profile_store = (
+            profile_store
+            if profile_store is not None
+            else ProfileStore(profile_store_path)
         )
-        self._max_provider_calls = (
-            int(max_provider_calls)
-            if max_provider_calls is not None
-            else int(config.max_provider_calls_per_ask)
-        )
-        self._max_tool_calls = (
-            int(max_tool_calls)
-            if max_tool_calls is not None
-            else int(config.max_tool_calls_per_ask)
-        )
-        self._lock = threading.Lock()
-        self._conv: _Conversation | None = None
+        self._tool_catalog = build_tool_catalog_snapshot()
 
-        # Process-wide spending ledger (retained across revocations, resets, sample switches)
-        self._spent_usd: float = 0.0
-        self._unknown_charge: bool = False
+        self._lock = threading.Lock()
+        self._conv: ConversationState | None = None
+
+        # Seed active profile ONLY when a concrete model was explicitly configured via config/env
+        # or offline fixture; empty startup config leaves active_profile=None (C01, AD-04).
+        self._active_profile: dict[str, Any] | None = None
+        self._active_profile_version: int = 0
+        if config.model and not config.config_errors:
+            seeded_settings = {
+                "gateway": "openrouter",
+                "model": config.model,
+                "reasoning_effort": config.reasoning_effort,
+                "max_output_tokens": (
+                    int(max_output_tokens)
+                    if max_output_tokens is not None
+                    else int(config.max_output_tokens)
+                ),
+                "history_mode": "full",
+                "recent_exchanges": 6,
+                "retain_prior_tool_payloads": False,
+                "max_provider_calls_per_ask": (
+                    int(max_provider_calls)
+                    if max_provider_calls is not None
+                    else int(config.max_provider_calls_per_ask)
+                ),
+                "max_tool_calls_per_ask": (
+                    int(max_tool_calls)
+                    if max_tool_calls is not None
+                    else int(config.max_tool_calls_per_ask)
+                ),
+                "repeated_failure_guard": DEFAULT_PROFILE_REPEATED_FAILURE_GUARD,
+                "context_capacity_tokens": None,
+                "advisory_cost_warning_usd": config.max_usd,
+            }
+            try:
+                self._active_profile = build_profile_snapshot(
+                    profile_id="ad-hoc-fixture" if config.is_fixture else "ad-hoc-env",
+                    name=(
+                        "Offline Fixture · Simulated"
+                        if config.is_fixture
+                        else "Environment Configuration"
+                    ),
+                    revision=1,
+                    settings=seeded_settings,
+                    ad_hoc=True,
+                )
+                self._active_profile_version = 1
+            except ProfileValidationError:
+                self._active_profile = None
+
+        # Separate real vs. simulated process-wide usage ledgers (AD-01, C10, C13)
+        self._real_usage = UsageLedger()
+        self._simulated_usage = UsageLedger()
+        self._unknown_charge_advisory: bool = False
         self._unknown_charge_reason: str = ""
-        self._provider_calls_total: int = 0
-        self._prompt_tokens_total: int = 0
-        self._prompt_tokens_calls: int = 0
-        self._completion_tokens_total: int = 0
-        self._completion_tokens_calls: int = 0
-        self._reasoning_tokens_total: int | None = None
-        self._reasoning_tokens_calls: int = 0
-        self._key_limit_usd: float | None = None
-        self._key_remaining_usd: float | None = None
 
         # In-flight single-request state
         self._busy_request_id: str | None = None
         self._cancel_event: threading.Event | None = None
         self._in_provider_call: bool = False
+        self._active_qrec: QuestionRecord | None = None
+
+    def _active_ledger_locked(self) -> UsageLedger:
+        return self._simulated_usage if self._config.is_fixture else self._real_usage
+
+    def _usage_summary_locked(self) -> dict[str, Any]:
+        active = self._active_ledger_locked().to_dict()
+        return {
+            "active_mode": "simulated" if self._config.is_fixture else "real",
+            "real": self._real_usage.to_dict(),
+            "simulated": self._simulated_usage.to_dict(),
+            "active": active,
+        }
 
     def _spending_dict_locked(self) -> dict[str, Any]:
-        remaining_local = (
-            max(0.0, float(self._config.max_usd) - self._spent_usd)
-            if (self._config.max_usd is not None and math.isfinite(self._config.max_usd))
-            else None
+        """Advisory spending/usage view (compatible with 2B/2B.2 UI & tests; never blocks)."""
+        led = self._active_ledger_locked()
+        warn_usd = (
+            self._active_profile["settings"].get("advisory_cost_warning_usd")
+            if self._active_profile
+            else self._config.max_usd
         )
         return {
-            "spent_usd": round(self._spent_usd, 6),
-            "max_usd": self._config.max_usd,
-            "remaining_local_usd": (
-                round(remaining_local, 6) if remaining_local is not None else None
-            ),
-            "key_limit_usd": self._key_limit_usd,
-            "key_remaining_usd": (
-                round(self._key_remaining_usd, 6) if self._key_remaining_usd is not None else None
-            ),
-            "unknown_charge": self._unknown_charge,
+            "spending_policy": "advisory_owner_managed",
+            "spent_usd": round(led.reported_usd, 6),
+            "reported_usd_decimal": f"{led.reported_usd:.6f}",
+            "max_usd": warn_usd,
+            "advisory_cost_warning_usd": warn_usd,
+            "remaining_local_usd": None,
+            "key_limit_usd": None,
+            "key_remaining_usd": None,
+            "unknown_charge": self._unknown_charge_advisory,
             "unknown_charge_reason": self._unknown_charge_reason,
-            "provider_calls": self._provider_calls_total,
+            "provider_calls": led.provider_calls,
             "prompt_tokens": (
-                self._prompt_tokens_total
-                if self._prompt_tokens_calls > 0 or self._provider_calls_total == 0
+                led.prompt_tokens
+                if led.prompt_tokens_calls > 0 or led.provider_calls == 0
                 else None
             ),
-            "prompt_tokens_calls": self._prompt_tokens_calls,
+            "prompt_tokens_calls": led.prompt_tokens_calls,
             "completion_tokens": (
-                self._completion_tokens_total
-                if self._completion_tokens_calls > 0 or self._provider_calls_total == 0
+                led.completion_tokens
+                if led.completion_tokens_calls > 0 or led.provider_calls == 0
                 else None
             ),
-            "completion_tokens_calls": self._completion_tokens_calls,
-            "reasoning_tokens": self._reasoning_tokens_total,
-            "reasoning_tokens_calls": self._reasoning_tokens_calls,
+            "completion_tokens_calls": led.completion_tokens_calls,
+            "reasoning_tokens": led.reasoning_tokens,
+            "reasoning_tokens_calls": led.reasoning_tokens_calls,
+            "cost_known_calls": led.cost_known_calls,
+            "missing_cost_calls": led.missing_cost_calls,
+            "interrupted_questions": led.interrupted_questions,
+            "unobserved_in_flight_calls": led.unobserved_in_flight_calls,
+            "incomplete_coverage": led.to_dict()["incomplete_coverage"],
+        }
+
+    def _effective_config_summary_locked(self) -> dict[str, Any]:
+        base = self._config.public_summary()
+        prof = self._active_profile
+        if prof is not None:
+            st = prof["settings"]
+            base["model"] = st["model"]
+            base["max_output_tokens"] = st["max_output_tokens"]
+            base["reasoning_effort"] = st["reasoning_effort"]
+            base["max_provider_calls_per_ask"] = st["max_provider_calls_per_ask"]
+            base["max_tool_calls_per_ask"] = st["max_tool_calls_per_ask"]
+            base["repeated_failure_guard"] = st["repeated_failure_guard"]
+            base["history_mode"] = st["history_mode"]
+            base["recent_exchanges"] = st["recent_exchanges"]
+            base["context_capacity_tokens"] = st["context_capacity_tokens"]
+            base["advisory_cost_warning_usd"] = st["advisory_cost_warning_usd"]
+            base["configured"] = bool(self._config.credentials_ready and st["model"])
+            if base["configured"]:
+                base["missing_reasons"] = []
+        else:
+            base["configured"] = False
+            base["history_mode"] = "full"
+            base["recent_exchanges"] = 6
+            base["repeated_failure_guard"] = DEFAULT_PROFILE_REPEATED_FAILURE_GUARD
+        return base
+
+    def _env_seed_defaults(self) -> dict[str, Any]:
+        """Suggested defaults for creating a new profile in Inspector (never auto-applied)."""
+        return {
+            "gateway": "openrouter",
+            "model": self._config.model or "",
+            "reasoning_effort": self._config.reasoning_effort,
+            "max_output_tokens": (
+                self._config.max_output_tokens
+                if self._config.env_max_output_tokens_set
+                else DEFAULT_PROFILE_MAX_OUTPUT_TOKENS
+            ),
+            "history_mode": "full",
+            "recent_exchanges": 6,
+            "retain_prior_tool_payloads": False,
+            "max_provider_calls_per_ask": (
+                self._config.max_provider_calls_per_ask
+                if self._config.env_max_provider_calls_set
+                else DEFAULT_PROFILE_MAX_PROVIDER_CALLS
+            ),
+            "max_tool_calls_per_ask": (
+                self._config.max_tool_calls_per_ask
+                if self._config.env_max_tool_calls_set
+                else DEFAULT_PROFILE_MAX_TOOL_CALLS
+            ),
+            "repeated_failure_guard": DEFAULT_PROFILE_REPEATED_FAILURE_GUARD,
+            "context_capacity_tokens": None,
+            "advisory_cost_warning_usd": self._config.max_usd,
         }
 
     def status_payload(self, csrf_token: str) -> dict[str, Any]:
-        """Return safe live status & spending summary (NEVER exposes api_key)."""
+        """Return safe live status, profiles, active config, and usage (NEVER exposes api_key)."""
+        prof_state = self._profile_store.list_state()
+        saved_ids = {p["profile_id"] for p in prof_state["profiles"]}
         with self._lock:
             conv = self._conv
+            active_prof = copy.deepcopy(self._active_profile) if self._active_profile else None
+            if (
+                active_prof is not None
+                and not active_prof.get("ad_hoc")
+                and prof_state["ok"]
+                and active_prof["profile_id"] not in saved_ids
+            ):
+                active_prof["detached"] = True
             return {
-                "config": self._config.public_summary(),
+                "config": self._effective_config_summary_locked(),
                 "authorized": conv is not None,
                 "conversation_id": conv.conversation_id if conv else None,
                 "authorized_snapshot_handle": conv.snapshot_handle if conv else None,
                 "authorized_sample_key": conv.sample_key if conv else None,
                 "authorized_model": conv.model if conv else None,
+                "consent_at_utc": conv.consent_at_utc if conv else None,
                 "busy": self._busy_request_id is not None,
+                "busy_request_id": self._busy_request_id,
+                "active_profile": active_prof,
+                "active_profile_version": self._active_profile_version,
+                "profiles_state": prof_state,
+                "env_seed_defaults": self._env_seed_defaults(),
+                "transitions": copy.deepcopy(conv.transitions) if conv else [],
+                "tool_catalog": self._tool_catalog,
+                "usage": self._usage_summary_locked(),
                 "spending": self._spending_dict_locked(),
                 "csrf_token": csrf_token,
             }
 
+    # ------------------------------------------------------------------
+    # Profile Management & Explicit Activation / Clear (C01 - C05)
+    # ------------------------------------------------------------------
+
+    def list_profiles(self) -> tuple[int, dict[str, Any]]:
+        state = self._profile_store.list_state()
+        saved_ids = {p["profile_id"] for p in state["profiles"]}
+        with self._lock:
+            active_prof = copy.deepcopy(self._active_profile) if self._active_profile else None
+            if (
+                active_prof is not None
+                and not active_prof.get("ad_hoc")
+                and state["ok"]
+                and active_prof["profile_id"] not in saved_ids
+            ):
+                active_prof["detached"] = True
+            return 200, {
+                **state,
+                "active_profile": active_prof,
+                "active_profile_version": self._active_profile_version,
+                "env_seed_defaults": self._env_seed_defaults(),
+            }
+
+    def save_profile(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """Create or update a saved profile without changing the active profile (C02)."""
+        action = str(body.get("action") or "save").strip().lower()
+        try:
+            if action == "duplicate":
+                pid = str(body.get("profile_id") or "").strip()
+                new_name = body.get("name")
+                prof = self._profile_store.duplicate_profile(
+                    profile_id=pid,
+                    new_name=str(new_name) if new_name is not None else None,
+                )
+                return 200, {"ok": True, "profile": prof, "active_unchanged": True}
+
+            if action == "rename":
+                pid = str(body.get("profile_id") or "").strip()
+                exp_rev = body.get("expected_revision")
+                prof = self._profile_store.update_profile(
+                    profile_id=pid,
+                    name=str(body.get("name") or ""),
+                    expected_revision=int(exp_rev) if exp_rev is not None else None,
+                )
+                return 200, {"ok": True, "profile": prof, "active_unchanged": True}
+
+            if action == "delete":
+                pid = str(body.get("profile_id") or "").strip()
+                exp_rev = body.get("expected_revision")
+                removed = self._profile_store.delete_profile(
+                    profile_id=pid,
+                    expected_revision=int(exp_rev) if exp_rev is not None else None,
+                )
+                with self._lock:
+                    if (
+                        self._active_profile is not None
+                        and not self._active_profile.get("ad_hoc")
+                        and self._active_profile.get("profile_id") == pid
+                    ):
+                        self._active_profile["detached"] = True
+                return 200, {"ok": True, "deleted": removed, "active_unchanged": True}
+
+            if action == "select_draft":
+                raw_pid = body.get("profile_id")
+                pid_opt = (
+                    str(raw_pid).strip() if isinstance(raw_pid, str) and raw_pid.strip() else None
+                )
+                self._profile_store.set_last_selected_draft(pid_opt)
+                return 200, {
+                    "ok": True,
+                    "last_selected_draft_id": pid_opt,
+                    "active_unchanged": True,
+                }
+
+            # Create or update existing saved profile
+            pid = str(body.get("profile_id") or "").strip()
+            name = body.get("name")
+            settings = body.get("settings")
+            exp_rev = body.get("expected_revision")
+            if pid:
+                prof = self._profile_store.update_profile(
+                    profile_id=pid,
+                    name=str(name) if name is not None else None,
+                    settings=settings if settings is not None else None,
+                    expected_revision=int(exp_rev) if exp_rev is not None else None,
+                )
+            else:
+                prof = self._profile_store.create_profile(
+                    name=str(name or ""),
+                    settings=settings,
+                )
+            return 200, {"ok": True, "profile": prof, "active_unchanged": True}
+        except ProfileValidationError as exc:
+            return 400, {"error_code": "invalid_profile", "error": str(exc)}
+        except ProfileConflictError as exc:
+            return 409, {"error_code": "profile_conflict", "error": str(exc)}
+        except CorruptProfileStoreError as exc:
+            return 500, {"error_code": "corrupt_profile_store", "error": str(exc)}
+
+    def apply_profile(
+        self,
+        *,
+        profile_id: str | None = None,
+        ad_hoc_settings: dict[str, Any] | None = None,
+        ad_hoc_name: str | None = None,
+        clear_conversation: bool = False,
+        expected_active_version: int | None = None,
+        conversation_id: str | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        """Explicitly activate a saved or ad-hoc profile (continue or clear, C03-C05)."""
+        if not isinstance(clear_conversation, bool):
+            return 400, {
+                "error_code": "invalid_request",
+                "error": "clear_conversation must be a boolean.",
+            }
+
+        # Validate target profile BEFORE changing or clearing anything!
+        try:
+            if profile_id:
+                target = self._profile_store.get_profile(profile_id.strip())
+                if target is None:
+                    return 404, {
+                        "error_code": "profile_not_found",
+                        "error": f"Saved profile {profile_id!r} was not found.",
+                    }
+                target_snapshot = build_profile_snapshot(
+                    profile_id=target["profile_id"],
+                    name=target["name"],
+                    revision=int(target["revision"]),
+                    settings=target["settings"],
+                    created_at_utc=target.get("created_at_utc"),
+                    updated_at_utc=target.get("updated_at_utc"),
+                    ad_hoc=False,
+                    detached=False,
+                )
+            elif ad_hoc_settings is not None:
+                resolved = validate_profile_settings(ad_hoc_settings)
+                target_snapshot = build_profile_snapshot(
+                    profile_id=new_id("adhoc"),
+                    name=str(ad_hoc_name or "Explicit settings"),
+                    revision=1,
+                    settings=resolved,
+                    ad_hoc=True,
+                )
+            else:
+                return 400, {
+                    "error_code": "invalid_profile",
+                    "error": "Provide profile_id or ad_hoc_settings to apply.",
+                }
+        except ProfileValidationError as exc:
+            return 400, {"error_code": "invalid_profile", "error": str(exc)}
+        except CorruptProfileStoreError as exc:
+            return 500, {"error_code": "corrupt_profile_store", "error": str(exc)}
+
+        with self._lock:
+            if self._busy_request_id is not None:
+                return 409, {
+                    "error_code": "busy_in_flight",
+                    "error": (
+                        "Cannot switch profiles while a question is running. Stop or wait first."
+                    ),
+                }
+            if (
+                expected_active_version is not None
+                and int(expected_active_version) != self._active_profile_version
+            ):
+                return 409, {
+                    "error_code": "stale_profile_version",
+                    "error": "Active profile changed in another view. Refresh and review again.",
+                }
+            if (
+                conversation_id is not None
+                and self._conv is not None
+                and self._conv.conversation_id != conversation_id
+            ):
+                return 409, {
+                    "error_code": "stale_conversation",
+                    "error": "Conversation ID is stale; refresh before applying changes.",
+                }
+
+            old_prof = copy.deepcopy(self._active_profile)
+            old_model = old_prof["settings"]["model"] if old_prof else None
+            new_model = target_snapshot["settings"]["model"]
+            self._active_profile = copy.deepcopy(target_snapshot)
+            self._active_profile_version += 1
+
+            conv = self._conv
+            transition_rec: dict[str, Any] | None = None
+            new_conv_id = conv.conversation_id if conv else None
+
+            if conv is not None:
+                if clear_conversation:
+                    # Rotate conversation_id & drop all old thread state (C05)
+                    new_conv_id = f"conv-{secrets.token_urlsafe(12)}"
+                    fresh = ConversationState(
+                        conversation_id=new_conv_id,
+                        snapshot_handle=conv.snapshot_handle,
+                        sample_key=conv.sample_key,
+                        model=new_model,
+                        created_at=time.monotonic(),
+                        consent_at_utc=conv.consent_at_utc,
+                        source_snapshot=conv.source_snapshot,
+                        active_profile=copy.deepcopy(target_snapshot),
+                    )
+                    fresh.record_used_profile(target_snapshot)
+                    transition_rec = {
+                        "ts_utc": utc_now_iso(),
+                        "effective_question_order": 1,
+                        "old_model": old_model,
+                        "new_model": new_model,
+                        "old_profile_ref": (
+                            f"{old_prof['profile_id']}:v{old_prof['revision']}"
+                            if old_prof
+                            else None
+                        ),
+                        "new_profile_ref": (
+                            f"{target_snapshot['profile_id']}:v{target_snapshot['revision']}"
+                        ),
+                        "user_action": "apply_and_clear",
+                        "continuation_mode": "clear_and_switch",
+                        "compatibility": "fresh_thread",
+                        "sharing_scope_outcome": "same_source_consent_reused",
+                    }
+                    fresh.transitions.append(transition_rec)
+                    fresh.emit_conversation_event(
+                        "settings_transition", payload=copy.deepcopy(transition_rec)
+                    )
+                    self._conv = fresh
+                else:
+                    # Default: continue same conversation with explicit transition record (C03)
+                    conv.model = new_model
+                    conv.active_profile = copy.deepcopy(target_snapshot)
+                    conv.record_used_profile(target_snapshot)
+                    transition_rec = {
+                        "ts_utc": utc_now_iso(),
+                        "effective_question_order": conv.next_question_order,
+                        "old_model": old_model,
+                        "new_model": new_model,
+                        "old_profile_ref": (
+                            f"{old_prof['profile_id']}:v{old_prof['revision']}"
+                            if old_prof
+                            else None
+                        ),
+                        "new_profile_ref": (
+                            f"{target_snapshot['profile_id']}:v{target_snapshot['revision']}"
+                        ),
+                        "user_action": "apply_and_continue",
+                        "continuation_mode": "continue",
+                        "compatibility": "compatible_text_history_retained",
+                        "sharing_scope_outcome": (
+                            "model_destination_changed_explicitly"
+                            if old_model != new_model
+                            else "same_model_settings_updated"
+                        ),
+                    }
+                    conv.transitions.append(transition_rec)
+                    conv.emit_conversation_event(
+                        "settings_transition", payload=copy.deepcopy(transition_rec)
+                    )
+
+            return 200, {
+                "ok": True,
+                "active_profile": copy.deepcopy(self._active_profile),
+                "active_profile_version": self._active_profile_version,
+                "conversation_id": new_conv_id,
+                "cleared": bool(clear_conversation and conv is not None),
+                "transition": transition_rec,
+                "config": self._effective_config_summary_locked(),
+                "usage": self._usage_summary_locked(),
+                "spending": self._spending_dict_locked(),
+            }
+
+    def clear_conversation(
+        self,
+        *,
+        conversation_id: str | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        """Independently clear the active conversation thread without switching models (C05)."""
+        with self._lock:
+            if self._busy_request_id is not None:
+                return 409, {
+                    "error_code": "busy_in_flight",
+                    "error": "Cannot clear conversation while a question is running. Stop first.",
+                }
+            conv = self._conv
+            if conv is None:
+                return 200, {
+                    "ok": True,
+                    "cleared": True,
+                    "conversation_id": None,
+                    "usage": self._usage_summary_locked(),
+                    "spending": self._spending_dict_locked(),
+                }
+            if conversation_id is not None and conv.conversation_id != conversation_id:
+                return 409, {
+                    "error_code": "stale_conversation",
+                    "error": "Stale conversation ID; refresh before clearing.",
+                }
+            new_conv_id = f"conv-{secrets.token_urlsafe(12)}"
+            active_prof = copy.deepcopy(self._active_profile or conv.active_profile)
+            fresh = ConversationState(
+                conversation_id=new_conv_id,
+                snapshot_handle=conv.snapshot_handle,
+                sample_key=conv.sample_key,
+                model=active_prof["settings"]["model"],
+                created_at=time.monotonic(),
+                consent_at_utc=conv.consent_at_utc,
+                source_snapshot=conv.source_snapshot,
+                active_profile=active_prof,
+            )
+            fresh.record_used_profile(active_prof)
+            self._conv = fresh
+            return 200, {
+                "ok": True,
+                "cleared": True,
+                "previous_conversation_id": conv.conversation_id,
+                "conversation_id": new_conv_id,
+                "active_profile": copy.deepcopy(active_prof),
+                "usage": self._usage_summary_locked(),
+                "spending": self._spending_dict_locked(),
+            }
+
+    # ------------------------------------------------------------------
+    # Authorization, Revocation, Stop & Live Event Polling
+    # ------------------------------------------------------------------
+
     def authorize(self, snapshot_handle: str) -> tuple[int, dict[str, Any]]:
-        """Verify explicit consent, check key limits, and start a fresh live conversation."""
-        if not self._config.configured or not self._config.api_key or not self._config.model:
+        """Record explicit remote-data consent and start a fresh live conversation (AD-01, C01).
+
+        Per AD-01, does NOT probe ``GET /api/v1/key`` or enforce local USD caps as a
+        prerequisite. Requires server-side credentials and an explicitly active model profile.
+        """
+        if not self._config.credentials_ready or not self._config.api_key:
             return 400, {
                 "error_code": "not_configured",
                 "error": (
-                    "Live OpenRouter mode is not configured: "
+                    "Live OpenRouter credentials are not configured: "
                     + "; ".join(self._config.missing_reasons())
                     + "."
+                ),
+            }
+
+        with self._lock:
+            active_prof = copy.deepcopy(self._active_profile)
+        if active_prof is None:
+            return 400, {
+                "error_code": "no_active_profile",
+                "error": (
+                    "No OpenRouter model profile is active. Open Agent Inspector → Profiles & "
+                    "settings, choose or create a concrete vendor/model ID, and click Apply first."
                 ),
             }
 
@@ -334,79 +831,44 @@ class LiveWorkbenchController:
         if not entry.eligible or entry.wall is None:
             return 403, {
                 "error_code": "source_not_eligible",
-                "error": "Live OpenRouter chat is limited to the two built-in sample walls.",
+                "error": (
+                    "Live OpenRouter chat is limited to the two built-in sample walls "
+                    "(Reference wall and Asymmetric wall). Imported files remain strictly "
+                    "read-only."
+                ),
             }
 
+        conv_id = f"conv-{secrets.token_urlsafe(12)}"
+        consent_utc = utc_now_iso()
+        model_id = active_prof["settings"]["model"]
         with self._lock:
-            if self._busy_request_id is not None:
-                return 409, {
-                    "error_code": "busy",
-                    "error": "Stop or wait for the current request before reauthorizing.",
-                }
-            if self._unknown_charge:
-                return 402, {
-                    "error_code": "unknown_charge",
-                    "error": (
-                        "A previous provider call ended with an unknown charge. Check your "
-                        "OpenRouter dashboard and acknowledge reconciliation before continuing."
-                    ),
-                    "spending": self._spending_dict_locked(),
-                }
-            if self._config.max_usd is not None and self._spent_usd >= self._config.max_usd:
-                return 402, {
-                    "error_code": "budget_exhausted",
-                    "error": (
-                        f"Configured server spending limit (${self._config.max_usd:.2f}) "
-                        "has been reached."
-                    ),
-                    "spending": self._spending_dict_locked(),
-                }
-
-        # Network key-limit verification occurs strictly AFTER explicit user consent (B1, B6)
-        try:
-            key_info = check_key_limits(
-                self._config.api_key,
-                float(self._config.max_usd or 0.0),
-                transport=self._transport,
-                timeout_s=self._timeout_s,
-            )
-        except OpenRouterError as exc:
-            bad_key_codes = (
-                "unbounded_key",
-                "resetting_limit",
-                "byok_not_supported",
-                "key_cap_exceeds_max",
-                "unsupported_key_type",
-            )
-            err_status = 400 if exc.code in bad_key_codes else 502
-            return err_status, {
-                "error_code": exc.code,
-                "error": str(exc),
-            }
-
-        with self._lock:
-            self._key_limit_usd = key_info.limit_usd
-            self._key_remaining_usd = key_info.limit_remaining_usd
-            conv = _Conversation(
-                conversation_id=secrets.token_urlsafe(16),
+            conv = ConversationState(
+                conversation_id=conv_id,
                 snapshot_handle=entry.handle,
                 sample_key=entry.sample_key,
-                model=self._config.model,
+                model=model_id,
                 created_at=time.monotonic(),
+                consent_at_utc=consent_utc,
+                source_snapshot=copy.deepcopy(entry.snapshot),
+                active_profile=copy.deepcopy(active_prof),
             )
+            conv.record_used_profile(active_prof)
             self._conv = conv
             return 200, {
                 "authorized": True,
-                "conversation_id": conv.conversation_id,
-                "snapshot_handle": conv.snapshot_handle,
-                "sample_key": conv.sample_key,
-                "model": conv.model,
+                "conversation_id": conv_id,
+                "snapshot_handle": entry.handle,
+                "sample_key": entry.sample_key,
+                "model": model_id,
+                "consent_at_utc": consent_utc,
+                "active_profile": copy.deepcopy(active_prof),
                 "is_fixture": self._config.is_fixture,
+                "usage": self._usage_summary_locked(),
                 "spending": self._spending_dict_locked(),
             }
 
     def revoke(self, conversation_id: str | None = None) -> tuple[int, dict[str, Any]]:
-        """Withdraw consent and clear active conversation (retains spending ledger)."""
+        """Withdraw consent and clear active conversation (retains process-wide usage)."""
         with self._lock:
             if self._cancel_event is not None:
                 self._cancel_event.set()
@@ -416,72 +878,281 @@ class LiveWorkbenchController:
                 self._conv = None
             return 200, {
                 "authorized": False,
+                "usage": self._usage_summary_locked(),
                 "spending": self._spending_dict_locked(),
             }
 
     def reconcile_unknown_charge(self) -> tuple[int, dict[str, Any]]:
-        """Owner explicitly acknowledges an uncertain/unknown charge to unblock future calls."""
+        """Voluntarily clear the advisory unknown-charge banner (never required to send)."""
         with self._lock:
-            self._unknown_charge = False
+            self._unknown_charge_advisory = False
             self._unknown_charge_reason = ""
             return 200, {
                 "reconciled": True,
+                "usage": self._usage_summary_locked(),
                 "spending": self._spending_dict_locked(),
             }
 
     def stop(self, request_id: str | None = None) -> tuple[int, dict[str, Any]]:
-        """Signal cancellation for the in-flight request (prevents further calls)."""
+        """Signal cancellation for the in-flight request and emit ``stop_requested`` (C06, C13)."""
         with self._lock:
             active_id = self._busy_request_id
             if active_id is None:
                 return 200, {
                     "stopped": False,
                     "message": "No live request is currently in progress.",
+                    "usage": self._usage_summary_locked(),
                     "spending": self._spending_dict_locked(),
                 }
             if request_id and request_id != active_id:
                 return 200, {
                     "stopped": False,
                     "message": "Request already finished.",
+                    "usage": self._usage_summary_locked(),
                     "spending": self._spending_dict_locked(),
                 }
             if self._cancel_event is not None:
                 self._cancel_event.set()
-            if self._in_provider_call:
-                self._unknown_charge = True
-                self._unknown_charge_reason = (
-                    "Stopped while an OpenRouter request was in flight; "
-                    "upstream billing may still occur."
+            qrec = self._active_qrec
+            in_flight = self._in_provider_call
+            if qrec is not None and not qrec.stop_requested:
+                qrec.stop_requested = True
+                led = self._active_ledger_locked()
+                led.interrupted_questions += 1
+                if in_flight:
+                    led.unobserved_in_flight_calls += 1
+                    self._unknown_charge_advisory = True
+                    self._unknown_charge_reason = (
+                        "Stopped while an OpenRouter request was in flight; "
+                        "upstream execution or billing may still occur."
+                    )
+                qrec.emit(
+                    "stop_requested",
+                    elapsed_ms=(time.monotonic() - qrec.started_mono) * 1000.0,
+                    payload={
+                        "in_flight_provider_call": in_flight,
+                        "upstream_outcome_unknown": in_flight,
+                        "note": (
+                            "Stop requested while an outbound provider call was in flight; "
+                            "no further dispatches will occur, and upstream completion cannot "
+                            "be cancelled mid-flight."
+                            if in_flight
+                            else "Stop requested between provider calls; execution halted."
+                        ),
+                    },
                 )
+                if self._conv is not None:
+                    self._conv.interventions.append({
+                        "ts_utc": utc_now_iso(),
+                        "request_id": active_id,
+                        "action": "stop_requested",
+                        "in_flight_provider_call": in_flight,
+                    })
             return 200, {
                 "stopped": True,
                 "request_id": active_id,
+                "in_flight_provider_call": in_flight,
+                "usage": self._usage_summary_locked(),
                 "spending": self._spending_dict_locked(),
             }
+
+    def get_events(
+        self,
+        *,
+        conversation_id: str,
+        request_id: str | None = None,
+        after_seq: int = 0,
+    ) -> tuple[int, dict[str, Any]]:
+        """Return ordered server-owned delta events for live Inspector polling (C06, C12, C14)."""
+        if isinstance(after_seq, bool) or not isinstance(after_seq, int) or after_seq < 0:
+            return 400, {
+                "error_code": "invalid_cursor",
+                "error": "after_seq must be a non-negative integer.",
+            }
+        with self._lock:
+            conv = self._conv
+            if conv is None or conv.conversation_id != conversation_id:
+                return 409, {
+                    "error_code": "stale_conversation",
+                    "error": "Conversation is inactive, cleared, or does not match.",
+                }
+            if request_id:
+                qrec = conv.questions_by_id.get(request_id)
+                if qrec is None:
+                    # Registration race when /ask and /events start concurrently
+                    return 200, {
+                        "pending": True,
+                        "conversation_id": conversation_id,
+                        "request_id": request_id,
+                        "events": [],
+                        "last_seq": after_seq,
+                        "terminal": False,
+                        "question_status": "pending",
+                        "trace": None,
+                        "usage": self._usage_summary_locked(),
+                    }
+                delta = [copy.deepcopy(ev) for ev in qrec.events if int(ev["seq"]) > after_seq]
+                last_seq = int(qrec.events[-1]["seq"]) if qrec.events else after_seq
+                live_trace = self._snapshot_question_trace_locked(qrec, conv)
+                return 200, {
+                    "pending": False,
+                    "conversation_id": conversation_id,
+                    "request_id": request_id,
+                    "events": delta,
+                    "last_seq": last_seq,
+                    "terminal": qrec.terminal_emitted,
+                    "question_status": qrec.status,
+                    "trace": live_trace,
+                    "usage": self._usage_summary_locked(),
+                }
+
+            # Full conversation snapshot for Inspector open/reconnect without specific request_id
+            traces = [self._snapshot_question_trace_locked(q, conv) for q in conv.questions]
+            return 200, {
+                "pending": False,
+                "conversation_id": conversation_id,
+                "request_id": None,
+                "traces": traces,
+                "transitions": copy.deepcopy(conv.transitions),
+                "conversation_events": copy.deepcopy(conv.conversation_events),
+                "usage": self._usage_summary_locked(),
+            }
+
+    def preview_context(
+        self,
+        *,
+        conversation_id: str | None,
+        snapshot_handle: str,
+        question: str = "",
+        attached_object_ids: Any = None,
+    ) -> tuple[int, dict[str, Any]]:
+        """Preview planned history projection, references, and capacity BEFORE send (AD-05, C08)."""
+        entry = self._cache.get(snapshot_handle)
+        if entry is None or not entry.eligible or entry.wall is None:
+            return 400, {
+                "error_code": "stale_snapshot",
+                "error": "Snapshot handle is missing, expired, or ineligible.",
+            }
+        ok_ref, ordered_ids, refs_list, err_code, err_msg = validate_references(
+            entry.snapshot, attached_object_ids=attached_object_ids or []
+        )
+        if not ok_ref:
+            return 400, {"error_code": err_code, "error": err_msg}
+
+        with self._lock:
+            conv = (
+                self._conv
+                if (self._conv and self._conv.conversation_id == conversation_id)
+                else None
+            )
+            prof = copy.deepcopy(self._active_profile)
+            prior_qs = list(conv.questions) if conv else []
+        settings = prof["settings"] if prof else self._env_seed_defaults()
+        hist_exchanges, projection = project_history(prior_qs, settings)
+        _, eng_header, att_json = self._build_user_prompt(
+            entry.wall, question.strip() or "(draft question)", refs_list
+        )
+        est = estimate_input_context(
+            system_prompt_text=WALL_SYSTEM_PROMPT,
+            tool_schemas=TOOL_SCHEMAS,
+            engineering_header=eng_header,
+            attached_objects=refs_list,
+            attached_json=att_json,
+            history_exchanges=hist_exchanges,
+            current_question=question.strip(),
+            intermediate_assistant_messages=[],
+            intermediate_tool_messages=[],
+            reported_prompt_tokens=None,
+            history_projection=projection,
+            context_capacity_tokens=settings.get("context_capacity_tokens"),
+            output_reserve_tokens=int(settings.get("max_output_tokens") or 4096),
+        )
+        cap = check_context_capacity(
+            total_input_bytes=est["total_bytes"],
+            max_output_tokens=int(settings.get("max_output_tokens") or 4096),
+            context_capacity_tokens=settings.get("context_capacity_tokens"),
+        )
+        return 200, {
+            "ok": True,
+            "active_profile": prof,
+            "attached_object_ids": ordered_ids,
+            "attached_objects": refs_list,
+            "history_projection": projection,
+            "estimated_context": est,
+            "capacity": cap,
+        }
+
+    # ------------------------------------------------------------------
+    # Prompt Construction & Snapshot Trace Helper
+    # ------------------------------------------------------------------
 
     def _build_user_prompt(
         self,
         wall: dict[str, Any],
-        snapshot: dict[str, Any],
         question: str,
-        attached_object_id: str | None,
-    ) -> tuple[str, str, dict[str, Any] | None, str]:
+        attached_objects: list[dict[str, Any]],
+    ) -> tuple[str, str, str]:
         rev = wall.get("source_revision")
         rev_tag = f"r{rev}" if rev is not None else "baseline"
         eng_header = (
             f"Active wall: {wall['model_name']} "
             f"(sample={wall['sample_key']}, source={rev_tag})."
         )
-        attached_info: dict[str, Any] | None = None
         attached_json = ""
         header = eng_header
-        if attached_object_id:
-            attached_info = summarize_attached_object(snapshot, attached_object_id)
-            if attached_info is not None:
-                attached_json = json.dumps(attached_info, allow_nan=False)
-                header += "\nUser explicitly attached this object: " + attached_json
+        if len(attached_objects) == 1:
+            attached_json = json.dumps(attached_objects[0], allow_nan=False)
+            header += "\nUser explicitly attached this object: " + attached_json
+        elif len(attached_objects) > 1:
+            attached_json = json.dumps(attached_objects, allow_nan=False)
+            header += (
+                f"\nUser explicitly attached {len(attached_objects)} ordered references: "
+                + attached_json
+            )
         prompt = f"{header}\n\nEngineer question: {question}"
-        return prompt, eng_header, attached_info, attached_json
+        return prompt, eng_header, attached_json
+
+    def _snapshot_question_trace_locked(
+        self,
+        qrec: QuestionRecord,
+        conv: ConversationState,
+    ) -> dict[str, Any]:
+        if qrec.latest_trace is not None and qrec.terminal_emitted:
+            out = copy.deepcopy(qrec.latest_trace)
+            out["events"] = copy.deepcopy(qrec.events)
+            out["accounting_adjustments"] = copy.deepcopy(qrec.accounting_adjustments)
+            return out
+        st = qrec.profile_snapshot["settings"]
+        wall = extract_wall_model(conv.source_snapshot) or {
+            "sample_key": conv.sample_key,
+            "model_name": (conv.source_snapshot.get("meta") or {}).get("model_name") or "Wall",
+            "source_revision": qrec.source_revision,
+        }
+        attempts_copy = copy.deepcopy(qrec.attempts)
+        return summarize_question_trace(
+            request_id=qrec.request_id,
+            question=qrec.question,
+            attached_objects=qrec.attached_objects,
+            wall=wall,
+            status=qrec.status,
+            termination=qrec.termination,
+            error_message=qrec.error,
+            incomplete=qrec.incomplete,
+            question_elapsed_ms=(time.monotonic() - qrec.started_mono) * 1000.0,
+            max_provider_calls=int(st["max_provider_calls_per_ask"]),
+            max_tool_calls=int(st["max_tool_calls_per_ask"]),
+            repeated_failure_guard=int(st["repeated_failure_guard"]),
+            invocations=copy.deepcopy(qrec.invocations),
+            attempts=attempts_copy,
+            limit_notice=qrec.limit_notice,
+            profile_snapshot=copy.deepcopy(qrec.profile_snapshot),
+            history_projection=copy.deepcopy(qrec.history_projection),
+            events=copy.deepcopy(qrec.events),
+        )
+
+    # ------------------------------------------------------------------
+    # Single Execution Loop: ask()
+    # ------------------------------------------------------------------
 
     def ask(
         self,
@@ -491,10 +1162,12 @@ class LiveWorkbenchController:
         request_id: str,
         question: str,
         attached_object_id: str | None = None,
+        attached_object_ids: list[str] | None = None,
     ) -> tuple[int, dict[str, Any]]:
-        """Run one synchronous bounded live ask turn with read-only tools (B4, B6)."""
+        """Run one synchronous bounded live ask turn with read-only tools & server event stream."""
         if not isinstance(request_id, str) or not request_id.strip():
             return 400, {"error_code": "invalid_request", "error": "request_id is required."}
+        req_id = request_id.strip()
         if not isinstance(question, str) or not question.strip():
             return 400, {"error_code": "empty_question", "error": "Enter a question first."}
         q_clean = question.strip()
@@ -516,20 +1189,17 @@ class LiveWorkbenchController:
                 "error": "Live OpenRouter chat is limited to the two built-in sample walls.",
             }
 
-        if attached_object_id is not None:
-            if not isinstance(attached_object_id, str) or not attached_object_id.strip():
-                return 400, {
-                    "error_code": "invalid_attachment",
-                    "error": "attached_object_id must be a non-empty string when provided.",
-                }
-            if summarize_attached_object(entry.snapshot, attached_object_id.strip()) is None:
-                return 400, {
-                    "error_code": "invalid_attachment",
-                    "error": "Attached object does not exist in the current snapshot.",
-                }
-            attached_object_id = attached_object_id.strip()
+        ok_ref, ordered_ref_ids, refs_list, ref_code, ref_msg = validate_references(
+            entry.snapshot,
+            attached_object_id=attached_object_id,
+            attached_object_ids=attached_object_ids,
+        )
+        if not ok_ref:
+            return 400, {"error_code": ref_code, "error": ref_msg}
 
         cancel_ev = threading.Event()
+        t_ask0 = time.monotonic()
+
         with self._lock:
             conv = self._conv
             if conv is None or conv.conversation_id != conversation_id:
@@ -542,58 +1212,135 @@ class LiveWorkbenchController:
                     "error_code": "snapshot_mismatch",
                     "error": "The loaded wall changed after authorization. Reauthorize first.",
                 }
+            # Duplicate request_id guard (C06): idempotent replay if done, 409 if still running
+            existing_q = conv.questions_by_id.get(req_id)
+            if existing_q is not None:
+                if existing_q.terminal_response is not None:
+                    return existing_q.terminal_status_code, copy.deepcopy(
+                        existing_q.terminal_response
+                    )
+                return 409, {
+                    "error_code": "duplicate_in_flight",
+                    "error": "This request_id is already running.",
+                }
             if self._busy_request_id is not None:
                 return 409, {
                     "error_code": "duplicate_in_flight",
                     "error": "Another question is waiting for OpenRouter. Wait or click Stop.",
                 }
-            if self._unknown_charge:
-                return 402, {
-                    "error_code": "unknown_charge",
+
+            prof_snap = copy.deepcopy(self._active_profile or conv.active_profile)
+            settings = prof_snap["settings"]
+            prior_qs = list(conv.questions)
+            history_copy, history_projection = project_history(prior_qs, settings)
+
+            user_prompt, eng_header, attached_json = self._build_user_prompt(
+                entry.wall, q_clean, refs_list
+            )
+            planned_ctx = estimate_input_context(
+                system_prompt_text=WALL_SYSTEM_PROMPT,
+                tool_schemas=TOOL_SCHEMAS,
+                engineering_header=eng_header,
+                attached_objects=refs_list,
+                attached_json=attached_json,
+                history_exchanges=history_copy,
+                current_question=q_clean,
+                intermediate_assistant_messages=[],
+                intermediate_tool_messages=[],
+                reported_prompt_tokens=None,
+                api_key=self._config.api_key,
+                history_projection=history_projection,
+                context_capacity_tokens=settings.get("context_capacity_tokens"),
+                output_reserve_tokens=int(settings["max_output_tokens"]),
+            )
+            cap_check = check_context_capacity(
+                total_input_bytes=planned_ctx["total_bytes"],
+                max_output_tokens=int(settings["max_output_tokens"]),
+                context_capacity_tokens=settings.get("context_capacity_tokens"),
+            )
+            if cap_check["exceeds_capacity"]:
+                return 400, {
+                    "error_code": "context_budget_exceeded",
                     "error": (
-                        "Further live requests are blocked because an earlier charge is unknown. "
-                        "Verify your OpenRouter usage and click Reconcile before sending again."
+                        f"{cap_check['note']} No silent truncation was applied. "
+                        "Switch history policy to Recent exchanges or Current only, "
+                        "remove references, clear the conversation, or cancel."
                     ),
-                    "spending": self._spending_dict_locked(),
-                }
-            if self._config.max_usd is not None and self._spent_usd >= self._config.max_usd:
-                return 402, {
-                    "error_code": "budget_exhausted",
-                    "error": (
-                        f"Server spending limit (${self._config.max_usd:.2f}) has been reached."
-                    ),
-                    "spending": self._spending_dict_locked(),
-                }
-            if self._key_remaining_usd is not None and self._key_remaining_usd <= 0.0:
-                return 402, {
-                    "error_code": "key_exhausted",
-                    "error": "OpenRouter key spending limit has been reached.",
-                    "spending": self._spending_dict_locked(),
+                    "capacity": cap_check,
+                    "history_projection": history_projection,
+                    "options": [
+                        "Switch profile history to Recent exchanges",
+                        "Switch profile history to Current question only",
+                        "Remove one or more explicit references",
+                        "Clear conversation",
+                    ],
                 }
 
-            self._busy_request_id = request_id
+            qrec = QuestionRecord(
+                request_id=req_id,
+                order=conv.next_question_order,
+                question=q_clean,
+                source_revision=entry.revision,
+                attached_object_ids=list(ordered_ref_ids),
+                attached_objects=copy.deepcopy(refs_list),
+                profile_snapshot=prof_snap,
+                started_at_utc=utc_now_iso(),
+                started_mono=t_ask0,
+                user_wire_prompt=user_prompt,
+                history_projection=history_projection,
+            )
+            conv.next_question_order += 1
+            conv.record_used_profile(prof_snap)
+            conv.questions.append(qrec)
+            conv.questions_by_id[req_id] = qrec
+
+            qrec.emit(
+                "question_accepted",
+                elapsed_ms=0.0,
+                payload={
+                    "order": qrec.order,
+                    "question_excerpt": q_clean[:160],
+                    "source_revision": entry.revision,
+                    "attached_object_ids": list(ordered_ref_ids),
+                    "profile_id": prof_snap["profile_id"],
+                    "profile_revision": prof_snap["revision"],
+                    "model": settings["model"],
+                },
+            )
+            qrec.emit(
+                "context_assembled",
+                elapsed_ms=(time.monotonic() - t_ask0) * 1000.0,
+                payload={
+                    "history_mode": history_projection["history_mode"],
+                    "included_count": history_projection["included_count"],
+                    "excluded_count": history_projection["excluded_count"],
+                    "included_question_ids": history_projection["included_question_ids"],
+                    "reference_count": len(refs_list),
+                    "total_bytes": planned_ctx["total_bytes"],
+                    "capacity": cap_check,
+                },
+            )
+
+            self._busy_request_id = req_id
             self._cancel_event = cancel_ev
-            history_copy = list(conv.exchanges)
-            model_id = conv.model
+            self._active_qrec = qrec
+            model_id = str(settings["model"])
+            max_output_tokens = int(settings["max_output_tokens"])
+            reasoning_effort = settings.get("reasoning_effort")
+            max_provider_calls = int(settings["max_provider_calls_per_ask"])
+            max_tool_calls = int(settings["max_tool_calls_per_ask"])
+            repeat_guard = int(settings["repeated_failure_guard"])
+            context_capacity = settings.get("context_capacity_tokens")
             api_key = self._config.api_key or ""
 
-        t_ask0 = time.monotonic()
-        user_prompt, eng_header, attached_info, attached_json = self._build_user_prompt(
-            entry.wall, entry.snapshot, q_clean, attached_object_id
-        )
         turn_messages: list[dict[str, Any]] = [{"role": "system", "content": WALL_SYSTEM_PROMPT}]
         for prev_u, prev_a in history_copy:
             turn_messages.append(prev_u)
             turn_messages.append(prev_a)
-        user_msg = {"role": "user", "content": user_prompt}
-        turn_messages.append(user_msg)
+        turn_messages.append({"role": "user", "content": user_prompt})
 
-        activity: list[dict[str, Any]] = []
-        invocations: list[dict[str, Any]] = []
-        attempts: list[dict[str, Any]] = []
         inter_asst_msgs: list[dict[str, Any]] = []
         inter_tool_msgs: list[dict[str, Any]] = []
-        calculations: list[dict[str, Any]] = []
         turn_prompt_tokens = 0
         turn_completion_tokens = 0
         turn_cost_usd: float | None = 0.0
@@ -601,6 +1348,8 @@ class LiveWorkbenchController:
         tool_calls_used = 0
         provider_calls_used = 0
         actual_model = model_id
+        last_failure_sig: str | None = None
+        consecutive_same_failures = 0
 
         def _next_calc_id() -> str:
             with self._lock:
@@ -612,116 +1361,126 @@ class LiveWorkbenchController:
                 return cid
 
         def _last_calc_id() -> str | None:
-            return calculations[-1]["id"] if calculations else None
+            return qrec.calculations[-1]["id"] if qrec.calculations else None
 
-        def _build_trace(
+        def _finalize(
+            http_code: int,
             *,
             status_val: str,
-            termination_val: str | None = None,
+            termination_val: str,
+            terminal_event_type: str,
+            payload_body: dict[str, Any],
             err_msg: str | None = None,
             incomplete_val: bool = False,
             limit_note: str | None = None,
-        ) -> dict[str, Any]:
-            return summarize_question_trace(
-                request_id=request_id,
-                question=q_clean,
-                attached_object=attached_info,
-                wall=entry.wall,
-                status=status_val,
-                termination=termination_val,
-                error_message=err_msg,
-                incomplete=incomplete_val,
-                question_elapsed_ms=(time.monotonic() - t_ask0) * 1000.0,
-                max_provider_calls=self._max_provider_calls,
-                max_tool_calls=self._max_tool_calls,
-                invocations=invocations,
-                attempts=attempts,
-                limit_notice=limit_note,
-            )
+            response_text: str = "",
+            is_clarification: bool = False,
+        ) -> tuple[int, dict[str, Any]]:
+            with self._lock:
+                qrec.status = status_val
+                qrec.termination = termination_val
+                qrec.error = err_msg
+                qrec.incomplete = incomplete_val
+                qrec.limit_notice = limit_note
+                qrec.clarification = is_clarification
+                if response_text and status_val in ("answer_ready", "clarification_needed"):
+                    qrec.response_text = response_text
+                elif response_text and not qrec.response_text:
+                    qrec.response_text = response_text
+                link_rejections_and_recoveries(qrec.attempts)
+                skipped_n = sum(1 for a in qrec.attempts if a.get("status") == "skipped")
+                eff_limit_note = limit_note
+                if eff_limit_note is None and skipped_n > 0:
+                    eff_limit_note = (
+                        f"Per-question tool attempt limit ({max_tool_calls}) reached; "
+                        f"{skipped_n} additional tool call(s) were skipped without executing."
+                    )
+                qrec.emit(
+                    terminal_event_type,
+                    elapsed_ms=(time.monotonic() - t_ask0) * 1000.0,
+                    payload={
+                        "status": status_val,
+                        "termination": termination_val,
+                        "incomplete": incomplete_val,
+                        "calculations_count": len(qrec.calculations),
+                        "error": err_msg,
+                        "limit_notice": eff_limit_note,
+                    },
+                    is_terminal=True,
+                )
+                trace = summarize_question_trace(
+                    request_id=req_id,
+                    question=q_clean,
+                    attached_objects=refs_list,
+                    wall=entry.wall,
+                    status=status_val,
+                    termination=termination_val,
+                    error_message=err_msg,
+                    incomplete=incomplete_val,
+                    question_elapsed_ms=(time.monotonic() - t_ask0) * 1000.0,
+                    max_provider_calls=max_provider_calls,
+                    max_tool_calls=max_tool_calls,
+                    repeated_failure_guard=repeat_guard,
+                    invocations=copy.deepcopy(qrec.invocations),
+                    attempts=copy.deepcopy(qrec.attempts),
+                    limit_notice=eff_limit_note,
+                    profile_snapshot=copy.deepcopy(prof_snap),
+                    history_projection=copy.deepcopy(history_projection),
+                    events=copy.deepcopy(qrec.events),
+                )
+                qrec.latest_trace = trace
+                out = dict(payload_body)
+                out["request_id"] = req_id
+                out["conversation_id"] = conversation_id
+                out["activity"] = copy.deepcopy(qrec.activity)
+                out["trace"] = trace
+                out["usage_totals"] = self._usage_summary_locked()
+                out["spending"] = self._spending_dict_locked()
+                qrec.terminal_status_code = http_code
+                qrec.terminal_response = copy.deepcopy(out)
+                return http_code, out
 
         try:
-            while provider_calls_used < self._max_provider_calls:
+            while provider_calls_used < max_provider_calls:
                 if cancel_ev.is_set():
-                    with self._lock:
-                        spending = self._spending_dict_locked()
-                    return 200, {
-                        "ok": False,
-                        "status": "stopped",
-                        "request_id": request_id,
-                        "conversation_id": conversation_id,
-                        "text": "Stopped before completing the request.",
-                        "calculations": calculations,
-                        "active_calculation_id": _last_calc_id(),
-                        "activity": activity,
-                        "trace": _build_trace(
-                            status_val="stopped",
-                            termination_val="stopped",
-                            incomplete_val=True,
-                        ),
-                        "model": actual_model,
-                        "spending": spending,
-                    }
-
-                # Re-check spending allowance before EACH provider call (B6)
-                with self._lock:
-                    if self._unknown_charge:
-                        spending = self._spending_dict_locked()
-                        err_text = "Stopped: an earlier provider call returned an unknown charge."
-                        return 402, {
-                            "error_code": "unknown_charge",
-                            "error": err_text,
-                            "calculations": calculations,
+                    return _finalize(
+                        200,
+                        status_val="stopped",
+                        termination_val="stopped",
+                        terminal_event_type="question_stopped",
+                        incomplete_val=True,
+                        payload_body={
+                            "ok": False,
+                            "status": "stopped",
+                            "termination": "stopped",
+                            "text": "Stopped before completing the request.",
+                            "calculations": copy.deepcopy(qrec.calculations),
+                            "has_new_calculation": bool(qrec.calculations),
                             "active_calculation_id": _last_calc_id(),
-                            "activity": activity,
-                            "trace": _build_trace(
-                                status_val="error",
-                                termination_val="unknown_charge",
-                                err_msg=err_text,
-                                incomplete_val=True,
-                            ),
-                            "spending": spending,
-                        }
-                    if self._config.max_usd is not None and self._spent_usd >= self._config.max_usd:
-                        spending = self._spending_dict_locked()
-                        err_text = f"Server spending limit (${self._config.max_usd:.2f}) reached."
-                        return 402, {
-                            "error_code": "budget_exhausted",
-                            "error": err_text,
-                            "calculations": calculations,
-                            "active_calculation_id": _last_calc_id(),
-                            "activity": activity,
-                            "trace": _build_trace(
-                                status_val="error",
-                                termination_val="budget_exhausted",
-                                err_msg=err_text,
-                                incomplete_val=True,
-                            ),
-                            "spending": spending,
-                        }
-                    if self._key_remaining_usd is not None and self._key_remaining_usd <= 0.0:
-                        spending = self._spending_dict_locked()
-                        err_text = "OpenRouter key spending limit reached."
-                        return 402, {
-                            "error_code": "key_exhausted",
-                            "error": err_text,
-                            "calculations": calculations,
-                            "active_calculation_id": _last_calc_id(),
-                            "activity": activity,
-                            "trace": _build_trace(
-                                status_val="error",
-                                termination_val="key_exhausted",
-                                err_msg=err_text,
-                                incomplete_val=True,
-                            ),
-                            "spending": spending,
-                        }
-                    self._in_provider_call = True
+                            "model": actual_model,
+                        },
+                    )
 
                 provider_calls_used += 1
                 inv_idx = provider_calls_used
-                # Snapshot exact intermediate messages sent on THIS invocation (never later ones!)
                 sent_inter_asst = list(inter_asst_msgs)
                 sent_inter_tool = list(inter_tool_msgs)
+                inv_started_utc = utc_now_iso()
+                with self._lock:
+                    self._in_provider_call = True
+                    qrec.emit(
+                        "provider_started",
+                        elapsed_ms=(time.monotonic() - t_ask0) * 1000.0,
+                        invocation_index=inv_idx,
+                        payload={
+                            "gateway": "openrouter",
+                            "requested_model": model_id,
+                            "max_output_tokens": max_output_tokens,
+                            "reasoning_effort": reasoning_effort,
+                            "message_count": len(turn_messages),
+                        },
+                    )
+
                 t_call0 = time.monotonic()
                 try:
                     turn = chat_completion(
@@ -729,8 +1488,8 @@ class LiveWorkbenchController:
                         model_id,
                         turn_messages,
                         TOOL_SCHEMAS,
-                        max_tokens=self._max_output_tokens,
-                        reasoning_effort=self._config.reasoning_effort,
+                        max_tokens=max_output_tokens,
+                        reasoning_effort=reasoning_effort,
                         timeout_s=self._timeout_s,
                         transport=self._transport,
                     )
@@ -740,7 +1499,7 @@ class LiveWorkbenchController:
                         system_prompt_text=WALL_SYSTEM_PROMPT,
                         tool_schemas=TOOL_SCHEMAS,
                         engineering_header=eng_header,
-                        attached_object=attached_info,
+                        attached_objects=refs_list,
                         attached_json=attached_json,
                         history_exchanges=history_copy,
                         current_question=q_clean,
@@ -748,49 +1507,112 @@ class LiveWorkbenchController:
                         intermediate_tool_messages=sent_inter_tool,
                         reported_prompt_tokens=None,
                         api_key=api_key,
+                        history_projection=history_projection,
+                        context_capacity_tokens=context_capacity,
+                        output_reserve_tokens=max_output_tokens,
                     )
-                    invocations.append({
-                        "invocation_index": inv_idx,
-                        "model": actual_model,
-                        "description": f"Provider call failed ({exc.code})",
-                        "finish_reason": exc.code,
-                        "outcome": exc.code,
-                        "elapsed_ms": err_ms,
-                        "prompt_tokens": None,
-                        "completion_tokens": None,
-                        "reasoning_tokens": None,
-                        "non_reasoning_completion_tokens": None,
-                        "max_output_tokens": self._max_output_tokens,
-                        "output_utilization_pct": None,
-                        "cost_usd": None,
-                        "input_context": err_ctx,
-                    })
+                    err_msg = redact_text(str(exc), api_key=api_key)
                     with self._lock:
                         self._in_provider_call = False
-                        self._provider_calls_total += 1
-                        if exc.uncertain_charge:
-                            self._unknown_charge = True
-                            self._unknown_charge_reason = (
-                                f"Uncertain charge after {exc.code}: {exc}"
-                            )
-                        spending = self._spending_dict_locked()
-                    return 502 if exc.code != "provider_rate_limited" else 429, {
-                        "ok": False,
-                        "status": "error",
-                        "error_code": exc.code,
-                        "error": str(exc),
-                        "request_id": request_id,
-                        "calculations": calculations,
-                        "active_calculation_id": _last_calc_id(),
-                        "activity": activity,
-                        "trace": _build_trace(
-                            status_val="error",
-                            termination_val=exc.code,
-                            err_msg=str(exc),
+                        led = self._active_ledger_locked()
+                        if exc.uncertain_charge and not qrec.stop_requested:
+                            self._unknown_charge_advisory = True
+                            self._unknown_charge_reason = err_msg
+                        if qrec.stop_requested and led.unobserved_in_flight_calls > 0:
+                            # Error occurred after stop; leave unobserved if uncertain_charge
+                            if not exc.uncertain_charge:
+                                led.unobserved_in_flight_calls -= 1
+                        inv_fail = {
+                            "kind": "provider",
+                            "invocation_index": inv_idx,
+                            "gateway": "openrouter",
+                            "requested_model": model_id,
+                            "actual_model": None,
+                            "model": model_id,
+                            "upstream_provider": None,
+                            "response_id": None,
+                            "instruction_id": _INSTRUCTION_ID,
+                            "catalog_id": self._tool_catalog["catalog_id"],
+                            "profile_ref": f"{prof_snap['profile_id']}:v{prof_snap['revision']}",
+                            "started_at_utc": inv_started_utc,
+                            "finished_at_utc": utc_now_iso(),
+                            "description": f"Provider call failed ({exc.code})",
+                            "finish_reason": "error",
+                            "outcome": exc.code,
+                            "error": err_msg,
+                            "error_class": exc.code,
+                            "elapsed_ms": err_ms,
+                            "prompt_tokens": None,
+                            "completion_tokens": None,
+                            "reasoning_tokens": None,
+                            "non_reasoning_completion_tokens": None,
+                            "max_output_tokens": max_output_tokens,
+                            "output_utilization_pct": None,
+                            "cost_usd": None,
+                            "model_mismatch": False,
+                            "input_context": err_ctx,
+                        }
+                        qrec.invocations.append(inv_fail)
+                        qrec.context_records.append(
+                            {"invocation_index": inv_idx, **err_ctx}
+                        )
+                        qrec.activity.append(inv_fail)
+                        qrec.emit(
+                            "provider_failed",
+                            elapsed_ms=(time.monotonic() - t_ask0) * 1000.0,
+                            invocation_index=inv_idx,
+                            payload={
+                                "error_code": exc.code,
+                                "error": err_msg,
+                                "elapsed_ms": err_ms,
+                                "uncertain_charge": exc.uncertain_charge,
+                            },
+                        )
+
+                    if cancel_ev.is_set():
+                        return _finalize(
+                            200,
+                            status_val="stopped",
+                            termination_val="stopped",
+                            terminal_event_type="question_stopped",
+                            err_msg=err_msg,
                             incomplete_val=True,
-                        ),
-                        "spending": spending,
-                    }
+                            payload_body={
+                                "ok": False,
+                                "status": "stopped",
+                                "termination": "stopped",
+                                "text": "Stopped while waiting for provider response.",
+                                "calculations": copy.deepcopy(qrec.calculations),
+                                "has_new_calculation": bool(qrec.calculations),
+                                "active_calculation_id": _last_calc_id(),
+                                "model": actual_model,
+                            },
+                        )
+
+                    http_code = (
+                        429
+                        if exc.code == "provider_rate_limited"
+                        else (400 if exc.code == "context_overflow" else 502)
+                    )
+                    return _finalize(
+                        http_code,
+                        status_val="partial" if qrec.calculations else "error",
+                        termination_val=exc.code,
+                        terminal_event_type="question_failed",
+                        err_msg=err_msg,
+                        incomplete_val=True,
+                        payload_body={
+                            "ok": False,
+                            "status": "partial" if qrec.calculations else "error",
+                            "termination": exc.code,
+                            "error_code": exc.code,
+                            "error": err_msg,
+                            "calculations": copy.deepcopy(qrec.calculations),
+                            "has_new_calculation": bool(qrec.calculations),
+                            "active_calculation_id": _last_calc_id(),
+                            "model": actual_model,
+                        },
+                    )
                 finally:
                     with self._lock:
                         self._in_provider_call = False
@@ -812,38 +1634,32 @@ class LiveWorkbenchController:
                     turn_completion_tokens += ct
 
                 with self._lock:
-                    self._provider_calls_total += 1
-                    if pt is not None:
-                        self._prompt_tokens_total += pt
-                        self._prompt_tokens_calls += 1
-                    if ct is not None:
-                        self._completion_tokens_total += ct
-                        self._completion_tokens_calls += 1
-                    if rt is not None:
-                        self._reasoning_tokens_total = (self._reasoning_tokens_total or 0) + rt
-                        self._reasoning_tokens_calls += 1
+                    led = self._active_ledger_locked()
+                    was_stopped_in_flight = qrec.stop_requested or cancel_ev.is_set()
+                    if was_stopped_in_flight and led.unobserved_in_flight_calls > 0:
+                        led.unobserved_in_flight_calls -= 1
+                    led.record_call(
+                        prompt_tokens=pt,
+                        completion_tokens=ct,
+                        reasoning_tokens=rt,
+                        cost_usd=turn.cost_usd,
+                    )
                     if turn.cost_usd is None:
                         turn_cost_usd = None
-                        self._unknown_charge = True
+                        self._unknown_charge_advisory = True
                         self._unknown_charge_reason = (
-                            "OpenRouter response omitted usage.cost; "
-                            "reconcile spending before further calls."
+                            "OpenRouter response omitted usage.cost (advisory notice; "
+                            "does not block further requests)."
                         )
-                    else:
-                        self._spent_usd += turn.cost_usd
-                        if self._key_remaining_usd is not None:
-                            self._key_remaining_usd = max(
-                                0.0, self._key_remaining_usd - turn.cost_usd
-                            )
-                        if turn_cost_usd is not None:
-                            turn_cost_usd += turn.cost_usd
+                    elif turn_cost_usd is not None:
+                        turn_cost_usd += turn.cost_usd
 
                 finish_reason = (turn.finish_reason or "").strip().lower()
                 call_input_ctx = estimate_input_context(
                     system_prompt_text=WALL_SYSTEM_PROMPT,
                     tool_schemas=TOOL_SCHEMAS,
                     engineering_header=eng_header,
-                    attached_object=attached_info,
+                    attached_objects=refs_list,
                     attached_json=attached_json,
                     history_exchanges=history_copy,
                     current_question=q_clean,
@@ -851,11 +1667,40 @@ class LiveWorkbenchController:
                     intermediate_tool_messages=sent_inter_tool,
                     reported_prompt_tokens=pt,
                     api_key=api_key,
+                    history_projection=history_projection,
+                    context_capacity_tokens=context_capacity,
+                    output_reserve_tokens=max_output_tokens,
                 )
+                model_mismatch = is_model_id_mismatch(model_id, actual_model)
+                params_sent = {
+                    "model": model_id,
+                    "max_tokens": max_output_tokens,
+                    "temperature": 0.2,
+                    "tool_choice": "auto",
+                    "stream": False,
+                }
+                params_omitted: list[str] = []
+                if reasoning_effort is not None:
+                    params_sent["reasoning"] = {"effort": reasoning_effort}
+                else:
+                    params_omitted.append("reasoning")
+
                 inv_entry = {
                     "kind": "provider",
                     "invocation_index": inv_idx,
+                    "gateway": "openrouter",
+                    "requested_model": model_id,
+                    "actual_model": actual_model,
                     "model": actual_model,
+                    "upstream_provider": turn.provider_name,
+                    "response_id": turn.response_id,
+                    "instruction_id": _INSTRUCTION_ID,
+                    "catalog_id": self._tool_catalog["catalog_id"],
+                    "profile_ref": f"{prof_snap['profile_id']}:v{prof_snap['revision']}",
+                    "parameters_sent": params_sent,
+                    "parameters_omitted": params_omitted,
+                    "started_at_utc": inv_started_utc,
+                    "finished_at_utc": utc_now_iso(),
                     "description": (
                         f"Requested {len(turn.tool_calls)} tool call(s)"
                         if turn.tool_calls
@@ -868,415 +1713,388 @@ class LiveWorkbenchController:
                     "completion_tokens": ct,
                     "reasoning_tokens": rt,
                     "non_reasoning_completion_tokens": nrt,
-                    "max_output_tokens": self._max_output_tokens,
+                    "max_output_tokens": max_output_tokens,
                     "output_utilization_pct": util_pct,
                     "cost_usd": turn.cost_usd,
+                    "model_mismatch": model_mismatch,
                     "input_context": call_input_ctx,
                 }
-                invocations.append(inv_entry)
-                activity.append({k: v for k, v in inv_entry.items() if k != "input_context"})
-
-                # Check cancellation right after provider call returns
-                if cancel_ev.is_set():
-                    with self._lock:
-                        spending = self._spending_dict_locked()
-                    return 200, {
-                        "ok": False,
-                        "status": "stopped",
-                        "request_id": request_id,
-                        "conversation_id": conversation_id,
-                        "text": "Stopped; late provider reply was discarded.",
-                        "calculations": calculations,
-                        "active_calculation_id": _last_calc_id(),
-                        "activity": activity,
-                        "trace": _build_trace(
-                            status_val="stopped",
-                            termination_val="stopped",
-                            incomplete_val=True,
-                        ),
-                        "model": actual_model,
-                        "usage": {
-                            "prompt_tokens": turn_prompt_tokens,
-                            "completion_tokens": turn_completion_tokens,
-                            "cost_usd": turn_cost_usd,
-                            "elapsed_ms": round(turn_elapsed_s * 1000.0, 1),
+                with self._lock:
+                    qrec.invocations.append(inv_entry)
+                    qrec.context_records.append(
+                        {"invocation_index": inv_idx, **call_input_ctx}
+                    )
+                    qrec.activity.append(inv_entry)
+                    qrec.emit(
+                        "provider_completed",
+                        elapsed_ms=(time.monotonic() - t_ask0) * 1000.0,
+                        invocation_index=inv_idx,
+                        payload={
+                            "requested_model": model_id,
+                            "actual_model": actual_model,
+                            "upstream_provider": turn.provider_name,
+                            "finish_reason": finish_reason or "unknown",
+                            "prompt_tokens": pt,
+                            "completion_tokens": ct,
+                            "reasoning_tokens": rt,
+                            "non_reasoning_completion_tokens": nrt,
+                            "cost_usd": turn.cost_usd,
+                            "elapsed_ms": inv_entry["elapsed_ms"],
+                            "tool_call_count": len(turn.tool_calls),
+                            "model_mismatch": model_mismatch,
                         },
-                        "spending": spending,
+                    )
+
+                # If Stop fired while this provider call was in flight: record accounting
+                # adjustment separately and NEVER resurrect assistant text or dispatch tools (C06)
+                if cancel_ev.is_set() or qrec.stop_requested:
+                    adj = {
+                        "ts_utc": utc_now_iso(),
+                        "invocation_index": inv_idx,
+                        "note": "In-flight provider call settled after Stop; response discarded.",
+                        "prompt_tokens": pt,
+                        "completion_tokens": ct,
+                        "reasoning_tokens": rt,
+                        "cost_usd": turn.cost_usd,
                     }
-
-                usage_summary = {
-                    "prompt_tokens": turn_prompt_tokens,
-                    "completion_tokens": turn_completion_tokens,
-                    "reasoning_tokens": rt,
-                    "non_reasoning_completion_tokens": nrt,
-                    "max_output_tokens": self._max_output_tokens,
-                    "output_utilization_pct": util_pct,
-                    "cost_usd": turn_cost_usd,
-                    "elapsed_ms": round(turn_elapsed_s * 1000.0, 1),
-                }
-
-                # WB-11: Explicitly distinguish refusal, provider error, truncation, and success.
-                if finish_reason in ("content_filter", "refusal"):
                     with self._lock:
-                        spending = self._spending_dict_locked()
-                    err_text = "The provider declined or filtered this response."
-                    return 200, {
-                        "ok": False,
-                        "status": "refusal",
-                        "termination": finish_reason,
-                        "error_code": "provider_refusal",
-                        "error": err_text,
-                        "text": (
-                            "Partial result: ThermalFEA completed the analytical calculation "
-                            "before the provider declined to continue."
-                            if calculations
-                            else ""
-                        ),
-                        "request_id": request_id,
-                        "conversation_id": conversation_id,
-                        "calculations": calculations,
-                        "has_new_calculation": bool(calculations),
-                        "active_calculation_id": _last_calc_id(),
-                        "activity": activity,
-                        "trace": _build_trace(
-                            status_val="refusal",
-                            termination_val=finish_reason,
-                            err_msg=err_text,
-                            incomplete_val=True,
-                        ),
-                        "model": actual_model,
-                        "usage": usage_summary,
-                        "spending": spending,
-                    }
-
-                if finish_reason == "error" or turn.choice_error:
-                    with self._lock:
-                        spending = self._spending_dict_locked()
-                    if calculations:
-                        err_text = (
-                            "OpenRouter terminated generation with a provider error; "
-                            "preserving ThermalFEA's completed calculation."
+                        qrec.accounting_adjustments.append(adj)
+                        qrec.emit(
+                            "accounting_adjustment",
+                            elapsed_ms=(time.monotonic() - t_ask0) * 1000.0,
+                            invocation_index=inv_idx,
+                            payload=adj,
                         )
-                        return 200, {
-                            "ok": True,
-                            "status": "partial",
+                    return _finalize(
+                        200,
+                        status_val="stopped",
+                        termination_val="stopped_late_settlement",
+                        terminal_event_type="question_stopped",
+                        incomplete_val=True,
+                        payload_body={
+                            "ok": False,
+                            "status": "stopped",
+                            "termination": "stopped_late_settlement",
+                            "text": (
+                                "Stopped while waiting for provider response. Late provider "
+                                "usage was recorded separately without resuming execution."
+                            ),
+                            "calculations": copy.deepcopy(qrec.calculations),
+                            "has_new_calculation": bool(qrec.calculations),
+                            "active_calculation_id": _last_calc_id(),
+                            "model": actual_model,
+                        },
+                    )
+
+                # Unexpected provider model substitution check (AD-04, C04)
+                if model_mismatch:
+                    mm_msg = (
+                        f"Unexpected model mismatch: requested {model_id!r}, but provider "
+                        f"returned {actual_model!r}. Execution halted without changing your "
+                        "selected profile; review the returned model before continuing."
+                    )
+                    with self._lock:
+                        qrec.emit(
+                            "provider_failed",
+                            elapsed_ms=(time.monotonic() - t_ask0) * 1000.0,
+                            invocation_index=inv_idx,
+                            payload={
+                                "error_code": "model_mismatch",
+                                "requested_model": model_id,
+                                "actual_model": actual_model,
+                            },
+                        )
+                    return _finalize(
+                        200 if qrec.calculations else 502,
+                        status_val="partial" if qrec.calculations else "error",
+                        termination_val="model_mismatch",
+                        terminal_event_type="question_failed",
+                        err_msg=mm_msg,
+                        incomplete_val=True,
+                        payload_body={
+                            "ok": False,
+                            "status": "partial" if qrec.calculations else "error",
+                            "termination": "model_mismatch",
+                            "error_code": "model_mismatch",
+                            "error": mm_msg,
+                            "text": mm_msg,
+                            "calculations": copy.deepcopy(qrec.calculations),
+                            "has_new_calculation": bool(qrec.calculations),
+                            "active_calculation_id": _last_calc_id(),
+                            "model": actual_model,
+                        },
+                    )
+
+                # Explicit termination checks (WB-11 / 2B.1)
+                if finish_reason == "error" or turn.choice_error:
+                    err_detail = turn.choice_error or "OpenRouter terminated with an error."
+                    if qrec.calculations:
+                        return _finalize(
+                            200,
+                            status_val="partial",
+                            termination_val="error",
+                            terminal_event_type="question_partial",
+                            err_msg=err_detail,
+                            incomplete_val=True,
+                            response_text=turn.text,
+                            payload_body={
+                                "ok": False,
+                                "status": "partial",
+                                "termination": "error",
+                                "error_code": "provider_finish_error",
+                                "error": err_detail,
+                                "text": (
+                                    turn.text
+                                    or "Provider terminated with an error after calculations."
+                                ),
+                                "calculations": copy.deepcopy(qrec.calculations),
+                                "has_new_calculation": True,
+                                "active_calculation_id": _last_calc_id(),
+                                "model": actual_model,
+                            },
+                        )
+                    return _finalize(
+                        502,
+                        status_val="error",
+                        termination_val="error",
+                        terminal_event_type="question_failed",
+                        err_msg=err_detail,
+                        incomplete_val=True,
+                        payload_body={
+                            "ok": False,
+                            "status": "error",
                             "termination": "error",
                             "error_code": "provider_finish_error",
-                            "error": err_text,
-                            "text": (
-                                "Partial result: ThermalFEA completed the analytical calculation, "
-                                "but OpenRouter terminated generation with a provider error."
-                            ),
-                            "request_id": request_id,
-                            "conversation_id": conversation_id,
-                            "attached_name": attached_info["name"] if attached_info else None,
-                            "calculations": calculations,
-                            "has_new_calculation": True,
-                            "active_calculation_id": _last_calc_id(),
-                            "activity": activity,
-                            "trace": _build_trace(
-                                status_val="partial",
-                                termination_val="error",
-                                err_msg=err_text,
-                                incomplete_val=True,
-                            ),
+                            "error": err_detail,
+                            "calculations": [],
+                            "has_new_calculation": False,
+                            "active_calculation_id": None,
                             "model": actual_model,
-                            "usage": usage_summary,
-                            "spending": spending,
-                        }
-                    err_text = "OpenRouter terminated generation with a provider error."
-                    return 502, {
-                        "ok": False,
-                        "status": "error",
-                        "termination": "error",
-                        "error_code": "provider_finish_error",
-                        "error": err_text,
-                        "request_id": request_id,
-                        "conversation_id": conversation_id,
-                        "calculations": [],
-                        "has_new_calculation": False,
-                        "active_calculation_id": None,
-                        "activity": activity,
-                        "trace": _build_trace(
-                            status_val="error",
-                            termination_val="error",
-                            err_msg=err_text,
-                            incomplete_val=True,
-                        ),
-                        "model": actual_model,
-                        "usage": usage_summary,
-                        "spending": spending,
-                    }
+                        },
+                    )
+
+                if finish_reason in ("content_filter", "refusal"):
+                    ref_msg = (
+                        turn.text
+                        or "The model or provider declined or filtered this response."
+                    )
+                    return _finalize(
+                        200,
+                        status_val="refusal",
+                        termination_val=finish_reason,
+                        terminal_event_type="question_refused",
+                        err_msg=ref_msg,
+                        incomplete_val=True,
+                        response_text=ref_msg,
+                        payload_body={
+                            "ok": False,
+                            "status": "refusal",
+                            "termination": finish_reason,
+                            "error_code": "provider_refusal",
+                            "error": ref_msg,
+                            "text": ref_msg,
+                            "calculations": copy.deepcopy(qrec.calculations),
+                            "has_new_calculation": bool(qrec.calculations),
+                            "active_calculation_id": _last_calc_id(),
+                            "model": actual_model,
+                        },
+                    )
 
                 if finish_reason == "length":
-                    with self._lock:
-                        spending = self._spending_dict_locked()
-                    partial_text = turn.text.strip()
-                    if not partial_text:
-                        partial_text = (
-                            "Partial result: ThermalFEA completed the analytical calculation, "
-                            "but the model reached its output token limit before summarizing."
-                            if calculations
-                            else (
-                                "Partial result: the model reached its output token limit "
-                                "before completing the answer."
-                            )
-                        )
                     trunc_notice = _build_truncation_notice(
-                        max_output_tokens=self._max_output_tokens,
+                        max_output_tokens=max_output_tokens,
                         completion_tokens=ct,
                         utilization_pct=util_pct,
                         reasoning_tokens=rt,
                         non_reasoning_tokens=nrt,
-                        reasoning_effort=self._config.reasoning_effort,
+                        reasoning_effort=reasoning_effort,
                     )
-                    return 200, {
-                        "ok": True,
-                        "status": "partial",
-                        "termination": "length",
-                        "truncated": True,
-                        "truncation_notice": trunc_notice,
-                        "truncation": {
-                            "max_output_tokens": self._max_output_tokens,
-                            "completion_tokens": ct,
-                            "output_utilization_pct": util_pct,
-                            "reasoning_tokens": rt,
-                            "non_reasoning_completion_tokens": nrt,
-                            "reasoning_effort": self._config.reasoning_effort,
+                    return _finalize(
+                        200,
+                        status_val="partial",
+                        termination_val="length",
+                        terminal_event_type="question_partial",
+                        err_msg=trunc_notice,
+                        incomplete_val=True,
+                        response_text=turn.text,
+                        payload_body={
+                            "ok": True,
+                            "status": "partial",
+                            "termination": "length",
+                            "truncated": True,
+                            "truncation_notice": trunc_notice,
+                            "truncation": {
+                                "max_output_tokens": max_output_tokens,
+                                "completion_tokens": ct,
+                                "output_utilization_pct": util_pct,
+                                "reasoning_tokens": rt,
+                                "non_reasoning_completion_tokens": nrt,
+                                "reasoning_effort": reasoning_effort,
+                            },
+                            "text": (
+                                turn.text
+                                or "The model reached its output token limit before writing text."
+                            ),
+                            "calculations": copy.deepcopy(qrec.calculations),
+                            "has_new_calculation": bool(qrec.calculations),
+                            "active_calculation_id": _last_calc_id(),
+                            "model": actual_model,
+                            "usage": {
+                                "prompt_tokens": turn_prompt_tokens,
+                                "completion_tokens": turn_completion_tokens,
+                                "reasoning_tokens": rt,
+                                "non_reasoning_completion_tokens": nrt,
+                                "max_output_tokens": max_output_tokens,
+                                "output_utilization_pct": util_pct,
+                                "cost_usd": turn_cost_usd,
+                                "elapsed_ms": round(turn_elapsed_s * 1000.0, 1),
+                            },
                         },
-                        "request_id": request_id,
-                        "conversation_id": conversation_id,
-                        "text": partial_text,
-                        "attached_name": attached_info["name"] if attached_info else None,
-                        "calculations": calculations,
-                        "has_new_calculation": bool(calculations),
-                        "active_calculation_id": _last_calc_id(),
-                        "activity": activity,
-                        "trace": _build_trace(
-                            status_val="partial",
-                            termination_val="length",
-                            incomplete_val=True,
-                            limit_note=trunc_notice,
-                        ),
-                        "model": actual_model,
-                        "usage": usage_summary,
-                        "spending": spending,
-                    }
+                    )
 
-                # If no tool calls, finalize the turn!
+                # Normal text completion (no tool calls)
                 if not turn.tool_calls:
-                    final_text = turn.text.strip()
-                    if finish_reason not in ("", "stop"):
-                        with self._lock:
-                            spending = self._spending_dict_locked()
-                        if final_text or calculations:
-                            return 200, {
-                                "ok": True,
-                                "status": "partial",
-                                "termination": finish_reason,
-                                "request_id": request_id,
-                                "conversation_id": conversation_id,
-                                "text": final_text or (
-                                    "Partial result: provider ended with unexpected status "
-                                    f"({finish_reason})."
-                                ),
-                                "attached_name": (
-                                    attached_info["name"] if attached_info else None
-                                ),
-                                "calculations": calculations,
-                                "has_new_calculation": bool(calculations),
-                                "active_calculation_id": _last_calc_id(),
-                                "activity": activity,
-                                "trace": _build_trace(
-                                    status_val="partial",
-                                    termination_val=finish_reason,
-                                    incomplete_val=True,
-                                ),
-                                "model": actual_model,
-                                "usage": usage_summary,
-                                "spending": spending,
-                            }
-                        err_text = (
-                            f"OpenRouter stopped unexpectedly (finish_reason={finish_reason})."
+                    reply_text = turn.text or "The model returned an empty response."
+                    is_clarify = (
+                        not qrec.calculations
+                        and "?" in reply_text
+                        and any(
+                            k in reply_text.lower()
+                            for k in ("design goal", "clarify", "which goal", "would you like")
                         )
-                        return 502, {
-                            "ok": False,
-                            "status": "error",
-                            "termination": finish_reason,
-                            "error_code": "unexpected_termination",
-                            "error": err_text,
-                            "request_id": request_id,
-                            "activity": activity,
-                            "trace": _build_trace(
-                                status_val="error",
-                                termination_val=finish_reason,
-                                err_msg=err_text,
-                                incomplete_val=True,
-                            ),
-                            "spending": spending,
-                        }
-
-                    if not final_text and calculations:
-                        last_ev = calculations[-1]
-                        final_text = (
-                            "Partial result: ThermalFEA completed the analytical calculation "
-                            f"({last_ev['label']}), but the model returned no summary text."
-                        )
-                        status_word = "partial"
-                    elif not final_text:
-                        with self._lock:
-                            spending = self._spending_dict_locked()
-                        err_text = "OpenRouter returned an empty response with no tool results."
-                        return 502, {
-                            "ok": False,
-                            "status": "error",
+                    )
+                    status_val = "clarification_needed" if is_clarify else "answer_ready"
+                    return _finalize(
+                        200,
+                        status_val=status_val,
+                        termination_val=finish_reason or "stop",
+                        terminal_event_type="question_completed",
+                        incomplete_val=False,
+                        response_text=reply_text,
+                        is_clarification=is_clarify,
+                        payload_body={
+                            "ok": True,
+                            "status": status_val,
                             "termination": finish_reason or "stop",
-                            "error_code": "empty_response",
-                            "error": err_text,
-                            "request_id": request_id,
-                            "activity": activity,
-                            "trace": _build_trace(
-                                status_val="error",
-                                termination_val=finish_reason or "stop",
-                                err_msg=err_text,
-                                incomplete_val=True,
-                            ),
-                            "spending": spending,
-                        }
-                    else:
-                        is_clarify = (not calculations) and ("?" in final_text)
-                        status_word = "clarification_needed" if is_clarify else "answer_ready"
+                            "truncated": False,
+                            "text": reply_text,
+                            "calculations": copy.deepcopy(qrec.calculations),
+                            "has_new_calculation": bool(qrec.calculations),
+                            "active_calculation_id": _last_calc_id(),
+                            "model": actual_model,
+                            "usage": {
+                                "prompt_tokens": turn_prompt_tokens,
+                                "completion_tokens": turn_completion_tokens,
+                                "reasoning_tokens": rt,
+                                "non_reasoning_completion_tokens": nrt,
+                                "max_output_tokens": max_output_tokens,
+                                "output_utilization_pct": util_pct,
+                                "cost_usd": turn_cost_usd,
+                                "elapsed_ms": round(turn_elapsed_s * 1000.0, 1),
+                            },
+                        },
+                    )
 
-                    # Persist one compact complete exchange in server history (text only;
-                    # internal reasoning_details are never persisted across turns, WB-12).
-                    hist_assistant_text = final_text
-                    if calculations:
-                        calc_notes = "; ".join(
-                            (
-                                f"{c['label']}: Q={c['primary']['Q_W']:.2f} W, "
-                                f"dT={c['primary']['dT_joint_K']:.2f} K"
-                            )
-                            for c in calculations
-                        )
-                        hist_assistant_text = (
-                            f"{final_text}\n[Recorded ThermalFEA calculations: {calc_notes}]"
-                        )
-                    with self._lock:
-                        if self._conv and self._conv.conversation_id == conversation_id:
-                            self._conv.exchanges.append(
-                                (user_msg, {"role": "assistant", "content": hist_assistant_text})
-                            )
-                            if len(self._conv.exchanges) > MAX_HISTORY_EXCHANGES:
-                                self._conv.exchanges = self._conv.exchanges[-MAX_HISTORY_EXCHANGES:]
-                        spending = self._spending_dict_locked()
-
-                    return 200, {
-                        "ok": True,
-                        "status": status_word,
-                        "termination": finish_reason or "stop",
-                        "request_id": request_id,
-                        "conversation_id": conversation_id,
-                        "text": final_text,
-                        "attached_name": attached_info["name"] if attached_info else None,
-                        "calculations": calculations,
-                        "has_new_calculation": bool(calculations),
-                        "active_calculation_id": _last_calc_id(),
-                        "activity": activity,
-                        "trace": _build_trace(
-                            status_val=status_word,
-                            termination_val=finish_reason or "stop",
-                            incomplete_val=(status_word == "partial"),
-                        ),
-                        "model": actual_model,
-                        "usage": usage_summary,
-                        "spending": spending,
-                    }
-
-                # Execute model-requested tool calls sequentially (B2, B3, B4)
+                # Execute requested read-only tool calls
                 turn_messages.append(turn.assistant_message)
                 inter_asst_msgs.append(turn.assistant_message)
-                for tc_idx, tc in enumerate(turn.tool_calls):
+
+                for tc in turn.tool_calls:
                     if cancel_ev.is_set():
                         break
-                    if tool_calls_used >= self._max_tool_calls:
-                        # Record skipped over-limit calls distinctly from executed attempts (B2)
-                        for sk_tc in turn.tool_calls[tc_idx:]:
-                            attempts.append(
-                                build_sanitized_tool_attempt(
-                                    attempt_index=len(attempts) + 1,
-                                    invocation_index=inv_idx,
-                                    call_id=sk_tc.call_id,
-                                    tool_name=sk_tc.name,
-                                    raw_arguments=sk_tc.arguments,
-                                    parse_error=sk_tc.parse_error,
-                                    status="skipped",
-                                    ok=False,
-                                    elapsed_ms=0.0,
-                                    target_desc=sk_tc.name,
-                                    summary=(
-                                        f"Skipped: per-question tool limit "
-                                        f"({self._max_tool_calls}) reached"
-                                    ),
-                                    tool_result={
-                                        "error": (
-                                            "Skipped without dispatch because the "
-                                            f"{self._max_tool_calls}-tool-attempt limit "
-                                            "was reached."
-                                        )
-                                    },
-                                    calculation_id=None,
-                                    api_key=api_key,
-                                )
-                            )
-                        with self._lock:
-                            spending = self._spending_dict_locked()
-                        limit_note = (
-                            f"Stopped at the per-question tool limit "
-                            f"({tool_calls_used} of {self._max_tool_calls} tool attempts used). "
-                            "Completed calculations were preserved. Ask a narrower follow-up or "
-                            "increase THERMALFEA_OPENROUTER_MAX_TOOL_CALLS_PER_ASK and restart."
+                    with self._lock:
+                        qrec.emit(
+                            "tool_requested",
+                            elapsed_ms=(time.monotonic() - t_ask0) * 1000.0,
+                            invocation_index=inv_idx,
+                            call_id=tc.call_id,
+                            payload={"tool": tc.name},
                         )
-                        return 200, {
-                            "ok": bool(calculations),
-                            "status": "partial" if calculations else "error",
-                            "termination": "tool_limit_reached",
-                            "error_code": "tool_limit_reached",
-                            "error": limit_note,
-                            "limit_notice": limit_note,
-                            "text": (
-                                f"Partial result: {limit_note}"
-                                if calculations
-                                else ""
-                            ),
-                            "request_id": request_id,
-                            "conversation_id": conversation_id,
-                            "calculations": calculations,
-                            "has_new_calculation": bool(calculations),
-                            "active_calculation_id": _last_calc_id(),
-                            "activity": activity,
-                            "trace": _build_trace(
-                                status_val="partial" if calculations else "error",
-                                termination_val="tool_limit_reached",
-                                err_msg=limit_note,
-                                incomplete_val=True,
-                                limit_note=limit_note,
-                            ),
-                            "model": actual_model,
-                            "usage": usage_summary,
-                            "spending": spending,
+
+                    if tool_calls_used >= max_tool_calls:
+                        err_payload = {
+                            "error": (
+                                f"Per-question tool attempt limit ({max_tool_calls}) reached; "
+                                "this call was skipped. Summarize using already returned results."
+                            )
                         }
+                        skipped_attempt = build_sanitized_tool_attempt(
+                            attempt_index=len(qrec.attempts) + 1,
+                            invocation_index=inv_idx,
+                            call_id=tc.call_id,
+                            tool_name=tc.name,
+                            raw_arguments=tc.arguments if tc.parse_error is None else None,
+                            parse_error=tc.parse_error,
+                            status="skipped",
+                            ok=False,
+                            elapsed_ms=0.0,
+                            target_desc="",
+                            summary="Skipped (per-question tool attempt limit reached)",
+                            tool_result=err_payload,
+                            calculation_id=None,
+                            api_key=api_key,
+                        )
+                        with self._lock:
+                            qrec.attempts.append(skipped_attempt)
+                            qrec.limit_notice = (
+                                f"Reached the per-question tool attempt limit "
+                                f"({tool_calls_used} of {max_tool_calls} tool attempts used); "
+                                "additional requested calls were skipped."
+                            )
+                            qrec.emit(
+                                "tool_rejected",
+                                elapsed_ms=(time.monotonic() - t_ask0) * 1000.0,
+                                invocation_index=inv_idx,
+                                attempt_index=skipped_attempt["attempt_index"],
+                                call_id=tc.call_id,
+                                payload={
+                                    "tool": tc.name,
+                                    "status": "skipped",
+                                    "reason": "max_tool_calls_reached",
+                                },
+                            )
+                        tool_wire_msg = {
+                            "role": "tool",
+                            "tool_call_id": tc.call_id,
+                            "content": json.dumps(err_payload),
+                        }
+                        turn_messages.append(tool_wire_msg)
+                        inter_tool_msgs.append(tool_wire_msg)
+                        continue
 
                     tool_calls_used += 1
+                    att_idx = len(qrec.attempts) + 1
                     t_tool0 = time.perf_counter()
-                    if tc.parse_error is not None or tc.arguments is None:
+                    if tc.parse_error:
                         ok = False
-                        tool_result: dict[str, Any] = {
-                            "error": tc.parse_error or "Invalid arguments."
+                        tool_result: dict[str, Any] = {"error": tc.parse_error}
+                        ev = None
+                        summary = "Invalid JSON tool arguments"
+                    elif tc.name not in ALLOWED_TOOLS:
+                        ok = False
+                        tool_result = {
+                            "error": f"Tool {tc.name!r} is not allowed in read-only mode."
                         }
                         ev = None
-                        summary = "Rejected malformed arguments"
-                        target_desc = tc.name
+                        summary = f"Blocked unknown tool {tc.name}"
+                        with self._lock:
+                            if self._conv is not None:
+                                self._conv.denied_actions.append({
+                                    "ts_utc": utc_now_iso(),
+                                    "request_id": req_id,
+                                    "tool": tc.name,
+                                    "reason": "tool_not_in_read_only_allowlist",
+                                })
                     else:
+                        with self._lock:
+                            qrec.emit(
+                                "tool_started",
+                                elapsed_ms=(time.monotonic() - t_ask0) * 1000.0,
+                                invocation_index=inv_idx,
+                                attempt_index=att_idx,
+                                call_id=tc.call_id,
+                                payload={"tool": tc.name},
+                            )
                         ok, tool_result, ev, summary = run_read_only_tool(
                             entry.snapshot,
                             entry.wall,
@@ -1284,45 +2102,24 @@ class LiveWorkbenchController:
                             tc.arguments,
                             calc_id_factory=_next_calc_id,
                         )
-                        if not ok:
-                            if tc.name == "inspect_wall":
-                                attempted_id = tc.arguments.get("object_id")
-                                target_desc = (
-                                    f"object_id={attempted_id!r}"
-                                    if attempted_id is not None
-                                    else entry.wall["model_name"]
-                                )
-                            elif tc.name == "compare_joint":
-                                attempted_jid = tc.arguments.get("joint_id")
-                                attempted_h = tc.arguments.get("h_W_m2K")
-                                parts_t: list[str] = []
-                                if attempted_jid is not None:
-                                    parts_t.append(f"joint_id={attempted_jid!r}")
-                                if attempted_h is not None:
-                                    parts_t.append(f"h={attempted_h!r}")
-                                target_desc = ", ".join(parts_t) or tc.name
-                            else:
-                                target_desc = tc.name
-                        elif tc.name == "inspect_wall":
-                            target_desc = str(
-                                tc.arguments.get("object_id") or entry.wall["model_name"]
-                            )
-                        else:
+                    t_tool_ms = round((time.perf_counter() - t_tool0) * 1000.0, 2)
+
+                    target_desc = ""
+                    if isinstance(tc.arguments, dict):
+                        if tc.name == "inspect_wall":
+                            target_desc = str(tc.arguments.get("object_id") or "wall summary")
+                        elif tc.name == "compare_joint":
                             h_arg = tc.arguments.get("h_W_m2K")
                             target_desc = (
-                                f"Joint (h = {h_arg} W/(m²·K))"
-                                if h_arg is not None
-                                else "Joint (baseline)"
+                                f"h = {h_arg} W/(m²·K)" if h_arg is not None else "source baseline"
                             )
-                    t_tool_ms = round((time.perf_counter() - t_tool0) * 1000.0, 2)
                     calc_id = ev["id"] if (ok and ev is not None) else None
-
                     att_record = build_sanitized_tool_attempt(
-                        attempt_index=tool_calls_used,
+                        attempt_index=att_idx,
                         invocation_index=inv_idx,
                         call_id=tc.call_id,
                         tool_name=tc.name,
-                        raw_arguments=tc.arguments,
+                        raw_arguments=tc.arguments if tc.parse_error is None else None,
                         parse_error=tc.parse_error,
                         status="ok" if ok else "rejected",
                         ok=ok,
@@ -1333,21 +2130,85 @@ class LiveWorkbenchController:
                         calculation_id=calc_id,
                         api_key=api_key,
                     )
-                    attempts.append(att_record)
-                    activity.append({
-                        "kind": "tool",
-                        "invocation_index": inv_idx,
-                        "attempt_index": tool_calls_used,
-                        "tool": tc.name,
-                        "description": summary,
-                        "target": target_desc,
-                        "ok": ok,
-                        "outcome": "ok" if ok else "rejected",
-                        "elapsed_ms": t_tool_ms,
-                        "calculation_id": calc_id,
-                    })
-                    if ok and ev is not None:
-                        calculations.append(ev)
+                    with self._lock:
+                        qrec.attempts.append(att_record)
+                        qrec.activity.append({
+                            "kind": "tool",
+                            "invocation_index": inv_idx,
+                            "attempt_index": att_idx,
+                            "tool": tc.name,
+                            "description": summary,
+                            "target": target_desc,
+                            "ok": ok,
+                            "outcome": "ok" if ok else "rejected",
+                            "elapsed_ms": t_tool_ms,
+                            "calculation_id": calc_id,
+                        })
+                        if ok:
+                            qrec.emit(
+                                "tool_validated",
+                                elapsed_ms=(time.monotonic() - t_ask0) * 1000.0,
+                                invocation_index=inv_idx,
+                                attempt_index=att_idx,
+                                call_id=tc.call_id,
+                                payload={
+                                    "tool": tc.name,
+                                    "submitted_args": att_record["submitted_args"],
+                                },
+                            )
+                            qrec.emit(
+                                "tool_completed",
+                                elapsed_ms=(time.monotonic() - t_ask0) * 1000.0,
+                                invocation_index=inv_idx,
+                                attempt_index=att_idx,
+                                call_id=tc.call_id,
+                                calculation_id=calc_id,
+                                payload={
+                                    "tool": tc.name,
+                                    "summary": summary,
+                                    "elapsed_ms": t_tool_ms,
+                                    "result_lines": att_record["result_lines"],
+                                },
+                            )
+                            if ev is not None:
+                                ev_copy = copy.deepcopy(ev)
+                                ev_copy["sourceQuestionId"] = req_id
+                                ev_copy["sourceQuestionOrder"] = qrec.order
+                                ev_copy["sourceAttemptIndex"] = att_idx
+                                qrec.calculations.append(ev_copy)
+                                if self._conv is not None:
+                                    self._conv.evidence_by_id[ev_copy["id"]] = ev_copy
+                                qrec.emit(
+                                    "evidence_recorded",
+                                    elapsed_ms=(time.monotonic() - t_ask0) * 1000.0,
+                                    invocation_index=inv_idx,
+                                    attempt_index=att_idx,
+                                    call_id=tc.call_id,
+                                    calculation_id=ev_copy["id"],
+                                    payload={
+                                        "executed_case": ev_copy.get("executedCase"),
+                                        "Q_W": ev_copy["primary"]["Q_W"],
+                                        "dT_joint_K": ev_copy["primary"]["dT_joint_K"],
+                                        "R_total_K_W": ev_copy["primary"]["R_total_K_W"],
+                                    },
+                                )
+                        else:
+                            qrec.emit(
+                                "tool_rejected",
+                                elapsed_ms=(time.monotonic() - t_ask0) * 1000.0,
+                                invocation_index=inv_idx,
+                                attempt_index=att_idx,
+                                call_id=tc.call_id,
+                                payload={
+                                    "tool": tc.name,
+                                    "error": redact_text(
+                                        str(tool_result.get("error") or summary),
+                                        api_key=api_key,
+                                    ),
+                                    "unknown_keys": att_record["unknown_keys"],
+                                    "elapsed_ms": t_tool_ms,
+                                },
+                            )
 
                     tool_wire_msg = {
                         "role": "tool",
@@ -1357,599 +2218,426 @@ class LiveWorkbenchController:
                     turn_messages.append(tool_wire_msg)
                     inter_tool_msgs.append(tool_wire_msg)
 
-            # Exhausted self._max_provider_calls without final text (B2)
-            with self._lock:
-                spending = self._spending_dict_locked()
+                    # Repeated-identical-failure guard (C11)
+                    if ok:
+                        last_failure_sig = None
+                        consecutive_same_failures = 0
+                    else:
+                        fail_sig = canonical({
+                            "tool": tc.name,
+                            "args": att_record["submitted_args"],
+                            "unknown": att_record["unknown_keys"],
+                            "err": str(tool_result.get("error") or ""),
+                        })
+                        if fail_sig == last_failure_sig:
+                            consecutive_same_failures += 1
+                        else:
+                            last_failure_sig = fail_sig
+                            consecutive_same_failures = 1
+                        if consecutive_same_failures >= repeat_guard:
+                            guard_note = (
+                                f"Stopped by repeated-identical-failure guard after "
+                                f"{consecutive_same_failures} identical failures on {tc.name!r}. "
+                                "Completed calculations were preserved; adjust your question or "
+                                "profile settings before retrying."
+                            )
+                            return _finalize(
+                                200,
+                                status_val="partial" if qrec.calculations else "error",
+                                termination_val="repeated_failure_guard",
+                                terminal_event_type=(
+                                    "question_partial" if qrec.calculations else "question_failed"
+                                ),
+                                err_msg=guard_note,
+                                incomplete_val=True,
+                                limit_note=guard_note,
+                                payload_body={
+                                    "ok": bool(qrec.calculations),
+                                    "status": "partial" if qrec.calculations else "error",
+                                    "termination": "repeated_failure_guard",
+                                    "error_code": "repeated_failure_guard",
+                                    "error": guard_note,
+                                    "limit_notice": guard_note,
+                                    "text": guard_note,
+                                    "calculations": copy.deepcopy(qrec.calculations),
+                                    "has_new_calculation": bool(qrec.calculations),
+                                    "active_calculation_id": _last_calc_id(),
+                                    "model": actual_model,
+                                },
+                            )
+
+            # Exhausted max_provider_calls without final text
             limit_note = (
                 f"Stopped at the per-question model-call limit "
-                f"({provider_calls_used} of {self._max_provider_calls} model calls used). "
-                "Completed calculations were preserved. Ask a follow-up or increase "
-                "THERMALFEA_OPENROUTER_MAX_PROVIDER_CALLS_PER_ASK and restart."
+                f"({provider_calls_used} of {max_provider_calls} model calls used). "
+                "Completed calculations were preserved. Ask a follow-up or adjust the active "
+                "profile's model-call limit in Agent Inspector."
             )
-            if calculations:
-                return 200, {
-                    "ok": True,
-                    "status": "partial",
-                    "termination": "max_turns_reached",
-                    "limit_notice": limit_note,
-                    "request_id": request_id,
-                    "conversation_id": conversation_id,
-                    "text": f"Partial result: {limit_note}",
-                    "calculations": calculations,
-                    "has_new_calculation": True,
-                    "active_calculation_id": calculations[-1]["id"],
-                    "activity": activity,
-                    "trace": _build_trace(
-                        status_val="partial",
-                        termination_val="max_turns_reached",
-                        incomplete_val=True,
-                        limit_note=limit_note,
-                    ),
-                    "model": actual_model,
-                    "usage": {
-                        "prompt_tokens": turn_prompt_tokens,
-                        "completion_tokens": turn_completion_tokens,
-                        "cost_usd": turn_cost_usd,
-                        "elapsed_ms": round(turn_elapsed_s * 1000.0, 1),
-                    },
-                    "spending": spending,
-                }
-            return 200, {
-                "ok": False,
-                "status": "error",
-                "termination": "max_turns_reached",
-                "error_code": "max_turns_reached",
-                "error": limit_note,
-                "limit_notice": limit_note,
-                "request_id": request_id,
-                "activity": activity,
-                "trace": _build_trace(
-                    status_val="error",
+            if qrec.calculations:
+                return _finalize(
+                    200,
+                    status_val="partial",
                     termination_val="max_turns_reached",
-                    err_msg=limit_note,
+                    terminal_event_type="question_partial",
                     incomplete_val=True,
                     limit_note=limit_note,
-                ),
-                "spending": spending,
-            }
+                    payload_body={
+                        "ok": True,
+                        "status": "partial",
+                        "termination": "max_turns_reached",
+                        "limit_notice": limit_note,
+                        "text": f"Partial result: {limit_note}",
+                        "calculations": copy.deepcopy(qrec.calculations),
+                        "has_new_calculation": True,
+                        "active_calculation_id": _last_calc_id(),
+                        "model": actual_model,
+                        "usage": {
+                            "prompt_tokens": turn_prompt_tokens,
+                            "completion_tokens": turn_completion_tokens,
+                            "cost_usd": turn_cost_usd,
+                            "elapsed_ms": round(turn_elapsed_s * 1000.0, 1),
+                        },
+                    },
+                )
+            return _finalize(
+                200,
+                status_val="error",
+                termination_val="max_turns_reached",
+                terminal_event_type="question_failed",
+                err_msg=limit_note,
+                incomplete_val=True,
+                limit_note=limit_note,
+                payload_body={
+                    "ok": False,
+                    "status": "error",
+                    "termination": "max_turns_reached",
+                    "error_code": "max_turns_reached",
+                    "error": limit_note,
+                    "limit_notice": limit_note,
+                    "calculations": [],
+                    "has_new_calculation": False,
+                    "active_calculation_id": None,
+                    "model": actual_model,
+                },
+            )
         finally:
             with self._lock:
-                if self._busy_request_id == request_id:
+                if self._busy_request_id == req_id:
                     self._busy_request_id = None
                     self._cancel_event = None
                     self._in_provider_call = False
+                    self._active_qrec = None
 
+    # ------------------------------------------------------------------
+    # Canonical Investigation Export (thermalfea-investigation/1, C15)
+    # ------------------------------------------------------------------
 
-def make_offline_fixture_config() -> OpenRouterConfig:
-    """Create disposable fake credentials for the isolated ``--live-fixture`` test harness."""
-    return OpenRouterConfig(
-        api_key="or-offline-test-fixture-not-a-real-key",
-        model="offline-fixture/thermal-wall-sim",
-        max_usd=5.0,
-        is_fixture=True,
-    )
+    def export_investigation(
+        self,
+        *,
+        conversation_id: str | None = None,
+        fmt: str = "json",
+        display_temp_unit: str = "K",
+    ) -> tuple[int, dict[str, Any]]:
+        """Build a canonical JSON or Markdown investigation export from server state (C15)."""
+        fmt_clean = str(fmt or "json").strip().lower()
+        if fmt_clean not in ("json", "markdown", "both"):
+            return 400, {
+                "error_code": "invalid_format",
+                "error": "Export format must be 'json', 'markdown', or 'both'.",
+            }
+        unit_clean = "°C" if str(display_temp_unit or "K").strip() in ("°C", "C") else "K"
 
-
-def make_offline_fixture_transport(*, delay_s: float = 0.0) -> HttpTransport:
-    """Create an offline fake OpenRouter HTTP transport for browser & integration testing.
-
-    Never makes outbound network calls and never precomputes ThermalFEA numbers: it emits
-    realistic OpenRouter ``tool_calls`` wire JSON, reads the real ``role="tool"`` results
-    produced by :mod:`workbench_analytical`, and composes concise explanations from them.
-    """
-    call_counter = {"n": 0}
-
-    def _json_resp(obj: dict[str, Any], code: int = 200) -> tuple[int, dict[str, str], bytes]:
-        return code, {"content-type": "application/json"}, json.dumps(obj).encode("utf-8")
-
-    def _transport(
-        method: str,
-        url: str,
-        headers: dict[str, str],
-        body: bytes | None,
-        timeout_s: float,
-    ) -> tuple[int, dict[str, str], bytes]:
-        if delay_s > 0.0:
-            time.sleep(delay_s)
-
-        if method == "GET" and url == f"{OPENROUTER_API_BASE}/key":
-            return _json_resp({
-                "data": {
-                    "label": "Offline Fixture Key",
-                    "limit": 5.0,
-                    "limit_remaining": 4.95,
-                    "limit_reset": None,
-                    "usage": 0.05,
-                    "is_free_tier": False,
-                    "include_byok_in_limit": False,
-                    "byok_usage": 0.0,
+        with self._lock:
+            conv = self._conv
+            if conv is None:
+                return 400, {
+                    "error_code": "no_active_conversation",
+                    "error": "No active authorized conversation to export.",
                 }
-            })
-
-        if method != "POST" or url != f"{OPENROUTER_API_BASE}/chat/completions":
-            err = {"error": {"message": f"Unexpected fixture URL: {method} {url}"}}
-            return _json_resp(err, 404)
-
-        req = json.loads((body or b"{}").decode("utf-8"))
-        model = str(req.get("model") or "offline-fixture/thermal-wall-sim")
-        messages = req.get("messages") or []
-        call_counter["n"] += 1
-        cid = call_counter["n"]
-
-        # Find the latest user message and any tool results appended after it
-        last_user_idx = max(
-            (i for i, m in enumerate(messages) if m.get("role") == "user"),
-            default=-1,
-        )
-        user_content = (
-            str(messages[last_user_idx].get("content") or "") if last_user_idx >= 0 else ""
-        )
-        q_match = re.search(r"Engineer question:\s*(.+)$", user_content, flags=re.S)
-        question = (q_match.group(1) if q_match else user_content).strip()
-        q_lower = question.lower()
-
-        attached_id_match = re.search(r'"id":\s*"([^"]+)"', user_content)
-        attached_id = attached_id_match.group(1) if attached_id_match else None
-
-        rev_match = re.search(r"source=(r\d+|baseline)", user_content)
-        source_rev_tag = rev_match.group(1) if rev_match else "r6"
-
-        tool_results: list[dict[str, Any]] = []
-        for m in messages[last_user_idx + 1:]:
-            if m.get("role") == "tool":
-                try:
-                    tool_results.append(json.loads(str(m.get("content") or "{}")))
-                except Exception:  # noqa: BLE001
-                    tool_results.append({})
-
-        usage = {
-            "prompt_tokens": 320 + 60 * len(tool_results),
-            "completion_tokens": 55,
-            "total_tokens": 375 + 60 * len(tool_results),
-            "cost": 0.0004,
-        }
-
-        def _reply_text(
-            text: str,
-            custom_usage: dict[str, Any] | None = None,
-        ) -> tuple[int, dict[str, str], bytes]:
-            return _json_resp({
-                "id": f"gen-fixture-{cid}",
-                "model": model,
-                "choices": [{
-                    "index": 0,
-                    "finish_reason": "stop",
-                    "message": {"role": "assistant", "content": text},
-                }],
-                "usage": custom_usage or usage,
-            })
-
-        def _reply_tools(
-            calls: list[tuple[str, dict[str, Any]]],
-            custom_usage: dict[str, Any] | None = None,
-        ) -> tuple[int, dict[str, str], bytes]:
-            wire = [
-                {
-                    "id": f"call_fix_{cid}_{k + 1}",
-                    "type": "function",
-                    "function": {"name": name, "arguments": json.dumps(args)},
+            if conversation_id is not None and conv.conversation_id != conversation_id:
+                return 409, {
+                    "error_code": "stale_conversation",
+                    "error": "Requested conversation_id does not match the active conversation.",
                 }
-                for k, (name, args) in enumerate(calls)
-            ]
-            return _json_resp({
-                "id": f"gen-fixture-{cid}",
-                "model": model,
-                "choices": [{
-                    "index": 0,
-                    "finish_reason": "tool_calls",
-                    "message": {"role": "assistant", "content": None, "tool_calls": wire},
-                }],
-                "usage": custom_usage or usage,
-            })
 
-        def _extract_wall_temps(
-            wall_res: dict[str, Any],
-            base: dict[str, Any],
-        ) -> tuple[float, float, float]:
-            """Derive (T_left_K, T_right_K, abs_dT_K) from real tool outputs (WB-15)."""
-            bcs = wall_res.get("fixed_temperatures") or []
-            if len(bcs) >= 2 and bcs[0].get("T_K") is not None and bcs[1].get("T_K") is not None:
-                t_left = float(bcs[0]["T_K"])
-                t_right = float(bcs[1]["T_K"])
-                return t_left, t_right, abs(t_left - t_right)
-            prof = base.get("profile_T_K") or []
-            if len(prof) >= 2:
-                t_left = float(prof[0])
-                t_right = float(prof[-1])
-                return t_left, t_right, abs(t_left - t_right)
-            return 400.0, 300.0, 100.0
+            used_profiles = list(copy.deepcopy(conv.used_profiles).values())
+            transitions = copy.deepcopy(conv.transitions)
+            source_snap = copy.deepcopy(conv.source_snapshot)
+            consent_utc = conv.consent_at_utc
+            conv_id = conv.conversation_id
+            denied = copy.deepcopy(conv.denied_actions)
+            interventions = copy.deepcopy(conv.interventions)
 
-        is_asymmetric_ctx = "sample=wall_asymmetric" in user_content or (
-            "wall_asymmetric" in user_content
-        )
+            questions_out: list[dict[str, Any]] = []
+            evidence_out: list[dict[str, Any]] = []
+            per_inv_usage: list[dict[str, Any]] = []
+            per_q_usage: list[dict[str, Any]] = []
 
-        # 0A. 2B.2 Step 3: Reference-wall equivalent-resistance verification (Section C fixture)
-        if "independently verify" in q_lower or (
-            "verify" in q_lower and "250" in q_lower and "tool" in q_lower
-        ):
-            # Restrict reference-specific 250 W / h=500 recovery script strictly to Reference wall
-            if is_asymmetric_ctx:
-                comp_res = next((r for r in tool_results if "calculation_id" in r), None)
-                wall_res = next(
-                    (r for r in tool_results if r.get("scope") == "wall_summary"), None
-                )
-                if comp_res is None or wall_res is None:
-                    return _reply_tools([("inspect_wall", {}), ("compare_joint", {})])
-                base = comp_res.get("baseline") or {}
-                parts_list = wall_res.get("parts") or []
-                p0 = parts_list[0] if len(parts_list) > 0 else {}
-                t_l, t_r, dt_wall = _extract_wall_temps(wall_res, base)
-                r_left = float(base.get("R_left_K_W") or 0.0)
-                r_tot = float(base.get("R_total_K_W") or 1.0)
-                q_base = float(base.get("Q_W") or 0.0)
-                r_tot_2x = r_tot + r_left
-                q_2x = dt_wall / r_tot_2x if r_tot_2x > 0 else 0.0
-                return _reply_text(
-                    f"The active sample is **{wall_res.get('model_name', 'Asymmetric wall')}** "
-                    f"(`{t_l:g} K → {t_r:g} K`, `ΔT = {dt_wall:g} K`), not the Reference wall "
-                    "(`400 K → 300 K`).\n\n"
-                    f"- **Source baseline (tool):** `Q = {q_base:.2f} W`, "
-                    f"`R_total = {r_tot:.3f} K/W`, joint temperature drop "
-                    f"`{float(base.get('dT_joint_K') or 0.0):.2f} K`.\n"
-                    f"- **Doubling `{p0.get('name', 'HotSlab')}`** from "
-                    f"`{float(p0.get('width_m') or 0.0) * 1000:g} mm` to "
-                    f"`{float(p0.get('width_m') or 0.0) * 2000:g} mm` (agent-derived) gives "
-                    f"`R_total = {r_tot_2x:.3f} K/W` and **`Q = {q_2x:.2f} W`**, not `250 W`.\n\n"
-                    "Switch to **Reference wall** to run the `250 W` / `h = 500 W/(m²·K)` "
-                    "equivalent-resistance demonstration."
-                )
+            conv_calls = 0
+            conv_pt = 0
+            conv_pt_calls = 0
+            conv_ct = 0
+            conv_ct_calls = 0
+            conv_rt: int | None = None
+            conv_rt_calls = 0
+            conv_nrt: int | None = None
+            conv_nrt_calls = 0
+            conv_usd = 0.0
+            conv_usd_calls = 0
 
-            # Call 1 (1,488 in / 154 out / 112 reasoning / $0.0009): inspect_wall + bad joint_id
-            if not tool_results:
-                return _reply_tools(
-                    [
-                        ("inspect_wall", {}),
-                        ("compare_joint", {"joint_id": source_rev_tag}),
-                    ],
-                    custom_usage={
-                        "prompt_tokens": 1488,
-                        "completion_tokens": 154,
-                        "total_tokens": 1642,
-                        "completion_tokens_details": {"reasoning_tokens": 112},
-                        "cost": 0.0009,
-                    },
-                )
-            wall_res = next((r for r in tool_results if r.get("scope") == "wall_summary"), None)
-            trial_res = next(
-                (r for r in tool_results if r.get("mode") == "hypothetical_comparison"),
-                None,
-            )
-            # Call 2 (2,305 in / 246 out / 145 reasoning / $0.0014): valid baseline + h=500 trial
-            if trial_res is None:
-                real_joint_id = str(((wall_res or {}).get("joint") or {}).get("id") or "")
-                return _reply_tools(
-                    [
-                        ("compare_joint", {"joint_id": real_joint_id}),
-                        (
-                            "compare_joint",
+            for q in conv.questions:
+                prof = q.profile_snapshot
+                pref = f"{prof['profile_id']}:v{prof['revision']}"
+                attempts_copy = copy.deepcopy(q.attempts)
+                link_rejections_and_recoveries(attempts_copy)
+
+                invs_copy = copy.deepcopy(q.invocations)
+                for inv in invs_copy:
+                    conv_calls += 1
+                    pt = inv.get("prompt_tokens")
+                    ct = inv.get("completion_tokens")
+                    rt = inv.get("reasoning_tokens")
+                    nrt = inv.get("non_reasoning_completion_tokens")
+                    cost = inv.get("cost_usd")
+                    if isinstance(pt, int):
+                        conv_pt += pt
+                        conv_pt_calls += 1
+                    if isinstance(ct, int):
+                        conv_ct += ct
+                        conv_ct_calls += 1
+                    if isinstance(rt, int):
+                        conv_rt = (conv_rt or 0) + rt
+                        conv_rt_calls += 1
+                    if isinstance(nrt, int):
+                        conv_nrt = (conv_nrt or 0) + nrt
+                        conv_nrt_calls += 1
+                    if (
+                        isinstance(cost, (int, float))
+                        and not isinstance(cost, bool)
+                        and math.isfinite(float(cost))
+                    ):
+                        conv_usd += float(cost)
+                        conv_usd_calls += 1
+                    per_inv_usage.append({
+                        "question_id": q.request_id,
+                        "invocation_index": inv.get("invocation_index"),
+                        "requested_model": inv.get("requested_model"),
+                        "actual_model": inv.get("actual_model"),
+                        "prompt_tokens": pt,
+                        "completion_tokens": ct,
+                        "reasoning_tokens": rt,
+                        "non_reasoning_completion_tokens": nrt,
+                        "max_output_tokens": inv.get("max_output_tokens"),
+                        "output_utilization_pct": inv.get("output_utilization_pct"),
+                        "elapsed_ms": inv.get("elapsed_ms"),
+                        "finish_reason": inv.get("finish_reason"),
+                        "cost_usd": cost,
+                        "cost_usd_decimal": f"{float(cost):.6f}" if cost is not None else None,
+                    })
+
+                trace_snap = self._snapshot_question_trace_locked(q, conv)
+                q_sum = trace_snap["summary"]
+                per_q_usage.append({
+                    "question_id": q.request_id,
+                    "order": q.order,
+                    "provider_calls": trace_snap["counts"]["provider_calls"],
+                    "tool_attempts": trace_snap["counts"]["tool_attempts"],
+                    "tool_rejected": trace_snap["counts"]["tool_rejected"],
+                    "prompt_tokens": q_sum["prompt_tokens"],
+                    "prompt_tokens_calls": q_sum["prompt_tokens_calls"],
+                    "completion_tokens": q_sum["completion_tokens"],
+                    "completion_tokens_calls": q_sum["completion_tokens_calls"],
+                    "reasoning_tokens": q_sum["reasoning_tokens"],
+                    "reasoning_tokens_calls": q_sum["reasoning_tokens_calls"],
+                    "non_reasoning_completion_tokens": q_sum["non_reasoning_completion_tokens"],
+                    "non_reasoning_calls": q_sum["non_reasoning_calls"],
+                    "reported_usd": q_sum["cost_usd"],
+                    "reported_usd_decimal": (
+                        f"{float(q_sum['cost_usd']):.6f}"
+                        if q_sum["cost_usd"] is not None
+                        else None
+                    ),
+                    "cost_known_calls": q_sum["cost_known_calls"],
+                    "provider_time_ms": q_sum["provider_time_ms"],
+                    "tool_time_ms": q_sum["tool_time_ms"],
+                    "question_elapsed_ms": q_sum["question_elapsed_ms"],
+                })
+
+                ev_ids: list[str] = []
+                for c in q.calculations:
+                    cid = str(c["id"])
+                    ev_ids.append(cid)
+                    base_c = c.get("baseline")
+                    prim_c = c.get("primary") or {}
+                    evidence_out.append({
+                        "calculation_id": cid,
+                        "source_question_id": q.request_id,
+                        "source_question_order": q.order,
+                        "source_attempt_index": c.get("sourceAttemptIndex"),
+                        "source": {
+                            "sample_key": conv.sample_key,
+                            "source_revision": c.get("sourceRevision"),
+                        },
+                        "target": c.get("targetName") or "Joint",
+                        "physical_inputs": copy.deepcopy(c.get("inputs") or {}),
+                        "changed_inputs": (
                             {
-                                "joint_id": real_joint_id,
-                                "h_W_m2K": 500,
-                                "basis_note": (
-                                    "Equivalent total-resistance check: h = 500 W/(m²·K) on "
-                                    "unchanged 10 mm slabs reproduces R_total = 0.40 K/W and "
-                                    "Q = 250 W for a 20 mm HotSlab, but gives a 50 K joint "
-                                    "temperature drop instead of the 25 K drop for the thicker "
-                                    "slab."
-                                ),
-                            },
+                                "h_W_m2K": {
+                                    "baseline": base_c.get("h_W_m2K"),
+                                    "trial": prim_c.get("h_W_m2K"),
+                                }
+                            }
+                            if isinstance(base_c, dict)
+                            else {}
                         ),
-                    ],
-                    custom_usage={
-                        "prompt_tokens": 2305,
-                        "completion_tokens": 246,
-                        "total_tokens": 2551,
-                        "completion_tokens_details": {"reasoning_tokens": 145},
-                        "cost": 0.0014,
-                    },
-                )
-            # Call 3 (3,352 in / 890 out / 230 reasoning / $0.0035): Markdown comparison
-            base = trial_res.get("baseline") or {}
-            hyp = trial_res.get("hypothetical") or {}
-            q_base = float(base.get("Q_W") or 0.0)
-            q_hyp = float(hyp.get("Q_W") or 0.0)
-            dt_base = float(base.get("dT_joint_K") or 0.0)
-            dt_hyp = float(hyp.get("dT_joint_K") or 0.0)
-            r_base = float(base.get("R_total_K_W") or 0.0)
-            r_hyp = float(hyp.get("R_total_K_W") or 0.0)
-            r_left = float(base.get("R_left_K_W") or 0.0)
-            r_right = float(base.get("R_right_K_W") or 0.0)
-            r_joint_base = float(base.get("R_joint_K_W") or 0.0)
-            r_joint_hyp = float(hyp.get("R_joint_K_W") or 0.0)
-            t_l, t_r, dt_wall = _extract_wall_temps(wall_res or {}, base)
-            r_der = r_base + r_left
-            q_der = dt_wall / r_der if r_der > 0 else 0.0
-            dt_der = q_der * r_joint_base
-            pct_der = ((q_der - q_base) / q_base * 100.0) if q_base else 0.0
-            pct_hyp = float(trial_res.get("heat_rate_change_pct") or 0.0)
-            sgn = 1.0 if t_l >= t_r else -1.0
-            t_jl_der = t_l - sgn * q_der * (2.0 * r_left)
-            t_jr_der = t_r + sgn * q_der * r_right
-            t_jl_base = float(base.get("T_left_joint_K") or 0.0)
-            t_jr_base = float(base.get("T_right_joint_K") or 0.0)
-            t_jl_hyp = float(hyp.get("T_left_joint_K") or 0.0)
-            t_jr_hyp = float(hyp.get("T_right_joint_K") or 0.0)
-            parts_list = (wall_res or {}).get("parts") or []
-            p0_w = (parts_list[0] if parts_list else {}).get("width_m") or 0.01
-            p1_w = (parts_list[1] if len(parts_list) > 1 else {}).get("width_m") or 0.01
-            w0_mm = float(p0_w) * 1000.0
-            w1_mm = float(p1_w) * 1000.0
-            h_base = float(base.get("h_W_m2K") or 1000.0)
-            h_hyp = float(hyp.get("h_W_m2K") or 500.0)
-            return _reply_text(
-                "### Equivalent total-resistance verification\n\n"
-                "ThermalFEA's read-only `compare_joint` tool cannot change slab thickness "
-                "directly, so I ran an **equivalent joint conductance trial** at "
-                f"`h = {h_hyp:,.0f} W/(m²·K)` on the unchanged **{w0_mm:g} mm + "
-                f"{w1_mm:g} mm** wall. Adding `{r_left:.2f} K/W` at the joint reproduces "
-                f"the same total series resistance (`R_total = {r_der:.2f} K/W`) as "
-                f"doubling `HotSlab` from `{w0_mm:g} mm` to `{2.0 * w0_mm:g} mm`.\n\n"
-                "| Quantity | Source wall (tool baseline) | Double HotSlab "
-                f"{2.0 * w0_mm:g} mm (derived) "
-                f"| Equivalent joint trial h = {h_hyp:g} (tool) |\n"
-                "| --- | --- | --- | --- |\n"
-                f"| HotSlab thickness | {w0_mm:g} mm | {2.0 * w0_mm:g} mm (hypothetical) "
-                f"| {w0_mm:g} mm (unchanged) |\n"
-                f"| Joint conductance `h` | {h_base:,.0f} W/(m²·K) | {h_base:,.0f} W/(m²·K) "
-                f"| {h_hyp:,.0f} W/(m²·K) |\n"
-                f"| Total resistance `R` | {r_base:.2f} K/W | {r_der:.2f} K/W | {r_hyp:.2f} K/W |\n"
-                f"| Heat rate `Q` | {q_base:.2f} W | {q_der:.2f} W ({pct_der:+.1f}%) "
-                f"| {q_hyp:.2f} W ({pct_hyp:+.1f}%) |\n"
-                f"| Joint temperature drop | {dt_base:.2f} K | {dt_der:.2f} K (derived) "
-                f"| {dt_hyp:.2f} K (tool) |\n"
-                f"| Joint temperatures | {t_jl_base:.2f} K → {t_jr_base:.2f} K "
-                f"| {t_jl_der:.2f} K → {t_jr_der:.2f} K (derived) "
-                f"| {t_jl_hyp:.2f} K → {t_jr_hyp:.2f} K (tool) |\n\n"
-                "**What transfers vs. what does not:**\n"
-                f"- **Transfers:** Total wall resistance (`{r_hyp:.2f} K/W`) and steady heat "
-                f"rate (`Q = ΔT/R = {q_hyp:.2f} W`, `{pct_hyp:+.1f}%`) match under 1D series "
-                "conduction.\n"
-                f"- **Does not transfer:** The **joint temperature drop** is **{dt_hyp:.2f} K** "
-                f"in the `h = {h_hyp:g}` tool trial (`R_joint = {r_joint_hyp:.2f} K/W`), whereas "
-                f"the hypothetical **{2.0 * w0_mm:g} mm HotSlab** keeps "
-                f"`R_joint = {r_joint_base:.2f} K/W` and has a derived **{dt_der:.2f} K** drop.\n"
-                "- **Limitation:** This cross-check uses the same 1D series-resistance model "
-                "and is **not** an independent finite-element (FEM) verification or a geometry "
-                "edit; the source wall remains unchanged.",
-                custom_usage={
-                    "prompt_tokens": 3352,
-                    "completion_tokens": 890,
-                    "total_tokens": 4242,
-                    "completion_tokens_details": {"reasoning_tokens": 230},
-                    "cost": 0.0035,
+                        "baseline_configuration": copy.deepcopy(base_c) if base_c else None,
+                        "trial_configuration": (
+                            {"h_W_m2K": prim_c.get("h_W_m2K")} if base_c else None
+                        ),
+                        "executed_case": c.get("executedCase") or c.get("label"),
+                        "method": "1D steady series conduction (analytical, no FEM)",
+                        "method_version": "workbench-analytical/1",
+                        "assumptions": copy.deepcopy(c.get("assumptions") or {}),
+                        "si_outputs": {
+                            "Q_W": prim_c.get("Q_W"),
+                            "dT_joint_K": prim_c.get("dT_joint_K"),
+                            "R_left_K_W": prim_c.get("R_left_K_W"),
+                            "R_joint_K_W": prim_c.get("R_joint_K_W"),
+                            "R_right_K_W": prim_c.get("R_right_K_W"),
+                            "R_total_K_W": prim_c.get("R_total_K_W"),
+                            "T_left_joint_K": prim_c.get("T_left_joint_K"),
+                            "T_right_joint_K": prim_c.get("T_right_joint_K"),
+                        },
+                        "temperature_profile": {
+                            "x_m": prim_c.get("profile_x_m"),
+                            "T_K": prim_c.get("profile_T_K"),
+                        },
+                        "applicability": c.get("assistantBasisNote"),
+                        "applicability_origin": (
+                            "assistant_attributed_note" if c.get("assistantBasisNote") else None
+                        ),
+                        "limitations": [
+                            "1D steady series conduction only; not a finite-element solution.",
+                            (
+                                "Evaluates literal source geometry and trial conductance "
+                                "shown in executed_case."
+                            ),
+                        ],
+                        "evidence_type": "tool_analytical_calculation",
+                        "origin": "thermalfea.study.workbench_analytical.compare_joint",
+                    })
+
+                questions_out.append({
+                    "question_id": q.request_id,
+                    "order": q.order,
+                    "user_text": q.question,
+                    "source_revision": q.source_revision,
+                    "attached_object_ids": list(q.attached_object_ids),
+                    "sent_summaries": copy.deepcopy(q.attached_objects),
+                    "profile_ref": pref,
+                    "response_text": q.response_text,
+                    "clarification": q.clarification,
+                    "status": q.status,
+                    "termination": q.termination,
+                    "incomplete": q.incomplete,
+                    "started_at_utc": q.started_at_utc,
+                    "finished_at_utc": q.finished_at_utc,
+                    "evidence_ids": ev_ids,
+                    "exclusion_reasons": (
+                        []
+                        if q.is_compatible_history
+                        else [f"non_compatible_history_status:{q.status}"]
+                    ),
+                    "context": copy.deepcopy(q.context_records),
+                    "invocations": invs_copy,
+                    "attempts": attempts_copy,
+                    "events": copy.deepcopy(q.events),
+                    "accounting_adjustments": copy.deepcopy(q.accounting_adjustments),
+                })
+
+            usage_data = {
+                "per_invocation": per_inv_usage,
+                "per_question": per_q_usage,
+                "conversation": {
+                    "provider_calls": conv_calls,
+                    "prompt_tokens": conv_pt if conv_pt_calls > 0 or conv_calls == 0 else None,
+                    "prompt_tokens_calls": conv_pt_calls,
+                    "completion_tokens": conv_ct if conv_ct_calls > 0 or conv_calls == 0 else None,
+                    "completion_tokens_calls": conv_ct_calls,
+                    "reasoning_tokens": conv_rt,
+                    "reasoning_tokens_calls": conv_rt_calls,
+                    "non_reasoning_completion_tokens": conv_nrt,
+                    "non_reasoning_calls": conv_nrt_calls,
+                    "reported_usd": (
+                        round(conv_usd, 6) if conv_usd_calls > 0 or conv_calls == 0 else None
+                    ),
+                    "reported_usd_decimal": (
+                        f"{conv_usd:.6f}" if conv_usd_calls > 0 or conv_calls == 0 else None
+                    ),
+                    "cost_known_calls": conv_usd_calls,
                 },
-            )
+                "server_aggregate": {
+                    "real": self._real_usage.to_dict(),
+                    "simulated": self._simulated_usage.to_dict(),
+                },
+            }
 
-        # 0B. 2B.2 Step 2: Hypothetical doubled HotSlab (derived dynamically from tool results!)
-        if ("twice as thick" in q_lower or "double" in q_lower) and "hotslab" in q_lower:
-            comp_res = next((r for r in tool_results if "calculation_id" in r), None)
-            wall_res = next((r for r in tool_results if r.get("scope") == "wall_summary"), None)
-            if comp_res is None or wall_res is None:
-                return _reply_tools([("inspect_wall", {}), ("compare_joint", {})])
-            base = comp_res.get("baseline") or {}
-            parts_list = wall_res.get("parts") or []
-            p0 = parts_list[0] if len(parts_list) > 0 else {}
-            p1 = parts_list[1] if len(parts_list) > 1 else {}
-            joint = wall_res.get("joint") or {}
-            w0_mm = float(p0.get("width_m") or 0.01) * 1000.0
-            w1_mm = float(p1.get("width_m") or 0.01) * 1000.0
-            k0 = float(p0.get("k_W_mK") or 10.0)
-            hj = float(joint.get("conductance_W_m2K") or 1000.0)
-            aj = float(joint.get("area_m2") or 0.01)
-            t_l, t_r, dt_wall = _extract_wall_temps(wall_res, base)
-            q_base = float(base.get("Q_W") or 0.0)
-            dt_base = float(base.get("dT_joint_K") or 0.0)
-            r_left = float(base.get("R_left_K_W") or 0.0)
-            r_right = float(base.get("R_right_K_W") or 0.0)
-            r_joint = float(base.get("R_joint_K_W") or 0.0)
-            r_base = float(base.get("R_total_K_W") or 0.0)
-            r_left_new = 2.0 * r_left
-            r_new = r_base + r_left
-            q_new = dt_wall / r_new if r_new > 0 else 0.0
-            pct_drop = ((q_base - q_new) / q_base * 100.0) if q_base else 0.0
-            dt_new = q_new * r_joint
-            sgn = 1.0 if t_l >= t_r else -1.0
-            t_jl_new = t_l - sgn * q_new * r_left_new
-            t_jr_new = t_r + sgn * q_new * r_right
-            uncov = wall_res.get("uncovered_exteriors") or {}
-            seg_count = int(uncov.get("segment_count") or 0)
-            edge_note = (
-                f"\n- **Boundary assumption:** Like the baseline, this 1D estimate assumes zero "
-                f"heat flux on the unassigned top edge ({seg_count} segments; implicit `q = 0`, "
-                "not explicitly assigned insulation)."
-                if seg_count > 0
-                else ""
-            )
-            return _reply_text(
-                f"### Hypothetical doubled {p0.get('name', 'HotSlab')} thickness "
-                f"({w0_mm:g} mm → {2.0 * w0_mm:g} mm)\n\n"
-                "ThermalFEA's read-only tools cannot change slab geometry, so the linked "
-                f"calculation below covers only the **unchanged {w0_mm:g} mm + {w1_mm:g} mm "
-                f"source baseline** (`Q = {q_base:.2f} W`, `R_total = {r_base:.3f} K/W`, "
-                f"joint temperature drop `{dt_base:.2f} K`).\n\n"
-                f"**Agent-derived 1D estimate for a {2.0 * w0_mm:g} mm "
-                f"{p0.get('name', 'HotSlab')}** (holding `k = {k0:g} W/(m·K)`, "
-                f"`A = {aj:.3f} m²`, `h = {hj:,.0f} W/(m²·K)`, and "
-                f"`{t_l:g} K / {t_r:g} K` faces, `ΔT = {dt_wall:g} K`):\n"
-                f"- `{p0.get('name', 'HotSlab')}` resistance doubles from `{r_left:.3f} K/W` to "
-                f"`{r_left_new:.3f} K/W`, raising total resistance `R_total` from "
-                f"`{r_base:.3f} K/W` to `{r_new:.3f} K/W`.\n"
-                f"- Steady heat rate drops by **{pct_drop:.1f}%**, from `{q_base:.2f} W` to "
-                f"**{q_new:.2f} W** (`Q = {dt_wall:g} K / {r_new:.3f} K/W`).\n"
-                f"- Joint temperature drop falls from `{dt_base:.2f} K` to **{dt_new:.2f} K** "
-                f"(`{t_jl_new:.2f} K → {t_jr_new:.2f} K`, since `R_joint` stays "
-                f"`{r_joint:.3f} K/W`).{edge_note}\n\n"
-                f"Note: These {2.0 * w0_mm:g} mm values are **agent-derived** from the inspected "
-                f"baseline parameters; the source model in Model Explorer remains `{w0_mm:g} mm`."
-            )
+            active_st = (self._active_profile or conv.active_profile)["settings"]
+            authority_data = {
+                "powers": ["read_only"],
+                "tool_allowlist": sorted(ALLOWED_TOOLS),
+                "consent_scope": {
+                    "sample_key": conv.sample_key,
+                    "gateway": "openrouter",
+                    "model": conv.model,
+                    "read_only": True,
+                },
+                "consent_timestamp_utc": consent_utc,
+                "validation_decisions": [
+                    {
+                        "question_id": q["question_id"],
+                        "attempt_index": att["attempt_index"],
+                        "tool": att["tool"],
+                        "outcome": att["status"],
+                    }
+                    for q in questions_out
+                    for att in q["attempts"]
+                ],
+                "denied_actions": denied,
+                "execution_guards": {
+                    "max_provider_calls_per_ask": active_st["max_provider_calls_per_ask"],
+                    "max_tool_calls_per_ask": active_st["max_tool_calls_per_ask"],
+                    "repeated_failure_guard": active_st["repeated_failure_guard"],
+                    "spending_policy": "advisory_owner_managed",
+                },
+                "interventions": interventions,
+            }
 
-        # 0C. 2B.2 Step 1: Baseline wall summary formatted as a clean Markdown table (WB-15)
-        if "table" in q_lower and "baseline" in q_lower:
-            comp_res = next((r for r in tool_results if "calculation_id" in r), None)
-            wall_res = next((r for r in tool_results if r.get("scope") == "wall_summary"), None)
-            if comp_res is None or wall_res is None:
-                return _reply_tools([("inspect_wall", {}), ("compare_joint", {})])
-            base = comp_res.get("baseline") or {}
-            parts_list = wall_res.get("parts") or []
-            p0 = parts_list[0] if len(parts_list) > 0 else {}
-            p1 = parts_list[1] if len(parts_list) > 1 else {}
-            joint = wall_res.get("joint") or {}
-            k0 = float(p0.get("k_W_mK") or 0.0)
-            k1 = float(p1.get("k_W_mK") or 0.0)
-            hj = float(joint.get("conductance_W_m2K") or 0.0)
-            aj = float(joint.get("area_m2") or 0.0)
-            t_l, t_r, dt_wall = _extract_wall_temps(wall_res, base)
-            uncov = wall_res.get("uncovered_exteriors") or {}
-            seg_count = int(uncov.get("segment_count") or 0)
-            assume_line = (
-                f"\n- **Boundary assumption:** Assumes zero flux along the unassigned top edge "
-                f"({seg_count} segments; implicit `q = 0`, not assigned insulation)."
-                if seg_count > 0
-                else ""
-            )
-            return _reply_text(
-                f"### Baseline {wall_res.get('model_name', 'Wall')} summary\n\n"
-                "Steady 1D series conduction (`Q = ΔT/R`) across the unchanged source wall:\n\n"
-                "| Component | Dimensions / parameter | Resistance `R` |\n"
-                "| --- | --- | --- |\n"
-                f"| {p0.get('name', 'HotSlab')} | {float(p0.get('width_m') or 0.0) * 1000:g} mm · "
-                f"`k = {k0:g} W/(m·K)` | {float(base.get('R_left_K_W') or 0.0):.3f} K/W |\n"
-                f"| {joint.get('name', 'Joint')} | `h = {hj:,.0f} W/(m²·K)` · "
-                f"`A = {aj:.3f} m²` | {float(base.get('R_joint_K_W') or 0.0):.3f} K/W |\n"
-                f"| {p1.get('name', 'ColdSlab')} | {float(p1.get('width_m') or 0.0) * 1000:g} mm · "
-                f"`k = {k1:g} W/(m·K)` | {float(base.get('R_right_K_W') or 0.0):.3f} K/W |\n"
-                f"| **Total wall** | **{t_l:g} K → {t_r:g} K** (ΔT = {dt_wall:g} K) | "
-                f"**{float(base.get('R_total_K_W') or 0.0):.3f} K/W** |\n\n"
-                f"- **Heat rate:** `{float(base.get('Q_W') or 0.0):.2f} W`\n"
-                f"- **Joint temperature drop:** `{float(base.get('dT_joint_K') or 0.0):.2f} K`"
-                f"{assume_line}"
-            )
-
-        # 1. Read-only / write / solve request -> direct explanation, zero tool calls
-        if re.search(r"\b(apply|modify the model|run the solver|solve|fem|mesh|save)\b", q_lower):
-            return _reply_text(
-                "This Live OpenRouter workspace is read-only. I cannot apply changes to the "
-                "model, approve proposals, or run the finite-element solver; the source wall "
-                "remains unchanged. I can still inspect the wall or compute hypothetical 1D "
-                "steady conduction estimates."
-            )
-
-        # 2. Ambiguous design goal ("Improve the joint") -> text-only clarification
-        if "improve" in q_lower and not re.search(r"\d", q_lower):
-            return _reply_text(
-                "What is your design goal for the joint? Under fixed face temperatures, "
-                "reducing heat loss calls for lower conductance (higher joint resistance), "
-                "whereas improving thermal contact calls for higher conductance (lower joint "
-                "temperature drop). Which goal should we explore?"
-            )
-
-        # 3. Follow-up numeric trial ("What about 1,500 instead?", "1,000 to 2,000", "doubling")
-        trial_h: float | None = None
-        range_match = re.search(
-            r"from\s+[\d,]+(?:\.\d+)?\s+to\s+([\d,]+(?:\.\d+)?)", q_lower
+        doc = build_investigation_export(
+            export_id=new_id("exp"),
+            conversation_id=conv_id,
+            mode="offline_fixture" if self._config.is_fixture else "live_openrouter",
+            is_simulated=self._config.is_fixture,
+            source_snapshot=source_snap,
+            used_profiles=used_profiles,
+            transitions=transitions,
+            questions_data=questions_out,
+            evidence_records=evidence_out,
+            usage_data=usage_data,
+            authority_data=authority_data,
+            system_prompt_text=WALL_SYSTEM_PROMPT,
+            display_temp_unit=unit_clean,
+            api_key=self._config.api_key,
         )
-        if range_match:
-            trial_h = float(range_match.group(1).replace(",", ""))
-        else:
-            num_match = re.search(r"\b([\d,]+(?:\.\d+)?)\b", q_lower)
-            trial_keys = ("instead", "what about", "try", "h", "conductance", "compare")
-            if num_match and any(k in q_lower for k in trial_keys):
-                trial_h = float(num_match.group(1).replace(",", ""))
-            elif "doubl" in q_lower:
-                trial_h = 2000.0 if "wall_asymmetric" not in user_content else 1200.0
-
-        if trial_h is not None:
-            comp_res = next((r for r in tool_results if "calculation_id" in r), None)
-            if comp_res is None:
-                if not tool_results:
-                    return _reply_tools(
-                        [("inspect_wall", {}), ("compare_joint", {"h_W_m2K": trial_h})]
-                    )
-                return _reply_tools([("compare_joint", {"h_W_m2K": trial_h})])
-            base = comp_res.get("baseline") or {}
-            hyp = comp_res.get("hypothetical") or base
-            pct = float(comp_res.get("heat_rate_change_pct") or 0.0)
-            q_dir = "increases" if pct >= 0 else "decreases"
-            h_disp = hyp.get("h_W_m2K", trial_h)
-            lead = (
-                "No — with fixed face temperatures, increasing conductance lowers the joint "
-                "resistance and lets more heat pass through the wall."
-                if ("reduce heat loss" in q_lower and pct > 0)
-                else f"Comparing h = {h_disp:g} W/(m²·K) against the unchanged source baseline:"
-            )
-            return _reply_text(
-                f"{lead} Heat rate {q_dir} by {abs(pct):.1f}% (from {base.get('Q_W', 0):.2f} W to "
-                f"{hyp.get('Q_W', 0):.2f} W), while the joint temperature drop changes from "
-                f"{base.get('dT_joint_K', 0):.2f} K to {hyp.get('dT_joint_K', 0):.2f} K. "
-                "The source model remains unchanged."
-            )
-
-        # 4. Heat rate / assumption question (e.g., Asymmetric wall step 6)
-        if any(k in q_lower for k in ("how much heat", "heat crosses", "heat rate", "assumption")):
-            comp_res = next((r for r in tool_results if "calculation_id" in r), None)
-            wall_res = next((r for r in tool_results if r.get("scope") == "wall_summary"), None)
-            if comp_res is None or wall_res is None:
-                return _reply_tools([("inspect_wall", {}), ("compare_joint", {})])
-            base = comp_res.get("baseline") or {}
-            uncov = wall_res.get("uncovered_exteriors") or {}
-            seg_count = int(uncov.get("segment_count") or 0)
-            adiabatic_names = [
-                e.get("name") for e in wall_res.get("explicit_adiabatic_edges") or []
-            ]
-            if seg_count > 0:
-                insul = ", ".join(adiabatic_names) or "the bottom edge"
-                return _reply_text(
-                    f"About {base.get('Q_W', 0):.2f} W crosses this wall with a "
-                    f"{base.get('dT_joint_K', 0):.2f} K temperature drop across the joint "
-                    f"(total resistance {base.get('R_total_K_W', 0):.3f} K/W). The key assumption "
-                    f"is the unassigned top edge ({seg_count} segments): no condition was assigned "
-                    f"there, so this 1D steady estimate assumes zero flux, while explicit "
-                    f"insulation is assigned only to {insul}."
-                )
-            return _reply_text(
-                f"The baseline 1D steady estimate is {base.get('Q_W', 0):.2f} W across the wall "
-                f"with a {base.get('dT_joint_K', 0):.2f} K drop at the joint "
-                f"(total resistance {base.get('R_total_K_W', 0):.3f} K/W). Both horizontal edges "
-                "have explicit adiabatic conditions."
-            )
-
-        # 5. Inspect / "What connects these parts?"
-        if not tool_results:
-            args = {"object_id": attached_id} if attached_id else {}
-            return _reply_tools([("inspect_wall", args)])
-        insp = tool_results[-1]
-        if insp.get("scope") == "object":
-            obj = insp.get("object") or {}
-            props = obj.get("properties_SI") or {}
-            if obj.get("group") == "Interfaces":
-                between = " and ".join(props.get("between") or ["HotSlab", "ColdSlab"])
-                return _reply_text(
-                    f"{obj.get('name', 'Joint')} connects {between} across a physical area of "
-                    f"{props.get('area_m2', 0):.3f} m² with contact conductance "
-                    f"h = {props.get('conductance_W_m2K', 0):,.0f} W/(m²·K) "
-                    f"(joint resistance {props.get('resistance_K_W', 0):.3f} K/W)."
-                )
-            obj_name = obj.get("name", "object")
-            obj_kind = obj.get("kind", "")
-            return _reply_text(
-                f"Inspected {obj_name} ({obj_kind}) with SI properties: {json.dumps(props)}."
-            )
-        joint = insp.get("joint") or {}
-        between = " and ".join(joint.get("between") or ["HotSlab", "ColdSlab"])
-        h_j = joint.get("conductance_W_m2K", 0)
-        return _reply_text(
-            f"One thermal contact ({joint.get('name', 'Joint')}) connects {between} across "
-            f"{joint.get('area_m2', 0):.3f} m² at h = {h_j:,.0f} W/(m²·K)."
-        )
-
-    return _transport
+        if fmt_clean == "json":
+            return 200, {"ok": True, "format": "json", "export": doc}
+        md = render_investigation_markdown(doc)
+        if fmt_clean == "markdown":
+            return 200, {
+                "ok": True,
+                "format": "markdown",
+                "export_id": doc["export"]["export_id"],
+                "markdown": md,
+            }
+        return 200, {"ok": True, "format": "both", "export": doc, "markdown": md}

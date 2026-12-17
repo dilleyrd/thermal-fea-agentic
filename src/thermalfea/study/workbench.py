@@ -1609,6 +1609,13 @@ def build_workbench_snapshot(
 
     active_bcs = sum(1 for bc in model.bcs if bc.active)
     suppressed_bcs = sum(1 for bc in model.bcs if not bc.active)
+    phys_source_json = model_json if isinstance(model_json, dict) else to_json(model)
+    phys_digest = physical_digest(phys_source_json)
+    study_id_val = (
+        str(study_data.get("study_id"))
+        if isinstance(study_data, dict) and study_data.get("study_id")
+        else None
+    )
     return {
         "meta": {
             "schema_version": SCHEMA_VERSION,
@@ -1616,6 +1623,10 @@ def build_workbench_snapshot(
             "exported_at": now(),
             "source": source or {"kind": "model", "label": model.name},
             "model_name": model.name,
+            "model_id": getattr(model, "uid", None) or f"model-{phys_digest[:12]}",
+            "study_id": study_id_val,
+            "physical_digest": phys_digest,
+            "physical_digest_algorithm": "sha256-canonical-physical-view/1",
             "analysis": model.analysis,
             "depth_m": depth_val,
             "solution_kind": model.solution.kind,
@@ -1725,6 +1736,7 @@ def create_workbench_server(
     default_sample: str | None = None,
     live_config: OpenRouterConfig | None = None,
     live_transport: HttpTransport | None = None,
+    profile_store_path: Path | None = None,
 ) -> _ReusableTCPServer:
     """Create a localhost-only stdlib HTTP server for ``web/workbench`` and Workbench APIs."""
     static_root = (web_dir or _repo_web_dir()).resolve()
@@ -1741,6 +1753,7 @@ def create_workbench_server(
         live_config if live_config is not None else load_openrouter_config(),
         snapshot_cache,
         transport=live_transport if live_transport is not None else stdlib_https_transport,
+        profile_store_path=profile_store_path,
     )
 
     class Handler(http.server.BaseHTTPRequestHandler):
@@ -1919,12 +1932,89 @@ def create_workbench_server(
                 return
             if route == "/api/live/ask":
                 attached = body.get("attached_object_id")
+                attached_ids = body.get("attached_object_ids")
+                att_id = (
+                    attached if ("attached_object_id" in body and attached is not None) else None
+                )
+                att_ids = (
+                    attached_ids
+                    if ("attached_object_ids" in body and attached_ids is not None)
+                    else None
+                )
                 status_code, payload = live_controller.ask(
                     conversation_id=str(body.get("conversation_id") or ""),
                     snapshot_handle=str(body.get("snapshot_handle") or ""),
                     request_id=str(body.get("request_id") or ""),
                     question=str(body.get("question") or ""),
-                    attached_object_id=attached if attached is not None else None,
+                    attached_object_id=att_id,
+                    attached_object_ids=att_ids,
+                )
+                self._send_json(status_code, payload)
+                return
+            if route == "/api/live/events":
+                rid = body.get("request_id")
+                after_seq = body.get("after_seq", 0)
+                status_code, payload = live_controller.get_events(
+                    conversation_id=str(body.get("conversation_id") or ""),
+                    request_id=str(rid).strip() if isinstance(rid, str) and rid.strip() else None,
+                    after_seq=after_seq,
+                )
+                self._send_json(status_code, payload)
+                return
+            if route == "/api/live/context_preview":
+                cid = body.get("conversation_id")
+                cid_opt = str(cid).strip() if isinstance(cid, str) and cid.strip() else None
+                status_code, payload = live_controller.preview_context(
+                    conversation_id=cid_opt,
+                    snapshot_handle=str(body.get("snapshot_handle") or ""),
+                    question=str(body.get("question") or ""),
+                    attached_object_ids=body.get("attached_object_ids"),
+                )
+                self._send_json(status_code, payload)
+                return
+            if route == "/api/live/profiles/list":
+                status_code, payload = live_controller.list_profiles()
+                self._send_json(status_code, payload)
+                return
+            if route == "/api/live/profiles/save":
+                status_code, payload = live_controller.save_profile(body)
+                self._send_json(status_code, payload)
+                return
+            if route == "/api/live/profiles/apply":
+                pid = body.get("profile_id")
+                cid = body.get("conversation_id")
+                exp_v = body.get("expected_active_version")
+                exp_opt = (
+                    int(exp_v)
+                    if isinstance(exp_v, int) and not isinstance(exp_v, bool)
+                    else None
+                )
+                cid_opt = str(cid).strip() if isinstance(cid, str) and cid.strip() else None
+                status_code, payload = live_controller.apply_profile(
+                    profile_id=str(pid).strip() if isinstance(pid, str) and pid.strip() else None,
+                    ad_hoc_settings=body.get("ad_hoc_settings"),
+                    ad_hoc_name=body.get("ad_hoc_name"),
+                    clear_conversation=body.get("clear_conversation", False),
+                    expected_active_version=exp_opt,
+                    conversation_id=cid_opt,
+                )
+                self._send_json(status_code, payload)
+                return
+            if route == "/api/live/clear":
+                cid = body.get("conversation_id")
+                cid_opt = str(cid).strip() if isinstance(cid, str) and cid.strip() else None
+                status_code, payload = live_controller.clear_conversation(
+                    conversation_id=cid_opt,
+                )
+                self._send_json(status_code, payload)
+                return
+            if route == "/api/live/export":
+                cid = body.get("conversation_id")
+                cid_opt = str(cid).strip() if isinstance(cid, str) and cid.strip() else None
+                status_code, payload = live_controller.export_investigation(
+                    conversation_id=cid_opt,
+                    fmt=str(body.get("format") or "json"),
+                    display_temp_unit=str(body.get("display_temp_unit") or "K"),
                 )
                 self._send_json(status_code, payload)
                 return

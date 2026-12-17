@@ -7,6 +7,7 @@ hidden system instructions, or private reasoning text/signatures in diagnostic o
 
 from __future__ import annotations
 
+import datetime as _dt
 import json
 import math
 import re
@@ -14,6 +15,46 @@ from typing import Any
 
 MAX_PREVIEW_BYTES = 2048
 MAX_FIELD_CHARS = 260
+EVENT_SCHEMA = "workbench-event/1"
+
+
+def utc_now_iso() -> str:
+    """Return current UTC timestamp in ISO-8601 format with ``Z`` suffix."""
+    return (
+        _dt.datetime.now(_dt.UTC)
+        .isoformat(timespec="milliseconds")
+        .replace("+00:00", "Z")
+    )
+
+
+def make_event_envelope(
+    *,
+    seq: int,
+    event_type: str,
+    request_id: str | None,
+    elapsed_ms: float,
+    payload: dict[str, Any] | None = None,
+    invocation_index: int | None = None,
+    attempt_index: int | None = None,
+    call_id: str | None = None,
+    calculation_id: str | None = None,
+    links: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build one sanitized, immutable server event envelope (AD-07, AD-12)."""
+    return {
+        "schema": EVENT_SCHEMA,
+        "seq": int(seq),
+        "ts_utc": utc_now_iso(),
+        "elapsed_ms": round(float(elapsed_ms), 1),
+        "type": str(event_type),
+        "request_id": request_id,
+        "invocation_index": invocation_index,
+        "attempt_index": attempt_index,
+        "call_id": call_id,
+        "calculation_id": calculation_id,
+        "payload": payload or {},
+        "links": links or {},
+    }
 
 _SECRET_PATTERNS = (
     re.compile(r"sk-or-[A-Za-z0-9_\-]{6,}"),
@@ -166,37 +207,77 @@ def estimate_input_context(
     system_prompt_text: str,
     tool_schemas: list[dict[str, Any]],
     engineering_header: str,
-    attached_object: dict[str, Any] | None,
-    attached_json: str,
+    attached_object: dict[str, Any] | None = None,
+    attached_objects: list[dict[str, Any]] | None = None,
+    attached_json: str = "",
     history_exchanges: list[tuple[dict[str, Any], dict[str, Any]]],
     current_question: str,
     intermediate_assistant_messages: list[dict[str, Any]],
     intermediate_tool_messages: list[dict[str, Any]],
     reported_prompt_tokens: int | None,
     api_key: str | None = None,
+    history_projection: dict[str, Any] | None = None,
+    context_capacity_tokens: int | None = None,
+    output_reserve_tokens: int | None = None,
 ) -> dict[str, Any]:
     """Compute B7 category byte weights, largest-remainder token estimates, and safe previews.
 
     Never exposes hidden system instructions or private reasoning/signature payloads.
     Opaque provider continuation fields are counted only in aggregate under Other / overhead.
     """
+    refs_list: list[dict[str, Any]] = (
+        list(attached_objects)
+        if attached_objects is not None
+        else ([attached_object] if attached_object else [])
+    )
     sys_bytes = _utf8_len(system_prompt_text)
     tools_bytes = _json_utf8_len(tool_schemas)
     eng_bytes = _utf8_len(engineering_header)
-    att_bytes = _utf8_len(attached_json) if attached_object and attached_json else 0
+    att_bytes = _utf8_len(attached_json) if refs_list and attached_json else 0
 
     hist_bytes = 0
     hist_lines: list[str] = []
-    for u_msg, a_msg in history_exchanges:
+    msg_descriptors: list[dict[str, Any]] = [
+        {
+            "role": "system",
+            "category": "system_instructions",
+            "bytes": sys_bytes,
+            "preview_omitted": True,
+        }
+    ]
+    for idx_h, (u_msg, a_msg) in enumerate(history_exchanges, start=1):
         u_txt = str(u_msg.get("content") or "")
         a_txt = str(a_msg.get("content") or "")
-        hist_bytes += _utf8_len(u_txt) + _utf8_len(a_txt)
+        u_b = _utf8_len(u_txt)
+        a_b = _utf8_len(a_txt)
+        hist_bytes += u_b + a_b
         q_match = re.search(r"Engineer question:\s*(.+)$", u_txt, flags=re.S)
         q_short = (q_match.group(1) if q_match else u_txt).strip().replace("\n", " ")
         a_short = a_txt.strip().replace("\n", " ")
         hist_lines.append(f"User: {q_short[:140]}\nAssistant: {a_short[:180]}")
+        msg_descriptors.append({
+            "role": "user",
+            "category": "conversation_history",
+            "history_index": idx_h,
+            "bytes": u_b,
+            "excerpt": redact_text(q_short[:120], api_key=api_key),
+        })
+        msg_descriptors.append({
+            "role": "assistant",
+            "category": "conversation_history",
+            "history_index": idx_h,
+            "bytes": a_b,
+            "excerpt": redact_text(a_short[:120], api_key=api_key),
+        })
 
     q_bytes = _utf8_len(current_question)
+    msg_descriptors.append({
+        "role": "user",
+        "category": "current_question",
+        "bytes": eng_bytes + att_bytes + q_bytes,
+        "reference_count": len(refs_list),
+        "excerpt": redact_text(current_question[:120], api_key=api_key),
+    })
 
     # Intermediate assistant & tool-call descriptions (visible text + public tool_calls only).
     # Opaque reasoning fields (reasoning_details, reasoning, reasoning_content, extra_content)
@@ -259,8 +340,19 @@ def estimate_input_context(
         + len(intermediate_assistant_messages)
         + len(intermediate_tool_messages)
     )
-    framing_bytes = msg_count * 34 + (20 if attached_object else 0) + 24
+    framing_bytes = msg_count * 34 + (20 * len(refs_list)) + 24
     overhead_bytes = framing_bytes + opaque_bytes
+
+    if len(refs_list) == 1:
+        att_desc = f"Explicitly attached properties for {refs_list[0].get('name', 'object')}."
+    elif len(refs_list) > 1:
+        names = ", ".join(str(r.get("name") or r.get("id") or "object") for r in refs_list[:6])
+        att_desc = f"{len(refs_list)} explicitly attached references ({names})."
+    else:
+        att_desc = (
+            "No object references attached for this question "
+            "(viewport selection alone is not sent)."
+        )
 
     raw_categories: list[tuple[str, str, int, str, str | None, bool]] = [
         (
@@ -289,14 +381,10 @@ def estimate_input_context(
         ),
         (
             "attached_object",
-            "Attached object",
+            "Attached references" if len(refs_list) > 1 else "Attached object",
             att_bytes,
-            (
-                f"Explicitly attached properties for {attached_object.get('name', 'object')}."
-                if attached_object
-                else "No object attached for this question (viewport selection alone is not sent)."
-            ),
-            attached_json if attached_object else None,
+            att_desc,
+            attached_json if refs_list else None,
             False,
         ),
         (
@@ -388,16 +476,28 @@ def estimate_input_context(
             "preview_omitted": omitted,
         })
 
-    return {
+    out_ctx: dict[str, Any] = {
         "reported_prompt_tokens": reported_prompt_tokens,
         "total_bytes": total_bytes,
+        "estimated_input_tokens_from_bytes": max(1, math.ceil(total_bytes / 4.0))
+        if total_bytes > 0
+        else 0,
+        "context_capacity_tokens": context_capacity_tokens,
+        "context_capacity_provenance": (
+            "profile_configured" if context_capacity_tokens is not None else "unknown"
+        ),
+        "output_reserve_tokens": output_reserve_tokens,
         "method_note": (
             "Estimated share by serialized UTF-8 byte size of outbound input components "
             "(largest-remainder allocation of reported input tokens; not independent "
             "tokenization or measured vendor overhead)."
         ),
         "categories": categories_out,
+        "message_descriptors": msg_descriptors,
     }
+    if history_projection is not None:
+        out_ctx["history_projection"] = history_projection
+    return out_ctx
 
 
 def build_sanitized_tool_attempt(
@@ -683,7 +783,8 @@ def summarize_question_trace(
     *,
     request_id: str,
     question: str,
-    attached_object: dict[str, Any] | None,
+    attached_object: dict[str, Any] | None = None,
+    attached_objects: list[dict[str, Any]] | None = None,
     wall: dict[str, Any],
     status: str,
     termination: str | None,
@@ -695,9 +796,19 @@ def summarize_question_trace(
     invocations: list[dict[str, Any]],
     attempts: list[dict[str, Any]],
     limit_notice: str | None = None,
+    profile_snapshot: dict[str, Any] | None = None,
+    history_projection: dict[str, Any] | None = None,
+    events: list[dict[str, Any]] | None = None,
+    repeated_failure_guard: int | None = None,
 ) -> dict[str, Any]:
-    """Assemble the complete B3/B4/B6/B7 per-question execution trace and summary."""
+    """Assemble the complete B3/B4/B6/B7/2C.0 per-question execution trace and summary."""
     link_rejections_and_recoveries(attempts)
+    refs_list: list[dict[str, Any]] = (
+        list(attached_objects)
+        if attached_objects is not None
+        else ([attached_object] if attached_object else [])
+    )
+    primary_ref = refs_list[0] if refs_list else None
 
     # Group attempts by invocation_index (without assuming alternating rows)
     by_inv: dict[int, list[dict[str, Any]]] = {}
@@ -791,13 +902,23 @@ def summarize_question_trace(
         "question": question[:400],
         "attached_object": (
             {
-                "id": attached_object.get("id"),
-                "name": attached_object.get("name"),
-                "kind": attached_object.get("kind"),
+                "id": primary_ref.get("id"),
+                "name": primary_ref.get("name"),
+                "kind": primary_ref.get("kind"),
             }
-            if attached_object
+            if primary_ref
             else None
         ),
+        "attached_objects": [
+            {
+                "id": r.get("id"),
+                "name": r.get("name"),
+                "kind": r.get("kind"),
+            }
+            for r in refs_list
+        ],
+        "profile_snapshot": profile_snapshot,
+        "history_projection": history_projection,
         "sample_key": wall.get("sample_key") or "",
         "model_name": wall.get("model_name") or "Wall",
         "source_revision": wall.get("source_revision"),
@@ -810,6 +931,7 @@ def summarize_question_trace(
         "limits": {
             "max_provider_calls": max_provider_calls,
             "max_tool_calls": max_tool_calls,
+            "repeated_failure_guard": repeated_failure_guard,
         },
         "counts": {
             "provider_calls": n_calls,
@@ -848,4 +970,5 @@ def summarize_question_trace(
             "categories": cum_list,
         },
         "invocations": inv_out,
+        "events": list(events or []),
     }

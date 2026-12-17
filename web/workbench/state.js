@@ -38,6 +38,21 @@ export function createStore(initialState) {
   };
 }
 
+export function createEmptyInspectorState() {
+  return {
+    mode: "closed", // "closed" | "dock" | "wide"
+    tab: "Execution",
+    selectedRequestId: null,
+    selectedEventSeq: null,
+    profileDraft: null,
+    profileMessage: null,
+    profileError: false,
+    contextPreview: null,
+    exportPreview: null,
+    lastOpenerId: null,
+  };
+}
+
 export function createEmptyLiveSession() {
   return {
     authorized: false,
@@ -50,7 +65,7 @@ export function createEmptyLiveSession() {
     busy: false,
     activeRequestId: null,
     activeQuestion: null,
-    activeAttachedObj: null,
+    activeAttachedObjs: [],
     activeStartedAt: null,
     currentQuestion: "",
     messages: [],
@@ -99,8 +114,10 @@ export const store = createStore({
   demo: null,
   liveStatus: null,
   liveSession: createEmptyLiveSession(),
+  inspector: createEmptyInspectorState(),
   attachedId: null,
   attachedName: null,
+  attachedObjects: [],
   evidenceCollapsed: false,
   focusMode: false,
   focusSaved: null,

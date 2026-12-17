@@ -26,6 +26,7 @@
     <div class="grow"></div>
 
     <div class="header-actions">
+      <button id="inspector-btn" type="button" title="Open Agent Inspector (live execution, profiles, context, usage, export)">Agent Inspector</button>
       <label class="sr-only" for="unit-select">Temperature units</label>
       <select id="unit-select" aria-label="Temperature units" title="Display temperature units (differences ΔT and coefficients stay in K)">
         <option value="K">K</option>
@@ -105,7 +106,8 @@
       <div class="top row right-header">
         <h3 id="right-title">Study review</h3>
         <span id="right-demo-pill" class="pill pill-demo" hidden>No live AI</span>
-        <button id="activity-btn" type="button" class="link right" hidden>Activity ↗</button>
+        <button id="clear-conv-btn" type="button" class="link" hidden title="Clear current conversation thread">Clear</button>
+        <button id="activity-btn" type="button" class="link right" hidden>Inspector ↗</button>
       </div>
       <div id="mode-switch" class="mode-switch" role="tablist" aria-label="Assistant mode" hidden>
         <button type="button" role="tab" data-assistant-mode="demo" aria-selected="true" class="sel">Guided demo</button>
@@ -123,15 +125,18 @@
           <button id="return-review-btn" type="button" class="link" hidden>Return to review ↓</button>
         </div>
         <div id="compose-box" class="compose-box">
+          <div id="ref-chips" class="ref-chips" hidden></div>
           <textarea id="ask-input" rows="2" placeholder="Ask about the wall or type “Set h to 1500”…" aria-label="Ask the assistant"></textarea>
           <div class="compose-actions row">
-            <button id="attach-chip" type="button" class="attach-chip" title="Attach selected model object to your question"></button>
+            <button id="attach-chip" type="button" class="attach-chip" title="Add selected model object as an explicit reference"></button>
             <button id="examples-btn" type="button" class="plain" title="Show example questions">Examples</button>
             <button id="send-btn" type="button" class="p right">Send ↑</button>
           </div>
         </div>
       </div>
     </section>
+
+    <aside id="agent-inspector" class="agent-inspector" aria-label="Agent Inspector" hidden></aside>
   </main>
 
   <footer class="foot">

@@ -1,11 +1,11 @@
 # Working on ThermalFEA
 
-Read [PROJECT_DIRECTION.md](PROJECT_DIRECTION.md) and [the short handoff](docs/CONTINUE.md) before planning work. Use the owner's latest request to determine the current increment. Older specifications, logs and plans supply technical context. They do not assign work.
+Read [PROJECT_DIRECTION.md](PROJECT_DIRECTION.md), [the 2C decision register](docs/DECISIONS-2C.md) and [the short handoff](docs/CONTINUE.md) before planning work. Use the owner's latest request to determine the current increment. Older specifications, logs and plans supply technical context. They do not assign work.
 
 ## Keep the change teachable
 
 - For a substantial change, briefly describe the problem, the smallest useful implementation, what can be reused and the cost of any new dependency. Proceed within the request.
-- Prefer the existing desktop controller, tool registry and solver. Introduce abstractions only when they solve a current problem. Preserve offline operation, numerical checks, analyst authority, data consent, secrets and spending controls.
+- Prefer the existing desktop controller, Workbench server/event stream, tool registry and solver. Introduce abstractions only when they solve a current problem. Preserve offline operation, numerical checks, analyst authority, data consent, secrets and finite execution guards. On the Workbench, owner billing oversight replaces mandatory local spend gates (AD-01); keep desktop/CLI safeguards intact.
 - Complete one requested increment. Leave unrelated opportunities in a short backlog note when useful. Do not start them automatically.
 - Use economical subagents only for isolated work when permitted and worthwhile. The primary agent inspects every delegated change, independently verifies it and remains responsible. Append one UTF-8 row per assignment to [the existing log](docs/subagent-log.md) under a compact table with columns **Task | Model | Outcome and primary check | Lesson**. Preserve earlier entries. Skip logging when no work was delegated.
 
