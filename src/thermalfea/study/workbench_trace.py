@@ -115,6 +115,38 @@ def _json_utf8_len(obj: Any) -> int:
     return len(json.dumps(obj, ensure_ascii=False, allow_nan=False).encode("utf-8"))
 
 
+def _format_sanitized_tool_call_preview(
+    tool_name: str,
+    raw_arguments_str: str,
+    *,
+    api_key: str | None = None,
+) -> str:
+    """Format a safe tool-call preview using the exact same allowlist as tool attempts (WB-16).
+
+    Unsupported argument keys are listed by name only (values are NEVER included).
+    Malformed JSON or unknown tools emit structural placeholders without raw text.
+    """
+    clean_name = redact_text(tool_name, api_key=api_key)[:60] or "unknown_tool"
+    allowed = _ALLOWLIST_ARGS.get(tool_name)
+    if allowed is None:
+        return f"{clean_name}(<unsupported tool; arguments omitted>)"
+    try:
+        parsed = json.loads(raw_arguments_str or "{}")
+    except Exception:  # noqa: BLE001
+        return f"{clean_name}(<invalid JSON arguments omitted>)"
+    if not isinstance(parsed, dict):
+        return f"{clean_name}(<non-object arguments omitted>)"
+    parts: list[str] = []
+    for k in allowed:
+        if k in parsed:
+            val = _sanitize_scalar(parsed[k], api_key=api_key)
+            parts.append(f"{k}={json.dumps(val, ensure_ascii=False)}")
+    unknown = [str(k)[:60] for k in sorted(parsed.keys()) if k not in allowed]
+    if unknown:
+        parts.append(f"unsupported_keys={unknown!r}")
+    return f"{clean_name}({', '.join(parts)})"
+
+
 def _summarize_tool_schemas_preview(tool_schemas: list[dict[str, Any]]) -> str:
     lines: list[str] = []
     for item in tool_schemas:
@@ -204,7 +236,11 @@ def estimate_input_context(
                 if k_extra not in ("id", "type", "function") and v_extra is not None:
                     opaque_bytes += _json_utf8_len({k_extra: v_extra})
             asst_preview_lines.append(
-                f"{pub_tc['function']['name']}({pub_tc['function']['arguments'][:180]})"
+                _format_sanitized_tool_call_preview(
+                    pub_tc["function"]["name"],
+                    pub_tc["function"]["arguments"],
+                    api_key=api_key,
+                )
             )
 
     tool_res_bytes = 0
@@ -484,71 +520,162 @@ def build_sanitized_tool_attempt(
 
 
 def link_rejections_and_recoveries(attempts: list[dict[str, Any]]) -> None:
-    """Annotate rejected attempts with same-question recovery status (no intent claims, B4)."""
+    """Annotate rejected attempts with post-feedback recovery status (WB-17).
+
+    A later successful call can only be considered a potential revision of a rejected call
+    when it occurs in a **strictly later provider invocation** (after the model received
+    the rejection feedback). Same-invocation sibling successes are never treated as
+    corrections, and uncertain causality uses neutral wording.
+    """
     claimed_recoveries: set[int] = set()
     for att in attempts:
         if att.get("status") != "rejected":
             continue
         idx = int(att["attempt_index"])
+        inv_idx = int(att.get("invocation_index") or 0)
         tool = att["tool"]
-        later_ok = [
+
+        # Strictly require a LATER provider invocation where rejection feedback was visible
+        post_feedback_ok = [
             b
             for b in attempts
-            if int(b["attempt_index"]) > idx
+            if int(b.get("invocation_index") or 0) > inv_idx
             and b.get("status") == "ok"
             and b.get("tool") == tool
         ]
-        if not later_ok:
-            att["recovery"] = {
-                "status": "unresolved",
-                "by_attempt_index": None,
-                "summary": "Unresolved: no later successful call to this tool in this question.",
-            }
+        if not post_feedback_ok:
+            same_inv_ok = [
+                b
+                for b in attempts
+                if int(b.get("invocation_index") or 0) == inv_idx
+                and int(b["attempt_index"]) != idx
+                and b.get("status") == "ok"
+                and b.get("tool") == tool
+            ]
+            if same_inv_ok:
+                sib_idx = int(same_inv_ok[0]["attempt_index"])
+                att["recovery"] = {
+                    "status": "unresolved",
+                    "by_attempt_index": None,
+                    "by_invocation_index": None,
+                    "summary": (
+                        f"Unresolved after feedback: attempt #{sib_idx} to {tool} succeeded "
+                        f"in the same model call (#{inv_idx}) before this rejection was "
+                        "returned; no later call followed."
+                    ),
+                }
+            else:
+                att["recovery"] = {
+                    "status": "unresolved",
+                    "by_attempt_index": None,
+                    "by_invocation_index": None,
+                    "summary": (
+                        f"Unresolved: no later model call succeeded on {tool} in this question."
+                    ),
+                }
             continue
 
-        # Link to the first later successful attempt for the same tool (not a second distinct trial)
-        cand = next(
-            (b for b in later_ok if int(b["attempt_index"]) not in claimed_recoveries),
-            later_ok[0],
-        )
-        cand_idx = int(cand["attempt_index"])
-        claimed_recoveries.add(cand_idx)
-
         a_args = att.get("submitted_args") or {}
-        b_args = cand.get("submitted_args") or {}
-        changes: list[str] = []
-        if (
-            "joint_id" in a_args
-            and "joint_id" in b_args
-            and a_args["joint_id"] != b_args["joint_id"]
-        ):
-            changes.append(f"joint_id: {a_args['joint_id']!r} → {b_args['joint_id']!r}")
-        if (
-            "object_id" in a_args
-            and "object_id" in b_args
-            and a_args["object_id"] != b_args["object_id"]
-        ):
-            changes.append(f"object_id: {a_args['object_id']!r} → {b_args['object_id']!r}")
-        if (
-            "h_W_m2K" in a_args
-            and "h_W_m2K" in b_args
-            and a_args["h_W_m2K"] != b_args["h_W_m2K"]
-        ):
-            changes.append(f"h_W_m2K: {a_args['h_W_m2K']!r} → {b_args['h_W_m2K']!r}")
-        if att.get("unknown_keys") and not cand.get("unknown_keys"):
-            changes.append(f"removed unsupported argument(s): {', '.join(att['unknown_keys'])}")
+        a_unknown = list(att.get("unknown_keys") or [])
+        a_parse_err = bool(att.get("args_note"))
+        err_text = " ".join(str(x) for x in (att.get("result_lines") or [])).lower()
 
-        if changes:
+        def _evaluate_revision(
+            cand_attempt: dict[str, Any],
+            _a_args: dict[str, Any] = a_args,
+            _a_unknown: list[str] = a_unknown,
+            _a_parse_err: bool = a_parse_err,
+            _err_text: str = err_text,
+            _tool: str = tool,
+        ) -> tuple[bool, list[str]]:
+            if _a_parse_err:
+                return False, []
+            b_args = cand_attempt.get("submitted_args") or {}
+            b_unknown = list(cand_attempt.get("unknown_keys") or [])
+            changes: list[str] = []
+
+            if _a_unknown and not b_unknown:
+                changes.append(f"removed unsupported argument(s): {', '.join(_a_unknown)}")
+
+            if "joint_id" in _a_args and _a_args["joint_id"] != b_args.get("joint_id"):
+                if "joint_id" in b_args:
+                    changes.append(f"joint_id: {_a_args['joint_id']!r} → {b_args['joint_id']!r}")
+                else:
+                    changes.append(f"omitted invalid joint_id {_a_args['joint_id']!r}")
+            if "object_id" in _a_args and _a_args["object_id"] != b_args.get("object_id"):
+                if "object_id" in b_args:
+                    changes.append(
+                        f"object_id: {_a_args['object_id']!r} → {b_args['object_id']!r}"
+                    )
+                else:
+                    changes.append(f"omitted invalid object_id {_a_args['object_id']!r}")
+            if (
+                "h_W_m2K" in _a_args
+                and "h_W_m2K" in b_args
+                and _a_args["h_W_m2K"] != b_args["h_W_m2K"]
+            ):
+                changes.append(f"h_W_m2K: {_a_args['h_W_m2K']!r} → {b_args['h_W_m2K']!r}")
+
+            if not changes:
+                return False, []
+
+            # For compare_joint, distinguish a genuine revision of the same mode from an
+            # unrelated subsequent trial (e.g. rejected baseline vs. later h_W_m2K trial,
+            # or rejected h_W_m2K vs. later baseline-only call).
+            if _tool == "compare_joint":
+                a_has_h = "h_W_m2K" in _a_args
+                b_has_h = "h_W_m2K" in b_args
+                if a_has_h != b_has_h:
+                    return False, []
+                # If both supplied h_W_m2K and the error was joint_id/unknown_keys only,
+                # changing h_W_m2K to a different value suggests a different trial, not a fix.
+                if (
+                    a_has_h
+                    and b_has_h
+                    and _a_args["h_W_m2K"] != b_args["h_W_m2K"]
+                    and "h_w_m2k" not in _err_text
+                ):
+                    return False, []
+
+            return True, changes
+
+        # Prefer the first unclaimed later-invocation attempt that genuinely revises this call
+        unclaimed = [
+            b for b in post_feedback_ok if int(b["attempt_index"]) not in claimed_recoveries
+        ]
+        matched: tuple[dict[str, Any], list[str]] | None = None
+        for b in unclaimed:
+            is_rev, chg = _evaluate_revision(b)
+            if is_rev:
+                matched = (b, chg)
+                break
+
+        if matched is not None:
+            cand, changes = matched
+            cand_idx = int(cand["attempt_index"])
+            cand_inv = int(cand.get("invocation_index") or 0)
+            claimed_recoveries.add(cand_idx)
             att["recovery"] = {
                 "status": "corrected",
                 "by_attempt_index": cand_idx,
-                "summary": f"Followed by valid call #{cand_idx} ({'; '.join(changes)}).",
+                "by_invocation_index": cand_inv,
+                "summary": (
+                    f"Followed in model call #{cand_inv} by valid call #{cand_idx} "
+                    f"({'; '.join(changes)})."
+                ),
             }
         else:
+            cand = unclaimed[0] if unclaimed else post_feedback_ok[0]
+            cand_idx = int(cand["attempt_index"])
+            cand_inv = int(cand.get("invocation_index") or 0)
             att["recovery"] = {
                 "status": "later_succeeded",
                 "by_attempt_index": cand_idx,
-                "summary": f"A later call to {tool} succeeded (attempt #{cand_idx}).",
+                "by_invocation_index": cand_inv,
+                "summary": (
+                    f"Later model call #{cand_inv} succeeded on {tool} "
+                    f"(attempt #{cand_idx}); causality is not assumed."
+                ),
             }
 
 

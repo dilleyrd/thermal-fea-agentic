@@ -1234,3 +1234,82 @@ test("2B.2 B3-B7: grouped Activity modal, recovery badge, basis attribution, and
   assert.ok(actModal.html.includes("not context-window occupancy"));
 });
 
+test("2B.2 closeout: server token partial coverage and stopped-question incomplete Activity record", () => {
+  const snap = makeWallSnapshot();
+  const stoppedTrace = {
+    request_id: "req-stopped-local",
+    question: "Analyze the asymmetric wall",
+    attached_object: null,
+    sample_key: "wall",
+    model_name: "Reference wall",
+    source_revision: 6,
+    models_reported: ["offline-fixture/thermal-wall-sim"],
+    status: "stopped",
+    termination: "stopped_client_abort",
+    error:
+      "Stopped while waiting for provider response; final server diagnostics were unavailable. Upstream execution or billing may still have occurred.",
+    limit_notice: null,
+    incomplete: true,
+    limits: { max_provider_calls: 3, max_tool_calls: 4 },
+    counts: {
+      provider_calls: 0,
+      tool_attempts: 0,
+      tool_succeeded: 0,
+      tool_rejected: 0,
+      tool_skipped: 0,
+    },
+    summary: {
+      provider_time_ms: null,
+      tool_time_ms: null,
+      question_elapsed_ms: 1450,
+      prompt_tokens: null,
+      prompt_tokens_calls: 0,
+      completion_tokens: null,
+      completion_tokens_calls: 0,
+      reasoning_tokens: null,
+      reasoning_tokens_calls: 0,
+      non_reasoning_completion_tokens: null,
+      non_reasoning_calls: 0,
+      cost_usd: null,
+      cost_known_calls: 0,
+      cost_complete: false,
+      cost_approximate: false,
+    },
+    cumulative_input_context: null,
+    invocations: [],
+  };
+
+  const actModal = buildActivityModalContent(null, snap, {
+    assistantMode: "live",
+    focusRequestId: "req-stopped-local",
+    liveStatus: {
+      config: { is_fixture: true, max_provider_calls_per_ask: 3, max_tool_calls_per_ask: 4 },
+      spending: {
+        spent_usd: 0.0005,
+        provider_calls: 2,
+        prompt_tokens: 300,
+        prompt_tokens_calls: 1,
+        completion_tokens: 100,
+        completion_tokens_calls: 1,
+        reasoning_tokens: 60,
+        reasoning_tokens_calls: 1,
+      },
+    },
+    liveSession: {
+      isFixture: true,
+      traces: [stoppedTrace],
+      activity: [],
+    },
+  });
+
+  // Incomplete coverage clearly identified in Cumulative server total
+  assert.ok(actModal.html.includes("300 reported (1 of 2 calls) input"));
+  assert.ok(actModal.html.includes("100 reported (1 of 2 calls) completion"));
+  assert.ok(actModal.html.includes("60 reported (1 of 2 calls) reasoning"));
+  // Stopped question retains incomplete Activity record with honest unavailable diagnostics
+  assert.ok(actModal.html.includes("Stopped before final server diagnostics"));
+  assert.ok(actModal.html.includes("1.45 s elapsed"));
+  assert.ok(actModal.html.includes("Stopped locally while waiting for the server"));
+  assert.ok(!actModal.html.includes("No provider calls were dispatched for this question."));
+});
+

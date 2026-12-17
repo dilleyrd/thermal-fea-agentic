@@ -2378,5 +2378,423 @@ def test_2b2_localhost_http_serves_assets_and_doubled_hotslab_trace() -> None:
         server.server_close()
 
 
+# ---------------------------------------------------------------------------
+# 10. WB-15 through WB-17 Corrective Closeout & Minor Follow-Ups
+# ---------------------------------------------------------------------------
+
+
+def test_wb15_asymmetric_and_reference_fixture_consistency() -> None:
+    """WB-15: Fixture derives temperatures/geometry from tool outputs on both samples."""
+    cache = SnapshotCache()
+
+    # A. Asymmetric wall: 450 K -> 290 K (dT = 160 K), 15 mm HotSlab, 53.33 W baseline
+    snap_asym = export_sample_snapshot("wall_asymmetric")
+    h_asym = cache.put(snap_asym)
+    ctrl_asym = LiveWorkbenchController(
+        make_offline_fixture_config(),
+        cache,
+        transport=make_offline_fixture_transport(),
+    )
+    _, auth_a = ctrl_asym.authorize(h_asym)
+
+    # 1. Baseline Markdown table uses actual 450 K -> 290 K and dT = 160 K (never 400/300/100)
+    st1, r1 = ctrl_asym.ask(
+        conversation_id=auth_a["conversation_id"],
+        snapshot_handle=h_asym,
+        request_id="wb15-asym-table",
+        question="Explain the baseline heat transfer in a short table.",
+    )
+    assert st1 == 200 and r1["status"] == "answer_ready"
+    assert "450 K → 290 K" in r1["text"]
+    assert "ΔT = 160 K" in r1["text"]
+    assert "53.33 W" in r1["text"]
+    assert "22.22 K" in r1["text"]
+    assert "3.000 K/W" in r1["text"]
+    assert "unassigned top edge" in r1["text"].lower()
+    assert "400 K" not in r1["text"]
+    assert "300 K" not in r1["text"]
+    assert "ΔT = 100 K" not in r1["text"]
+
+    # 2. Doubled HotSlab on asymmetric wall (15 mm -> 30 mm Carbon steel, k=45):
+    #    R_left doubles 0.083 -> 0.167 K/W, R_total = 37/12 = 3.083 K/W,
+    #    Q = 1920/37 = 51.89 W (-2.7%), dT_joint = 800/37 = 21.62 K
+    st2, r2 = ctrl_asym.ask(
+        conversation_id=auth_a["conversation_id"],
+        snapshot_handle=h_asym,
+        request_id="wb15-asym-double",
+        question="What happens if I double HotSlab thickness?",
+    )
+    assert st2 == 200 and r2["status"] == "answer_ready"
+    assert "15 mm → 30 mm" in r2["text"]
+    assert "3.083 K/W" in r2["text"]
+    assert "51.89 W" in r2["text"]
+    assert "21.62 K" in r2["text"]
+    assert "450 K / 290 K" in r2["text"]
+    assert "250.00 W" not in r2["text"]
+    assert "10 mm → 20 mm" not in r2["text"]
+
+    # 3. Reference-specific 250 W verification is restricted to Reference wall
+    st3, r3 = ctrl_asym.ask(
+        conversation_id=auth_a["conversation_id"],
+        snapshot_handle=h_asym,
+        request_id="wb15-asym-ref-guard",
+        question="Can you verify that 250 W result with ThermalFEA's tool?",
+    )
+    assert st3 == 200 and r3["status"] == "answer_ready"
+    assert "450 K → 290 K" in r3["text"]
+    assert "53.33 W" in r3["text"]
+    assert "51.89 W" in r3["text"]
+    assert r3["trace"]["counts"]["tool_rejected"] == 0
+
+    # B. Reference wall retains consistent 400 K -> 300 K, 333.33 W, and 250.00 W / 25.00 K
+    snap_ref = export_sample_snapshot("wall")
+    h_ref = cache.put(snap_ref)
+    ctrl_ref = LiveWorkbenchController(
+        make_offline_fixture_config(),
+        cache,
+        transport=make_offline_fixture_transport(),
+    )
+    _, auth_r = ctrl_ref.authorize(h_ref)
+    st_r, r_r = ctrl_ref.ask(
+        conversation_id=auth_r["conversation_id"],
+        snapshot_handle=h_ref,
+        request_id="wb15-ref-table",
+        question="Explain the baseline heat transfer in a short table.",
+    )
+    assert st_r == 200
+    assert "400 K → 300 K" in r_r["text"]
+    assert "ΔT = 100 K" in r_r["text"]
+    assert "333.33 W" in r_r["text"]
+
+
+def test_wb16_context_preview_sanitizes_unsupported_arguments_and_preserves_bytes() -> None:
+    """WB-16: Unsupported arg sentinels never leak into previews while byte weights stay exact."""
+    sentinel_a = "HARMLESS_UNSUPPORTED_SENTINEL_ALPHA_91"
+    sentinel_b = "HARMLESS_UNSUPPORTED_SENTINEL_BETA_92_" + ("X" * 160)
+    sentinel_c = "HARMLESS_UNKNOWN_TOOL_SENTINEL_GAMMA_93"
+    sentinel_d = "HARMLESS_BAD_JSON_SENTINEL_DELTA_94"
+
+    def _run_with_payload(extra_payload: str) -> dict[str, Any]:
+        call_n = {"n": 0}
+
+        def _transport(method, url, headers, body, timeout_s):
+            if method == "GET":
+                return _good_key_resp()
+            call_n["n"] += 1
+            if call_n["n"] == 1:
+                return _json_resp({
+                    "model": FAKE_MODEL,
+                    "choices": [{
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [
+                                {
+                                    "id": "tc_unsup",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "compare_joint",
+                                        "arguments": json.dumps({
+                                            "joint_id": "bad_id",
+                                            "thickness_mm": sentinel_a,
+                                            "secret_note": extra_payload,
+                                        }),
+                                    },
+                                },
+                                {
+                                    "id": "tc_unktool",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "mutate_wall",
+                                        "arguments": json.dumps({"payload": sentinel_c}),
+                                    },
+                                },
+                                {
+                                    "id": "tc_badjson",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "inspect_wall",
+                                        "arguments": f"{{not_json: {sentinel_d}",
+                                    },
+                                },
+                            ],
+                        },
+                    }],
+                    "usage": {"prompt_tokens": 400, "completion_tokens": 80, "cost": 0.0002},
+                })
+            return _json_resp({
+                "model": FAKE_MODEL,
+                "choices": [{
+                    "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": "Rejected unsupported calls."},
+                }],
+                "usage": {"prompt_tokens": 900, "completion_tokens": 20, "cost": 0.0002},
+            })
+
+        cache = SnapshotCache()
+        snap = export_sample_snapshot("wall")
+        handle = cache.put(snap)
+        ctrl = LiveWorkbenchController(
+            OpenRouterConfig(api_key=FAKE_KEY, model=FAKE_MODEL, max_usd=5.0),
+            cache,
+            transport=_transport,
+        )
+        _, auth = ctrl.authorize(handle)
+        st, resp = ctrl.ask(
+            conversation_id=auth["conversation_id"],
+            snapshot_handle=handle,
+            request_id="wb16-req",
+            question="Try unsupported fields",
+        )
+        assert st == 200
+        return resp
+
+    resp_small = _run_with_payload("short")
+    resp_large = _run_with_payload(sentinel_b)
+
+    dumped = json.dumps(resp_large)
+    for sentinel in (sentinel_a, sentinel_b, sentinel_c, sentinel_d):
+        assert sentinel not in dumped, f"Unsupported argument sentinel leaked: {sentinel}"
+
+    # Context preview for invocation 2 still shows allowed arg & unsupported key names only
+    inv2_cats = {
+        c["key"]: c
+        for c in resp_large["trace"]["invocations"][1]["input_context"]["categories"]
+    }
+    asst_prev = inv2_cats["current_assistant_calls"]["preview"] or ""
+    assert "bad_id" in asst_prev
+    assert "thickness_mm" in asst_prev
+    assert "secret_note" in asst_prev
+    assert "invalid JSON arguments omitted" in asst_prev
+    assert "unsupported tool; arguments omitted" in asst_prev
+
+    # Original wire byte weight is preserved (large sentinel weighs more than short payload)
+    small_bytes = next(
+        c["bytes"]
+        for c in resp_small["trace"]["invocations"][1]["input_context"]["categories"]
+        if c["key"] == "current_assistant_calls"
+    )
+    large_bytes = inv2_cats["current_assistant_calls"]["bytes"]
+    assert large_bytes - small_bytes == len(sentinel_b.encode()) - len(b"short")
+
+
+def test_wb17_recovery_attribution_causality_and_modes() -> None:
+    """WB-17: Require later provider invocation; distinguish same-call, unrelated, and revised."""
+    cache = SnapshotCache()
+    snap = export_sample_snapshot("wall")
+    handle = cache.put(snap)
+    wall = extract_wall_model(snap)
+    assert wall is not None
+    real_joint_id = wall["contact"]["id"]
+
+    # Case A: Same-invocation sibling success MUST NOT be attributed as a correction!
+    call_a = {"n": 0}
+
+    def _same_inv_transport(method, url, headers, body, timeout_s):
+        if method == "GET":
+            return _good_key_resp()
+        call_a["n"] += 1
+        if call_a["n"] == 1:
+            return _json_resp({
+                "model": FAKE_MODEL,
+                "choices": [{
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": "a1_bad",
+                                "type": "function",
+                                "function": {
+                                    "name": "compare_joint",
+                                    "arguments": '{"joint_id": "bad_same_inv"}',
+                                },
+                            },
+                            {
+                                "id": "a2_ok",
+                                "type": "function",
+                                "function": {
+                                    "name": "compare_joint",
+                                    "arguments": json.dumps({"joint_id": real_joint_id}),
+                                },
+                            },
+                        ],
+                    },
+                }],
+                "usage": {"prompt_tokens": 200, "completion_tokens": 50, "cost": 0.0002},
+            })
+        return _json_resp({
+            "model": FAKE_MODEL,
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {"role": "assistant", "content": "Done."},
+            }],
+            "usage": {"prompt_tokens": 350, "completion_tokens": 20, "cost": 0.0001},
+        })
+
+    ctrl_a = LiveWorkbenchController(
+        OpenRouterConfig(api_key=FAKE_KEY, model=FAKE_MODEL, max_usd=5.0),
+        cache,
+        transport=_same_inv_transport,
+    )
+    _, auth_a = ctrl_a.authorize(handle)
+    st_a, r_a = ctrl_a.ask(
+        conversation_id=auth_a["conversation_id"],
+        snapshot_handle=handle,
+        request_id="wb17-same-inv",
+        question="Same invocation check",
+    )
+    assert st_a == 200
+    att_a1 = r_a["trace"]["invocations"][0]["tool_attempts"][0]
+    assert att_a1["status"] == "rejected"
+    assert att_a1["recovery"]["status"] == "unresolved"
+    assert att_a1["recovery"]["by_attempt_index"] is None
+    assert "same model call" in att_a1["recovery"]["summary"].lower()
+
+    # Case B: Rejected baseline in Call 1 followed ONLY by hypothetical h=500 trial in Call 2
+    # -> neutral later_succeeded wording (causality not assumed; NOT "corrected")
+    call_b = {"n": 0}
+
+    def _unrelated_trial_transport(method, url, headers, body, timeout_s):
+        if method == "GET":
+            return _good_key_resp()
+        call_b["n"] += 1
+        if call_b["n"] == 1:
+            return _json_resp({
+                "model": FAKE_MODEL,
+                "choices": [{
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [{
+                            "id": "b1_bad",
+                            "type": "function",
+                            "function": {
+                                "name": "compare_joint",
+                                "arguments": '{"joint_id": "r6"}',
+                            },
+                        }],
+                    },
+                }],
+                "usage": {"prompt_tokens": 200, "completion_tokens": 30, "cost": 0.0001},
+            })
+        if call_b["n"] == 2:
+            return _json_resp({
+                "model": FAKE_MODEL,
+                "choices": [{
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [{
+                            "id": "b2_trial",
+                            "type": "function",
+                            "function": {
+                                "name": "compare_joint",
+                                "arguments": json.dumps(
+                                    {"joint_id": real_joint_id, "h_W_m2K": 500}
+                                ),
+                            },
+                        }],
+                    },
+                }],
+                "usage": {"prompt_tokens": 300, "completion_tokens": 30, "cost": 0.0001},
+            })
+        return _json_resp({
+            "model": FAKE_MODEL,
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {"role": "assistant", "content": "Trial complete."},
+            }],
+            "usage": {"prompt_tokens": 420, "completion_tokens": 20, "cost": 0.0001},
+        })
+
+    ctrl_b = LiveWorkbenchController(
+        OpenRouterConfig(api_key=FAKE_KEY, model=FAKE_MODEL, max_usd=5.0),
+        cache,
+        transport=_unrelated_trial_transport,
+    )
+    _, auth_b = ctrl_b.authorize(handle)
+    st_b, r_b = ctrl_b.ask(
+        conversation_id=auth_b["conversation_id"],
+        snapshot_handle=handle,
+        request_id="wb17-unrelated",
+        question="Unrelated later trial",
+    )
+    assert st_b == 200
+    att_b1 = r_b["trace"]["invocations"][0]["tool_attempts"][0]
+    assert att_b1["recovery"]["status"] == "later_succeeded"
+    assert att_b1["recovery"]["by_attempt_index"] == 2
+    assert att_b1["recovery"]["by_invocation_index"] == 2
+    assert "causality is not assumed" in att_b1["recovery"]["summary"].lower()
+
+
+def test_2b2_server_spending_tracks_incomplete_token_coverage() -> None:
+    """Minor follow-up: Server spending tracks partial token coverage vs. complete totals."""
+    call_n = {"n": 0}
+
+    def _partial_usage_transport(method, url, headers, body, timeout_s):
+        if method == "GET":
+            return _good_key_resp()
+        call_n["n"] += 1
+        if call_n["n"] == 1:
+            return _json_resp({
+                "model": FAKE_MODEL,
+                "choices": [{
+                    "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": "First reply."},
+                }],
+                "usage": {
+                    "prompt_tokens": 300,
+                    "completion_tokens": 100,
+                    "completion_tokens_details": {"reasoning_tokens": 60},
+                    "cost": 0.0003,
+                },
+            })
+        # Second call omits all token fields (reports cost only)
+        return _json_resp({
+            "model": FAKE_MODEL,
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {"role": "assistant", "content": "Second reply."},
+            }],
+            "usage": {"cost": 0.0002},
+        })
+
+    cache = SnapshotCache()
+    snap = export_sample_snapshot("wall")
+    handle = cache.put(snap)
+    ctrl = LiveWorkbenchController(
+        OpenRouterConfig(api_key=FAKE_KEY, model=FAKE_MODEL, max_usd=5.0),
+        cache,
+        transport=_partial_usage_transport,
+    )
+    _, auth = ctrl.authorize(handle)
+    ctrl.ask(
+        conversation_id=auth["conversation_id"],
+        snapshot_handle=handle,
+        request_id="cov-1",
+        question="First",
+    )
+    _, r2 = ctrl.ask(
+        conversation_id=auth["conversation_id"],
+        snapshot_handle=handle,
+        request_id="cov-2",
+        question="Second",
+    )
+    sp = r2["spending"]
+    assert sp["provider_calls"] == 2
+    assert sp["prompt_tokens"] == 300
+    assert sp["prompt_tokens_calls"] == 1
+    assert sp["completion_tokens"] == 100
+    assert sp["completion_tokens_calls"] == 1
+    assert sp["reasoning_tokens"] == 60
+    assert sp["reasoning_tokens_calls"] == 1
+
+
+
 
 

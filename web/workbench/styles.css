@@ -2301,6 +2301,11 @@ pre.json-dump {
   :root {
     --insp-h: 215px;
   }
+
+  #readout {
+    max-height: 38vh;
+    overflow-y: auto;
+  }
 }
 
 @media (max-height: 660px) {

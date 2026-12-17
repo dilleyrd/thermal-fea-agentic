@@ -349,6 +349,11 @@ async function handleLiveSend(dom) {
       ...ls,
       busy: true,
       activeRequestId: requestId,
+      activeQuestion: question,
+      activeAttachedObj: attachedObj
+        ? { id: attachedObj.id, name: attachedObj.name, kind: attachedObj.kind }
+        : null,
+      activeStartedAt: Date.now(),
       status: "waiting",
       currentQuestion: question,
       messages: nextMessages,
@@ -554,19 +559,85 @@ async function handleLiveStop(dom) {
     _liveAbort.abort();
     _liveAbort = null;
   }
-  store.setState((cur) => ({
-    liveSession: {
-      ...cur.liveSession,
-      busy: false,
-      activeRequestId: null,
-      status: "stopped",
-      messages: [
-        ...cur.liveSession.messages,
-        { who: "notice", text: "Stopped waiting for provider response." },
-      ],
-    },
-    feedVersion: cur.feedVersion + 1,
-  }));
+  const elapsedMs =
+    typeof s.liveSession.activeStartedAt === "number"
+      ? Math.max(0, Date.now() - s.liveSession.activeStartedAt)
+      : null;
+  store.setState((cur) => {
+    const existingTraces = Array.isArray(cur.liveSession.traces) ? cur.liveSession.traces : [];
+    const stoppedTrace =
+      reqId && !existingTraces.some((t) => t.request_id === reqId)
+        ? {
+            request_id: reqId,
+            question:
+              cur.liveSession.activeQuestion ||
+              cur.liveSession.currentQuestion ||
+              "(stopped question)",
+            attached_object: cur.liveSession.activeAttachedObj || null,
+            sample_key: cur.snapshot?.meta?.source?.sample_key || "",
+            model_name: cur.snapshot?.meta?.model_name || "Wall",
+            source_revision: cur.snapshot?.study?.revision ?? null,
+            models_reported: cur.liveSession.model ? [cur.liveSession.model] : [],
+            status: "stopped",
+            termination: "stopped_client_abort",
+            error:
+              "Stopped while waiting for provider response; final server diagnostics were unavailable. Upstream execution or billing may still have occurred.",
+            limit_notice: null,
+            incomplete: true,
+            limits: {
+              max_provider_calls: cur.liveStatus?.config?.max_provider_calls_per_ask ?? 3,
+              max_tool_calls: cur.liveStatus?.config?.max_tool_calls_per_ask ?? 4,
+            },
+            counts: {
+              provider_calls: 0,
+              tool_attempts: 0,
+              tool_succeeded: 0,
+              tool_rejected: 0,
+              tool_skipped: 0,
+            },
+            summary: {
+              provider_time_ms: null,
+              tool_time_ms: null,
+              question_elapsed_ms: elapsedMs,
+              prompt_tokens: null,
+              prompt_tokens_calls: 0,
+              completion_tokens: null,
+              completion_tokens_calls: 0,
+              reasoning_tokens: null,
+              reasoning_tokens_calls: 0,
+              non_reasoning_completion_tokens: null,
+              non_reasoning_calls: 0,
+              cost_usd: null,
+              cost_known_calls: 0,
+              cost_complete: false,
+              cost_approximate: false,
+            },
+            cumulative_input_context: null,
+            invocations: [],
+          }
+        : null;
+    return {
+      liveSession: {
+        ...cur.liveSession,
+        busy: false,
+        activeRequestId: null,
+        activeQuestion: null,
+        activeAttachedObj: null,
+        activeStartedAt: null,
+        status: "stopped",
+        traces: stoppedTrace ? [...existingTraces, stoppedTrace] : existingTraces,
+        messages: [
+          ...cur.liveSession.messages,
+          {
+            who: "notice",
+            text: "Stopped waiting for provider response.",
+            requestId: reqId || null,
+          },
+        ],
+      },
+      feedVersion: cur.feedVersion + 1,
+    };
+  });
   try {
     await postLiveApi("/api/live/stop", reqId ? { request_id: reqId } : {});
   } catch {

@@ -71,6 +71,14 @@ function formatCompactQuestionSummary(trace) {
   const c = trace.counts;
   const lim = trace.limits;
   const sum = trace.summary || {};
+  if (trace.termination === "stopped_client_abort" && c.provider_calls === 0) {
+    const parts = ["Stopped before final server diagnostics"];
+    if (typeof sum.question_elapsed_ms === "number") {
+      parts.push(`${formatDurationMs(sum.question_elapsed_ms)} elapsed`);
+    }
+    parts.push("cost unknown");
+    return parts.join(" · ");
+  }
   const parts = [
     `${c.provider_calls}/${lim.max_provider_calls} model call${c.provider_calls === 1 ? "" : "s"}`,
     `${c.tool_attempts}/${lim.max_tool_calls} tool attempt${c.tool_attempts === 1 ? "" : "s"}`,
@@ -1658,8 +1666,21 @@ function buildLiveSettingsHtml(liveStatus, liveSession) {
       ? `<div class="kv"><span>Key remaining</span><b>${esc(formatUsd(spending.key_remaining_usd))} / ${esc(formatUsd(spending.key_limit_usd))}</b></div>`
       : "";
   const callsCount = Number(spending.provider_calls || 0);
+  const ptKnown =
+    typeof spending.prompt_tokens_calls === "number" ? spending.prompt_tokens_calls : callsCount;
+  const ctKnown =
+    typeof spending.completion_tokens_calls === "number"
+      ? spending.completion_tokens_calls
+      : callsCount;
   const tokensTotal =
-    Number(spending.prompt_tokens || 0) + Number(spending.completion_tokens || 0);
+    (typeof spending.prompt_tokens === "number" ? spending.prompt_tokens : 0) +
+    (typeof spending.completion_tokens === "number" ? spending.completion_tokens : 0);
+  const serverTokText =
+    callsCount > 0 && ptKnown === 0 && ctKnown === 0
+      ? "Unavailable"
+      : callsCount > 0 && (ptKnown < callsCount || ctKnown < callsCount)
+        ? `${formatNumber(tokensTotal, 6)} (partial)`
+        : formatNumber(tokensTotal, 6);
 
   const actions = [];
   if (liveSession?.authorized) {
@@ -1683,7 +1704,7 @@ function buildLiveSettingsHtml(liveStatus, liveSession) {
         <div class="kv"><span>Spending limit</span><b>${esc(capText)}</b></div>
         <div class="kv"><span>Cumulative server spend</span><b>${esc(spendText)}</b></div>
         ${keyRemRow}
-        <div class="kv"><span>Server calls / tokens</span><b>${callsCount} / ${esc(formatNumber(tokensTotal, 6))}</b></div>
+        <div class="kv"><span>Server calls / tokens</span><b>${callsCount} / ${esc(serverTokText)}</b></div>
         <p class="calc-note">
           <b>What leaves this machine:</b> Messages, recent conversation, explicitly attached
           object properties, and read-only tool outputs may reach OpenRouter and its downstream
@@ -1880,7 +1901,10 @@ function renderLiveStudyPane(dom, state) {
       const msgHtml = (liveSession.messages || [])
         .map((m) => {
           if (m.who === "notice") {
-            return `<div class="chat-notice">${esc(m.text)}</div>`;
+            const actLink = m.requestId
+              ? ` <button type="button" class="link" data-action="open-question-activity" data-request-id="${esc(m.requestId)}">Inspect Activity ↗</button>`
+              : "";
+            return `<div class="chat-notice">${esc(m.text)}${actLink}</div>`;
           }
           if (m.who === "user") {
             const attachTag = m.attachedName
@@ -2755,10 +2779,38 @@ function buildQuestionTraceGroupHtml(trace, idx, isOpen) {
           <div class="act-stat"><span>Question elapsed</span><b>${esc(formatDurationMs(sum.question_elapsed_ms))}</b></div>
         </div>
         ${cumCtxHtml}
-        <div class="act-inv-list">${invHtml || '<p class="sub">No provider calls were dispatched for this question.</p>'}</div>
+        <div class="act-inv-list">${
+          invHtml ||
+          (trace.termination === "stopped_client_abort"
+            ? '<p class="sub">Stopped locally while waiting for the server; per-call diagnostics were unavailable and upstream activity may still have occurred.</p>'
+            : '<p class="sub">No provider calls were dispatched for this question.</p>')
+        }</div>
       </div>
     </details>
   `;
+}
+
+function formatServerTokenSummary(spending) {
+  const nCalls = Number(spending.provider_calls || 0);
+  const ptCalls =
+    typeof spending.prompt_tokens_calls === "number" ? spending.prompt_tokens_calls : nCalls;
+  const ctCalls =
+    typeof spending.completion_tokens_calls === "number" ? spending.completion_tokens_calls : nCalls;
+  const rtCalls =
+    typeof spending.reasoning_tokens_calls === "number" ? spending.reasoning_tokens_calls : nCalls;
+  const inStr =
+    nCalls === 0
+      ? "0 input"
+      : `${formatTokWithCoverage(spending.prompt_tokens, ptCalls, nCalls)} input`;
+  const outStr =
+    nCalls === 0
+      ? "0 completion"
+      : `${formatTokWithCoverage(spending.completion_tokens, ctCalls, nCalls)} completion`;
+  const reasonStr =
+    typeof spending.reasoning_tokens === "number" && Number.isFinite(spending.reasoning_tokens)
+      ? ` (${formatTokWithCoverage(spending.reasoning_tokens, rtCalls, nCalls)} reasoning)`
+      : "";
+  return `${inStr} / ${outStr}${reasonStr} tokens`;
 }
 
 export function buildActivityModalContent(
@@ -2775,10 +2827,7 @@ export function buildActivityModalContent(
     const spendText = spending.unknown_charge
       ? "Unknown — reconcile required"
       : formatUsd(typeof spending.spent_usd === "number" ? spending.spent_usd : 0);
-    const totalReasonNote =
-      typeof spending.reasoning_tokens === "number" && Number.isFinite(spending.reasoning_tokens)
-        ? ` (${esc(formatNumber(spending.reasoning_tokens, 6))} reasoning)`
-        : "";
+    const serverTokSummary = formatServerTokenSummary(spending);
 
     if (traces.length > 0) {
       let convCalls = 0;
@@ -2816,7 +2865,7 @@ export function buildActivityModalContent(
           <p>Retrospective per-question execution log (source <b>${esc(revLabel)}</b> unchanged). Private reasoning content, hidden system prompts, and credentials are never recorded or displayed. Inspecting details never re-executes calls.</p>
           <div class="act-scope-bar">
             <div><b>Current conversation:</b> ${traces.length} question(s) · ${convCalls} model call(s) · Reported spend: <b>${esc(convCostText)}</b></div>
-            <div class="sub"><b>Cumulative server total</b> (across resets &amp; sample switches): ${Number(spending.provider_calls || 0)} model call(s) · ${esc(formatNumber(Number(spending.prompt_tokens || 0), 6))} input / ${esc(formatNumber(Number(spending.completion_tokens || 0), 6))} completion${totalReasonNote} tokens · Reported spend: <b>${esc(spendText)}</b></div>
+            <div class="sub"><b>Cumulative server total</b> (across resets &amp; sample switches): ${Number(spending.provider_calls || 0)} model call(s) · ${esc(serverTokSummary)} · Reported spend: <b>${esc(spendText)}</b></div>
           </div>
           <div class="act-groups">${groupsHtml}</div>
         `,
@@ -2885,7 +2934,7 @@ export function buildActivityModalContent(
       title: isFixture ? "Offline fixture activity" : "Live OpenRouter activity",
       html: `
         <p>Retrospective tool and provider operations recorded for this conversation (source <b>${esc(revLabel)}</b> unchanged). Private reasoning content, hidden prompts, and credentials are never recorded or displayed.</p>
-        <p class="sub">Server totals: <b>${Number(spending.provider_calls || 0)}</b> provider call(s) · <b>${esc(formatNumber(Number(spending.prompt_tokens || 0), 6))}</b> input / <b>${esc(formatNumber(Number(spending.completion_tokens || 0), 6))}</b> completion${totalReasonNote} tokens · Reported spend: <b>${esc(spendText)}</b>.</p>
+        <p class="sub">Server totals: <b>${Number(spending.provider_calls || 0)}</b> provider call(s) · ${esc(serverTokSummary)} · Reported spend: <b>${esc(spendText)}</b>.</p>
         <table>
           <tr><th>#</th><th>Operation</th><th>Description &amp; target</th><th>Finish / outcome</th><th>Timing, tokens &amp; cost</th></tr>
           ${rows}

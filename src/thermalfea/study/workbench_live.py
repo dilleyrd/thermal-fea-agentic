@@ -249,8 +249,11 @@ class LiveWorkbenchController:
         self._unknown_charge_reason: str = ""
         self._provider_calls_total: int = 0
         self._prompt_tokens_total: int = 0
+        self._prompt_tokens_calls: int = 0
         self._completion_tokens_total: int = 0
+        self._completion_tokens_calls: int = 0
         self._reasoning_tokens_total: int | None = None
+        self._reasoning_tokens_calls: int = 0
         self._key_limit_usd: float | None = None
         self._key_remaining_usd: float | None = None
 
@@ -278,9 +281,20 @@ class LiveWorkbenchController:
             "unknown_charge": self._unknown_charge,
             "unknown_charge_reason": self._unknown_charge_reason,
             "provider_calls": self._provider_calls_total,
-            "prompt_tokens": self._prompt_tokens_total,
-            "completion_tokens": self._completion_tokens_total,
+            "prompt_tokens": (
+                self._prompt_tokens_total
+                if self._prompt_tokens_calls > 0 or self._provider_calls_total == 0
+                else None
+            ),
+            "prompt_tokens_calls": self._prompt_tokens_calls,
+            "completion_tokens": (
+                self._completion_tokens_total
+                if self._completion_tokens_calls > 0 or self._provider_calls_total == 0
+                else None
+            ),
+            "completion_tokens_calls": self._completion_tokens_calls,
             "reasoning_tokens": self._reasoning_tokens_total,
+            "reasoning_tokens_calls": self._reasoning_tokens_calls,
         }
 
     def status_payload(self, csrf_token: str) -> dict[str, Any]:
@@ -801,10 +815,13 @@ class LiveWorkbenchController:
                     self._provider_calls_total += 1
                     if pt is not None:
                         self._prompt_tokens_total += pt
+                        self._prompt_tokens_calls += 1
                     if ct is not None:
                         self._completion_tokens_total += ct
+                        self._completion_tokens_calls += 1
                     if rt is not None:
                         self._reasoning_tokens_total = (self._reasoning_tokens_total or 0) + rt
+                        self._reasoning_tokens_calls += 1
                     if turn.cost_usd is None:
                         turn_cost_usd = None
                         self._unknown_charge = True
@@ -1530,10 +1547,63 @@ def make_offline_fixture_transport(*, delay_s: float = 0.0) -> HttpTransport:
                 "usage": custom_usage or usage,
             })
 
-        # 0A. 2B.2 Step 3: Independent verification of 250 W estimate (Section C recovery trace)
+        def _extract_wall_temps(
+            wall_res: dict[str, Any],
+            base: dict[str, Any],
+        ) -> tuple[float, float, float]:
+            """Derive (T_left_K, T_right_K, abs_dT_K) from real tool outputs (WB-15)."""
+            bcs = wall_res.get("fixed_temperatures") or []
+            if len(bcs) >= 2 and bcs[0].get("T_K") is not None and bcs[1].get("T_K") is not None:
+                t_left = float(bcs[0]["T_K"])
+                t_right = float(bcs[1]["T_K"])
+                return t_left, t_right, abs(t_left - t_right)
+            prof = base.get("profile_T_K") or []
+            if len(prof) >= 2:
+                t_left = float(prof[0])
+                t_right = float(prof[-1])
+                return t_left, t_right, abs(t_left - t_right)
+            return 400.0, 300.0, 100.0
+
+        is_asymmetric_ctx = "sample=wall_asymmetric" in user_content or (
+            "wall_asymmetric" in user_content
+        )
+
+        # 0A. 2B.2 Step 3: Reference-wall equivalent-resistance verification (Section C fixture)
         if "independently verify" in q_lower or (
             "verify" in q_lower and "250" in q_lower and "tool" in q_lower
         ):
+            # Restrict reference-specific 250 W / h=500 recovery script strictly to Reference wall
+            if is_asymmetric_ctx:
+                comp_res = next((r for r in tool_results if "calculation_id" in r), None)
+                wall_res = next(
+                    (r for r in tool_results if r.get("scope") == "wall_summary"), None
+                )
+                if comp_res is None or wall_res is None:
+                    return _reply_tools([("inspect_wall", {}), ("compare_joint", {})])
+                base = comp_res.get("baseline") or {}
+                parts_list = wall_res.get("parts") or []
+                p0 = parts_list[0] if len(parts_list) > 0 else {}
+                t_l, t_r, dt_wall = _extract_wall_temps(wall_res, base)
+                r_left = float(base.get("R_left_K_W") or 0.0)
+                r_tot = float(base.get("R_total_K_W") or 1.0)
+                q_base = float(base.get("Q_W") or 0.0)
+                r_tot_2x = r_tot + r_left
+                q_2x = dt_wall / r_tot_2x if r_tot_2x > 0 else 0.0
+                return _reply_text(
+                    f"The active sample is **{wall_res.get('model_name', 'Asymmetric wall')}** "
+                    f"(`{t_l:g} K → {t_r:g} K`, `ΔT = {dt_wall:g} K`), not the Reference wall "
+                    "(`400 K → 300 K`).\n\n"
+                    f"- **Source baseline (tool):** `Q = {q_base:.2f} W`, "
+                    f"`R_total = {r_tot:.3f} K/W`, joint temperature drop "
+                    f"`{float(base.get('dT_joint_K') or 0.0):.2f} K`.\n"
+                    f"- **Doubling `{p0.get('name', 'HotSlab')}`** from "
+                    f"`{float(p0.get('width_m') or 0.0) * 1000:g} mm` to "
+                    f"`{float(p0.get('width_m') or 0.0) * 2000:g} mm` (agent-derived) gives "
+                    f"`R_total = {r_tot_2x:.3f} K/W` and **`Q = {q_2x:.2f} W`**, not `250 W`.\n\n"
+                    "Switch to **Reference wall** to run the `250 W` / `h = 500 W/(m²·K)` "
+                    "equivalent-resistance demonstration."
+                )
+
             # Call 1 (1,488 in / 154 out / 112 reasoning / $0.0009): inspect_wall + bad joint_id
             if not tool_results:
                 return _reply_tools(
@@ -1586,36 +1656,68 @@ def make_offline_fixture_transport(*, delay_s: float = 0.0) -> HttpTransport:
             # Call 3 (3,352 in / 890 out / 230 reasoning / $0.0035): Markdown comparison
             base = trial_res.get("baseline") or {}
             hyp = trial_res.get("hypothetical") or {}
-            q_base = base.get("Q_W", 333.33)
-            q_hyp = hyp.get("Q_W", 250.0)
-            dt_base = base.get("dT_joint_K", 33.33)
-            dt_hyp = hyp.get("dT_joint_K", 50.0)
-            r_base = base.get("R_total_K_W", 0.30)
-            r_hyp = hyp.get("R_total_K_W", 0.40)
+            q_base = float(base.get("Q_W") or 0.0)
+            q_hyp = float(hyp.get("Q_W") or 0.0)
+            dt_base = float(base.get("dT_joint_K") or 0.0)
+            dt_hyp = float(hyp.get("dT_joint_K") or 0.0)
+            r_base = float(base.get("R_total_K_W") or 0.0)
+            r_hyp = float(hyp.get("R_total_K_W") or 0.0)
+            r_left = float(base.get("R_left_K_W") or 0.0)
+            r_right = float(base.get("R_right_K_W") or 0.0)
+            r_joint_base = float(base.get("R_joint_K_W") or 0.0)
+            r_joint_hyp = float(hyp.get("R_joint_K_W") or 0.0)
+            t_l, t_r, dt_wall = _extract_wall_temps(wall_res or {}, base)
+            r_der = r_base + r_left
+            q_der = dt_wall / r_der if r_der > 0 else 0.0
+            dt_der = q_der * r_joint_base
+            pct_der = ((q_der - q_base) / q_base * 100.0) if q_base else 0.0
+            pct_hyp = float(trial_res.get("heat_rate_change_pct") or 0.0)
+            sgn = 1.0 if t_l >= t_r else -1.0
+            t_jl_der = t_l - sgn * q_der * (2.0 * r_left)
+            t_jr_der = t_r + sgn * q_der * r_right
+            t_jl_base = float(base.get("T_left_joint_K") or 0.0)
+            t_jr_base = float(base.get("T_right_joint_K") or 0.0)
+            t_jl_hyp = float(hyp.get("T_left_joint_K") or 0.0)
+            t_jr_hyp = float(hyp.get("T_right_joint_K") or 0.0)
+            parts_list = (wall_res or {}).get("parts") or []
+            p0_w = (parts_list[0] if parts_list else {}).get("width_m") or 0.01
+            p1_w = (parts_list[1] if len(parts_list) > 1 else {}).get("width_m") or 0.01
+            w0_mm = float(p0_w) * 1000.0
+            w1_mm = float(p1_w) * 1000.0
+            h_base = float(base.get("h_W_m2K") or 1000.0)
+            h_hyp = float(hyp.get("h_W_m2K") or 500.0)
             return _reply_text(
                 "### Equivalent total-resistance verification\n\n"
                 "ThermalFEA's read-only `compare_joint` tool cannot change slab thickness "
                 "directly, so I ran an **equivalent joint conductance trial** at "
-                "`h = 500 W/(m²·K)` on the unchanged **10 mm + 10 mm** wall. Adding "
-                "`0.10 K/W` at the joint reproduces the same total series resistance "
-                "(`R_total = 0.40 K/W`) as doubling `HotSlab` from `10 mm` to `20 mm`.\n\n"
-                "| Quantity | Source wall (tool baseline) | Double HotSlab 20 mm (derived) "
-                "| Equivalent joint trial h = 500 (tool) |\n"
+                f"`h = {h_hyp:,.0f} W/(m²·K)` on the unchanged **{w0_mm:g} mm + "
+                f"{w1_mm:g} mm** wall. Adding `{r_left:.2f} K/W` at the joint reproduces "
+                f"the same total series resistance (`R_total = {r_der:.2f} K/W`) as "
+                f"doubling `HotSlab` from `{w0_mm:g} mm` to `{2.0 * w0_mm:g} mm`.\n\n"
+                "| Quantity | Source wall (tool baseline) | Double HotSlab "
+                f"{2.0 * w0_mm:g} mm (derived) "
+                f"| Equivalent joint trial h = {h_hyp:g} (tool) |\n"
                 "| --- | --- | --- | --- |\n"
-                "| HotSlab thickness | 10 mm | 20 mm (hypothetical) | 10 mm (unchanged) |\n"
-                "| Joint conductance `h` | 1,000 W/(m²·K) | 1,000 W/(m²·K) | 500 W/(m²·K) |\n"
-                f"| Total resistance `R` | {r_base:.2f} K/W | 0.40 K/W | {r_hyp:.2f} K/W |\n"
-                f"| Heat rate `Q` | {q_base:.2f} W | 250.00 W (-25.0%) | {q_hyp:.2f} W (-25.0%) |\n"
-                f"| Joint temperature drop | {dt_base:.2f} K | 25.00 K (derived) "
+                f"| HotSlab thickness | {w0_mm:g} mm | {2.0 * w0_mm:g} mm (hypothetical) "
+                f"| {w0_mm:g} mm (unchanged) |\n"
+                f"| Joint conductance `h` | {h_base:,.0f} W/(m²·K) | {h_base:,.0f} W/(m²·K) "
+                f"| {h_hyp:,.0f} W/(m²·K) |\n"
+                f"| Total resistance `R` | {r_base:.2f} K/W | {r_der:.2f} K/W | {r_hyp:.2f} K/W |\n"
+                f"| Heat rate `Q` | {q_base:.2f} W | {q_der:.2f} W ({pct_der:+.1f}%) "
+                f"| {q_hyp:.2f} W ({pct_hyp:+.1f}%) |\n"
+                f"| Joint temperature drop | {dt_base:.2f} K | {dt_der:.2f} K (derived) "
                 f"| {dt_hyp:.2f} K (tool) |\n"
-                "| Joint temperatures | 366.67 K → 333.33 K | 350.00 K → 325.00 K (derived) "
-                "| 375.00 K → 325.00 K (tool) |\n\n"
+                f"| Joint temperatures | {t_jl_base:.2f} K → {t_jr_base:.2f} K "
+                f"| {t_jl_der:.2f} K → {t_jr_der:.2f} K (derived) "
+                f"| {t_jl_hyp:.2f} K → {t_jr_hyp:.2f} K (tool) |\n\n"
                 "**What transfers vs. what does not:**\n"
-                "- **Transfers:** Total wall resistance (`0.40 K/W`) and steady heat rate "
-                "(`Q = ΔT/R = 250.00 W`, `-25.0%`) match under 1D series conduction.\n"
-                "- **Does not transfer:** The **joint temperature drop** is **50.00 K** in the "
-                "`h = 500` tool trial (`R_joint = 0.20 K/W`), whereas the hypothetical **20 mm "
-                "HotSlab** keeps `R_joint = 0.10 K/W` and has a derived **25.00 K** drop.\n"
+                f"- **Transfers:** Total wall resistance (`{r_hyp:.2f} K/W`) and steady heat "
+                f"rate (`Q = ΔT/R = {q_hyp:.2f} W`, `{pct_hyp:+.1f}%`) match under 1D series "
+                "conduction.\n"
+                f"- **Does not transfer:** The **joint temperature drop** is **{dt_hyp:.2f} K** "
+                f"in the `h = {h_hyp:g}` tool trial (`R_joint = {r_joint_hyp:.2f} K/W`), whereas "
+                f"the hypothetical **{2.0 * w0_mm:g} mm HotSlab** keeps "
+                f"`R_joint = {r_joint_base:.2f} K/W` and has a derived **{dt_der:.2f} K** drop.\n"
                 "- **Limitation:** This cross-check uses the same 1D series-resistance model "
                 "and is **not** an independent finite-element (FEM) verification or a geometry "
                 "edit; the source wall remains unchanged.",
@@ -1628,35 +1730,70 @@ def make_offline_fixture_transport(*, delay_s: float = 0.0) -> HttpTransport:
                 },
             )
 
-        # 0B. 2B.2 Step 2: Hypothetical doubled HotSlab (baseline tool + agent derivation)
+        # 0B. 2B.2 Step 2: Hypothetical doubled HotSlab (derived dynamically from tool results!)
         if ("twice as thick" in q_lower or "double" in q_lower) and "hotslab" in q_lower:
             comp_res = next((r for r in tool_results if "calculation_id" in r), None)
             wall_res = next((r for r in tool_results if r.get("scope") == "wall_summary"), None)
             if comp_res is None or wall_res is None:
                 return _reply_tools([("inspect_wall", {}), ("compare_joint", {})])
             base = comp_res.get("baseline") or {}
-            q_base = base.get("Q_W", 333.33)
-            dt_base = base.get("dT_joint_K", 33.33)
-            r_base = base.get("R_total_K_W", 0.30)
+            parts_list = wall_res.get("parts") or []
+            p0 = parts_list[0] if len(parts_list) > 0 else {}
+            p1 = parts_list[1] if len(parts_list) > 1 else {}
+            joint = wall_res.get("joint") or {}
+            w0_mm = float(p0.get("width_m") or 0.01) * 1000.0
+            w1_mm = float(p1.get("width_m") or 0.01) * 1000.0
+            k0 = float(p0.get("k_W_mK") or 10.0)
+            hj = float(joint.get("conductance_W_m2K") or 1000.0)
+            aj = float(joint.get("area_m2") or 0.01)
+            t_l, t_r, dt_wall = _extract_wall_temps(wall_res, base)
+            q_base = float(base.get("Q_W") or 0.0)
+            dt_base = float(base.get("dT_joint_K") or 0.0)
+            r_left = float(base.get("R_left_K_W") or 0.0)
+            r_right = float(base.get("R_right_K_W") or 0.0)
+            r_joint = float(base.get("R_joint_K_W") or 0.0)
+            r_base = float(base.get("R_total_K_W") or 0.0)
+            r_left_new = 2.0 * r_left
+            r_new = r_base + r_left
+            q_new = dt_wall / r_new if r_new > 0 else 0.0
+            pct_drop = ((q_base - q_new) / q_base * 100.0) if q_base else 0.0
+            dt_new = q_new * r_joint
+            sgn = 1.0 if t_l >= t_r else -1.0
+            t_jl_new = t_l - sgn * q_new * r_left_new
+            t_jr_new = t_r + sgn * q_new * r_right
+            uncov = wall_res.get("uncovered_exteriors") or {}
+            seg_count = int(uncov.get("segment_count") or 0)
+            edge_note = (
+                f"\n- **Boundary assumption:** Like the baseline, this 1D estimate assumes zero "
+                f"heat flux on the unassigned top edge ({seg_count} segments; implicit `q = 0`, "
+                "not explicitly assigned insulation)."
+                if seg_count > 0
+                else ""
+            )
             return _reply_text(
-                "### Hypothetical doubled HotSlab thickness (10 mm → 20 mm)\n\n"
+                f"### Hypothetical doubled {p0.get('name', 'HotSlab')} thickness "
+                f"({w0_mm:g} mm → {2.0 * w0_mm:g} mm)\n\n"
                 "ThermalFEA's read-only tools cannot change slab geometry, so the linked "
-                "calculation below covers only the **unchanged 10 mm + 10 mm source baseline** "
-                f"(`Q = {q_base:.2f} W`, `R_total = {r_base:.2f} K/W`, joint temperature drop "
-                f"`{dt_base:.2f} K`).\n\n"
-                "**Agent-derived 1D estimate for a 20 mm HotSlab** (holding `k = 10 W/(m·K)`, "
-                "`A = 0.010 m²`, `h = 1,000 W/(m²·K)`, and `400 K / 300 K` faces):\n"
-                "- `HotSlab` resistance doubles from `0.10 K/W` to `0.20 K/W`, raising total "
-                "resistance `R_total` from `0.30 K/W` to `0.40 K/W`.\n"
-                "- Steady heat rate drops by **25.0%**, from `333.33 W` to **250.00 W** "
-                "(`Q = 100 K / 0.40 K/W`).\n"
-                "- Joint temperature drop falls from `33.33 K` to **25.00 K** "
-                "(`350.00 K → 325.00 K`, since `R_joint` stays `0.10 K/W`).\n\n"
-                "Note: These 20 mm values are **agent-derived** from the inspected baseline "
-                "parameters; the source model in Model Explorer remains `10 mm`."
+                f"calculation below covers only the **unchanged {w0_mm:g} mm + {w1_mm:g} mm "
+                f"source baseline** (`Q = {q_base:.2f} W`, `R_total = {r_base:.3f} K/W`, "
+                f"joint temperature drop `{dt_base:.2f} K`).\n\n"
+                f"**Agent-derived 1D estimate for a {2.0 * w0_mm:g} mm "
+                f"{p0.get('name', 'HotSlab')}** (holding `k = {k0:g} W/(m·K)`, "
+                f"`A = {aj:.3f} m²`, `h = {hj:,.0f} W/(m²·K)`, and "
+                f"`{t_l:g} K / {t_r:g} K` faces, `ΔT = {dt_wall:g} K`):\n"
+                f"- `{p0.get('name', 'HotSlab')}` resistance doubles from `{r_left:.3f} K/W` to "
+                f"`{r_left_new:.3f} K/W`, raising total resistance `R_total` from "
+                f"`{r_base:.3f} K/W` to `{r_new:.3f} K/W`.\n"
+                f"- Steady heat rate drops by **{pct_drop:.1f}%**, from `{q_base:.2f} W` to "
+                f"**{q_new:.2f} W** (`Q = {dt_wall:g} K / {r_new:.3f} K/W`).\n"
+                f"- Joint temperature drop falls from `{dt_base:.2f} K` to **{dt_new:.2f} K** "
+                f"(`{t_jl_new:.2f} K → {t_jr_new:.2f} K`, since `R_joint` stays "
+                f"`{r_joint:.3f} K/W`).{edge_note}\n\n"
+                f"Note: These {2.0 * w0_mm:g} mm values are **agent-derived** from the inspected "
+                f"baseline parameters; the source model in Model Explorer remains `{w0_mm:g} mm`."
             )
 
-        # 0C. 2B.2 Step 1: Baseline wall summary formatted as a clean Markdown table
+        # 0C. 2B.2 Step 1: Baseline wall summary formatted as a clean Markdown table (WB-15)
         if "table" in q_lower and "baseline" in q_lower:
             comp_res = next((r for r in tool_results if "calculation_id" in r), None)
             wall_res = next((r for r in tool_results if r.get("scope") == "wall_summary"), None)
@@ -1667,25 +1804,35 @@ def make_offline_fixture_transport(*, delay_s: float = 0.0) -> HttpTransport:
             p0 = parts_list[0] if len(parts_list) > 0 else {}
             p1 = parts_list[1] if len(parts_list) > 1 else {}
             joint = wall_res.get("joint") or {}
-            k0 = p0.get("k_W_mK", 10)
-            k1 = p1.get("k_W_mK", 10)
-            hj = joint.get("conductance_W_m2K", 1000)
-            aj = joint.get("area_m2", 0.01)
+            k0 = float(p0.get("k_W_mK") or 0.0)
+            k1 = float(p1.get("k_W_mK") or 0.0)
+            hj = float(joint.get("conductance_W_m2K") or 0.0)
+            aj = float(joint.get("area_m2") or 0.0)
+            t_l, t_r, dt_wall = _extract_wall_temps(wall_res, base)
+            uncov = wall_res.get("uncovered_exteriors") or {}
+            seg_count = int(uncov.get("segment_count") or 0)
+            assume_line = (
+                f"\n- **Boundary assumption:** Assumes zero flux along the unassigned top edge "
+                f"({seg_count} segments; implicit `q = 0`, not assigned insulation)."
+                if seg_count > 0
+                else ""
+            )
             return _reply_text(
                 f"### Baseline {wall_res.get('model_name', 'Wall')} summary\n\n"
                 "Steady 1D series conduction (`Q = ΔT/R`) across the unchanged source wall:\n\n"
                 "| Component | Dimensions / parameter | Resistance `R` |\n"
                 "| --- | --- | --- |\n"
-                f"| {p0.get('name', 'HotSlab')} | {p0.get('width_m', 0.01) * 1000:g} mm · "
-                f"`k = {k0:g} W/(m·K)` | {base.get('R_left_K_W', 0.1):.3f} K/W |\n"
+                f"| {p0.get('name', 'HotSlab')} | {float(p0.get('width_m') or 0.0) * 1000:g} mm · "
+                f"`k = {k0:g} W/(m·K)` | {float(base.get('R_left_K_W') or 0.0):.3f} K/W |\n"
                 f"| {joint.get('name', 'Joint')} | `h = {hj:,.0f} W/(m²·K)` · "
-                f"`A = {aj:.3f} m²` | {base.get('R_joint_K_W', 0.1):.3f} K/W |\n"
-                f"| {p1.get('name', 'ColdSlab')} | {p1.get('width_m', 0.01) * 1000:g} mm · "
-                f"`k = {k1:g} W/(m·K)` | {base.get('R_right_K_W', 0.1):.3f} K/W |\n"
-                f"| **Total wall** | **400 K → 300 K** (ΔT = 100 K) | "
-                f"**{base.get('R_total_K_W', 0.3):.3f} K/W** |\n\n"
-                f"- **Heat rate:** `{base.get('Q_W', 333.33):.2f} W`\n"
-                f"- **Joint temperature drop:** `{base.get('dT_joint_K', 33.33):.2f} K`"
+                f"`A = {aj:.3f} m²` | {float(base.get('R_joint_K_W') or 0.0):.3f} K/W |\n"
+                f"| {p1.get('name', 'ColdSlab')} | {float(p1.get('width_m') or 0.0) * 1000:g} mm · "
+                f"`k = {k1:g} W/(m·K)` | {float(base.get('R_right_K_W') or 0.0):.3f} K/W |\n"
+                f"| **Total wall** | **{t_l:g} K → {t_r:g} K** (ΔT = {dt_wall:g} K) | "
+                f"**{float(base.get('R_total_K_W') or 0.0):.3f} K/W** |\n\n"
+                f"- **Heat rate:** `{float(base.get('Q_W') or 0.0):.2f} W`\n"
+                f"- **Joint temperature drop:** `{float(base.get('dT_joint_K') or 0.0):.2f} K`"
+                f"{assume_line}"
             )
 
         # 1. Read-only / write / solve request -> direct explanation, zero tool calls
