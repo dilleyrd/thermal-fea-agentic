@@ -1598,6 +1598,11 @@ function buildLiveSettingsHtml(liveStatus, liveSession) {
     typeof cfg.max_usd === "number" && Number.isFinite(cfg.max_usd)
       ? formatUsd(cfg.max_usd)
       : "Not set";
+  const maxOutText =
+    typeof cfg.max_output_tokens === "number" && Number.isFinite(cfg.max_output_tokens)
+      ? formatNumber(cfg.max_output_tokens, 6)
+      : "4,096";
+  const effortText = cfg.reasoning_effort ? String(cfg.reasoning_effort) : "Provider default";
   const spendText = spending.unknown_charge
     ? "Unknown — reconcile required"
     : formatUsd(typeof spending.spent_usd === "number" ? spending.spent_usd : 0);
@@ -1625,6 +1630,8 @@ function buildLiveSettingsHtml(liveStatus, liveSession) {
       <div class="live-settings-body">
         <div class="kv"><span>Model ID</span><b class="mono">${esc(modelText)}</b></div>
         <div class="kv"><span>API key</span><b>${esc(keyText)}</b></div>
+        <div class="kv"><span>Max output tokens</span><b>${esc(maxOutText)}</b></div>
+        <div class="kv"><span>Reasoning effort</span><b>${esc(effortText)}</b></div>
         <div class="kv"><span>Spending limit</span><b>${esc(capText)}</b></div>
         <div class="kv"><span>Reported spend</span><b>${esc(spendText)}</b></div>
         ${keyRemRow}
@@ -1785,6 +1792,7 @@ function renderLiveStudyPane(dom, state) {
           <p class="card-copy">
             Model: <span class="mono">${esc(cfg.model || "Not configured")}</span><br>
             Active wall: <b>${esc(sampleLabel)}</b> (${esc(revLabel)}, read-only)<br>
+            Max output tokens: <b>${esc(typeof cfg.max_output_tokens === "number" ? formatNumber(cfg.max_output_tokens, 6) : "4,096")}</b> · Reasoning effort: <b>${esc(cfg.reasoning_effort || "Provider default")}</b><br>
             Spending limit: <b>${esc(typeof cfg.max_usd === "number" ? formatUsd(cfg.max_usd) : "Not set")}</b>
           </p>
           <p class="card-copy">
@@ -1844,6 +1852,9 @@ function renderLiveStudyPane(dom, state) {
           }
           const calcs = Array.isArray(m.calculations) ? m.calculations : [];
           const calcHtml = calcs.map(buildLiveCalcCardHtml).join("");
+          const truncHtml = m.truncationNotice
+            ? `<div class="truncation-note" role="status">${esc(m.truncationNotice)}</div>`
+            : "";
           const noCalcHtml =
             calcs.length === 0 && m.status !== "stopped" && m.status !== "refusal"
               ? '<div class="no-calc-note">No new ThermalFEA calculation ran for this reply · Model text only (unverified)</div>'
@@ -1856,6 +1867,7 @@ function renderLiveStudyPane(dom, state) {
             ${badge}
             <div class="chat-text">${esc(m.text)}</div>
             ${calcHtml}
+            ${truncHtml}
             ${noCalcHtml}
           </div>`;
         })
@@ -2383,6 +2395,8 @@ export function buildActivityModalContent(
     const spendText = spending.unknown_charge
       ? "Unknown — reconcile required"
       : formatUsd(typeof spending.spent_usd === "number" ? spending.spent_usd : 0);
+    const fmtTok = (v) =>
+      typeof v === "number" && Number.isFinite(v) ? formatNumber(v, 6) : "Unavailable";
     const rows = items.length
       ? items
           .map((item, idx) => {
@@ -2399,23 +2413,55 @@ export function buildActivityModalContent(
               typeof item.cost_usd === "number" && Number.isFinite(item.cost_usd)
                 ? formatUsd(item.cost_usd)
                 : "Unknown";
+            const finishReason = item.finish_reason || item.outcome || "unknown";
+            const finishCls =
+              finishReason === "length"
+                ? "pill-implicit"
+                : finishReason === "error" || finishReason === "content_filter" || finishReason === "refusal"
+                  ? "pill-warn"
+                  : "pill-unavail";
+            const maxOut =
+              typeof item.max_output_tokens === "number" && Number.isFinite(item.max_output_tokens)
+                ? formatNumber(item.max_output_tokens, 6)
+                : "Unavailable";
+            const utilStr =
+              typeof item.output_utilization_pct === "number" &&
+              Number.isFinite(item.output_utilization_pct)
+                ? `${item.output_utilization_pct.toFixed(1)}%`
+                : "Unavailable";
+            const hasReason =
+              typeof item.reasoning_tokens === "number" && Number.isFinite(item.reasoning_tokens);
+            const hasNonReason =
+              typeof item.non_reasoning_completion_tokens === "number" &&
+              Number.isFinite(item.non_reasoning_completion_tokens);
+            const reasonLine = hasReason
+              ? `Reasoning: ${fmtTok(item.reasoning_tokens)} · Non-reasoning: ${hasNonReason ? fmtTok(item.non_reasoning_completion_tokens) : "Unavailable"}`
+              : "Reasoning: Unavailable · Non-reasoning: Unavailable";
             return `<tr>
               <td>${idx + 1}</td>
               <td><span class="pill ${isFixture ? "pill-fixture" : "pill-live"}">Provider</span></td>
               <td>${esc(item.description || "Model call")}<br><small class="mono">${esc(item.model || cfg.model || "")}</small></td>
-              <td><span class="pill pill-unavail">${esc(item.outcome || "stop")}</span></td>
-              <td>${esc(String(item.elapsed_ms ?? 0))} ms<br><small>${Number(item.prompt_tokens || 0)} in / ${Number(item.completion_tokens || 0)} out · ${esc(costStr)}</small></td>
+              <td><span class="pill ${finishCls}">${esc(finishReason)}</span></td>
+              <td>
+                ${esc(String(item.elapsed_ms ?? 0))} ms · ${esc(costStr)}<br>
+                <small>Input: ${esc(fmtTok(item.prompt_tokens))} · Output: ${esc(fmtTok(item.completion_tokens))} / ${esc(maxOut)} (${esc(utilStr)})</small><br>
+                <small>${esc(reasonLine)}</small>
+              </td>
             </tr>`;
           })
           .join("")
       : '<tr><td colspan="5" class="sub">No provider or tool calls recorded in this live conversation yet.</td></tr>';
+    const totalReasonNote =
+      typeof spending.reasoning_tokens === "number" && Number.isFinite(spending.reasoning_tokens)
+        ? ` (${esc(formatNumber(spending.reasoning_tokens, 6))} reasoning)`
+        : "";
     return {
       title: isFixture ? "Offline fixture activity" : "Live OpenRouter activity",
       html: `
-        <p>Retrospective tool and provider operations recorded for this conversation (source <b>${esc(revLabel)}</b> unchanged). Private reasoning, hidden prompts, and credentials are never recorded or displayed.</p>
-        <p class="sub">Server totals: <b>${Number(spending.provider_calls || 0)}</b> provider call(s) · <b>${Number(spending.prompt_tokens || 0)}</b> prompt / <b>${Number(spending.completion_tokens || 0)}</b> completion tokens · Reported spend: <b>${esc(spendText)}</b>.</p>
+        <p>Retrospective tool and provider operations recorded for this conversation (source <b>${esc(revLabel)}</b> unchanged). Private reasoning content, hidden prompts, and credentials are never recorded or displayed.</p>
+        <p class="sub">Server totals: <b>${Number(spending.provider_calls || 0)}</b> provider call(s) · <b>${esc(formatNumber(Number(spending.prompt_tokens || 0), 6))}</b> input / <b>${esc(formatNumber(Number(spending.completion_tokens || 0), 6))}</b> completion${totalReasonNote} tokens · Reported spend: <b>${esc(spendText)}</b>.</p>
         <table>
-          <tr><th>#</th><th>Operation</th><th>Description &amp; target</th><th>Outcome</th><th>Timing &amp; usage</th></tr>
+          <tr><th>#</th><th>Operation</th><th>Description &amp; target</th><th>Finish / outcome</th><th>Timing, tokens &amp; cost</th></tr>
           ${rows}
         </table>
       `,

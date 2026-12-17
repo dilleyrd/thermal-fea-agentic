@@ -26,12 +26,15 @@ The header badge, mode tab, and consent card clearly label this mode **`Offline 
 
 ### C. Live OpenRouter mode (only when you explicitly authorize a live session)
 
-Set three environment variables in the current PowerShell session before starting the server:
+Set the required environment variables (and optional output-token / reasoning controls) in the current PowerShell session before starting the server:
 
 ```powershell
 $env:OPENROUTER_API_KEY = "sk-or-v1-..."
-$env:THERMALFEA_OPENROUTER_MODEL = "openai/gpt-4o-mini"   # or your chosen tool-capable model ID
-$env:THERMALFEA_OPENROUTER_MAX_USD = "1.00"               # positive USD ceiling for this server
+$env:THERMALFEA_OPENROUTER_MODEL = "anthropic/claude-opus-5.5"   # or your chosen tool-capable model ID
+$env:THERMALFEA_OPENROUTER_MAX_USD = "1.00"                      # positive USD ceiling for this server
+# Optional inference tuning (defaults: 4096 max output tokens; provider default reasoning):
+# $env:THERMALFEA_OPENROUTER_MAX_OUTPUT_TOKENS = "4096"          # integer in [256, 32768]
+# $env:THERMALFEA_OPENROUTER_REASONING_EFFORT = "medium"         # none | minimal | low | medium | high | xhigh
 .\.venv\Scripts\python.exe -m thermalfea.study.workbench --sample wall --serve
 ```
 
@@ -41,11 +44,19 @@ Live mode stays disabled and makes **zero** outbound requests (not even a key ch
 
 ## 2. Settings and safe credential handling
 
-| Environment variable | Purpose |
-|---|---|
-| `OPENROUTER_API_KEY` | Dedicated OpenRouter inference key read in Python only; never sent to the browser, logs, errors, or Git. |
-| `THERMALFEA_OPENROUTER_MODEL` | Single owner-selected OpenRouter model ID for the session (restart the server to change it). |
-| `THERMALFEA_OPENROUTER_MAX_USD` | Positive USD ceiling enforced by the local server and compared against the key's cap. |
+| Environment variable | Required? | Purpose |
+|---|---|---|
+| `OPENROUTER_API_KEY` | Yes | Dedicated OpenRouter inference key read in Python only; never sent to the browser, logs, errors, or Git. |
+| `THERMALFEA_OPENROUTER_MODEL` | Yes | Single owner-selected OpenRouter model ID for the session (restart the server to change it). |
+| `THERMALFEA_OPENROUTER_MAX_USD` | Yes | Positive USD ceiling enforced by the local server and compared against the key's cap. |
+| `THERMALFEA_OPENROUTER_MAX_OUTPUT_TOKENS` | Optional | Positive integer in **`256..32768`** (default **`4096`**). Reasoning models bill internal reasoning tokens out of `max_tokens`, so higher limits prevent mid-explanation truncation (`finish_reason="length"`). |
+| `THERMALFEA_OPENROUTER_REASONING_EFFORT` | Optional | Unified OpenRouter `reasoning.effort` level (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`). When unset, ThermalFEA omits `reasoning` from requests so the model uses its provider default. |
+
+**Observability and truncation diagnostics:**
+
+- The effective `Max output tokens` and `Reasoning effort` settings are shown in **Live settings & spending** and on the consent card.
+- **Activity ↗** records per-provider-call model ID, input tokens, completion tokens vs. max output tokens (with utilization %), reasoning and non-reasoning completion tokens when reported by OpenRouter (`usage.completion_tokens_details.reasoning_tokens`), elapsed time, reported cost, and finish reason—without ever exposing or persisting actual reasoning content. Unavailable counts are shown as `Unavailable`, never `0`.
+- If a response ends with `finish_reason="length"`, ThermalFEA preserves any completed engineering calculations, does not auto-retry, and displays the configured limit and reported token/reasoning usage so you can adjust `THERMALFEA_OPENROUTER_MAX_OUTPUT_TOKENS` or `THERMALFEA_OPENROUTER_REASONING_EFFORT`.
 
 **Safe key practices:**
 

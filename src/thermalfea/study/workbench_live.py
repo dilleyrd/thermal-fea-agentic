@@ -22,7 +22,6 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .openrouter_adapter import (
-    DEFAULT_MAX_OUTPUT_TOKENS,
     DEFAULT_TIMEOUT_S,
     OPENROUTER_API_BASE,
     HttpTransport,
@@ -153,6 +152,50 @@ class _Conversation:
     next_calc_seq: int = 1
 
 
+def _build_truncation_notice(
+    *,
+    max_output_tokens: int,
+    completion_tokens: int | None,
+    utilization_pct: float | None,
+    reasoning_tokens: int | None,
+    non_reasoning_tokens: int | None,
+    reasoning_effort: str | None,
+) -> str:
+    """Build an actionable diagnostic explanation when ``finish_reason == 'length'``."""
+    if completion_tokens is not None:
+        util_str = f" ({utilization_pct:.1f}%)" if utilization_pct is not None else ""
+        used_part = (
+            f"used {completion_tokens:,} of {max_output_tokens:,} max output tokens{util_str}"
+        )
+    else:
+        used_part = (
+            f"hit the {max_output_tokens:,} max output token limit "
+            "(completion token count unavailable)"
+        )
+
+    if reasoning_tokens is not None:
+        vis_part = (
+            f", {non_reasoning_tokens:,} non-reasoning"
+            if non_reasoning_tokens is not None
+            else ""
+        )
+        reason_part = f" including {reasoning_tokens:,} reasoning tokens{vis_part}"
+    else:
+        reason_part = " (reasoning-token usage not reported)"
+
+    effort_hint = (
+        f" or lower THERMALFEA_OPENROUTER_REASONING_EFFORT (currently {reasoning_effort!r})"
+        if reasoning_effort
+        else " or set a lower THERMALFEA_OPENROUTER_REASONING_EFFORT"
+    )
+    return (
+        f"Response truncated (finish_reason=length): {used_part}{reason_part}. "
+        f"Increase THERMALFEA_OPENROUTER_MAX_OUTPUT_TOKENS{effort_hint} and restart "
+        "for longer explanations; completed calculations were preserved and no automatic "
+        "retry was attempted."
+    )
+
+
 class LiveWorkbenchController:
     """Server-owned Live OpenRouter state, consent, spending ledger, and ask loop."""
 
@@ -163,13 +206,17 @@ class LiveWorkbenchController:
         *,
         transport: HttpTransport = stdlib_https_transport,
         timeout_s: float = DEFAULT_TIMEOUT_S,
-        max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
+        max_output_tokens: int | None = None,
     ) -> None:
         self._config = config
         self._cache = snapshot_cache
         self._transport = transport
         self._timeout_s = timeout_s
-        self._max_output_tokens = max_output_tokens
+        self._max_output_tokens = (
+            int(max_output_tokens)
+            if max_output_tokens is not None
+            else int(config.max_output_tokens)
+        )
         self._lock = threading.Lock()
         self._conv: _Conversation | None = None
 
@@ -180,6 +227,7 @@ class LiveWorkbenchController:
         self._provider_calls_total: int = 0
         self._prompt_tokens_total: int = 0
         self._completion_tokens_total: int = 0
+        self._reasoning_tokens_total: int | None = None
         self._key_limit_usd: float | None = None
         self._key_remaining_usd: float | None = None
 
@@ -209,6 +257,7 @@ class LiveWorkbenchController:
             "provider_calls": self._provider_calls_total,
             "prompt_tokens": self._prompt_tokens_total,
             "completion_tokens": self._completion_tokens_total,
+            "reasoning_tokens": self._reasoning_tokens_total,
         }
 
     def status_payload(self, csrf_token: str) -> dict[str, Any]:
@@ -582,6 +631,7 @@ class LiveWorkbenchController:
                         turn_messages,
                         TOOL_SCHEMAS,
                         max_tokens=self._max_output_tokens,
+                        reasoning_effort=self._config.reasoning_effort,
                         timeout_s=self._timeout_s,
                         transport=self._transport,
                     )
@@ -612,15 +662,28 @@ class LiveWorkbenchController:
 
                 actual_model = turn.model or model_id
                 turn_elapsed_s += turn.elapsed_s
-                pt = int(turn.usage.get("prompt_tokens") or 0)
-                ct = int(turn.usage.get("completion_tokens") or 0)
-                turn_prompt_tokens += pt
-                turn_completion_tokens += ct
+                pt_raw = turn.usage.get("prompt_tokens")
+                ct_raw = turn.usage.get("completion_tokens")
+                rt_raw = turn.usage.get("reasoning_tokens")
+                nrt_raw = turn.usage.get("non_reasoning_completion_tokens")
+                util_pct = turn.usage.get("output_utilization_pct")
+                pt = int(pt_raw) if isinstance(pt_raw, int) else None
+                ct = int(ct_raw) if isinstance(ct_raw, int) else None
+                rt = int(rt_raw) if isinstance(rt_raw, int) else None
+                nrt = int(nrt_raw) if isinstance(nrt_raw, int) else None
+                if pt is not None:
+                    turn_prompt_tokens += pt
+                if ct is not None:
+                    turn_completion_tokens += ct
 
                 with self._lock:
                     self._provider_calls_total += 1
-                    self._prompt_tokens_total += pt
-                    self._completion_tokens_total += ct
+                    if pt is not None:
+                        self._prompt_tokens_total += pt
+                    if ct is not None:
+                        self._completion_tokens_total += ct
+                    if rt is not None:
+                        self._reasoning_tokens_total = (self._reasoning_tokens_total or 0) + rt
                     if turn.cost_usd is None:
                         turn_cost_usd = None
                         self._unknown_charge = True
@@ -637,6 +700,7 @@ class LiveWorkbenchController:
                         if turn_cost_usd is not None:
                             turn_cost_usd += turn.cost_usd
 
+                finish_reason = (turn.finish_reason or "").strip().lower()
                 activity.append({
                     "kind": "provider",
                     "model": actual_model,
@@ -645,10 +709,15 @@ class LiveWorkbenchController:
                         if turn.tool_calls
                         else "Generated response"
                     ),
-                    "outcome": turn.finish_reason or "ok",
+                    "finish_reason": finish_reason or "unknown",
+                    "outcome": finish_reason or "unknown",
                     "elapsed_ms": round(turn.elapsed_s * 1000.0, 1),
                     "prompt_tokens": pt,
                     "completion_tokens": ct,
+                    "reasoning_tokens": rt,
+                    "non_reasoning_completion_tokens": nrt,
+                    "max_output_tokens": self._max_output_tokens,
+                    "output_utilization_pct": util_pct,
                     "cost_usd": turn.cost_usd,
                 })
 
@@ -677,10 +746,13 @@ class LiveWorkbenchController:
                 usage_summary = {
                     "prompt_tokens": turn_prompt_tokens,
                     "completion_tokens": turn_completion_tokens,
+                    "reasoning_tokens": rt,
+                    "non_reasoning_completion_tokens": nrt,
+                    "max_output_tokens": self._max_output_tokens,
+                    "output_utilization_pct": util_pct,
                     "cost_usd": turn_cost_usd,
                     "elapsed_ms": round(turn_elapsed_s * 1000.0, 1),
                 }
-                finish_reason = (turn.finish_reason or "").strip().lower()
 
                 # WB-11: Explicitly distinguish refusal, provider error, truncation, and success.
                 if finish_reason in ("content_filter", "refusal"):
@@ -767,11 +839,28 @@ class LiveWorkbenchController:
                                 "before completing the answer."
                             )
                         )
+                    trunc_notice = _build_truncation_notice(
+                        max_output_tokens=self._max_output_tokens,
+                        completion_tokens=ct,
+                        utilization_pct=util_pct,
+                        reasoning_tokens=rt,
+                        non_reasoning_tokens=nrt,
+                        reasoning_effort=self._config.reasoning_effort,
+                    )
                     return 200, {
                         "ok": True,
                         "status": "partial",
                         "termination": "length",
                         "truncated": True,
+                        "truncation_notice": trunc_notice,
+                        "truncation": {
+                            "max_output_tokens": self._max_output_tokens,
+                            "completion_tokens": ct,
+                            "output_utilization_pct": util_pct,
+                            "reasoning_tokens": rt,
+                            "non_reasoning_completion_tokens": nrt,
+                            "reasoning_effort": self._config.reasoning_effort,
+                        },
                         "request_id": request_id,
                         "conversation_id": conversation_id,
                         "text": partial_text,

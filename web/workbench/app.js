@@ -487,6 +487,7 @@ async function handleLiveSend(dom) {
         status: data.status || "answer_ready",
         termination: data.termination || null,
         truncated: Boolean(data.truncated),
+        truncationNotice: data.truncation_notice || null,
         text: replyText,
         calculations: returnedCalcs,
         hasNewCalculation,

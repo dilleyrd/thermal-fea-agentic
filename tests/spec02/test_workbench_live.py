@@ -20,10 +20,12 @@ import pytest
 from thermalfea import api
 from thermalfea.study import open_study
 from thermalfea.study.openrouter_adapter import (
+    DEFAULT_MAX_OUTPUT_TOKENS,
     OPENROUTER_API_BASE,
     OpenRouterConfig,
     OpenRouterError,
     check_key_limits,
+    load_openrouter_config,
 )
 from thermalfea.study.samples import SAMPLES, build_two_slab_wall
 from thermalfea.study.workbench import (
@@ -1351,4 +1353,368 @@ def test_wb14_byok_usage_variants_and_honest_message() -> None:
             check_key_limits(FAKE_KEY, 5.0, transport=_t)
         assert exc_info.value.code == "byok_not_supported"
         assert "workspace" in str(exc_info.value).lower()
+
+
+# ---------------------------------------------------------------------------
+# 8. Increment 2B.1 — Output Tokens, Reasoning Effort, Observability & Truncation
+# ---------------------------------------------------------------------------
+
+
+def test_2b1_config_validation_output_tokens_and_reasoning_effort() -> None:
+    """Validate DEFAULT_MAX_OUTPUT_TOKENS=4096 and optional 2B.1 env variables."""
+    assert DEFAULT_MAX_OUTPUT_TOKENS == 4096
+    base_env = {
+        "OPENROUTER_API_KEY": FAKE_KEY,
+        "THERMALFEA_OPENROUTER_MODEL": FAKE_MODEL,
+        "THERMALFEA_OPENROUTER_MAX_USD": "2.50",
+    }
+
+    # Unset optional settings -> 4096 default and reasoning_effort=None
+    cfg_default = load_openrouter_config(base_env)
+    assert cfg_default.configured is True
+    assert cfg_default.max_output_tokens == 4096
+    assert cfg_default.reasoning_effort is None
+    pub = cfg_default.public_summary()
+    assert pub["max_output_tokens"] == 4096
+    assert pub["reasoning_effort"] is None
+    assert FAKE_KEY not in json.dumps(pub)
+
+    # Valid explicit settings (case-insensitive reasoning effort)
+    cfg_custom = load_openrouter_config({
+        **base_env,
+        "THERMALFEA_OPENROUTER_MAX_OUTPUT_TOKENS": "8192",
+        "THERMALFEA_OPENROUTER_REASONING_EFFORT": "MEDIUM",
+    })
+    assert cfg_custom.configured is True
+    assert cfg_custom.max_output_tokens == 8192
+    assert cfg_custom.reasoning_effort == "medium"
+
+    # Reject invalid output token values (non-integer, out-of-range)
+    for bad_tok in ("0", "-10", "128", "65536", "4096.5", "abc"):
+        cfg_bad = load_openrouter_config({
+            **base_env,
+            "THERMALFEA_OPENROUTER_MAX_OUTPUT_TOKENS": bad_tok,
+        })
+        assert cfg_bad.configured is False, f"expected rejection for tokens={bad_tok!r}"
+        assert any("MAX_OUTPUT_TOKENS" in r for r in cfg_bad.missing_reasons())
+
+    # Reject invalid reasoning effort values
+    for bad_effort in ("ultra", "on", "true", "123"):
+        cfg_bad_e = load_openrouter_config({
+            **base_env,
+            "THERMALFEA_OPENROUTER_REASONING_EFFORT": bad_effort,
+        })
+        assert cfg_bad_e.configured is False, f"expected rejection for effort={bad_effort!r}"
+        assert any("REASONING_EFFORT" in r for r in cfg_bad_e.missing_reasons())
+
+
+def test_2b1_reasoning_effort_wire_omission_and_inclusion() -> None:
+    """Omit 'reasoning' when unset; send {'effort': level} and max_tokens when set."""
+    cache = SnapshotCache()
+    snap = export_sample_snapshot("wall")
+    handle = cache.put(snap)
+
+    def _capture_request(cfg: OpenRouterConfig) -> dict[str, Any]:
+        sent: list[dict[str, Any]] = []
+
+        def _t(method, url, headers, body, timeout_s):
+            if method == "GET":
+                return _good_key_resp()
+            sent.append(json.loads((body or b"{}").decode("utf-8")))
+            return _json_resp({
+                "model": cfg.model,
+                "choices": [{
+                    "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": "OK."},
+                }],
+                "usage": {"prompt_tokens": 60, "completion_tokens": 12, "cost": 0.0001},
+            })
+
+        ctrl = LiveWorkbenchController(cfg, cache, transport=_t)
+        _, auth = ctrl.authorize(handle)
+        st, _ = ctrl.ask(
+            conversation_id=auth["conversation_id"],
+            snapshot_handle=handle,
+            request_id="req-wire",
+            question="Hi",
+        )
+        assert st == 200 and len(sent) == 1
+        return sent[0]
+
+    # Default: max_tokens=4096, no 'reasoning' key at all
+    req_default = _capture_request(
+        OpenRouterConfig(api_key=FAKE_KEY, model=FAKE_MODEL, max_usd=5.0)
+    )
+    assert req_default["max_tokens"] == 4096
+    assert "reasoning" not in req_default
+
+    # Configured: custom max_tokens + reasoning.effort
+    req_custom = _capture_request(
+        OpenRouterConfig(
+            api_key=FAKE_KEY,
+            model=FAKE_MODEL,
+            max_usd=5.0,
+            max_output_tokens=2048,
+            reasoning_effort="low",
+        )
+    )
+    assert req_custom["max_tokens"] == 2048
+    assert req_custom["reasoning"] == {"effort": "low"}
+
+
+def test_2b1_observability_reasoning_present_absent_and_zero() -> None:
+    """Distinguish reported reasoning tokens, explicit zero, and unavailable metadata."""
+    cache = SnapshotCache()
+    snap = export_sample_snapshot("wall")
+    handle = cache.put(snap)
+
+    # A. Reasoning tokens reported (320 of 400 completion tokens) + private reasoning text excluded
+    def _t_with_reasoning(method, url, headers, body, timeout_s):
+        if method == "GET":
+            return _good_key_resp()
+        return _json_resp({
+            "model": "anthropic/claude-opus-5.5",
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {
+                    "role": "assistant",
+                    "content": "Done.",
+                    "reasoning": "SECRET_REASONING_NEVER_SHOWN",
+                },
+            }],
+            "usage": {
+                "prompt_tokens": 150,
+                "completion_tokens": 400,
+                "total_tokens": 550,
+                "completion_tokens_details": {"reasoning_tokens": 320},
+                "cost": 0.0012,
+            },
+        })
+
+    ctrl_a = LiveWorkbenchController(
+        OpenRouterConfig(
+            api_key=FAKE_KEY,
+            model="anthropic/claude-opus-5.5",
+            max_usd=5.0,
+            max_output_tokens=4096,
+        ),
+        cache,
+        transport=_t_with_reasoning,
+    )
+    _, auth_a = ctrl_a.authorize(handle)
+    st_a, r_a = ctrl_a.ask(
+        conversation_id=auth_a["conversation_id"],
+        snapshot_handle=handle,
+        request_id="req-obs-a",
+        question="Hello",
+    )
+    assert st_a == 200
+    act_a = r_a["activity"][0]
+    assert act_a["model"] == "anthropic/claude-opus-5.5"
+    assert act_a["prompt_tokens"] == 150
+    assert act_a["completion_tokens"] == 400
+    assert act_a["reasoning_tokens"] == 320
+    assert act_a["non_reasoning_completion_tokens"] == 80
+    assert act_a["max_output_tokens"] == 4096
+    assert act_a["output_utilization_pct"] == pytest.approx(9.8, abs=0.05)
+    assert act_a["elapsed_ms"] >= 0.0
+    assert act_a["cost_usd"] == pytest.approx(0.0012)
+    assert act_a["finish_reason"] == "stop"
+    assert r_a["spending"]["reasoning_tokens"] == 320
+    assert "SECRET_REASONING_NEVER_SHOWN" not in json.dumps(r_a)
+
+    # B. Reasoning metadata absent -> None (distinct from 0!)
+    def _t_no_reasoning(method, url, headers, body, timeout_s):
+        if method == "GET":
+            return _good_key_resp()
+        return _json_resp({
+            "model": FAKE_MODEL,
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {"role": "assistant", "content": "Done."},
+            }],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 50, "cost": 0.0002},
+        })
+
+    ctrl_b = LiveWorkbenchController(
+        OpenRouterConfig(api_key=FAKE_KEY, model=FAKE_MODEL, max_usd=5.0),
+        cache,
+        transport=_t_no_reasoning,
+    )
+    _, auth_b = ctrl_b.authorize(handle)
+    st_b, r_b = ctrl_b.ask(
+        conversation_id=auth_b["conversation_id"],
+        snapshot_handle=handle,
+        request_id="req-obs-b",
+        question="Hello",
+    )
+    assert st_b == 200
+    act_b = r_b["activity"][0]
+    assert act_b["reasoning_tokens"] is None
+    assert act_b["non_reasoning_completion_tokens"] is None
+    assert act_b["output_utilization_pct"] == pytest.approx(1.2, abs=0.05)
+    assert r_b["spending"]["reasoning_tokens"] is None
+
+    # C. Explicit reasoning_tokens=0 is distinct from None
+    def _t_zero_reasoning(method, url, headers, body, timeout_s):
+        if method == "GET":
+            return _good_key_resp()
+        return _json_resp({
+            "model": FAKE_MODEL,
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {"role": "assistant", "content": "Done."},
+            }],
+            "usage": {
+                "prompt_tokens": 100,
+                "completion_tokens": 50,
+                "completion_tokens_details": {"reasoning_tokens": 0},
+                "cost": 0.0002,
+            },
+        })
+
+    ctrl_c = LiveWorkbenchController(
+        OpenRouterConfig(api_key=FAKE_KEY, model=FAKE_MODEL, max_usd=5.0),
+        cache,
+        transport=_t_zero_reasoning,
+    )
+    _, auth_c = ctrl_c.authorize(handle)
+    st_c, r_c = ctrl_c.ask(
+        conversation_id=auth_c["conversation_id"],
+        snapshot_handle=handle,
+        request_id="req-obs-c",
+        question="Hello",
+    )
+    assert st_c == 200
+    act_c = r_c["activity"][0]
+    assert act_c["reasoning_tokens"] == 0
+    assert act_c["non_reasoning_completion_tokens"] == 50
+    assert r_c["spending"]["reasoning_tokens"] == 0
+
+
+def test_2b1_truncation_diagnostics_preserve_calculations_and_no_retry() -> None:
+    """Reproduce 700-token truncation with/without reasoning tokens; verify no auto-retry."""
+    cache = SnapshotCache()
+    snap = export_sample_snapshot("wall")
+    handle = cache.put(snap)
+
+    # 1. Tool call succeeds, final explanation truncates at 700/700 with 610 reasoning tokens
+    calls = {"n": 0}
+
+    def _t_trunc_reasoning(method, url, headers, body, timeout_s):
+        if method == "GET":
+            return _good_key_resp()
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return _json_resp({
+                "model": "anthropic/claude-opus-5.5",
+                "choices": [{
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [{
+                            "id": "call_t1",
+                            "type": "function",
+                            "function": {
+                                "name": "compare_joint",
+                                "arguments": '{"h_W_m2K": 2000}',
+                            },
+                        }],
+                    },
+                }],
+                "usage": {
+                    "prompt_tokens": 200,
+                    "completion_tokens": 120,
+                    "completion_tokens_details": {"reasoning_tokens": 80},
+                    "cost": 0.0008,
+                },
+            })
+        return _json_resp({
+            "model": "anthropic/claude-opus-5.5",
+            "choices": [{
+                "finish_reason": "length",
+                "message": {
+                    "role": "assistant",
+                    "content": "Doubling conductance raises heat loss by 20% because",
+                },
+            }],
+            "usage": {
+                "prompt_tokens": 350,
+                "completion_tokens": 700,
+                "completion_tokens_details": {"reasoning_tokens": 610},
+                "cost": 0.0025,
+            },
+        })
+
+    ctrl = LiveWorkbenchController(
+        OpenRouterConfig(
+            api_key=FAKE_KEY,
+            model="anthropic/claude-opus-5.5",
+            max_usd=5.0,
+            max_output_tokens=700,
+            reasoning_effort="high",
+        ),
+        cache,
+        transport=_t_trunc_reasoning,
+    )
+    _, auth = ctrl.authorize(handle)
+    st, r = ctrl.ask(
+        conversation_id=auth["conversation_id"],
+        snapshot_handle=handle,
+        request_id="req-trunc-1",
+        question="Would doubling h reduce heat loss?",
+    )
+    assert st == 200
+    assert calls["n"] == 2  # No automatic retry!
+    assert r["status"] == "partial"
+    assert r["termination"] == "length"
+    assert r["truncated"] is True
+    assert len(r["calculations"]) == 1
+    assert r["calculations"][0]["primary"]["Q_W"] == pytest.approx(400.0)
+    assert r["truncation"]["max_output_tokens"] == 700
+    assert r["truncation"]["completion_tokens"] == 700
+    assert r["truncation"]["output_utilization_pct"] == pytest.approx(100.0)
+    assert r["truncation"]["reasoning_tokens"] == 610
+    assert r["truncation"]["non_reasoning_completion_tokens"] == 90
+    notice = r["truncation_notice"]
+    assert "700 of 700" in notice
+    assert "100.0%" in notice
+    assert "610 reasoning tokens" in notice
+    assert "90 non-reasoning" in notice
+    assert "THERMALFEA_OPENROUTER_MAX_OUTPUT_TOKENS" in notice
+    assert "THERMALFEA_OPENROUTER_REASONING_EFFORT" in notice
+
+    # 2. Truncation without reasoning_tokens reported -> explicitly states not reported (not 0)
+    def _t_trunc_no_rt(method, url, headers, body, timeout_s):
+        if method == "GET":
+            return _good_key_resp()
+        return _json_resp({
+            "model": FAKE_MODEL,
+            "choices": [{
+                "finish_reason": "length",
+                "message": {"role": "assistant", "content": "Cut off answer"},
+            }],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 512, "cost": 0.0004},
+        })
+
+    ctrl2 = LiveWorkbenchController(
+        OpenRouterConfig(
+            api_key=FAKE_KEY, model=FAKE_MODEL, max_usd=5.0, max_output_tokens=512
+        ),
+        cache,
+        transport=_t_trunc_no_rt,
+    )
+    _, auth2 = ctrl2.authorize(handle)
+    st2, r2 = ctrl2.ask(
+        conversation_id=auth2["conversation_id"],
+        snapshot_handle=handle,
+        request_id="req-trunc-2",
+        question="Explain the wall",
+    )
+    assert st2 == 200
+    assert r2["truncation"]["reasoning_tokens"] is None
+    assert "reasoning-token usage not reported" in r2["truncation_notice"]
+    assert "512 of 512" in r2["truncation_notice"]
+
 

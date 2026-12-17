@@ -5,9 +5,14 @@ Uses only the Python standard library (``urllib.request``) behind an injectable
 with zero remote network traffic and zero credentials.
 
 Environment settings (read in Python only; never returned to the browser):
-  - ``OPENROUTER_API_KEY``: dedicated non-resetting, capped standard key (no BYOK).
+  - ``OPENROUTER_API_KEY``: dedicated non-resetting, capped standard key.
   - ``THERMALFEA_OPENROUTER_MODEL``: single owner-configured OpenRouter model ID.
   - ``THERMALFEA_OPENROUTER_MAX_USD``: positive USD spending ceiling for this server.
+  - ``THERMALFEA_OPENROUTER_MAX_OUTPUT_TOKENS`` (optional): integer in [256, 32768]
+    (default 4096).
+  - ``THERMALFEA_OPENROUTER_REASONING_EFFORT`` (optional): OpenRouter unified
+    ``reasoning.effort`` level (``none``, ``minimal``, ``low``, ``medium``, ``high``,
+    ``xhigh``); omitted from requests when unset.
 """
 
 from __future__ import annotations
@@ -17,6 +22,7 @@ import datetime as _dt
 import json
 import math
 import os
+import re
 import socket
 import time
 import urllib.error
@@ -27,7 +33,17 @@ from typing import Any
 
 OPENROUTER_API_BASE = "https://openrouter.ai/api/v1"
 DEFAULT_TIMEOUT_S = 45.0
-DEFAULT_MAX_OUTPUT_TOKENS = 700
+DEFAULT_MAX_OUTPUT_TOKENS = 4096
+MIN_MAX_OUTPUT_TOKENS = 256
+MAX_MAX_OUTPUT_TOKENS = 32768
+VALID_REASONING_EFFORTS: tuple[str, ...] = (
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+)
 
 #: Outbound transport: (method, url, headers, body, timeout_s) -> (status, headers, body)
 HttpTransport = Callable[
@@ -58,16 +74,30 @@ class OpenRouterConfig:
     api_key: str | None
     model: str | None
     max_usd: float | None
+    max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS
+    reasoning_effort: str | None = None
+    config_errors: tuple[str, ...] = ()
     is_fixture: bool = False
 
     @property
     def configured(self) -> bool:
+        valid_tokens = (
+            isinstance(self.max_output_tokens, int)
+            and not isinstance(self.max_output_tokens, bool)
+            and MIN_MAX_OUTPUT_TOKENS <= self.max_output_tokens <= MAX_MAX_OUTPUT_TOKENS
+        )
+        valid_effort = (
+            self.reasoning_effort is None or self.reasoning_effort in VALID_REASONING_EFFORTS
+        )
         return bool(
             self.api_key
             and self.model
             and self.max_usd is not None
             and math.isfinite(self.max_usd)
             and self.max_usd > 0.0
+            and valid_tokens
+            and valid_effort
+            and not self.config_errors
         )
 
     def missing_reasons(self) -> list[str]:
@@ -78,6 +108,24 @@ class OpenRouterConfig:
             reasons.append("THERMALFEA_OPENROUTER_MODEL is not set")
         if self.max_usd is None or not math.isfinite(self.max_usd) or self.max_usd <= 0.0:
             reasons.append("THERMALFEA_OPENROUTER_MAX_USD must be a positive USD amount")
+        if (
+            not isinstance(self.max_output_tokens, int)
+            or isinstance(self.max_output_tokens, bool)
+            or not (MIN_MAX_OUTPUT_TOKENS <= self.max_output_tokens <= MAX_MAX_OUTPUT_TOKENS)
+        ):
+            reasons.append(
+                f"THERMALFEA_OPENROUTER_MAX_OUTPUT_TOKENS must be an integer between "
+                f"{MIN_MAX_OUTPUT_TOKENS} and {MAX_MAX_OUTPUT_TOKENS}"
+            )
+        if (
+            self.reasoning_effort is not None
+            and self.reasoning_effort not in VALID_REASONING_EFFORTS
+        ):
+            allowed = ", ".join(VALID_REASONING_EFFORTS)
+            reasons.append(f"THERMALFEA_OPENROUTER_REASONING_EFFORT must be one of: {allowed}")
+        for err in self.config_errors:
+            if err not in reasons:
+                reasons.append(err)
         return reasons
 
     def public_summary(self) -> dict[str, Any]:
@@ -87,6 +135,8 @@ class OpenRouterConfig:
             "key_present": bool(self.api_key),
             "model": self.model or "",
             "max_usd": self.max_usd,
+            "max_output_tokens": self.max_output_tokens,
+            "reasoning_effort": self.reasoning_effort,
             "is_fixture": self.is_fixture,
             "missing_reasons": self.missing_reasons(),
         }
@@ -106,10 +156,45 @@ def load_openrouter_config(env: dict[str, str] | None = None) -> OpenRouterConfi
                 max_usd = val
         except ValueError:
             max_usd = None
+
+    errors: list[str] = []
+    max_output_tokens = DEFAULT_MAX_OUTPUT_TOKENS
+    raw_out_tokens = str(src.get("THERMALFEA_OPENROUTER_MAX_OUTPUT_TOKENS") or "").strip()
+    if raw_out_tokens:
+        if re.fullmatch(r"\d+", raw_out_tokens):
+            parsed_toks = int(raw_out_tokens)
+            if MIN_MAX_OUTPUT_TOKENS <= parsed_toks <= MAX_MAX_OUTPUT_TOKENS:
+                max_output_tokens = parsed_toks
+            else:
+                errors.append(
+                    f"THERMALFEA_OPENROUTER_MAX_OUTPUT_TOKENS must be an integer between "
+                    f"{MIN_MAX_OUTPUT_TOKENS} and {MAX_MAX_OUTPUT_TOKENS}"
+                )
+        else:
+            errors.append(
+                f"THERMALFEA_OPENROUTER_MAX_OUTPUT_TOKENS must be a positive integer between "
+                f"{MIN_MAX_OUTPUT_TOKENS} and {MAX_MAX_OUTPUT_TOKENS}"
+            )
+
+    reasoning_effort: str | None = None
+    raw_effort = str(src.get("THERMALFEA_OPENROUTER_REASONING_EFFORT") or "").strip().lower()
+    if raw_effort:
+        if raw_effort in VALID_REASONING_EFFORTS:
+            reasoning_effort = raw_effort
+        else:
+            allowed = ", ".join(VALID_REASONING_EFFORTS)
+            errors.append(
+                f"THERMALFEA_OPENROUTER_REASONING_EFFORT={raw_effort!r} is invalid; "
+                f"use one of: {allowed}"
+            )
+
     return OpenRouterConfig(
         api_key=raw_key or None,
         model=raw_model or None,
         max_usd=max_usd,
+        max_output_tokens=max_output_tokens,
+        reasoning_effort=reasoning_effort,
+        config_errors=tuple(errors),
         is_fixture=False,
     )
 
@@ -369,20 +454,24 @@ def chat_completion(
     tools: list[dict[str, Any]],
     *,
     max_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
+    reasoning_effort: str | None = None,
     timeout_s: float = DEFAULT_TIMEOUT_S,
     transport: HttpTransport = stdlib_https_transport,
 ) -> ChatTurn:
     """Execute one non-streaming OpenRouter Chat Completions turn with tools."""
     url = f"{OPENROUTER_API_BASE}/chat/completions"
-    body_obj = {
+    effective_max_tokens = int(max_tokens)
+    body_obj: dict[str, Any] = {
         "model": model,
         "messages": messages,
         "tools": tools,
         "tool_choice": "auto",
-        "max_tokens": int(max_tokens),
+        "max_tokens": effective_max_tokens,
         "temperature": 0.2,
         "stream": False,
     }
+    if reasoning_effort is not None:
+        body_obj["reasoning"] = {"effort": reasoning_effort}
     body_bytes = json.dumps(body_obj, allow_nan=False).encode("utf-8")
 
     t0 = time.perf_counter()
@@ -583,16 +672,54 @@ def chat_completion(
             assistant_message[reasoning_key] = copy.deepcopy(msg[reasoning_key])
 
     usage_raw = payload.get("usage")
-    usage: dict[str, Any] = {}
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    total_tokens: int | None = None
+    reasoning_tokens: int | None = None
     cost_usd: float | None = None
     if isinstance(usage_raw, dict):
-        for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
-            if _is_finite_number(usage_raw.get(key)):
-                usage[key] = int(usage_raw[key])
+        raw_pt = usage_raw.get("prompt_tokens")
+        if _is_finite_number(raw_pt) and float(raw_pt) >= 0.0:
+            prompt_tokens = int(raw_pt)
+        raw_ct = usage_raw.get("completion_tokens")
+        if _is_finite_number(raw_ct) and float(raw_ct) >= 0.0:
+            completion_tokens = int(raw_ct)
+        raw_tt = usage_raw.get("total_tokens")
+        if _is_finite_number(raw_tt) and float(raw_tt) >= 0.0:
+            total_tokens = int(raw_tt)
+        comp_details = usage_raw.get("completion_tokens_details")
+        if isinstance(comp_details, dict):
+            raw_rt = comp_details.get("reasoning_tokens")
+            if _is_finite_number(raw_rt) and float(raw_rt) >= 0.0:
+                reasoning_tokens = int(raw_rt)
         raw_cost = usage_raw.get("cost")
         if _is_finite_number(raw_cost) and float(raw_cost) >= 0.0:
             cost_usd = float(raw_cost)
-            usage["cost_usd"] = cost_usd
+
+    non_reasoning_tokens: int | None = (
+        completion_tokens - reasoning_tokens
+        if (
+            completion_tokens is not None
+            and reasoning_tokens is not None
+            and completion_tokens >= reasoning_tokens
+        )
+        else None
+    )
+    output_util_pct: float | None = (
+        round((completion_tokens / effective_max_tokens) * 100.0, 1)
+        if (completion_tokens is not None and effective_max_tokens > 0)
+        else None
+    )
+    usage: dict[str, Any] = {
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": total_tokens,
+        "reasoning_tokens": reasoning_tokens,
+        "non_reasoning_completion_tokens": non_reasoning_tokens,
+        "max_output_tokens": effective_max_tokens,
+        "output_utilization_pct": output_util_pct,
+        "cost_usd": cost_usd,
+    }
 
     resp_model = str(payload.get("model") or model)
     return ChatTurn(

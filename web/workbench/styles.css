@@ -387,6 +387,17 @@ small,
   line-height: 1.35;
 }
 
+.truncation-note {
+  margin-top: 7px;
+  padding: 6px 9px;
+  border-radius: 6px;
+  background: #fff9ec;
+  border: 1px solid #ecc67a;
+  color: #7c4500;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
 .stop-btn {
   padding: 2px 9px !important;
   font-size: 12px !important;

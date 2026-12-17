@@ -27,6 +27,7 @@ import {
   validateConductanceInput,
 } from "../../web/workbench/assistant_demo.js";
 import {
+  buildActivityModalContent,
   buildMethodModalContent,
   renderStudyPane,
   resetPanelRenderCache,
@@ -817,4 +818,162 @@ test("WB-11 & WB-13: live renderer flags unverified prose without calculations a
   // WB-14: Live settings disclosure documents workspace-level BYOK limitation accurately
   const actionText = dom.action.innerHTML.replace(/\s+/g, " ");
   assert.ok(actionText.includes("dedicated OpenRouter account or workspace without configured BYOK"));
+});
+
+test("2B.1: Live settings, Activity observability, and truncation diagnostics distinguish unavailable from zero", () => {
+  const snap = makeWallSnapshot();
+  const fakeEl = () => ({
+    innerHTML: "",
+    textContent: "",
+    hidden: false,
+    className: "",
+    disabled: false,
+    placeholder: "",
+    title: "",
+    scrollTop: 0,
+    scrollHeight: 0,
+    classList: {
+      toggle() {},
+      add() {},
+      remove() {},
+    },
+    querySelector() {
+      return null;
+    },
+    querySelectorAll() {
+      return [];
+    },
+  });
+  const dom = {
+    rightTitle: fakeEl(),
+    rightDemoPill: fakeEl(),
+    activityBtn: fakeEl(),
+    action: fakeEl(),
+    chatFeed: fakeEl(),
+    studyScroll: fakeEl(),
+    assistantDock: fakeEl(),
+    dockStatus: fakeEl(),
+    dockStatusText: fakeEl(),
+    stopBtn: fakeEl(),
+    returnReviewBtn: fakeEl(),
+    askInput: fakeEl(),
+    sendBtn: fakeEl(),
+    examplesBtn: fakeEl(),
+    attachChip: fakeEl(),
+    rightScroll: fakeEl(),
+  };
+
+  const liveStatus = {
+    config: {
+      configured: true,
+      key_present: true,
+      model: "anthropic/claude-opus-5.5",
+      max_usd: 2.0,
+      max_output_tokens: 4096,
+      reasoning_effort: "medium",
+      is_fixture: false,
+    },
+    spending: {
+      spent_usd: 0.0033,
+      provider_calls: 2,
+      prompt_tokens: 550,
+      completion_tokens: 820,
+      reasoning_tokens: 610,
+    },
+  };
+  const liveSession = {
+    authorized: true,
+    conversationId: "conv-2b1",
+    model: "anthropic/claude-opus-5.5",
+    status: "partial",
+    busy: false,
+    currentQuestion: "Would doubling h reduce heat loss?",
+    messages: [
+      {
+        who: "assistant",
+        status: "partial",
+        termination: "length",
+        truncated: true,
+        truncationNotice:
+          "Response truncated (finish_reason=length): used 700 of 700 max output tokens (100.0%) including 610 reasoning tokens, 90 non-reasoning.",
+        text: "Doubling conductance raises heat loss because",
+        calculations: [],
+        hasNewCalculation: false,
+      },
+    ],
+    calculationsById: new Map(),
+    activeCalcId: null,
+    activity: [
+      {
+        kind: "provider",
+        model: "anthropic/claude-opus-5.5",
+        description: "Generated response",
+        finish_reason: "length",
+        outcome: "length",
+        elapsed_ms: 1420.5,
+        prompt_tokens: 350,
+        completion_tokens: 700,
+        reasoning_tokens: 610,
+        non_reasoning_completion_tokens: 90,
+        max_output_tokens: 700,
+        output_utilization_pct: 100.0,
+        cost_usd: 0.0025,
+      },
+      {
+        kind: "provider",
+        model: "openai/non-reasoning-test",
+        description: "Generated response",
+        finish_reason: "stop",
+        outcome: "stop",
+        elapsed_ms: 210.0,
+        prompt_tokens: 200,
+        completion_tokens: 120,
+        reasoning_tokens: null,
+        non_reasoning_completion_tokens: null,
+        max_output_tokens: 4096,
+        output_utilization_pct: 2.9,
+        cost_usd: null,
+      },
+    ],
+    error: null,
+  };
+
+  resetPanelRenderCache();
+  renderStudyPane(dom, {
+    snapshot: snap,
+    index: null,
+    tempUnit: "K",
+    assistantMode: "live",
+    demo: null,
+    liveStatus,
+    liveSession,
+    feedVersion: 1,
+  });
+
+  // Live settings & spending displays effective max output tokens and reasoning effort
+  assert.ok(dom.action.innerHTML.includes("Max output tokens"));
+  assert.ok(dom.action.innerHTML.includes("4,096"));
+  assert.ok(dom.action.innerHTML.includes("Reasoning effort"));
+  assert.ok(dom.action.innerHTML.includes("medium"));
+  // Truncation diagnostic rendered inside assistant bubble
+  assert.ok(dom.chatFeed.innerHTML.includes("truncation-note"));
+  assert.ok(dom.chatFeed.innerHTML.includes("610 reasoning tokens"));
+
+  // Activity modal reports all 10 observability fields and keeps unavailable distinct from 0
+  const actModal = buildActivityModalContent(null, snap, {
+    assistantMode: "live",
+    liveSession,
+    liveStatus,
+  });
+  assert.ok(actModal.html.includes("anthropic/claude-opus-5.5"));
+  assert.ok(actModal.html.includes("1420.5 ms"));
+  assert.ok(actModal.html.includes("$0.0025"));
+  assert.ok(actModal.html.includes("Input: 350 · Output: 700 / 700 (100.0%)"));
+  assert.ok(actModal.html.includes("Reasoning: 610 · Non-reasoning: 90"));
+  assert.ok(actModal.html.includes("length"));
+  // Second call without reasoning metadata displays Unavailable and Unknown cost (never 0 / $0.00)
+  assert.ok(actModal.html.includes("openai/non-reasoning-test"));
+  assert.ok(actModal.html.includes("Reasoning: Unavailable · Non-reasoning: Unavailable"));
+  assert.ok(actModal.html.includes("Unknown"));
+  assert.ok(actModal.html.includes("Input: 200 · Output: 120 / 4,096 (2.9%)"));
 });
