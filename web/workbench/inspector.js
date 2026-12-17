@@ -552,17 +552,39 @@ function renderUsageTab(state, trace) {
 
   const invRows = (trace?.invocations || [])
     .map((inv) => {
-      const mStr =
-        inv.actual_model && inv.requested_model && inv.actual_model !== inv.requested_model
-          ? `${inv.requested_model} → ${inv.actual_model}`
-          : inv.actual_model || inv.requested_model || inv.model || "—";
+      const reqM = inv.requested_model || "";
+      const repM =
+        "provider_reported_model" in inv
+          ? inv.provider_reported_model
+          : inv.actual_model !== undefined
+            ? inv.actual_model
+            : inv.model;
+      const idStatus =
+        inv.model_identity_status ||
+        (inv.model_mismatch
+          ? "mismatch"
+          : repM == null || repM === ""
+            ? "unreported"
+            : reqM && repM !== reqM
+              ? "accepted_canonical_variant"
+              : "exact_match");
+      let mHtml;
+      if (!repM || idStatus === "unreported") {
+        mHtml = `<span class="mono">${esc(reqM ? `Requested: ${reqM}` : "—")}</span> ${pill("unreported", "pill-unavail")}`;
+      } else if (idStatus === "mismatch") {
+        mHtml = `<span class="mono">${esc(reqM ? `${reqM} → ${repM}` : repM)}</span> ${pill("mismatch", "pill-warn")}`;
+      } else if (idStatus === "accepted_canonical_variant") {
+        mHtml = `<span class="mono">${esc(reqM ? `${reqM} → ${repM}` : repM)}</span> ${pill("canonical variant", "pill-resolved")}`;
+      } else {
+        mHtml = `<span class="mono">${esc(repM)}</span>`;
+      }
       const util =
         typeof inv.output_utilization_pct === "number"
           ? `${inv.output_utilization_pct.toFixed(1)}%`
           : "—";
       return `<tr>
         <td>#${inv.invocation_index}</td>
-        <td><span class="mono">${esc(mStr)}</span>${inv.upstream_provider ? `<br><small class="sub">Provider: ${esc(inv.upstream_provider)}</small>` : ""}${inv.model_mismatch ? ` ${pill("mismatch", "pill-warn")}` : ""}</td>
+        <td>${mHtml}${inv.upstream_provider ? `<br><small class="sub">Provider: ${esc(inv.upstream_provider)}</small>` : ""}</td>
         <td>${pill(inv.finish_reason || "unknown", statusPillClass(inv.finish_reason))}</td>
         <td class="num">${inv.prompt_tokens != null ? esc(formatNumber(inv.prompt_tokens, 6)) : "Unavailable"}</td>
         <td class="num">${inv.completion_tokens != null ? `${esc(formatNumber(inv.completion_tokens, 6))} / ${esc(formatNumber(inv.max_output_tokens || 0, 6))} (${esc(util)})` : "Unavailable"}</td>
@@ -769,6 +791,10 @@ function renderProfilesTab(state) {
           </div>
           <label>Advisory cost warning USD (optional, display-only)
             <input type="number" step="0.01" min="0.01" name="advisory_cost_warning_usd" value="${esc(String(draft.advisory_cost_warning_usd ?? ""))}" placeholder="None (informational only)" ${busy ? "disabled" : ""}>
+          </label>
+          <label style="display:flex;align-items:center;gap:8px;margin-top:6px">
+            <input type="checkbox" name="retain_prior_tool_payloads" style="width:auto;margin:0" ${draft.retain_prior_tool_payloads ? "checked" : ""} ${busy ? "disabled" : ""}>
+            <span>Retain prior raw tool payloads in history (default off: text + SI summaries)</span>
           </label>
           <div class="row wrap" style="gap:6px;margin-top:10px">
             <button type="button" data-prof-action="save" ${busy ? "disabled" : ""}>Save profile</button>

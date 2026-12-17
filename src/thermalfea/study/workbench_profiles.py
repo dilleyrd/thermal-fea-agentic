@@ -22,6 +22,7 @@ from .openrouter_adapter import (
     MAX_MAX_OUTPUT_TOKENS,
     MIN_MAX_OUTPUT_TOKENS,
     VALID_REASONING_EFFORTS,
+    classify_model_identity,
     validate_concrete_model_id,
 )
 from .record import _atomic_write_text, digest, new_id
@@ -302,29 +303,8 @@ def build_profile_snapshot(
 
 
 def is_model_id_mismatch(requested: str, returned: str | None) -> bool:
-    """Return True if ``returned`` unexpectedly deviates from ``requested`` (AD-04, C04).
-
-    Accepts exact matches and transparent canonical suffixes on the same vendor/model stem
-    (for example ``vendor/model-20250101`` or ``vendor/model:exacto`` when ``vendor/model``
-    was requested), while flagging any alternate vendor or distinct model family.
-    """
-    req = str(requested or "").strip().lower()
-    ret = str(returned or "").strip().lower()
-    if not req or not ret:
-        return False
-    if req == ret:
-        return False
-    # Strip optional OpenRouter tag suffix on returned model if base matches requested exactly
-    ret_base = ret.split(":", 1)[0]
-    req_base = req.split(":", 1)[0]
-    if ret_base == req_base:
-        return False
-    # Allow canonical date-stamped revision suffix (e.g. -20250514) of the exact requested model
-    if ret_base.startswith(req_base + "-"):
-        suffix = ret_base[len(req_base) + 1 :]
-        if re.fullmatch(r"\d{8}", suffix):
-            return False
-    return True
+    """Return True only when ``returned`` is a confirmed unexpected mismatch (AD-04, WB-21)."""
+    return classify_model_identity(requested, returned) == "mismatch"
 
 
 class ProfileStore:

@@ -66,7 +66,7 @@ from .workbench_profiles import (
     ProfileStore,
     ProfileValidationError,
     build_profile_snapshot,
-    is_model_id_mismatch,
+    classify_model_identity,
     validate_profile_settings,
 )
 from .workbench_trace import (
@@ -572,56 +572,45 @@ class LiveWorkbenchController:
         self,
         *,
         profile_id: str | None = None,
+        expected_profile_revision: int | None = None,
+        expected_settings_fingerprint: str | None = None,
         ad_hoc_settings: dict[str, Any] | None = None,
         ad_hoc_name: str | None = None,
         clear_conversation: bool = False,
         expected_active_version: int | None = None,
         conversation_id: str | None = None,
     ) -> tuple[int, dict[str, Any]]:
-        """Explicitly activate a saved or ad-hoc profile (continue or clear, C03-C05)."""
+        """Explicitly activate a saved or ad-hoc profile (continue or clear, C03-C05, WB-19)."""
         if not isinstance(clear_conversation, bool):
             return 400, {
                 "error_code": "invalid_request",
                 "error": "clear_conversation must be a boolean.",
             }
-
-        # Validate target profile BEFORE changing or clearing anything!
-        try:
-            if profile_id:
-                target = self._profile_store.get_profile(profile_id.strip())
-                if target is None:
-                    return 404, {
-                        "error_code": "profile_not_found",
-                        "error": f"Saved profile {profile_id!r} was not found.",
-                    }
-                target_snapshot = build_profile_snapshot(
-                    profile_id=target["profile_id"],
-                    name=target["name"],
-                    revision=int(target["revision"]),
-                    settings=target["settings"],
-                    created_at_utc=target.get("created_at_utc"),
-                    updated_at_utc=target.get("updated_at_utc"),
-                    ad_hoc=False,
-                    detached=False,
-                )
-            elif ad_hoc_settings is not None:
-                resolved = validate_profile_settings(ad_hoc_settings)
-                target_snapshot = build_profile_snapshot(
-                    profile_id=new_id("adhoc"),
-                    name=str(ad_hoc_name or "Explicit settings"),
-                    revision=1,
-                    settings=resolved,
-                    ad_hoc=True,
-                )
-            else:
+        if profile_id and ad_hoc_settings is not None:
+            return 400, {
+                "error_code": "ambiguous_profile_apply",
+                "error": "Provide either profile_id or ad_hoc_settings, not both.",
+            }
+        if expected_profile_revision is not None and (
+            isinstance(expected_profile_revision, bool)
+            or not isinstance(expected_profile_revision, int)
+            or expected_profile_revision < 1
+        ):
+            return 400, {
+                "error_code": "invalid_request",
+                "error": "expected_profile_revision must be a positive integer.",
+            }
+        fp_clean: str | None = None
+        if expected_settings_fingerprint is not None:
+            if (
+                not isinstance(expected_settings_fingerprint, str)
+                or not expected_settings_fingerprint.strip()
+            ):
                 return 400, {
-                    "error_code": "invalid_profile",
-                    "error": "Provide profile_id or ad_hoc_settings to apply.",
+                    "error_code": "invalid_request",
+                    "error": "expected_settings_fingerprint must be a non-empty string.",
                 }
-        except ProfileValidationError as exc:
-            return 400, {"error_code": "invalid_profile", "error": str(exc)}
-        except CorruptProfileStoreError as exc:
-            return 500, {"error_code": "corrupt_profile_store", "error": str(exc)}
+            fp_clean = expected_settings_fingerprint.strip()
 
         with self._lock:
             if self._busy_request_id is not None:
@@ -648,6 +637,75 @@ class LiveWorkbenchController:
                     "error_code": "stale_conversation",
                     "error": "Conversation ID is stale; refresh before applying changes.",
                 }
+
+            # Validate target profile atomically inside lock BEFORE mutating or clearing anything!
+            try:
+                if profile_id:
+                    target = self._profile_store.get_profile(profile_id.strip())
+                    if target is None:
+                        return 404, {
+                            "error_code": "profile_not_found",
+                            "error": (
+                                f"Saved profile {profile_id!r} was deleted or not found. "
+                                "Refresh profiles and review again before applying."
+                            ),
+                        }
+                    target_snapshot = build_profile_snapshot(
+                        profile_id=target["profile_id"],
+                        name=target["name"],
+                        revision=int(target["revision"]),
+                        settings=target["settings"],
+                        created_at_utc=target.get("created_at_utc"),
+                        updated_at_utc=target.get("updated_at_utc"),
+                        ad_hoc=False,
+                        detached=False,
+                    )
+                    if (
+                        expected_profile_revision is not None
+                        and target_snapshot["revision"] != expected_profile_revision
+                    ):
+                        return 409, {
+                            "error_code": "profile_revision_mismatch",
+                            "error": (
+                                f"Saved profile changed from v{expected_profile_revision} to "
+                                f"v{target_snapshot['revision']} during review. Refresh and "
+                                "review the updated settings before applying."
+                            ),
+                        }
+                    if fp_clean is not None and target_snapshot["settings_fingerprint"] != fp_clean:
+                        return 409, {
+                            "error_code": "profile_fingerprint_mismatch",
+                            "error": (
+                                "Reviewed configuration fingerprint does not match the saved "
+                                "profile on disk. Refresh and review again before applying."
+                            ),
+                        }
+                elif ad_hoc_settings is not None:
+                    resolved = validate_profile_settings(ad_hoc_settings)
+                    target_snapshot = build_profile_snapshot(
+                        profile_id=new_id("adhoc"),
+                        name=str(ad_hoc_name or "Explicit settings"),
+                        revision=1,
+                        settings=resolved,
+                        ad_hoc=True,
+                    )
+                    if fp_clean is not None and target_snapshot["settings_fingerprint"] != fp_clean:
+                        return 409, {
+                            "error_code": "profile_fingerprint_mismatch",
+                            "error": (
+                                "Reviewed configuration fingerprint does not match submitted "
+                                "settings. Review again before applying."
+                            ),
+                        }
+                else:
+                    return 400, {
+                        "error_code": "invalid_profile",
+                        "error": "Provide profile_id or ad_hoc_settings to apply.",
+                    }
+            except ProfileValidationError as exc:
+                return 400, {"error_code": "invalid_profile", "error": str(exc)}
+            except CorruptProfileStoreError as exc:
+                return 500, {"error_code": "corrupt_profile_store", "error": str(exc)}
 
             old_prof = copy.deepcopy(self._active_profile)
             old_model = old_prof["settings"]["model"] if old_prof else None
@@ -1347,7 +1405,8 @@ class LiveWorkbenchController:
         turn_elapsed_s = 0.0
         tool_calls_used = 0
         provider_calls_used = 0
-        actual_model = model_id
+        actual_model: str | None = None
+        last_identity_status = "unreported"
         last_failure_sig: str | None = None
         consecutive_same_failures = 0
 
@@ -1432,6 +1491,9 @@ class LiveWorkbenchController:
                 out = dict(payload_body)
                 out["request_id"] = req_id
                 out["conversation_id"] = conversation_id
+                out["requested_model"] = model_id
+                out["provider_reported_model"] = actual_model
+                out["model_identity_status"] = last_identity_status
                 out["activity"] = copy.deepcopy(qrec.activity)
                 out["trace"] = trace
                 out["usage_totals"] = self._usage_summary_locked()
@@ -1527,8 +1589,11 @@ class LiveWorkbenchController:
                             "invocation_index": inv_idx,
                             "gateway": "openrouter",
                             "requested_model": model_id,
+                            "provider_reported_model": None,
                             "actual_model": None,
-                            "model": model_id,
+                            "model": None,
+                            "model_identity_status": "unreported",
+                            "model_metadata_malformed": False,
                             "upstream_provider": None,
                             "response_id": None,
                             "instruction_id": _INSTRUCTION_ID,
@@ -1617,7 +1682,8 @@ class LiveWorkbenchController:
                     with self._lock:
                         self._in_provider_call = False
 
-                actual_model = turn.model or model_id
+                actual_model = turn.model
+                last_identity_status = classify_model_identity(model_id, actual_model)
                 turn_elapsed_s += turn.elapsed_s
                 pt_raw = turn.usage.get("prompt_tokens")
                 ct_raw = turn.usage.get("completion_tokens")
@@ -1671,7 +1737,7 @@ class LiveWorkbenchController:
                     context_capacity_tokens=context_capacity,
                     output_reserve_tokens=max_output_tokens,
                 )
-                model_mismatch = is_model_id_mismatch(model_id, actual_model)
+                model_mismatch = last_identity_status == "mismatch"
                 params_sent = {
                     "model": model_id,
                     "max_tokens": max_output_tokens,
@@ -1690,8 +1756,11 @@ class LiveWorkbenchController:
                     "invocation_index": inv_idx,
                     "gateway": "openrouter",
                     "requested_model": model_id,
+                    "provider_reported_model": actual_model,
                     "actual_model": actual_model,
                     "model": actual_model,
+                    "model_identity_status": last_identity_status,
+                    "model_metadata_malformed": bool(turn.model_metadata_malformed),
                     "upstream_provider": turn.provider_name,
                     "response_id": turn.response_id,
                     "instruction_id": _INSTRUCTION_ID,
@@ -1731,7 +1800,10 @@ class LiveWorkbenchController:
                         invocation_index=inv_idx,
                         payload={
                             "requested_model": model_id,
+                            "provider_reported_model": actual_model,
                             "actual_model": actual_model,
+                            "model_identity_status": last_identity_status,
+                            "model_metadata_malformed": bool(turn.model_metadata_malformed),
                             "upstream_provider": turn.provider_name,
                             "finish_reason": finish_reason or "unknown",
                             "prompt_tokens": pt,
@@ -2423,7 +2495,9 @@ class LiveWorkbenchController:
                         "question_id": q.request_id,
                         "invocation_index": inv.get("invocation_index"),
                         "requested_model": inv.get("requested_model"),
+                        "provider_reported_model": inv.get("provider_reported_model"),
                         "actual_model": inv.get("actual_model"),
+                        "model_identity_status": inv.get("model_identity_status"),
                         "prompt_tokens": pt,
                         "completion_tokens": ct,
                         "reasoning_tokens": rt,

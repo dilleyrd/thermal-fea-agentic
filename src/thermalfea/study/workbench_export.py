@@ -11,12 +11,19 @@ from __future__ import annotations
 import copy
 import hashlib
 import importlib.metadata
+import math
 import platform
 import subprocess
 from pathlib import Path
 from typing import Any
 
+from .openrouter_adapter import MODEL_IDENTITY_STATUSES, classify_model_identity
 from .workbench_analytical import build_tool_catalog_snapshot
+from .workbench_profiles import (
+    ProfileValidationError,
+    settings_fingerprint,
+    validate_profile_settings,
+)
 from .workbench_trace import EVENT_SCHEMA, redact_text, utc_now_iso
 
 EXPORT_SCHEMA = "thermalfea-investigation/1"
@@ -147,13 +154,17 @@ def build_investigation_export(
     cutoff_by_q: dict[str, int] = {}
     any_incomplete = False
     changed_providers: list[dict[str, Any]] = []
+    unreported_model_calls = 0
     questions_out: list[dict[str, Any]] = []
     for q in questions_data:
         qid = str(q["question_id"])
         evs = q.get("events") or []
         last_seq = int(evs[-1]["seq"]) if evs else 0
         cutoff_by_q[qid] = last_seq
-        if q.get("incomplete"):
+        q_incomplete = bool(q.get("incomplete")) or (
+            str(q.get("status") or "") not in ("answer_ready", "clarification_needed")
+        )
+        if q_incomplete:
             any_incomplete = True
             availability.append({
                 "path": f"questions[{qid}].events",
@@ -163,24 +174,39 @@ def build_investigation_export(
                 ),
             })
         for inv in q.get("invocations") or []:
-            if inv.get("model_mismatch"):
+            inv_i = inv.get("invocation_index")
+            req_m = str(inv.get("requested_model") or "")
+            rep_m = (
+                inv.get("provider_reported_model")
+                if "provider_reported_model" in inv
+                else inv.get("actual_model")
+            )
+            id_status = inv.get("model_identity_status") or classify_model_identity(req_m, rep_m)
+            if inv.get("model_mismatch") or id_status == "mismatch":
                 changed_providers.append({
                     "question_id": qid,
-                    "invocation_index": inv.get("invocation_index"),
-                    "requested_model": inv.get("requested_model"),
-                    "actual_model": inv.get("actual_model"),
+                    "invocation_index": inv_i,
+                    "requested_model": req_m,
+                    "provider_reported_model": rep_m,
+                    "actual_model": rep_m,
+                })
+            if rep_m is None or id_status == "unreported":
+                unreported_model_calls += 1
+                availability.append({
+                    "path": f"questions[{qid}].invocations[{inv_i}].provider_reported_model",
+                    "reason": (
+                        "Provider response omitted or returned unusable model metadata; "
+                        "requested model was not confirmed by provider."
+                    ),
                 })
             if inv.get("cost_usd") is None:
                 availability.append({
-                    "path": f"questions[{qid}].invocations[{inv.get('invocation_index')}].cost_usd",
+                    "path": f"questions[{qid}].invocations[{inv_i}].cost_usd",
                     "reason": "Provider response omitted usage.cost.",
                 })
             if inv.get("upstream_provider") is None:
                 availability.append({
-                    "path": (
-                        f"questions[{qid}].invocations[{inv.get('invocation_index')}]"
-                        ".upstream_provider"
-                    ),
+                    "path": f"questions[{qid}].invocations[{inv_i}].upstream_provider",
                     "reason": "Gateway response did not report an upstream provider name.",
                 })
         questions_out.append(q)
@@ -198,11 +224,19 @@ def build_investigation_export(
         "Remote LLM outputs, hidden vendor model weights/versions, upstream OpenRouter routing, "
         "and exact billed USD charges are inherently non-deterministic and may not be "
         "reproducible.",
+        "Provider-reported model identifiers reflect gateway metadata and do not constitute "
+        "independent proof of which physical model implementation executed a request.",
         "ThermalFEA Workbench 2C.0 analytical calculations use 1D steady series conduction and "
         "do not represent finite-element (FEM) solutions.",
         "Input context category token counts are UTF-8 byte-proportional largest-remainder "
         "allocations of reported prompt tokens, not independent vendor tokenization.",
     ]
+    if unreported_model_calls > 0:
+        limitations.append(
+            f"Provider-reported model identity was absent or malformed on {unreported_model_calls} "
+            "invocation(s); requested model identifiers were preserved without fabricating "
+            "provider confirmation."
+        )
     if any_incomplete:
         limitations.append(
             "One or more questions were in progress, stopped, truncated, or failed at export "
@@ -322,8 +356,50 @@ def build_investigation_export(
     return _sanitize_export_obj(doc, api_key)
 
 
+_TERMINAL_EVENT_TYPES: frozenset[str] = frozenset({
+    "question_completed",
+    "question_partial",
+    "question_stopped",
+    "question_refused",
+    "question_failed",
+})
+
+_STATUS_ALLOWED_TERMINAL_EVENTS: dict[str, frozenset[str]] = {
+    "answer_ready": frozenset({"question_completed"}),
+    "clarification_needed": frozenset({"question_completed"}),
+    "partial": frozenset({"question_partial", "question_failed"}),
+    "stopped": frozenset({"question_stopped"}),
+    "refusal": frozenset({"question_refused"}),
+    "error": frozenset({"question_failed"}),
+}
+
+_USD_TOL = 1e-5
+
+
+def _is_nonneg_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and val >= 0
+
+
+def _is_pos_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and val >= 1
+
+
+def _is_finite_nonneg_num(val: Any) -> bool:
+    return (
+        isinstance(val, (int, float))
+        and not isinstance(val, bool)
+        and math.isfinite(float(val))
+        and float(val) >= 0.0
+    )
+
+
 def validate_investigation_export(doc: Any) -> list[str]:
-    """Validate required sections, referential integrity, and redaction boundaries (C15)."""
+    """Validate structural, cross-record, and redaction consistency (C15, WB-22).
+
+    Returns a list of human-readable validation error strings (empty when valid).
+    Malformed nested structures produce explicit validation errors rather than exceptions.
+    Structural consistency does NOT imply independent physical/numerical verification.
+    """
     errors: list[str] = []
     if not isinstance(doc, dict):
         return ["Export document must be a JSON object."]
@@ -339,77 +415,607 @@ def validate_investigation_export(doc: Any) -> list[str]:
         return errors
 
     exp = doc["export"]
-    if not isinstance(exp, dict) or not exp.get("export_id") or not exp.get("exported_at_utc"):
-        errors.append("export metadata must include export_id and exported_at_utc.")
-
-    # Verify environment excludes host/user/path leakage
     env = doc["environment"]
+    src = doc["source"]
+    profiles = doc["profiles"]
+    transitions = doc["transitions"]
+    instructions = doc["instructions"]
+    tool_catalogs = doc["tool_catalogs"]
+    questions = doc["questions"]
+    evidence = doc["evidence"]
+    usage = doc["usage"]
+    authority = doc["authority"]
+    availability = doc["availability"]
+    redactions = doc["redactions"]
+    limitations = doc["limitations"]
+
+    # 1. Top-level type validation (defensive against malformed nested structures)
+    for name, obj in (
+        ("export", exp),
+        ("environment", env),
+        ("source", src),
+        ("usage", usage),
+        ("authority", authority),
+        ("redactions", redactions),
+    ):
+        if not isinstance(obj, dict):
+            errors.append(f"Section {name!r} must be a JSON object.")
+    for name, obj in (
+        ("profiles", profiles),
+        ("transitions", transitions),
+        ("instructions", instructions),
+        ("tool_catalogs", tool_catalogs),
+        ("questions", questions),
+        ("evidence", evidence),
+        ("availability", availability),
+        ("limitations", limitations),
+    ):
+        if not isinstance(obj, list):
+            errors.append(f"Section {name!r} must be a JSON list.")
+    if errors:
+        return errors
+
+    if not exp.get("export_id") or not exp.get("exported_at_utc"):
+        errors.append("export metadata must include export_id and exported_at_utc.")
+    if not isinstance(exp.get("complete"), bool):
+        errors.append("export.complete must be a boolean.")
+    cutoffs = exp.get("cutoff_sequences_by_question")
+    if not isinstance(cutoffs, dict):
+        errors.append("export.cutoff_sequences_by_question must be a JSON object.")
+        cutoffs = {}
+
+    # 2. Redaction & privacy checks
     for forbidden in ("username", "hostname", "home_dir", "local_path"):
         if forbidden in env:
             errors.append(f"environment must not include {forbidden!r}.")
-
-    # Verify instructions never expose private prompt body
-    inst_ids: set[str] = set()
-    for inst in doc["instructions"]:
-        inst_ids.add(str(inst.get("instruction_id") or ""))
-        if "body" in inst or "content" in inst or "prompt" in inst:
-            errors.append("instructions[] must not include raw prompt body.")
-
-    # Index profiles, catalogs, and evidence for referential integrity
-    prof_keys: set[str] = {
-        f"{p.get('profile_id')}:v{p.get('revision')}" for p in doc["profiles"]
-    }
-    cat_ids: set[str] = {str(c.get("catalog_id") or "") for c in doc["tool_catalogs"]}
-    ev_by_id: dict[str, dict[str, Any]] = {
-        str(e.get("calculation_id") or ""): e for e in doc["evidence"]
-    }
-
-    # Verify no access handles leaked into source or authority
-    src = doc["source"]
     if "snapshot_handle" in src:
         errors.append("source must not contain transient snapshot_handle.")
-    auth = doc["authority"]
     for forbidden in ("csrf_token", "api_key", "bearer_token", "snapshot_handle"):
-        if forbidden in auth:
+        if forbidden in authority:
             errors.append(f"authority must not contain {forbidden!r}.")
 
-    # Verify per-question sequence ordering and cross-references
-    completed_attempt_calc_ids: set[str] = set()
-    for q in doc["questions"]:
-        qid = str(q.get("question_id") or "")
+    # 3. Instructions & tool catalogs
+    inst_ids: set[str] = set()
+    for i, inst in enumerate(instructions):
+        if not isinstance(inst, dict):
+            errors.append(f"instructions[{i}] must be a JSON object.")
+            continue
+        iid = str(inst.get("instruction_id") or "").strip()
+        if not iid:
+            errors.append(f"instructions[{i}] is missing instruction_id.")
+        elif iid in inst_ids:
+            errors.append(f"Duplicate instruction_id {iid!r} in instructions[].")
+        else:
+            inst_ids.add(iid)
+        if "body" in inst or "content" in inst or "prompt" in inst:
+            errors.append(f"instructions[{i}] must not include raw prompt body.")
+
+    cat_ids: set[str] = set()
+    for i, cat in enumerate(tool_catalogs):
+        if not isinstance(cat, dict):
+            errors.append(f"tool_catalogs[{i}] must be a JSON object.")
+            continue
+        cid = str(cat.get("catalog_id") or "").strip()
+        if not cid:
+            errors.append(f"tool_catalogs[{i}] is missing catalog_id.")
+        elif cid in cat_ids:
+            errors.append(f"Duplicate catalog_id {cid!r} in tool_catalogs[].")
+        else:
+            cat_ids.add(cid)
+
+    # 4. Profiles: immutable revision & canonical fingerprint verification
+    prof_keys: set[str] = set()
+    for i, prof in enumerate(profiles):
+        if not isinstance(prof, dict):
+            errors.append(f"profiles[{i}] must be a JSON object.")
+            continue
+        pid = str(prof.get("profile_id") or "").strip()
+        rev = prof.get("revision")
+        if not pid or not _is_pos_int(rev):
+            errors.append(f"profiles[{i}] must include profile_id and positive integer revision.")
+            continue
+        pref = f"{pid}:v{rev}"
+        if pref in prof_keys:
+            errors.append(f"Duplicate profile snapshot reference {pref!r} in profiles[].")
+        prof_keys.add(pref)
+        st_obj = prof.get("settings")
+        fp = prof.get("settings_fingerprint")
+        if not isinstance(st_obj, dict):
+            errors.append(f"profiles[{pref}] is missing a valid settings object.")
+        else:
+            try:
+                resolved = validate_profile_settings(st_obj)
+                expected_fp = settings_fingerprint(resolved)
+                if not isinstance(fp, str) or fp != expected_fp:
+                    errors.append(
+                        f"profiles[{pref}] settings_fingerprint mismatch "
+                        f"(recorded {fp!r}, computed {expected_fp!r})."
+                    )
+            except ProfileValidationError as exc:
+                errors.append(f"profiles[{pref}] settings failed validation: {exc}")
+
+    # 5. Availability index
+    avail_paths: set[str] = set()
+    for i, av in enumerate(availability):
+        if not isinstance(av, dict) or not av.get("path") or not av.get("reason"):
+            errors.append(f"availability[{i}] must be an object with 'path' and 'reason'.")
+        else:
+            avail_paths.add(str(av["path"]))
+
+    # 6. Evidence index (defensive)
+    ev_by_id: dict[str, dict[str, Any]] = {}
+    for i, ev_rec in enumerate(evidence):
+        if not isinstance(ev_rec, dict):
+            errors.append(f"evidence[{i}] must be a JSON object.")
+            continue
+        cid = str(ev_rec.get("calculation_id") or "").strip()
+        if not cid:
+            errors.append(f"evidence[{i}] is missing calculation_id.")
+            continue
+        if cid in ev_by_id:
+            errors.append(f"Duplicate calculation_id {cid!r} in evidence[].")
+            continue
+        ev_by_id[cid] = ev_rec
+
+    # 7. Per-question validation & cross-record tracking
+    seen_qids: set[str] = set()
+    seen_orders: list[int] = []
+    q_inv_map: dict[str, list[dict[str, Any]]] = {}
+    q_att_ok_by_key: dict[tuple[str, int], dict[str, Any]] = {}
+    q_calc_owner: dict[str, tuple[str, int]] = {}
+    expected_complete = True
+
+    for qi, q in enumerate(questions):
+        if not isinstance(q, dict):
+            errors.append(f"questions[{qi}] must be a JSON object.")
+            continue
+        qid = str(q.get("question_id") or "").strip()
+        q_order = q.get("order")
+        if not qid:
+            errors.append(f"questions[{qi}] is missing a non-empty question_id.")
+            continue
+        if qid in seen_qids:
+            errors.append(f"Duplicate question_id {qid!r} in questions[].")
+            continue
+        seen_qids.add(qid)
+        if not _is_pos_int(q_order):
+            errors.append(f"Question {qid}: order must be a positive integer (got {q_order!r}).")
+        else:
+            seen_orders.append(q_order)
+
+        status = str(q.get("status") or "").strip()
+        incomplete = q.get("incomplete")
+        if not isinstance(incomplete, bool):
+            errors.append(f"Question {qid}: incomplete must be a boolean.")
+            incomplete = True
+        is_success = status in ("answer_ready", "clarification_needed")
+        if incomplete or not is_success:
+            expected_complete = False
+        if is_success and incomplete:
+            errors.append(
+                f"Question {qid}: successful status {status!r} contradicts incomplete=True."
+            )
+        if status == "running" and not incomplete:
+            errors.append(f"Question {qid}: running question must have incomplete=True.")
+
         pref = q.get("profile_ref")
-        if pref and pref not in prof_keys:
-            errors.append(f"Question {qid} references unknown profile_ref {pref!r}.")
-        seqs = [int(ev.get("seq", -1)) for ev in q.get("events") or []]
-        if seqs != sorted(seqs) or len(seqs) != len(set(seqs)):
-            errors.append(f"Question {qid} events are not strictly ordered and unique.")
-        for inv in q.get("invocations") or []:
+        if not isinstance(pref, str) or pref not in prof_keys:
+            errors.append(f"Question {qid}: unknown or missing profile_ref {pref!r}.")
+
+        # Events: monotonic unique seq, terminal event count/kind, cutoff reconciliation
+        raw_events = q.get("events")
+        if not isinstance(raw_events, list):
+            errors.append(f"Question {qid}: events must be a list.")
+            raw_events = []
+        seqs: list[int] = []
+        terminal_events: list[str] = []
+        completed_ev_inv_idxs: set[int] = set()
+        for ei, ev in enumerate(raw_events):
+            if not isinstance(ev, dict):
+                errors.append(f"Question {qid}: events[{ei}] must be a JSON object.")
+                continue
+            s_val = ev.get("seq")
+            if not _is_pos_int(s_val):
+                errors.append(
+                    f"Question {qid}: events[{ei}] seq must be a positive integer (got {s_val!r})."
+                )
+            else:
+                seqs.append(s_val)
+            ev_type = str(ev.get("type") or "").strip()
+            if ev_type in _TERMINAL_EVENT_TYPES:
+                terminal_events.append(ev_type)
+            if ev_type == "provider_completed" and _is_pos_int(ev.get("invocation_index")):
+                completed_ev_inv_idxs.add(int(ev["invocation_index"]))
+
+        if seqs and (seqs != sorted(seqs) or len(seqs) != len(set(seqs))):
+            errors.append(f"Question {qid}: events seq values are not strictly monotonic/unique.")
+
+        if is_success and not raw_events:
+            errors.append(f"Question {qid}: completed status {status!r} cannot have empty events.")
+        if status == "running":
+            if terminal_events:
+                errors.append(
+                    f"Question {qid}: in-progress question cannot contain terminal events "
+                    f"{terminal_events!r}."
+                )
+        else:
+            allowed_terms = _STATUS_ALLOWED_TERMINAL_EVENTS.get(status)
+            if len(terminal_events) != 1:
+                errors.append(
+                    f"Question {qid} (status={status!r}): expected exactly 1 terminal event, "
+                    f"found {len(terminal_events)} ({terminal_events!r})."
+                )
+            elif allowed_terms and terminal_events[0] not in allowed_terms:
+                errors.append(
+                    f"Question {qid} (status={status!r}): incompatible terminal event "
+                    f"{terminal_events[0]!r}."
+                )
+
+        # Cutoff reconciliation
+        actual_last_seq = seqs[-1] if seqs else 0
+        if qid not in cutoffs:
+            errors.append(f"export.cutoff_sequences_by_question is missing entry for {qid!r}.")
+        elif not _is_nonneg_int(cutoffs[qid]) or int(cutoffs[qid]) != actual_last_seq:
+            errors.append(
+                f"Question {qid}: export cutoff seq {cutoffs[qid]!r} does not match "
+                f"actual last event seq {actual_last_seq}."
+            )
+
+        # Invocations & Context cross-check
+        raw_invs = q.get("invocations")
+        if not isinstance(raw_invs, list):
+            errors.append(f"Question {qid}: invocations must be a list.")
+            raw_invs = []
+        inv_idxs: list[int] = []
+        inv_idx_set: set[int] = set()
+        valid_invs: list[dict[str, Any]] = []
+        for ii, inv in enumerate(raw_invs):
+            if not isinstance(inv, dict):
+                errors.append(f"Question {qid}: invocations[{ii}] must be a JSON object.")
+                continue
+            valid_invs.append(inv)
+            i_idx = inv.get("invocation_index")
+            if not _is_pos_int(i_idx):
+                errors.append(
+                    f"Question {qid}: invocations[{ii}] invocation_index must be a positive int."
+                )
+            elif i_idx in inv_idx_set:
+                errors.append(f"Question {qid}: duplicate invocation_index {i_idx}.")
+            else:
+                inv_idxs.append(i_idx)
+                inv_idx_set.add(i_idx)
             if inv.get("instruction_id") and inv["instruction_id"] not in inst_ids:
-                errors.append(f"Invocation in {qid} references unknown instruction_id.")
+                errors.append(f"Question {qid}: invocation #{i_idx} has unknown instruction_id.")
             if inv.get("catalog_id") and inv["catalog_id"] not in cat_ids:
-                errors.append(f"Invocation in {qid} references unknown catalog_id.")
-        for att in q.get("attempts") or []:
+                errors.append(f"Question {qid}: invocation #{i_idx} has unknown catalog_id.")
+            if inv.get("profile_ref") and inv["profile_ref"] not in prof_keys:
+                errors.append(f"Question {qid}: invocation #{i_idx} has unknown profile_ref.")
+            # Model identity consistency
+            id_st = inv.get("model_identity_status")
+            if id_st is not None and id_st not in MODEL_IDENTITY_STATUSES:
+                errors.append(
+                    f"Question {qid}: invocation #{i_idx} has invalid model_identity_status "
+                    f"{id_st!r}."
+                )
+            rep_m = (
+                inv.get("provider_reported_model")
+                if "provider_reported_model" in inv
+                else inv.get("actual_model")
+            )
+            if (rep_m is None or id_st == "unreported") and (
+                f"questions[{qid}].invocations[{i_idx}].provider_reported_model" not in avail_paths
+            ):
+                errors.append(
+                    f"Question {qid}: invocation #{i_idx} has unreported model identity without "
+                    f"availability disclosure for "
+                    f"questions[{qid}].invocations[{i_idx}].provider_reported_model."
+                )
+            if inv.get("cost_usd") is None and (
+                f"questions[{qid}].invocations[{i_idx}].cost_usd" not in avail_paths
+            ):
+                errors.append(
+                    f"Question {qid}: invocation #{i_idx} has unknown cost_usd without "
+                    "a matching availability disclosure."
+                )
+
+        if inv_idxs and inv_idxs != sorted(inv_idxs):
+            errors.append(f"Question {qid}: invocation_index values are not sorted.")
+        if is_success and not valid_invs:
+            errors.append(
+                f"Question {qid}: completed status {status!r} cannot have empty invocations."
+            )
+        for ev_inv_idx in sorted(completed_ev_inv_idxs):
+            if ev_inv_idx not in inv_idx_set:
+                errors.append(
+                    f"Question {qid}: provider_completed event references missing invocation "
+                    f"#{ev_inv_idx}."
+                )
+        q_inv_map[qid] = valid_invs
+
+        raw_ctx = q.get("context")
+        if not isinstance(raw_ctx, list):
+            errors.append(f"Question {qid}: context must be a list.")
+            raw_ctx = []
+        ctx_idxs: list[int] = []
+        for ci, ctx in enumerate(raw_ctx):
+            if not isinstance(ctx, dict):
+                errors.append(f"Question {qid}: context[{ci}] must be a JSON object.")
+                continue
+            c_idx = ctx.get("invocation_index")
+            if not _is_pos_int(c_idx):
+                errors.append(
+                    f"Question {qid}: context[{ci}] invocation_index must be a positive int."
+                )
+            elif c_idx not in inv_idx_set:
+                errors.append(
+                    f"Question {qid}: context[{ci}] references nonexistent invocation #{c_idx}."
+                )
+            else:
+                ctx_idxs.append(c_idx)
+        if len(ctx_idxs) != len(set(ctx_idxs)):
+            errors.append(f"Question {qid}: duplicate invocation_index in context[].")
+        if is_success and set(ctx_idxs) != inv_idx_set:
+            errors.append(
+                f"Question {qid}: context invocation indexes {sorted(ctx_idxs)} do not match "
+                f"recorded invocations {sorted(inv_idx_set)}."
+            )
+        elif valid_invs and set(ctx_idxs) != inv_idx_set:
+            errors.append(
+                f"Question {qid}: recorded invocations {sorted(inv_idx_set)} are missing "
+                f"matching context records (found {sorted(ctx_idxs)})."
+            )
+
+        # Attempts: unique index, valid invocation_index within question, evidence binding
+        raw_atts = q.get("attempts")
+        if not isinstance(raw_atts, list):
+            errors.append(f"Question {qid}: attempts must be a list.")
+            raw_atts = []
+        seen_att_idxs: set[int] = set()
+        q_ok_calc_ids: set[str] = set()
+        for ai, att in enumerate(raw_atts):
+            if not isinstance(att, dict):
+                errors.append(f"Question {qid}: attempts[{ai}] must be a JSON object.")
+                continue
+            a_idx = att.get("attempt_index")
+            a_inv = att.get("invocation_index")
+            if not _is_pos_int(a_idx):
+                errors.append(f"Question {qid}: attempts[{ai}] attempt_index must be positive int.")
+                continue
+            if a_idx in seen_att_idxs:
+                errors.append(f"Question {qid}: duplicate attempt_index #{a_idx}.")
+                continue
+            seen_att_idxs.add(a_idx)
+            if not _is_pos_int(a_inv) or a_inv not in inv_idx_set:
+                errors.append(
+                    f"Question {qid}: attempt #{a_idx} references nonexistent invocation #{a_inv}."
+                )
             cid = att.get("calculation_id")
-            if cid:
-                if cid not in ev_by_id:
-                    errors.append(f"Attempt in {qid} references missing evidence {cid!r}.")
-                elif att.get("status") == "ok":
-                    completed_attempt_calc_ids.add(str(cid))
-        for cid in q.get("evidence_ids") or []:
-            if cid not in ev_by_id:
-                errors.append(f"Question {qid} references missing evidence {cid!r}.")
+            if cid is not None:
+                cid_s = str(cid)
+                if cid_s not in ev_by_id:
+                    errors.append(
+                        f"Question {qid}: attempt #{a_idx} references missing evidence {cid_s!r}."
+                    )
+                elif att.get("status") != "ok":
+                    errors.append(
+                        f"Question {qid}: non-ok attempt #{a_idx} cannot reference "
+                        f"evidence {cid_s!r}."
+                    )
+                else:
+                    q_att_ok_by_key[(qid, a_idx)] = att
+                    q_ok_calc_ids.add(cid_s)
+                    q_calc_owner[cid_s] = (qid, a_idx)
 
-    for cid in ev_by_id:
-        if cid not in completed_attempt_calc_ids:
-            errors.append(f"Evidence {cid!r} does not resolve to a completed tool attempt.")
+        raw_ev_ids = q.get("evidence_ids")
+        if not isinstance(raw_ev_ids, list):
+            errors.append(f"Question {qid}: evidence_ids must be a list.")
+            raw_ev_ids = []
+        q_ev_id_set = {str(x) for x in raw_ev_ids}
+        if len(q_ev_id_set) != len(raw_ev_ids):
+            errors.append(f"Question {qid}: duplicate entries in evidence_ids.")
+        for cid_s in raw_ev_ids:
+            if str(cid_s) not in ev_by_id:
+                errors.append(f"Question {qid}: evidence_ids references missing {cid_s!r}.")
+            elif str(cid_s) not in q_ok_calc_ids:
+                errors.append(
+                    f"Question {qid}: evidence_ids includes {cid_s!r} without a matching "
+                    "completed attempt in this question."
+                )
+        for cid_s in q_ok_calc_ids:
+            if cid_s not in q_ev_id_set:
+                errors.append(
+                    f"Question {qid}: completed attempt produced {cid_s!r} missing from "
+                    "question.evidence_ids."
+                )
 
-    usage = doc["usage"]
-    if not isinstance(usage.get("server_aggregate"), dict) or not (
-        "real" in usage["server_aggregate"] and "simulated" in usage["server_aggregate"]
+    if seen_orders and (
+        seen_orders != sorted(seen_orders) or len(seen_orders) != len(set(seen_orders))
     ):
+        errors.append(
+            f"Question order values are not strictly increasing/unique: {seen_orders!r}."
+        )
+
+    for extra_qid in set(cutoffs.keys()) - seen_qids:
+        errors.append(
+            f"export.cutoff_sequences_by_question contains unknown question_id {extra_qid!r}."
+        )
+
+    if isinstance(exp.get("complete"), bool) and exp["complete"] != expected_complete:
+        errors.append(
+            f"export.complete is {exp['complete']!r}, contradicting question statuses "
+            f"(expected {expected_complete!r})."
+        )
+
+    # 8. Evidence reverse ownership check (exact question + attempt match)
+    for cid, ev_rec in ev_by_id.items():
+        sqid = str(ev_rec.get("source_question_id") or "")
+        satt = ev_rec.get("source_attempt_index")
+        if cid not in q_calc_owner:
+            errors.append(f"Evidence {cid!r} does not resolve to any completed tool attempt.")
+            continue
+        owner_qid, owner_att = q_calc_owner[cid]
+        if sqid != owner_qid:
+            errors.append(
+                f"Evidence {cid!r} declares source_question_id={sqid!r}, "
+                f"but belongs to question {owner_qid!r}."
+            )
+        if satt is not None and (not _is_pos_int(satt) or int(satt) != owner_att):
+            errors.append(
+                f"Evidence {cid!r} declares source_attempt_index={satt!r}, "
+                f"but belongs to attempt #{owner_att} in {owner_qid!r}."
+            )
+
+    # 9. Usage reconciliation (per_invocation, per_question, conversation, server_aggregate)
+    srv_agg = usage.get("server_aggregate")
+    if not isinstance(srv_agg, dict) or not ("real" in srv_agg and "simulated" in srv_agg):
         errors.append("usage.server_aggregate must separate 'real' and 'simulated' counters.")
 
+    per_inv = usage.get("per_invocation")
+    per_q = usage.get("per_question")
+    conv_u = usage.get("conversation")
+    if not isinstance(per_inv, list):
+        errors.append("usage.per_invocation must be a list.")
+        per_inv = []
+    if not isinstance(per_q, list):
+        errors.append("usage.per_question must be a list.")
+        per_q = []
+    if not isinstance(conv_u, dict):
+        errors.append("usage.conversation must be a JSON object.")
+        conv_u = {}
+
+    expected_inv_keys = [
+        (qid, int(inv["invocation_index"]))
+        for qid, invs in q_inv_map.items()
+        for inv in invs
+        if _is_pos_int(inv.get("invocation_index"))
+    ]
+    actual_inv_keys: list[tuple[str, int]] = []
+    for idx_u, row in enumerate(per_inv):
+        if not isinstance(row, dict):
+            errors.append(f"usage.per_invocation[{idx_u}] must be a JSON object.")
+            continue
+        if _is_pos_int(row.get("invocation_index")):
+            actual_inv_keys.append(
+                (str(row.get("question_id") or ""), int(row["invocation_index"]))
+            )
+    if len(per_inv) != len(expected_inv_keys) or sorted(actual_inv_keys) != sorted(
+        expected_inv_keys
+    ):
+        errors.append(
+            f"usage.per_invocation ({len(per_inv)} entries) does not match recorded question "
+            f"invocations ({len(expected_inv_keys)} entries)."
+        )
+
+    per_q_by_id: dict[str, dict[str, Any]] = {}
+    for idx_q, row in enumerate(per_q):
+        if not isinstance(row, dict):
+            errors.append(f"usage.per_question[{idx_q}] must be a JSON object.")
+            continue
+        rqid = str(row.get("question_id") or "")
+        if not rqid or rqid not in seen_qids:
+            errors.append(f"usage.per_question[{idx_q}] references unknown question_id {rqid!r}.")
+            continue
+        if rqid in per_q_by_id:
+            errors.append(f"Duplicate question_id {rqid!r} in usage.per_question[].")
+            continue
+        per_q_by_id[rqid] = row
+
+    for qid in seen_qids:
+        if qid not in per_q_by_id:
+            errors.append(f"usage.per_question is missing entry for question {qid!r}.")
+            continue
+        row = per_q_by_id[qid]
+        invs = q_inv_map.get(qid, [])
+        if row.get("provider_calls") != len(invs):
+            errors.append(
+                f"Question {qid}: usage.per_question.provider_calls={row.get('provider_calls')!r} "
+                f"does not match recorded invocations ({len(invs)})."
+            )
+        _check_usage_rollup(errors, f"usage.per_question[{qid}]", row, invs, zero_when_empty=False)
+
+    all_invs = [inv for invs in q_inv_map.values() for inv in invs]
+    if conv_u:
+        if conv_u.get("provider_calls") != len(all_invs):
+            errors.append(
+                f"usage.conversation.provider_calls={conv_u.get('provider_calls')!r} "
+                f"does not match total recorded invocations ({len(all_invs)})."
+            )
+        _check_usage_rollup(errors, "usage.conversation", conv_u, all_invs, zero_when_empty=True)
+
     return errors
+
+
+def _check_usage_rollup(
+    errors: list[str],
+    label: str,
+    row: dict[str, Any],
+    invs: list[dict[str, Any]],
+    *,
+    zero_when_empty: bool,
+) -> None:
+    """Verify token, coverage-count, and USD totals against ``invs`` (distinguishing None vs 0)."""
+    for field_name, cov_name, inv_key in (
+        ("prompt_tokens", "prompt_tokens_calls", "prompt_tokens"),
+        ("completion_tokens", "completion_tokens_calls", "completion_tokens"),
+        ("reasoning_tokens", "reasoning_tokens_calls", "reasoning_tokens"),
+        (
+            "non_reasoning_completion_tokens",
+            "non_reasoning_calls",
+            "non_reasoning_completion_tokens",
+        ),
+    ):
+        vals = [inv[inv_key] for inv in invs if _is_nonneg_int(inv.get(inv_key))]
+        expected_cov = len(vals)
+        if cov_name in row and row.get(cov_name) != expected_cov:
+            errors.append(
+                f"{label}.{cov_name}={row.get(cov_name)!r} contradicts invocation count "
+                f"({expected_cov})."
+            )
+        if expected_cov > 0:
+            expected_sum: int | None = sum(vals)
+        elif zero_when_empty and not invs and field_name in ("prompt_tokens", "completion_tokens"):
+            expected_sum = 0
+        else:
+            expected_sum = None
+        actual_val = row.get(field_name)
+        if actual_val is None and expected_sum is not None:
+            errors.append(f"{label}.{field_name} is null, expected {expected_sum}.")
+        elif actual_val is not None and expected_sum is None:
+            errors.append(
+                f"{label}.{field_name} is {actual_val!r}, expected null (unavailable metadata)."
+            )
+        elif actual_val is not None and expected_sum is not None and actual_val != expected_sum:
+            errors.append(
+                f"{label}.{field_name}={actual_val!r} contradicts summed invocations "
+                f"({expected_sum})."
+            )
+
+    costs = [float(inv["cost_usd"]) for inv in invs if _is_finite_nonneg_num(inv.get("cost_usd"))]
+    expected_cost_cov = len(costs)
+    if "cost_known_calls" in row and row.get("cost_known_calls") != expected_cost_cov:
+        errors.append(
+            f"{label}.cost_known_calls={row.get('cost_known_calls')!r} contradicts invocations "
+            f"({expected_cost_cov})."
+        )
+    expected_usd: float | None = (
+        round(sum(costs), 6)
+        if expected_cost_cov > 0
+        else (0.0 if (zero_when_empty and not invs) else None)
+    )
+    actual_usd = row.get("reported_usd")
+    if actual_usd is None and expected_usd is not None:
+        errors.append(f"{label}.reported_usd is null, expected {expected_usd:.6f}.")
+    elif actual_usd is not None and expected_usd is None:
+        errors.append(f"{label}.reported_usd is {actual_usd!r}, expected null (unknown cost).")
+    elif actual_usd is not None and expected_usd is not None:
+        if (
+            not _is_finite_nonneg_num(actual_usd)
+            or abs(float(actual_usd) - expected_usd) > _USD_TOL
+        ):
+            errors.append(
+                f"{label}.reported_usd={actual_usd!r} contradicts summed invocations "
+                f"({expected_usd:.6f})."
+            )
 
 
 def _md_escape_cell(text: Any) -> str:
@@ -542,11 +1148,21 @@ def render_investigation_markdown(doc: dict[str, Any]) -> str:
             )
             lines.append("| ---: | --- | --- | ---: | ---: | ---: | ---: |")
             for inv in q["invocations"]:
-                m_str = (
-                    f"{inv.get('requested_model')} → {inv.get('actual_model')}"
-                    if inv.get("actual_model") != inv.get("requested_model")
-                    else str(inv.get("actual_model") or inv.get("requested_model"))
+                req_m = str(inv.get("requested_model") or "")
+                rep_m = (
+                    inv.get("provider_reported_model")
+                    if "provider_reported_model" in inv
+                    else inv.get("actual_model")
                 )
+                id_st = inv.get("model_identity_status") or classify_model_identity(req_m, rep_m)
+                if not rep_m or id_st == "unreported":
+                    m_str = f"Requested: {req_m} (provider unreported)" if req_m else "unreported"
+                elif id_st == "mismatch":
+                    m_str = f"{req_m} → {rep_m} (mismatch)"
+                elif id_st == "accepted_canonical_variant":
+                    m_str = f"{req_m} → {rep_m} (canonical variant)"
+                else:
+                    m_str = str(rep_m)
                 r_tok = inv.get("reasoning_tokens")
                 nr_tok = inv.get("non_reasoning_completion_tokens")
                 ct_v = inv.get("completion_tokens")

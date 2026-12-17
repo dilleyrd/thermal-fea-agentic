@@ -824,10 +824,23 @@ def summarize_question_trace(
 
     n_calls = len(inv_out)
     models_reported: list[str] = []
+    requested_models: list[str] = []
+    unreported_model_calls = 0
     for inv in inv_out:
-        m = str(inv.get("model") or "").strip()
-        if m and m not in models_reported:
-            models_reported.append(m)
+        req_m = str(inv.get("requested_model") or "").strip()
+        if req_m and req_m not in requested_models:
+            requested_models.append(req_m)
+        rep_raw = (
+            inv.get("provider_reported_model")
+            if "provider_reported_model" in inv
+            else inv.get("actual_model", inv.get("model"))
+        )
+        m = str(rep_raw).strip() if isinstance(rep_raw, str) and rep_raw.strip() else ""
+        if m:
+            if m not in models_reported:
+                models_reported.append(m)
+        else:
+            unreported_model_calls += 1
 
     # Full-precision sums with exact coverage counts (NEVER coerce None -> 0!)
     pt_vals = [inv["prompt_tokens"] for inv in inv_out if isinstance(inv.get("prompt_tokens"), int)]
@@ -923,6 +936,8 @@ def summarize_question_trace(
         "model_name": wall.get("model_name") or "Wall",
         "source_revision": wall.get("source_revision"),
         "models_reported": models_reported,
+        "requested_models": requested_models,
+        "unreported_model_calls": unreported_model_calls,
         "status": status,
         "termination": termination,
         "error": error_message,

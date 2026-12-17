@@ -38,9 +38,13 @@ import {
   resetPanelRenderCache,
 } from "./panels.js";
 import {
+  buildApplyRequestPayload,
+  buildConversationResetPatch,
+  buildReviewApplyPlan,
   createEmptyInspectorState,
   createEmptyLiveSession,
   indexSnapshot,
+  isAsyncConversationResultCurrent,
   pickInitialObjectId,
   resolveLiveCalculation,
   store,
@@ -246,42 +250,54 @@ function revokeLiveOnServer(conversationId = null) {
   );
 }
 
-function invalidateLiveSession(dom, { nextMode = null, restoreDemo = false } = {}) {
+function applyConversationReset(
+  dom,
+  {
+    kind = "clear",
+    conversationId = null,
+    activeProfile = null,
+    nextMode = null,
+    restoreDemo = false,
+    profileMessage = undefined,
+    profileError = false,
+  } = {},
+) {
   _liveEpoch += 1;
   stopLiveEventPoll();
   if (_liveAbort) {
     _liveAbort.abort();
     _liveAbort = null;
   }
+  resetPanelRenderCache();
+  if (dom?.askInput) dom.askInput.value = "";
+  store.setState((cur) => {
+    const patch = buildConversationResetPatch(cur, {
+      kind,
+      conversationId,
+      activeProfile,
+      nextMode,
+      profileMessage,
+      profileError,
+    });
+    if (restoreDemo && cur.snapshot) {
+      patch.demo = isDemoEligible(cur.snapshot)
+        ? createInitialDemoState(cur.snapshot, { seeded: true })
+        : null;
+    }
+    return patch;
+  });
+}
+
+function invalidateLiveSession(dom, { nextMode = null, restoreDemo = false } = {}) {
   const s = store.getState();
   if (s.liveSession?.authorized || s.liveSession?.busy) {
     revokeLiveOnServer(s.liveSession.conversationId);
   }
-  resetPanelRenderCache();
-  if (dom.askInput) dom.askInput.value = "";
-  const patch = {
-    liveSession: createEmptyLiveSession(),
-    inspector: {
-      ...s.inspector,
-      selectedRequestId: null,
-      selectedEventSeq: null,
-      liveEvents: [],
-      liveEventSeq: 0,
-      contextPreview: null,
-      exportPreview: null,
-    },
-    attachedId: null,
-    attachedName: null,
-    attachedObjects: [],
-    feedVersion: s.feedVersion + 1,
-  };
-  if (nextMode) patch.assistantMode = nextMode;
-  if (restoreDemo && s.snapshot) {
-    patch.demo = isDemoEligible(s.snapshot)
-      ? createInitialDemoState(s.snapshot, { seeded: true })
-      : null;
-  }
-  store.setState(patch);
+  applyConversationReset(dom, {
+    kind: "revoke",
+    nextMode,
+    restoreDemo,
+  });
 }
 
 async function handleLiveAuthorize(dom) {
@@ -339,6 +355,7 @@ async function handleLiveAuthorize(dom) {
       attachedName: null,
       attachedObjects: [],
       feedVersion: cur.feedVersion + 1,
+      conversationEpoch: Number(cur.conversationEpoch || 0) + 1,
     }));
     await fetchLiveStatus();
     if (dom.askInput) dom.askInput.focus();
@@ -382,9 +399,17 @@ function mergeServerTrace(trace) {
 function startLiveEventPoll(conversationId, requestId, epoch) {
   stopLiveEventPoll();
   _pollAfterSeq = 0;
+  const convEpoch = Number(store.getState().conversationEpoch || 0);
   const tick = async () => {
     const cur = store.getState();
-    if (epoch !== _liveEpoch || cur.liveSession?.conversationId !== conversationId) {
+    if (
+      epoch !== _liveEpoch ||
+      !isAsyncConversationResultCurrent(cur, {
+        conversationEpoch: convEpoch,
+        conversationId,
+        requireAuthorized: true,
+      })
+    ) {
       stopLiveEventPoll();
       return;
     }
@@ -394,7 +419,17 @@ function startLiveEventPoll(conversationId, requestId, epoch) {
         request_id: requestId,
         after_seq: _pollAfterSeq,
       });
-      if (epoch !== _liveEpoch) return;
+      if (
+        epoch !== _liveEpoch ||
+        !isAsyncConversationResultCurrent(store.getState(), {
+          conversationEpoch: convEpoch,
+          conversationId,
+          requireAuthorized: true,
+        })
+      ) {
+        stopLiveEventPoll();
+        return;
+      }
       if (ok && data) {
         if (typeof data.last_seq === "number" && data.last_seq > _pollAfterSeq) {
           _pollAfterSeq = data.last_seq;
@@ -413,7 +448,16 @@ function startLiveEventPoll(conversationId, requestId, epoch) {
     } catch {
       // Transient poll error; retry until request completes
     }
-    if (epoch === _liveEpoch && store.getState().liveSession?.busy) {
+    const after = store.getState();
+    if (
+      epoch === _liveEpoch &&
+      isAsyncConversationResultCurrent(after, {
+        conversationEpoch: convEpoch,
+        conversationId,
+        requireAuthorized: true,
+      }) &&
+      after.liveSession?.busy
+    ) {
       _pollTimer = setTimeout(tick, 260);
     }
   };
@@ -424,11 +468,23 @@ async function resyncConversationEvents() {
   const s = store.getState();
   const cid = s.liveSession?.conversationId;
   if (!cid) return;
+  const epoch = _liveEpoch;
+  const convEpoch = Number(s.conversationEpoch || 0);
   try {
     const { ok, data } = await postLiveApi("/api/live/events", {
       conversation_id: cid,
       after_seq: 0,
     });
+    if (
+      epoch !== _liveEpoch ||
+      !isAsyncConversationResultCurrent(store.getState(), {
+        conversationEpoch: convEpoch,
+        conversationId: cid,
+        requireAuthorized: true,
+      })
+    ) {
+      return;
+    }
     if (ok && data && Array.isArray(data.traces)) {
       store.setState((cur) => ({
         liveSession: {
@@ -455,13 +511,27 @@ async function refreshContextPreview(dom) {
   const s = store.getState();
   const handle = s.snapshot?.meta?.snapshot_handle;
   if (!handle) return;
+  const epoch = _liveEpoch;
+  const convEpoch = Number(s.conversationEpoch || 0);
+  const cid = s.liveSession?.conversationId || null;
   try {
     const { ok, data } = await postLiveApi("/api/live/context_preview", {
-      conversation_id: s.liveSession?.conversationId || null,
+      conversation_id: cid,
       snapshot_handle: handle,
       question: String(dom?.askInput?.value || "").trim(),
       attached_object_ids: (s.attachedObjects || []).map((r) => r.id),
     });
+    const after = store.getState();
+    if (
+      epoch !== _liveEpoch ||
+      !isAsyncConversationResultCurrent(after, {
+        conversationEpoch: convEpoch,
+        conversationId: cid,
+      }) ||
+      after.snapshot?.meta?.snapshot_handle !== handle
+    ) {
+      return;
+    }
     if (ok && data) {
       store.setState((cur) => ({
         inspector: { ...cur.inspector, contextPreview: data },
@@ -483,6 +553,7 @@ function makeDraftFromProfile(prof, seed = {}) {
     max_output_tokens: st.max_output_tokens ?? 8192,
     history_mode: st.history_mode || "full",
     recent_exchanges: st.recent_exchanges ?? 6,
+    retain_prior_tool_payloads: Boolean(st.retain_prior_tool_payloads),
     max_provider_calls_per_ask: st.max_provider_calls_per_ask ?? 20,
     max_tool_calls_per_ask: st.max_tool_calls_per_ask ?? 50,
     repeated_failure_guard: st.repeated_failure_guard ?? 3,
@@ -561,7 +632,9 @@ function readProfileForm(container) {
       max_output_tokens: Number(val("max_output_tokens")),
       history_mode: String(val("history_mode")).trim() || "full",
       recent_exchanges: Number(val("recent_exchanges")),
-      retain_prior_tool_payloads: false,
+      retain_prior_tool_payloads: Boolean(
+        form.querySelector('[name="retain_prior_tool_payloads"]')?.checked,
+      ),
       max_provider_calls_per_ask: Number(val("max_provider_calls_per_ask")),
       max_tool_calls_per_ask: Number(val("max_tool_calls_per_ask")),
       repeated_failure_guard: Number(val("repeated_failure_guard")),
@@ -594,26 +667,43 @@ function openClearConversationModal(dom) {
   );
 }
 
-function openReviewApplyModal(dom, draftForm) {
+function openReviewApplyModal(dom, reviewPlan) {
   const s = store.getState();
   const active = s.liveStatus?.active_profile;
   const oldModel = active?.settings?.model || "None";
-  const newModel = draftForm.settings.model || "None";
+  const st = reviewPlan.settings;
+  const newModel = st.model || "None";
   const qCount = (s.liveSession?.traces || []).length;
-  const isSaved = Boolean(draftForm.profile_id);
+  const isSaved = reviewPlan.mode === "saved";
+  const fpShort = reviewPlan.settings_fingerprint
+    ? `${reviewPlan.settings_fingerprint.slice(0, 12)}…`
+    : "ad hoc";
+  const capText =
+    st.context_capacity_tokens != null
+      ? `${st.context_capacity_tokens.toLocaleString("en-US")} tokens`
+      : "Unknown (no local pre-send cap)";
+  const warnText =
+    st.advisory_cost_warning_usd != null
+      ? `$${Number(st.advisory_cost_warning_usd).toFixed(4)} (advisory only)`
+      : "None";
   openModal(
     dom,
-    `Review & apply ${isSaved ? draftForm.name : "explicit settings"}?`,
+    `Review & apply ${isSaved ? `${reviewPlan.name} (v${reviewPlan.revision})` : `${reviewPlan.name} (ad hoc)`}?`,
     `
-      <p><b>Model transition:</b> <span class="mono">${esc(oldModel)}</span> → <b class="mono">${esc(newModel)}</b></p>
-      <p><b>History policy:</b> ${esc(draftForm.settings.history_mode)}${draftForm.settings.history_mode === "recent" ? ` (last ${draftForm.settings.recent_exchanges})` : ""} · <b>Max output:</b> ${draftForm.settings.max_output_tokens} · <b>Effort:</b> ${esc(draftForm.settings.reasoning_effort || "Provider default")}</p>
-      <p><b>Guards:</b> ${draftForm.settings.max_provider_calls_per_ask} model calls · ${draftForm.settings.max_tool_calls_per_ask} tool attempts · pause after ${draftForm.settings.repeated_failure_guard} identical failures.</p>
-      <p class="sub">Applying changes only future requests. Historical questions retain their original model, settings, and evidence. No provider call is made on apply.</p>
+      <p><b>Target:</b> ${isSaved ? `Saved profile <span class="mono">${esc(reviewPlan.profile_id)}:v${reviewPlan.revision}</span> · fingerprint <span class="mono">${esc(fpShort)}</span>` : "Ad hoc configuration (not saved to disk)"}</p>
+      <p><b>Gateway &amp; model:</b> <span class="mono">${esc(st.gateway)}</span> · <span class="mono">${esc(oldModel)}</span> → <b class="mono">${esc(newModel)}</b></p>
+      <ul class="clean-list" style="margin-top:6px">
+        <li><b>Reasoning effort:</b> ${esc(st.reasoning_effort || "Provider default (omit)")} · <b>Max output tokens:</b> ${st.max_output_tokens}</li>
+        <li><b>History mode:</b> ${esc(st.history_mode)}${st.history_mode === "recent" ? ` (last ${st.recent_exchanges} exchanges)` : ""} · <b>Prior tool payloads:</b> ${st.retain_prior_tool_payloads ? "Retain" : "Omit (text + SI evidence summary)"}</li>
+        <li><b>Execution guards:</b> ${st.max_provider_calls_per_ask} model calls · ${st.max_tool_calls_per_ask} tool attempts · pause after ${st.repeated_failure_guard} identical failures</li>
+        <li><b>Context capacity:</b> ${esc(capText)} · <b>Advisory cost warning:</b> ${esc(warnText)}</li>
+      </ul>
+      <p class="sub" style="margin-top:8px">Applying activates this exact reviewed configuration for future requests only. Historical questions retain their original model, settings, and evidence. No provider call is made on apply.</p>
       ${
         s.liveSession?.authorized
           ? `<label style="display:flex;align-items:center;gap:8px;margin-top:10px;font-weight:600">
                <input id="apply-clear-chk" type="checkbox" style="width:auto">
-               Clear conversation when applying (drops ${qCount} question${qCount === 1 ? "" : "s"} &amp; pinned references)
+               Clear conversation when applying (drops ${qCount} question${qCount === 1 ? "" : "s"}, draft, previews &amp; pinned references)
              </label>`
           : ""
       }
@@ -623,7 +713,7 @@ function openReviewApplyModal(dom, draftForm) {
       </div>
     `,
   );
-  dom.modalBody._pendingApply = draftForm;
+  dom.modalBody._pendingApply = reviewPlan;
   const chk = dom.modalBody.querySelector("#apply-clear-chk");
   const btn = dom.modalBody.querySelector("#confirm-apply-btn");
   if (chk && btn) {
@@ -681,6 +771,8 @@ async function handleLiveSend(dom) {
   const refNames = pinnedRefs.map((r) => r.name || r.id);
   const requestId = `req-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   const epoch = _liveEpoch;
+  const convEpoch = Number(s.conversationEpoch || 0);
+  const convIdSent = ls.conversationId;
 
   if (_liveAbort) _liveAbort.abort();
   const abortCtrl = new AbortController();
@@ -741,6 +833,11 @@ async function handleLiveSend(dom) {
     const cur = store.getState();
     if (
       epoch !== _liveEpoch ||
+      !isAsyncConversationResultCurrent(cur, {
+        conversationEpoch: convEpoch,
+        conversationId: convIdSent,
+        requireAuthorized: true,
+      }) ||
       cur.assistantMode !== "live" ||
       cur.liveSession?.activeRequestId !== requestId
     ) {
@@ -1467,56 +1564,39 @@ function wireEvents(dom) {
     if (mAct === "confirm-clear") {
       dom.modal.close();
       const s = store.getState();
+      const cidBefore = s.liveSession?.conversationId || null;
+      const epochBefore = _liveEpoch;
       const { ok, data } = await postLiveApi("/api/live/clear", {
-        conversation_id: s.liveSession?.conversationId || null,
+        conversation_id: cidBefore,
       });
+      if (epochBefore !== _liveEpoch) return;
       if (ok && data) {
-        resetPanelRenderCache();
-        store.setState((cur) => ({
-          liveSession: {
-            ...createEmptyLiveSession(),
-            authorized: Boolean(cur.liveSession?.authorized),
-            conversationId: data.conversation_id || null,
-            snapshotHandle: cur.liveSession?.snapshotHandle || null,
-            sampleKey: cur.liveSession?.sampleKey || null,
-            model: data.active_profile?.settings?.model || cur.liveSession?.model || "",
-            isFixture: cur.liveSession?.isFixture || false,
-          },
-          inspector: {
-            ...cur.inspector,
-            selectedRequestId: null,
-            selectedEventSeq: null,
-            contextPreview: null,
-            exportPreview: null,
-          },
-          attachedId: null,
-          attachedName: null,
-          attachedObjects: [],
-          feedVersion: cur.feedVersion + 1,
-        }));
+        applyConversationReset(dom, {
+          kind: "clear",
+          conversationId: data.conversation_id || null,
+          activeProfile: data.active_profile || null,
+        });
         await fetchLiveStatus();
       }
       return;
     }
     if (mAct === "confirm-apply") {
-      const pending = dom.modalBody._pendingApply;
+      const pendingPlan = dom.modalBody._pendingApply;
+      dom.modalBody._pendingApply = null;
       const clearConv = Boolean(dom.modalBody.querySelector("#apply-clear-chk")?.checked);
       dom.modal.close();
-      if (!pending) return;
+      if (!pendingPlan) return;
       const s = store.getState();
-      const body = {
-        clear_conversation: clearConv,
-        expected_active_version: s.liveStatus?.active_profile_version,
-        conversation_id: s.liveSession?.conversationId || null,
-      };
-      if (pending.profile_id) {
-        body.profile_id = pending.profile_id;
-      } else {
-        body.ad_hoc_settings = pending.settings;
-        body.ad_hoc_name = pending.name || "Explicit settings";
-      }
+      const epochBefore = _liveEpoch;
+      const body = buildApplyRequestPayload(pendingPlan, {
+        clearConversation: clearConv,
+        expectedActiveVersion: s.liveStatus?.active_profile_version,
+        conversationId: s.liveSession?.conversationId || null,
+      });
       const { ok, data } = await postLiveApi("/api/live/profiles/apply", body);
+      if (epochBefore !== _liveEpoch) return;
       if (!ok || !data) {
+        await fetchLiveStatus();
         store.setState((cur) => ({
           inspector: {
             ...cur.inspector,
@@ -1528,27 +1608,13 @@ function wireEvents(dom) {
       }
       await fetchLiveStatus();
       if (data.cleared) {
-        resetPanelRenderCache();
-        store.setState((cur) => ({
-          liveSession: {
-            ...createEmptyLiveSession(),
-            authorized: Boolean(cur.liveSession?.authorized),
-            conversationId: data.conversation_id || null,
-            snapshotHandle: cur.liveSession?.snapshotHandle || null,
-            sampleKey: cur.liveSession?.sampleKey || null,
-            model: data.active_profile?.settings?.model || "",
-            isFixture: cur.liveSession?.isFixture || false,
-          },
-          inspector: {
-            ...cur.inspector,
-            selectedRequestId: null,
-            selectedEventSeq: null,
-            profileMessage: `Applied ${data.active_profile?.name || "profile"} and cleared conversation.`,
-            profileError: false,
-          },
-          attachedObjects: [],
-          feedVersion: cur.feedVersion + 1,
-        }));
+        applyConversationReset(dom, {
+          kind: "clear_and_switch",
+          conversationId: data.conversation_id || null,
+          activeProfile: data.active_profile || null,
+          profileMessage: `Applied ${data.active_profile?.name || "profile"} and cleared conversation.`,
+          profileError: false,
+        });
       } else {
         store.setState((cur) => ({
           liveSession: {
@@ -1709,11 +1775,23 @@ function wireEvents(dom) {
         const s = store.getState();
         const cid = s.liveSession?.conversationId;
         if (!cid) return;
+        const epoch = _liveEpoch;
+        const convEpoch = Number(s.conversationEpoch || 0);
         const { ok, data } = await postLiveApi("/api/live/export", {
           conversation_id: cid,
           format: "json",
           display_temp_unit: s.tempUnit || "K",
         });
+        if (
+          epoch !== _liveEpoch ||
+          !isAsyncConversationResultCurrent(store.getState(), {
+            conversationEpoch: convEpoch,
+            conversationId: cid,
+            requireAuthorized: true,
+          })
+        ) {
+          return;
+        }
         if (ok && data?.export) {
           store.setState((cur) => ({
             inspector: { ...cur.inspector, exportPreview: data.export },
@@ -1826,8 +1904,21 @@ function wireEvents(dom) {
         return;
       }
       if (profAct === "review-apply") {
-        // Persist draft edits first if editing an existing profile or validate ad-hoc before review modal
-        openReviewApplyModal(dom, formVal);
+        const savedProfiles = store.getState().liveStatus?.profiles_state?.profiles || [];
+        const planRes = buildReviewApplyPlan(formVal, savedProfiles);
+        if (!planRes.ok) {
+          // Preserve unsaved form edits (never silently save or discard) and explain cleanly (WB-19)
+          store.setState((cur) => ({
+            inspector: {
+              ...cur.inspector,
+              profileDraft: { ...formVal.settings, ...formVal },
+              profileMessage: planRes.error,
+              profileError: true,
+            },
+          }));
+          return;
+        }
+        openReviewApplyModal(dom, planRes.plan);
       }
     });
   }

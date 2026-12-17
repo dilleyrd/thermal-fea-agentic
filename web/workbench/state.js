@@ -44,6 +44,8 @@ export function createEmptyInspectorState() {
     tab: "Execution",
     selectedRequestId: null,
     selectedEventSeq: null,
+    liveEvents: [],
+    liveEventSeq: 0,
     profileDraft: null,
     profileMessage: null,
     profileError: false,
@@ -122,6 +124,7 @@ export const store = createStore({
   focusMode: false,
   focusSaved: null,
   feedVersion: 0,
+  conversationEpoch: 0,
 });
 
 /**
@@ -305,4 +308,282 @@ export function pickInitialObjectId(snapshot) {
 export function shortBuildId(buildId) {
   if (!buildId) return "—";
   return String(buildId).slice(0, 8);
+}
+
+// ---------------------------------------------------------------------------
+// WB-19: Pure reviewed-vs-activated profile consistency helpers
+// ---------------------------------------------------------------------------
+
+export function canonicalizeProfileSettings(raw = {}) {
+  const st = raw || {};
+  const effortRaw =
+    st.reasoning_effort == null ? "" : String(st.reasoning_effort).trim().toLowerCase();
+  const effort =
+    !effortRaw || effortRaw === "provider default" || effortRaw === "default" ? null : effortRaw;
+  const capRaw = st.context_capacity_tokens;
+  const cap =
+    capRaw === "" || capRaw === null || capRaw === undefined ? null : Number(capRaw);
+  const warnRaw = st.advisory_cost_warning_usd;
+  const warn =
+    warnRaw === "" || warnRaw === null || warnRaw === undefined
+      ? null
+      : Number(Number(warnRaw).toFixed(6));
+  return {
+    gateway: String(st.gateway || "openrouter").trim().toLowerCase(),
+    model: String(st.model || "").trim(),
+    reasoning_effort: effort,
+    max_output_tokens: Number(st.max_output_tokens),
+    history_mode: String(st.history_mode || "full").trim().toLowerCase(),
+    recent_exchanges: Number(st.recent_exchanges),
+    retain_prior_tool_payloads: Boolean(st.retain_prior_tool_payloads),
+    max_provider_calls_per_ask: Number(st.max_provider_calls_per_ask),
+    max_tool_calls_per_ask: Number(st.max_tool_calls_per_ask),
+    repeated_failure_guard: Number(st.repeated_failure_guard),
+    context_capacity_tokens: cap,
+    advisory_cost_warning_usd: warn,
+  };
+}
+
+/**
+ * Return true if the profile editor draft differs from the saved profile record
+ * in name or any operationally significant setting (WB-19).
+ */
+export function hasUnsavedProfileChanges(formVal, savedProfile) {
+  if (!formVal || !savedProfile) return false;
+  const formName = String(formVal.name || "").replace(/\s+/g, " ").trim();
+  const savedName = String(savedProfile.name || "").replace(/\s+/g, " ").trim();
+  if (formName !== savedName) return true;
+  const a = canonicalizeProfileSettings(formVal.settings);
+  const b = canonicalizeProfileSettings(savedProfile.settings);
+  for (const key of Object.keys(b)) {
+    const va = a[key];
+    const vb = b[key];
+    if (typeof va === "number" && Number.isNaN(va)) return true;
+    if (va !== vb) return true;
+  }
+  return false;
+}
+
+/**
+ * Validate and freeze the exact configuration shown in the Review & apply modal (WB-19).
+ *
+ * When editing an existing saved profile, unsaved edits MUST be saved first (or copied into
+ * a New profile for ad hoc activation) so the reviewed configuration always equals the
+ * activated configuration on the server.
+ */
+export function buildReviewApplyPlan(formVal, savedProfiles = []) {
+  if (!formVal || !formVal.settings) {
+    return { ok: false, reason: "invalid_form", error: "Profile form is unavailable." };
+  }
+  const canon = canonicalizeProfileSettings(formVal.settings);
+  if (!canon.model) {
+    return {
+      ok: false,
+      reason: "invalid_model",
+      error: "Enter a concrete vendor/model identifier before reviewing.",
+    };
+  }
+  const intFields = [
+    ["max_output_tokens", 256, 32768],
+    ["recent_exchanges", 1, 50],
+    ["max_provider_calls_per_ask", 1, 50],
+    ["max_tool_calls_per_ask", 1, 200],
+    ["repeated_failure_guard", 1, 20],
+  ];
+  for (const [k, lo, hi] of intFields) {
+    if (!Number.isInteger(canon[k]) || canon[k] < lo || canon[k] > hi) {
+      return {
+        ok: false,
+        reason: "invalid_settings",
+        error: `${k} must be an integer between ${lo} and ${hi}.`,
+      };
+    }
+  }
+  if (
+    canon.context_capacity_tokens !== null &&
+    (!Number.isInteger(canon.context_capacity_tokens) ||
+      canon.context_capacity_tokens < 1024 ||
+      canon.context_capacity_tokens > 2000000)
+  ) {
+    return {
+      ok: false,
+      reason: "invalid_settings",
+      error: "context_capacity_tokens must be an integer between 1024 and 2000000 or blank.",
+    };
+  }
+  if (
+    canon.advisory_cost_warning_usd !== null &&
+    (!Number.isFinite(canon.advisory_cost_warning_usd) || canon.advisory_cost_warning_usd <= 0)
+  ) {
+    return {
+      ok: false,
+      reason: "invalid_settings",
+      error: "advisory_cost_warning_usd must be a positive number or blank.",
+    };
+  }
+
+  const pid = String(formVal.profile_id || "").trim();
+  if (pid) {
+    const saved = (savedProfiles || []).find((p) => p && p.profile_id === pid);
+    if (!saved) {
+      return {
+        ok: false,
+        reason: "profile_not_found",
+        error:
+          "This saved profile no longer exists on disk. Click Save profile to create a new saved profile or refresh before applying.",
+      };
+    }
+    if (formVal.revision != null && Number(saved.revision) !== Number(formVal.revision)) {
+      return {
+        ok: false,
+        reason: "stale_profile_revision",
+        error: `Saved profile changed from v${formVal.revision} to v${saved.revision}. Reload the profile and review again before applying.`,
+      };
+    }
+    if (hasUnsavedProfileChanges(formVal, saved)) {
+      return {
+        ok: false,
+        reason: "unsaved_edits",
+        error:
+          "You have unsaved edits to this saved profile. Click Save profile first so the saved revision matches what you review, or click + New profile to apply as ad hoc settings.",
+      };
+    }
+    const frozenSettings = Object.freeze({ ...canonicalizeProfileSettings(saved.settings) });
+    return {
+      ok: true,
+      plan: Object.freeze({
+        mode: "saved",
+        profile_id: saved.profile_id,
+        revision: Number(saved.revision),
+        name: saved.name,
+        settings_fingerprint: String(saved.settings_fingerprint || ""),
+        settings: frozenSettings,
+      }),
+    };
+  }
+
+  const frozenSettings = Object.freeze({ ...canon });
+  return {
+    ok: true,
+    plan: Object.freeze({
+      mode: "ad_hoc",
+      profile_id: null,
+      revision: null,
+      name: String(formVal.name || "").trim() || "Explicit settings",
+      settings_fingerprint: null,
+      settings: frozenSettings,
+    }),
+  };
+}
+
+/**
+ * Construct the exact POST /api/live/profiles/apply payload strictly from a frozen review plan.
+ */
+export function buildApplyRequestPayload(
+  reviewPlan,
+  { clearConversation = false, expectedActiveVersion = null, conversationId = null } = {},
+) {
+  if (!reviewPlan || (reviewPlan.mode !== "saved" && reviewPlan.mode !== "ad_hoc")) {
+    throw new Error("A validated frozen review plan is required to apply a profile.");
+  }
+  const body = {
+    clear_conversation: Boolean(clearConversation),
+    expected_active_version: expectedActiveVersion,
+    conversation_id: conversationId || null,
+  };
+  if (reviewPlan.mode === "saved") {
+    body.profile_id = reviewPlan.profile_id;
+    body.expected_profile_revision = reviewPlan.revision;
+    body.expected_settings_fingerprint = reviewPlan.settings_fingerprint;
+  } else {
+    body.ad_hoc_settings = { ...reviewPlan.settings };
+    body.ad_hoc_name = reviewPlan.name || "Explicit settings";
+  }
+  return body;
+}
+
+// ---------------------------------------------------------------------------
+// WB-20: Unified conversation reset & async staleness guard helpers
+// ---------------------------------------------------------------------------
+
+/**
+ * Build one complete, consistent state patch wherever a live conversation is discarded
+ * (`clear`, `clear_and_switch`, `revoke`, `source_change`) (WB-20).
+ */
+export function buildConversationResetPatch(
+  state,
+  {
+    kind = "clear",
+    conversationId = null,
+    activeProfile = null,
+    nextMode = null,
+    profileMessage = undefined,
+    profileError = false,
+  } = {},
+) {
+  const curLive = state?.liveSession || createEmptyLiveSession();
+  const curInsp = state?.inspector || createEmptyInspectorState();
+  const keepAuth = kind === "clear" || kind === "clear_and_switch";
+
+  const nextLive = {
+    ...createEmptyLiveSession(),
+    authorized: keepAuth ? Boolean(curLive.authorized) : false,
+    conversationId: keepAuth ? conversationId || null : null,
+    snapshotHandle: keepAuth ? curLive.snapshotHandle || null : null,
+    sampleKey: keepAuth ? curLive.sampleKey || null : null,
+    model: keepAuth
+      ? activeProfile?.settings?.model || curLive.model || ""
+      : "",
+    isFixture: keepAuth ? Boolean(curLive.isFixture) : false,
+  };
+
+  const nextInsp = {
+    ...curInsp,
+    selectedRequestId: null,
+    selectedEventSeq: null,
+    liveEvents: [],
+    liveEventSeq: 0,
+    contextPreview: null,
+    exportPreview: null,
+  };
+  if (profileMessage !== undefined) {
+    nextInsp.profileMessage = profileMessage;
+    nextInsp.profileError = Boolean(profileError);
+  }
+
+  const patch = {
+    liveSession: nextLive,
+    inspector: nextInsp,
+    attachedId: null,
+    attachedName: null,
+    attachedObjects: [],
+    feedVersion: Number(state?.feedVersion || 0) + 1,
+    conversationEpoch: Number(state?.conversationEpoch || 0) + 1,
+  };
+  if (nextMode) patch.assistantMode = nextMode;
+  return patch;
+}
+
+/**
+ * Return true only if an asynchronous conversation response still belongs to the
+ * current conversation epoch and conversation ID (WB-20).
+ */
+export function isAsyncConversationResultCurrent(
+  state,
+  { conversationEpoch, conversationId = undefined, requireAuthorized = false } = {},
+) {
+  if (!state) return false;
+  if (Number(state.conversationEpoch || 0) !== Number(conversationEpoch)) {
+    return false;
+  }
+  if (requireAuthorized && !state.liveSession?.authorized) {
+    return false;
+  }
+  if (conversationId !== undefined) {
+    const curCid = state.liveSession?.conversationId || null;
+    if ((conversationId || null) !== curCid) {
+      return false;
+    }
+  }
+  return true;
 }

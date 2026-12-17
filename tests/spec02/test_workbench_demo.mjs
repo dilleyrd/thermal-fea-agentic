@@ -26,6 +26,15 @@ import {
   updateDraftConductance,
   validateConductanceInput,
 } from "../../web/workbench/assistant_demo.js";
+import {
+  buildApplyRequestPayload,
+  buildConversationResetPatch,
+  buildReviewApplyPlan,
+  createEmptyInspectorState,
+  createEmptyLiveSession,
+  hasUnsavedProfileChanges,
+  isAsyncConversationResultCurrent,
+} from "../../web/workbench/state.js";
 import { INSPECTOR_TABS, renderAgentInspector } from "../../web/workbench/inspector.js";
 import { renderSafeMarkdown } from "../../web/workbench/markdown.js";
 import {
@@ -1635,5 +1644,305 @@ test("2C.0: Multi-reference chips, advisory spending non-blocking Send, and Sour
 
   renderReadout(dom, st);
   assert.ok(dom.readout.innerHTML.includes("Source Q1"));
+});
+
+test("2C.0.1 WB-19: frontend review-to-apply blocks unsaved edits and freezes exact reviewed config", () => {
+  const savedA = {
+    profile_id: "prof-a",
+    name: "Profile A",
+    revision: 1,
+    settings_fingerprint: "a".repeat(64),
+    settings: {
+      gateway: "openrouter",
+      model: "vendor-a/model-a",
+      reasoning_effort: "low",
+      max_output_tokens: 4096,
+      history_mode: "full",
+      recent_exchanges: 6,
+      retain_prior_tool_payloads: false,
+      max_provider_calls_per_ask: 3,
+      max_tool_calls_per_ask: 4,
+      repeated_failure_guard: 3,
+      context_capacity_tokens: 32000,
+      advisory_cost_warning_usd: 2.0,
+    },
+  };
+
+  // WB19-01: Edit saved Profile A's model to B without saving -> blocked, cannot silently use A
+  const editedModelForm = {
+    profile_id: "prof-a",
+    revision: 1,
+    name: "Profile A",
+    settings: { ...savedA.settings, model: "vendor-b/model-b" },
+  };
+  assert.equal(hasUnsavedProfileChanges(editedModelForm, savedA), true);
+  const res01 = buildReviewApplyPlan(editedModelForm, [savedA]);
+  assert.equal(res01.ok, false);
+  assert.equal(res01.reason, "unsaved_edits");
+
+  // WB19-02: Same model ID, changed effort / history policy / limits without saving -> blocked
+  const editedParamsForm = {
+    profile_id: "prof-a",
+    revision: 1,
+    name: "Profile A",
+    settings: {
+      ...savedA.settings,
+      reasoning_effort: "high",
+      history_mode: "recent",
+      recent_exchanges: 2,
+      max_provider_calls_per_ask: 8,
+      max_tool_calls_per_ask: 12,
+    },
+  };
+  assert.equal(hasUnsavedProfileChanges(editedParamsForm, savedA), true);
+  const res02 = buildReviewApplyPlan(editedParamsForm, [savedA]);
+  assert.equal(res02.ok, false);
+  assert.equal(res02.reason, "unsaved_edits");
+
+  // WB19-06: Saved profile matching form produces frozen review plan & exact bound payload
+  const unchangedForm = {
+    profile_id: "prof-a",
+    revision: 1,
+    name: "Profile A",
+    settings: { ...savedA.settings },
+  };
+  const res06 = buildReviewApplyPlan(unchangedForm, [savedA]);
+  assert.equal(res06.ok, true);
+  assert.equal(res06.plan.mode, "saved");
+  assert.equal(res06.plan.revision, 1);
+  assert.equal(res06.plan.settings_fingerprint, "a".repeat(64));
+  const payloadSaved = buildApplyRequestPayload(res06.plan, {
+    clearConversation: false,
+    expectedActiveVersion: 2,
+    conversationId: "conv-1",
+  });
+  assert.deepEqual(payloadSaved, {
+    profile_id: "prof-a",
+    expected_profile_revision: 1,
+    expected_settings_fingerprint: "a".repeat(64),
+    clear_conversation: false,
+    expected_active_version: 2,
+    conversation_id: "conv-1",
+  });
+
+  // WB19-07: Ad hoc configuration (profile_id empty) produces exact reviewed ad_hoc_settings
+  const adHocForm = {
+    profile_id: "",
+    revision: null,
+    name: "Ad Hoc Trial",
+    settings: {
+      ...savedA.settings,
+      model: "vendor-c/model-c",
+      retain_prior_tool_payloads: true,
+    },
+  };
+  const res07 = buildReviewApplyPlan(adHocForm, [savedA]);
+  assert.equal(res07.ok, true);
+  assert.equal(res07.plan.mode, "ad_hoc");
+  const payloadAdHoc = buildApplyRequestPayload(res07.plan, {
+    clearConversation: true,
+    expectedActiveVersion: 2,
+    conversationId: "conv-1",
+  });
+  assert.equal(payloadAdHoc.ad_hoc_settings.model, "vendor-c/model-c");
+  assert.equal(payloadAdHoc.ad_hoc_settings.retain_prior_tool_payloads, true);
+  assert.equal(payloadAdHoc.clear_conversation, true);
+  assert.equal("profile_id" in payloadAdHoc, false);
+});
+
+test("2C.0.1 WB-20: unified conversation reset wipes all previews/drafts/buffers and rejects stale async results", () => {
+  const populated = {
+    tempUnit: "°C",
+    snapshot: { meta: { model_name: "Two slabs" } },
+    feedVersion: 4,
+    conversationEpoch: 2,
+    attachedId: "obj-hot",
+    attachedName: "HotSlab",
+    attachedObjects: [
+      { id: "obj-hot", name: "HotSlab" },
+      { id: "obj-joint", name: "Joint" },
+    ],
+    liveSession: {
+      ...createEmptyLiveSession(),
+      authorized: true,
+      conversationId: "conv-old",
+      snapshotHandle: "snap-h1",
+      sampleKey: "wall",
+      model: "vendor-a/model-a",
+      isFixture: true,
+      status: "answer_ready",
+      currentQuestion: "Old question",
+      messages: [{ who: "user", text: "Old question" }],
+      calculationsById: new Map([["live-calc-1", { id: "live-calc-1" }]]),
+      activeCalcId: "live-calc-1",
+      activity: [{ kind: "tool" }],
+      traces: [{ request_id: "req-old" }],
+      error: "Old error",
+    },
+    inspector: {
+      ...createEmptyInspectorState(),
+      mode: "dock",
+      tab: "Context",
+      selectedRequestId: "req-old",
+      selectedEventSeq: 12,
+      liveEvents: [{ seq: 12, type: "question_completed" }],
+      liveEventSeq: 12,
+      contextPreview: { total_bytes: 5000, question: "Old question" },
+      exportPreview: { schema: "thermalfea-investigation/1", questions: [{ question_id: "req-old" }] },
+    },
+  };
+
+  // WB20-01: Independent Clear wipes every conversation field & preview while keeping auth/prefs
+  const clearPatch = buildConversationResetPatch(populated, {
+    kind: "clear",
+    conversationId: "conv-new-1",
+    activeProfile: { settings: { model: "vendor-a/model-a" } },
+  });
+  const afterClear = { ...populated, ...clearPatch };
+  assert.equal(afterClear.liveSession.authorized, true);
+  assert.equal(afterClear.liveSession.conversationId, "conv-new-1");
+  assert.equal(afterClear.liveSession.messages.length, 0);
+  assert.equal(afterClear.liveSession.traces.length, 0);
+  assert.equal(afterClear.liveSession.activity.length, 0);
+  assert.equal(afterClear.liveSession.calculationsById.size, 0);
+  assert.equal(afterClear.liveSession.activeCalcId, null);
+  assert.equal(afterClear.liveSession.error, null);
+  assert.equal(afterClear.attachedObjects.length, 0);
+  assert.equal(afterClear.attachedId, null);
+  assert.equal(afterClear.attachedName, null);
+  assert.equal(afterClear.inspector.selectedRequestId, null);
+  assert.equal(afterClear.inspector.selectedEventSeq, null);
+  assert.equal(afterClear.inspector.liveEvents.length, 0);
+  assert.equal(afterClear.inspector.liveEventSeq, 0);
+  assert.equal(afterClear.inspector.contextPreview, null);
+  assert.equal(afterClear.inspector.exportPreview, null);
+  assert.equal(afterClear.tempUnit, "°C");
+  assert.equal(afterClear.conversationEpoch, 3);
+
+  // WB20-02: Clear & apply also wipes contextPreview, exportPreview, refs, and switches model
+  const clearSwitchPatch = buildConversationResetPatch(populated, {
+    kind: "clear_and_switch",
+    conversationId: "conv-new-2",
+    activeProfile: { settings: { model: "vendor-b/model-b" } },
+    profileMessage: "Applied Profile B and cleared conversation.",
+  });
+  const afterSwitch = { ...populated, ...clearSwitchPatch };
+  assert.equal(afterSwitch.liveSession.model, "vendor-b/model-b");
+  assert.equal(afterSwitch.liveSession.conversationId, "conv-new-2");
+  assert.equal(afterSwitch.inspector.contextPreview, null);
+  assert.equal(afterSwitch.inspector.exportPreview, null);
+  assert.equal(afterSwitch.attachedObjects.length, 0);
+
+  // WB20-05 & WB20-06: Delayed async context/export/resync responses from conv-old are rejected
+  assert.equal(
+    isAsyncConversationResultCurrent(afterClear, {
+      conversationEpoch: populated.conversationEpoch,
+      conversationId: "conv-old",
+    }),
+    false,
+  );
+  assert.equal(
+    isAsyncConversationResultCurrent(afterSwitch, {
+      conversationEpoch: populated.conversationEpoch,
+      conversationId: "conv-old",
+      requireAuthorized: true,
+    }),
+    false,
+  );
+  // Current epoch + conversationId is accepted
+  assert.equal(
+    isAsyncConversationResultCurrent(afterClear, {
+      conversationEpoch: afterClear.conversationEpoch,
+      conversationId: "conv-new-1",
+      requireAuthorized: true,
+    }),
+    true,
+  );
+
+  // WB20-09: Revoke clears authorized flag and rejects subsequent stale callbacks
+  const revokePatch = buildConversationResetPatch(populated, { kind: "revoke" });
+  const afterRevoke = { ...populated, ...revokePatch };
+  assert.equal(afterRevoke.liveSession.authorized, false);
+  assert.equal(afterRevoke.liveSession.conversationId, null);
+  assert.equal(afterRevoke.inspector.contextPreview, null);
+  assert.equal(afterRevoke.inspector.exportPreview, null);
+  assert.equal(
+    isAsyncConversationResultCurrent(afterRevoke, {
+      conversationEpoch: afterRevoke.conversationEpoch,
+      requireAuthorized: true,
+    }),
+    false,
+  );
+});
+
+test("2C.0.1 WB-21: Inspector Usage tab renders unreported, canonical variant, and mismatch distinctly", () => {
+  const el = {
+    innerHTML: "",
+    textContent: "",
+    hidden: false,
+    className: "",
+    classList: { toggle() {}, add() {}, remove() {} },
+    setAttribute() {},
+  };
+  const trace = {
+    request_id: "req-wb21",
+    question: "Model identity display test",
+    status: "answer_ready",
+    counts: { provider_calls: 3, tool_attempts: 0, tool_succeeded: 0, tool_rejected: 0, tool_skipped: 0 },
+    summary: { prompt_tokens: 300, prompt_tokens_calls: 3, completion_tokens: 60, completion_tokens_calls: 3 },
+    invocations: [
+      {
+        invocation_index: 1,
+        requested_model: "vendor/req-a",
+        provider_reported_model: null,
+        actual_model: null,
+        model_identity_status: "unreported",
+        finish_reason: "stop",
+        prompt_tokens: 100,
+        completion_tokens: 20,
+        max_output_tokens: 4096,
+        elapsed_ms: 10,
+        cost_usd: 0.0001,
+      },
+      {
+        invocation_index: 2,
+        requested_model: "vendor/req-a",
+        provider_reported_model: "vendor/req-a-20250514",
+        actual_model: "vendor/req-a-20250514",
+        model_identity_status: "accepted_canonical_variant",
+        finish_reason: "stop",
+        prompt_tokens: 100,
+        completion_tokens: 20,
+        max_output_tokens: 4096,
+        elapsed_ms: 10,
+        cost_usd: 0.0001,
+      },
+      {
+        invocation_index: 3,
+        requested_model: "vendor/req-a",
+        provider_reported_model: "rogue/other",
+        actual_model: "rogue/other",
+        model_identity_status: "mismatch",
+        model_mismatch: true,
+        finish_reason: "stop",
+        prompt_tokens: 100,
+        completion_tokens: 20,
+        max_output_tokens: 4096,
+        elapsed_ms: 10,
+        cost_usd: 0.0001,
+      },
+    ],
+  };
+  renderAgentInspector(el, {
+    snapshot: makeWallSnapshot(),
+    tempUnit: "K",
+    liveStatus: { usage: { real: {}, simulated: {} }, active_profile: null, profiles_state: { ok: true, profiles: [] } },
+    liveSession: { authorized: true, conversationId: "c1", traces: [trace], messages: [], calculationsById: new Map() },
+    inspector: { mode: "dock", tab: "Usage", selectedRequestId: "req-wb21" },
+  });
+  assert.ok(el.innerHTML.includes("Requested: vendor/req-a"));
+  assert.ok(el.innerHTML.includes("unreported"));
+  assert.ok(el.innerHTML.includes("canonical variant"));
+  assert.ok(el.innerHTML.includes("mismatch"));
 });
 

@@ -89,6 +89,63 @@ def validate_concrete_model_id(raw_model: str) -> str | None:
         return "Model ID must use concrete 'vendor/model' format."
     return None
 
+MODEL_IDENTITY_STATUSES: tuple[str, ...] = (
+    "exact_match",
+    "accepted_canonical_variant",
+    "mismatch",
+    "unreported",
+)
+
+
+def parse_reported_model_id(raw: Any, api_key: str | None = None) -> tuple[str | None, bool]:
+    """Extract a clean provider-reported model identifier without fabricating requested model.
+
+    Returns ``(reported_model, malformed)``. Missing, ``None``, or blank values yield
+    ``(None, False)``; non-string, multi-line, URL/credential-like, or invalid values yield
+    ``(None, True)``.
+    """
+    if raw is None:
+        return None, False
+    if isinstance(raw, bool) or not isinstance(raw, str):
+        return None, True
+    cleaned = raw.strip()
+    if not cleaned:
+        return None, False
+    if len(cleaned) > 160 or any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+        return None, True
+    lower = cleaned.lower()
+    if lower.startswith(("http://", "https://")) or "sk-or-" in lower:
+        return None, True
+    if not re.fullmatch(r"[A-Za-z0-9._:/-]+", cleaned):
+        return None, True
+    return _sanitize_error_detail(cleaned, api_key), False
+
+
+def classify_model_identity(requested: str, reported: str | None) -> str:
+    """Classify provider-reported model identity relative to ``requested`` (AD-04, WB-21).
+
+    Returns ``exact_match``, ``accepted_canonical_variant``, ``mismatch``, or ``unreported``.
+    Never fabricates confirmation when provider metadata is absent or invalid.
+    """
+    req = str(requested or "").strip().lower()
+    if reported is None or not isinstance(reported, str):
+        return "unreported"
+    ret = reported.strip().lower()
+    if not ret or not req:
+        return "unreported"
+    if req == ret:
+        return "exact_match"
+    ret_base = ret.split(":", 1)[0]
+    req_base = req.split(":", 1)[0]
+    if ret_base == req_base:
+        return "accepted_canonical_variant"
+    if ret_base.startswith(req_base + "-"):
+        suffix = ret_base[len(req_base) + 1 :]
+        if re.fullmatch(r"\d{8}", suffix):
+            return "accepted_canonical_variant"
+    return "mismatch"
+
+
 #: Outbound transport: (method, url, headers, body, timeout_s) -> (status, headers, body)
 HttpTransport = Callable[
     [str, str, dict[str, str], bytes | None, float],
@@ -351,12 +408,16 @@ class ParsedToolCall:
 
 @dataclass
 class ChatTurn:
-    """One non-streaming OpenRouter Chat Completions response."""
+    """One non-streaming OpenRouter Chat Completions response.
+
+    ``model`` holds ONLY the sanitized provider-reported model identifier (or ``None`` when
+    omitted/blank/malformed). It never falls back to ``requested_model`` (WB-21).
+    """
 
     text: str
     tool_calls: list[ParsedToolCall]
     assistant_message: dict[str, Any]
-    model: str
+    model: str | None
     finish_reason: str
     choice_error: str | None = None
     usage: dict[str, Any] = field(default_factory=dict)
@@ -364,6 +425,9 @@ class ChatTurn:
     elapsed_s: float = 0.0
     response_id: str | None = None
     provider_name: str | None = None
+    requested_model: str = ""
+    model_identity_status: str = "unreported"
+    model_metadata_malformed: bool = False
 
 
 def _sanitize_error_detail(text: str, api_key: str | None) -> str:
@@ -873,7 +937,8 @@ def chat_completion(
         "cost_usd": cost_usd,
     }
 
-    resp_model = str(payload.get("model") or model)
+    resp_model, model_malformed = parse_reported_model_id(payload.get("model"), api_key)
+    identity_status = classify_model_identity(model, resp_model)
     resp_id_raw = payload.get("id")
     resp_id = (
         _sanitize_error_detail(str(resp_id_raw).strip(), api_key)[:96]
@@ -898,4 +963,7 @@ def chat_completion(
         elapsed_s=elapsed_s,
         response_id=resp_id,
         provider_name=provider_name,
+        requested_model=model,
+        model_identity_status=identity_status,
+        model_metadata_malformed=model_malformed,
     )

@@ -1982,6 +1982,7 @@ def create_workbench_server(
                 return
             if route == "/api/live/profiles/apply":
                 pid = body.get("profile_id")
+                pid_opt = str(pid).strip() if isinstance(pid, str) and pid.strip() else None
                 cid = body.get("conversation_id")
                 exp_v = body.get("expected_active_version")
                 exp_opt = (
@@ -1989,9 +1990,35 @@ def create_workbench_server(
                     if isinstance(exp_v, int) and not isinstance(exp_v, bool)
                     else None
                 )
+                exp_rev = body.get("expected_profile_revision")
+                exp_fp = body.get("expected_settings_fingerprint")
+                if pid_opt is not None:
+                    if (
+                        isinstance(exp_rev, bool)
+                        or not isinstance(exp_rev, int)
+                        or exp_rev < 1
+                        or not isinstance(exp_fp, str)
+                        or not exp_fp.strip()
+                    ):
+                        self._send_json(
+                            400,
+                            {
+                                "error_code": "missing_review_binding",
+                                "error": (
+                                    "Activating a saved profile requires "
+                                    "expected_profile_revision and expected_settings_fingerprint "
+                                    "from the reviewed configuration. Refresh and review again."
+                                ),
+                            },
+                        )
+                        return
                 cid_opt = str(cid).strip() if isinstance(cid, str) and cid.strip() else None
                 status_code, payload = live_controller.apply_profile(
-                    profile_id=str(pid).strip() if isinstance(pid, str) and pid.strip() else None,
+                    profile_id=pid_opt,
+                    expected_profile_revision=exp_rev if pid_opt is not None else None,
+                    expected_settings_fingerprint=(
+                        exp_fp.strip() if isinstance(exp_fp, str) and exp_fp.strip() else None
+                    ),
                     ad_hoc_settings=body.get("ad_hoc_settings"),
                     ad_hoc_name=body.get("ad_hoc_name"),
                     clear_conversation=body.get("clear_conversation", False),
