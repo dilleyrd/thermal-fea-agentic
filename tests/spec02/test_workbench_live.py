@@ -1,0 +1,993 @@
+"""Offline tests for ThermalFEA Workbench Increment 2B (Live OpenRouter read-only path).
+
+All tests use injectable fake outbound HTTP transports with disposable fake credentials
+and assert zero unexpected remote traffic.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from thermalfea import api
+from thermalfea.study import open_study
+from thermalfea.study.openrouter_adapter import (
+    OPENROUTER_API_BASE,
+    OpenRouterConfig,
+    OpenRouterError,
+    check_key_limits,
+)
+from thermalfea.study.samples import SAMPLES, build_two_slab_wall
+from thermalfea.study.workbench import (
+    create_workbench_server,
+    export_model_file_snapshot,
+    export_sample_snapshot,
+)
+from thermalfea.study.workbench_analytical import (
+    TOOL_SCHEMAS,
+    compute_1d_conduction,
+    extract_wall_model,
+    is_live_eligible_snapshot,
+    run_read_only_tool,
+)
+from thermalfea.study.workbench_live import (
+    LiveWorkbenchController,
+    SnapshotCache,
+    make_offline_fixture_config,
+    make_offline_fixture_transport,
+)
+
+FAKE_KEY = "sk-or-v1-disposable-offline-test-secret-0000"
+FAKE_MODEL = "offline-test/wall-model"
+
+
+def _json_resp(obj: dict[str, Any], status: int = 200) -> tuple[int, dict[str, str], bytes]:
+    return status, {"content-type": "application/json"}, json.dumps(obj).encode("utf-8")
+
+
+def _good_key_resp(limit: float = 5.0, remaining: float = 4.5) -> tuple[int, dict[str, str], bytes]:
+    return _json_resp({
+        "data": {
+            "label": "Dedicated Capped Test Key",
+            "limit": limit,
+            "limit_remaining": remaining,
+            "limit_reset": None,
+            "usage": limit - remaining,
+            "is_free_tier": False,
+            "include_byok_in_limit": False,
+            "byok_usage": 0.0,
+            "is_provisioning_key": False,
+        }
+    })
+
+
+def _http_req(
+    base_url: str,
+    path: str,
+    *,
+    method: str = "GET",
+    headers: dict[str, str] | None = None,
+    body: bytes | None = None,
+) -> tuple[int, dict[str, str], bytes]:
+    req = urllib.request.Request(
+        f"{base_url}{path}",
+        data=body,
+        headers=headers or {},
+        method=method,
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10.0) as resp:
+            return int(resp.status), {k.lower(): v for k, v in resp.headers.items()}, resp.read()
+    except urllib.error.HTTPError as exc:
+        hdrs = {k.lower(): v for k, v in (exc.headers.items() if exc.headers else [])}
+        return int(exc.code), hdrs, exc.read()
+
+
+def _start_server(
+    *,
+    sample_key: str | None = "wall",
+    model_path: Path | None = None,
+    live_config: OpenRouterConfig | None = None,
+    live_transport: Any = None,
+):
+    if model_path is not None:
+        loader = lambda _s: export_model_file_snapshot(model_path)  # noqa: E731
+        avail: list[dict[str, str]] = []
+        default_s = None
+    else:
+        default_s = sample_key or "wall"
+        loader = lambda s: export_sample_snapshot(s if s in SAMPLES else default_s)  # noqa: E731
+        avail = [
+            {"key": k, "label": SAMPLES[k]["label"], "description": SAMPLES[k]["description"]}
+            for k in ("wall", "wall_asymmetric")
+        ]
+
+    server = create_workbench_server(
+        loader,
+        host="127.0.0.1",
+        port=0,
+        available_samples=avail,
+        default_sample=default_s,
+        live_config=live_config,
+        live_transport=live_transport,
+    )
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, f"http://127.0.0.1:{port}", thread
+
+
+# ---------------------------------------------------------------------------
+# 1. Independent Numerical Worksheet & Tool Input Validation
+# ---------------------------------------------------------------------------
+
+
+def test_analytical_worksheet_both_walls() -> None:
+    """Verify exact SI 1D steady conduction against the 2B independent worksheet."""
+    ref_snap = export_sample_snapshot("wall")
+    assert is_live_eligible_snapshot(ref_snap) is True
+    ref_wall = extract_wall_model(ref_snap)
+    assert ref_wall is not None
+    assert ref_wall["area_m2"] == pytest.approx(0.01)
+
+    expected_ref = [
+        (500.0, 0.200000, 0.400000, 250.00, 50.00, -25.0),
+        (1000.0, 0.100000, 0.300000, 1000.0 / 3.0, 100.0 / 3.0, 0.0),
+        (1500.0, 1.0 / 15.0, 0.2 + 1.0 / 15.0, 375.00, 25.00, 12.5),
+        (2000.0, 0.050000, 0.250000, 400.00, 20.00, 20.0),
+    ]
+    base_ref = compute_1d_conduction(ref_wall, 1000.0)
+    assert base_ref is not None
+    for h, r_j, r_tot, q_w, dt_j, pct in expected_ref:
+        c = compute_1d_conduction(ref_wall, h)
+        assert c is not None
+        assert c["R_joint_K_W"] == pytest.approx(r_j, rel=1e-6)
+        assert c["R_total_K_W"] == pytest.approx(r_tot, rel=1e-6)
+        assert c["Q_W"] == pytest.approx(q_w, rel=1e-6)
+        assert c["dT_joint_K"] == pytest.approx(dt_j, rel=1e-6)
+        got_pct = ((c["Q_W"] - base_ref["Q_W"]) / base_ref["Q_W"]) * 100.0
+        assert got_pct == pytest.approx(pct, abs=1e-6)
+
+    # Check step 4 interface temperatures at h=2000: 360 K (86.85 °C) and 340 K (66.85 °C)
+    c2000 = compute_1d_conduction(ref_wall, 2000.0)
+    assert c2000 is not None
+    assert c2000["T_left_joint_K"] == pytest.approx(360.0)
+    assert c2000["T_right_joint_K"] == pytest.approx(340.0)
+    assert c2000["T_left_joint_K"] - 273.15 == pytest.approx(86.85)
+    assert c2000["T_right_joint_K"] - 273.15 == pytest.approx(66.85)
+
+    # Asymmetric wall: h=600 -> R_total=3.000, Q=53.3333, dT=22.2222; h=1200 -> 2.791667, 57.3134
+    asym_snap = export_sample_snapshot("wall_asymmetric")
+    assert is_live_eligible_snapshot(asym_snap) is True
+    asym_wall = extract_wall_model(asym_snap)
+    assert asym_wall is not None
+    assert asym_wall["area_m2"] == pytest.approx(0.004)
+    assert len(asym_wall["uncoveredObjs"]) == 2
+    assert len(asym_wall["adiabaticEdges"]) == 1
+
+    c600 = compute_1d_conduction(asym_wall, 600.0)
+    assert c600 is not None
+    assert c600["R_total_K_W"] == pytest.approx(3.0, rel=1e-6)
+    assert c600["Q_W"] == pytest.approx(160.0 / 3.0, rel=1e-6)
+    assert c600["dT_joint_K"] == pytest.approx(200.0 / 9.0, rel=1e-6)
+
+    c1200 = compute_1d_conduction(asym_wall, 1200.0)
+    assert c1200 is not None
+    assert c1200["R_total_K_W"] == pytest.approx(2.7916666667, rel=1e-6)
+    assert c1200["Q_W"] == pytest.approx(160.0 / 2.7916666667, rel=1e-6)
+
+
+def test_tool_allowlist_and_input_validation() -> None:
+    """Reject unknown tools, extra keys, booleans, nulls, invalid IDs, and extreme h."""
+    snap = export_sample_snapshot("wall")
+    wall = extract_wall_model(snap)
+    assert wall is not None
+    seq = {"n": 0}
+
+    def _cid() -> str:
+        seq["n"] += 1
+        return f"c-{seq['n']}"
+
+    # Only two tool schemas are advertised
+    names = [t["function"]["name"] for t in TOOL_SCHEMAS]
+    assert names == ["inspect_wall", "compare_joint"]
+
+    # Unknown tool rejected
+    ok, res, ev, _ = run_read_only_tool(
+        snap, wall, "propose_contact_change", {"h_W_m2K": 2000}, calc_id_factory=_cid
+    )
+    assert ok is False and ev is None and "not allowed" in res["error"].lower()
+
+    # Unknown argument keys rejected
+    ok, res, ev, _ = run_read_only_tool(
+        snap, wall, "inspect_wall", {"extra": 1}, calc_id_factory=_cid
+    )
+    assert ok is False and ev is None
+    ok, res, ev, _ = run_read_only_tool(
+        snap, wall, "compare_joint", {"h_W_m2K": 2000, "apply": True}, calc_id_factory=_cid
+    )
+    assert ok is False and ev is None
+
+    # Invalid object_id / joint_id rejected
+    ok, _, ev, _ = run_read_only_tool(
+        snap, wall, "inspect_wall", {"object_id": "nonexistent-id"}, calc_id_factory=_cid
+    )
+    assert ok is False and ev is None
+    ok, _, ev, _ = run_read_only_tool(
+        snap, wall, "compare_joint", {"h_W_m2K": 2000, "joint_id": "wrong"}, calc_id_factory=_cid
+    )
+    assert ok is False and ev is None
+
+    # Invalid h values: bool, None, string, NaN, Inf, 0, negative, extreme tiny/huge
+    for bad_h in (True, False, None, "2000", math.nan, math.inf, 0, -50, 1e-310, 2_000_000):
+        ok, _, ev, _ = run_read_only_tool(
+            snap, wall, "compare_joint", {"h_W_m2K": bad_h}, calc_id_factory=_cid
+        )
+        assert ok is False and ev is None, f"expected rejection for h={bad_h!r}"
+
+    # Valid baseline-only compare_joint (omitted h) produces immutable baseline evidence
+    ok, res, ev, _ = run_read_only_tool(snap, wall, "compare_joint", {}, calc_id_factory=_cid)
+    assert ok is True and ev is not None
+    assert ev["kind"] == "baseline"
+    assert ev["primary"]["Q_W"] == pytest.approx(1000.0 / 3.0)
+
+
+# ---------------------------------------------------------------------------
+# 2. Default No-Traffic, Consent, Local HTTP Guards & Imported-File Isolation
+# ---------------------------------------------------------------------------
+
+
+def test_default_no_provider_traffic_and_http_guards() -> None:
+    """Startup & browsing make 0 provider calls; bad Origin/Host/token/payload blocked."""
+    calls: list[tuple[str, str]] = []
+
+    def _spy_transport(method, url, headers, body, timeout_s):
+        calls.append((method, url))
+        raise AssertionError("Unexpected outbound transport call!")
+
+    cfg = OpenRouterConfig(api_key=FAKE_KEY, model=FAKE_MODEL, max_usd=5.0)
+    server, base, _ = _start_server(
+        sample_key="wall", live_config=cfg, live_transport=_spy_transport
+    )
+    try:
+        # Startup & ordinary browsing produce zero provider traffic
+        st, hdrs, raw = _http_req(base, "/api/samples")
+        assert st == 200
+        assert "access-control-allow-origin" not in hdrs
+
+        st, _, raw = _http_req(base, "/api/snapshot?sample=wall")
+        assert st == 200
+        snap = json.loads(raw.decode("utf-8"))
+        handle = snap["meta"]["snapshot_handle"]
+        assert isinstance(handle, str) and len(handle) >= 16
+
+        st, _, raw = _http_req(base, "/api/live/status")
+        assert st == 200
+        status_obj = json.loads(raw.decode("utf-8"))
+        assert status_obj["authorized"] is False
+        assert status_obj["config"]["configured"] is True
+        assert FAKE_KEY not in raw.decode("utf-8")
+        csrf = status_obj["csrf_token"]
+        assert isinstance(csrf, str) and len(csrf) >= 16
+
+        # Static assets never leak the API key
+        for asset in ("/", "/app.js", "/panels.js", "/state.js"):
+            st, _, asset_raw = _http_req(base, asset)
+            assert st == 200
+            assert FAKE_KEY not in asset_raw.decode("utf-8", errors="ignore")
+
+        good_hdrs = {
+            "Content-Type": "application/json",
+            "X-ThermalFEA-Token": csrf,
+            "Origin": base,
+        }
+
+        # Missing token -> 403
+        st, _, _ = _http_req(
+            base,
+            "/api/live/authorize",
+            method="POST",
+            headers={"Content-Type": "application/json", "Origin": base},
+            body=json.dumps({"snapshot_handle": handle}).encode("utf-8"),
+        )
+        assert st == 403
+
+        # Wrong token -> 403
+        st, _, _ = _http_req(
+            base,
+            "/api/live/authorize",
+            method="POST",
+            headers={"Content-Type": "application/json", "X-ThermalFEA-Token": "wrong"},
+            body=json.dumps({"snapshot_handle": handle}).encode("utf-8"),
+        )
+        assert st == 403
+
+        # Cross-origin Origin -> 403
+        st, _, _ = _http_req(
+            base,
+            "/api/live/authorize",
+            method="POST",
+            headers={**good_hdrs, "Origin": "https://evil.example"},
+            body=json.dumps({"snapshot_handle": handle}).encode("utf-8"),
+        )
+        assert st == 403
+
+        # Non-JSON Content-Type -> 415
+        st, _, _ = _http_req(
+            base,
+            "/api/live/authorize",
+            method="POST",
+            headers={**good_hdrs, "Content-Type": "text/plain"},
+            body=b"{}",
+        )
+        assert st == 415
+
+        # Oversized body (> 16 KB) -> 413
+        st, _, _ = _http_req(
+            base,
+            "/api/live/authorize",
+            method="POST",
+            headers=good_hdrs,
+            body=b'{"x":"' + (b"a" * 17000) + b'"}',
+        )
+        assert st == 413
+
+        # Ask without prior consent -> 403 (zero transport calls)
+        st, _, raw = _http_req(
+            base,
+            "/api/live/ask",
+            method="POST",
+            headers=good_hdrs,
+            body=json.dumps({
+                "conversation_id": "none",
+                "snapshot_handle": handle,
+                "request_id": "r1",
+                "question": "What connects these parts?",
+            }).encode("utf-8"),
+        )
+        assert st == 403
+        assert json.loads(raw.decode("utf-8"))["error_code"] == "not_authorized"
+
+        assert calls == []
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_imported_file_blocks_live_mode(tmp_path: Path) -> None:
+    """Imported .tfea files cannot authorize or use live OpenRouter endpoints."""
+    calls: list[str] = []
+
+    def _spy(method, url, headers, body, timeout_s):
+        calls.append(url)
+        raise AssertionError("Transport must not be called for imported files!")
+
+    st_study = open_study(tmp_path / "imp.tfstudy", create=True, title="Imp")
+    try:
+        build_two_slab_wall(st_study, name="Imported wall", confirm=False)
+        model, _rev = st_study.session.snapshot()
+    finally:
+        st_study.close()
+    tfea = tmp_path / "imported_wall.tfea"
+    api.save(model, tfea)
+
+    cfg = OpenRouterConfig(api_key=FAKE_KEY, model=FAKE_MODEL, max_usd=5.0)
+    server, base, _ = _start_server(
+        sample_key=None, model_path=tfea, live_config=cfg, live_transport=_spy
+    )
+    try:
+        st, _, raw = _http_req(base, "/api/snapshot")
+        assert st == 200
+        snap = json.loads(raw.decode("utf-8"))
+        assert is_live_eligible_snapshot(snap) is False
+        handle = snap["meta"]["snapshot_handle"]
+
+        st, _, sraw = _http_req(base, "/api/live/status")
+        csrf = json.loads(sraw.decode("utf-8"))["csrf_token"]
+        hdrs = {"Content-Type": "application/json", "X-ThermalFEA-Token": csrf, "Origin": base}
+
+        st, _, araw = _http_req(
+            base,
+            "/api/live/authorize",
+            method="POST",
+            headers=hdrs,
+            body=json.dumps({"snapshot_handle": handle}).encode("utf-8"),
+        )
+        assert st == 403
+        assert json.loads(araw.decode("utf-8"))["error_code"] == "source_not_eligible"
+        assert calls == []
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+# ---------------------------------------------------------------------------
+# 3. Tool Round Trip, Wire Verification, Clarification & Read-Only Guard
+# ---------------------------------------------------------------------------
+
+
+def test_openrouter_tool_round_trip_and_clarification() -> None:
+    """Exercise full HTTP -> OpenRouter wire adapter -> read-only tools -> evidence."""
+    wire_requests: list[dict[str, Any]] = []
+    base_transport = make_offline_fixture_transport()
+
+    def _recording_transport(method, url, headers, body, timeout_s):
+        assert url.startswith(OPENROUTER_API_BASE + "/")
+        assert headers.get("Authorization") == f"Bearer {FAKE_KEY}"
+        parsed_body = json.loads(body.decode("utf-8")) if body else None
+        wire_requests.append({"method": method, "url": url, "body": parsed_body})
+        return base_transport(method, url, headers, body, timeout_s)
+
+    cfg = OpenRouterConfig(api_key=FAKE_KEY, model=FAKE_MODEL, max_usd=5.0)
+    server, base, _ = _start_server(
+        sample_key="wall", live_config=cfg, live_transport=_recording_transport
+    )
+    try:
+        _, _, raw = _http_req(base, "/api/snapshot?sample=wall")
+        snap_before = json.loads(raw.decode("utf-8"))
+        handle = snap_before["meta"]["snapshot_handle"]
+        joint_id = next(o["id"] for o in snap_before["objects"] if o["name"] == "Joint")
+
+        _, _, sraw = _http_req(base, "/api/live/status")
+        csrf = json.loads(sraw.decode("utf-8"))["csrf_token"]
+        hdrs = {"Content-Type": "application/json", "X-ThermalFEA-Token": csrf, "Origin": base}
+
+        # Authorize
+        st, _, araw = _http_req(
+            base,
+            "/api/live/authorize",
+            method="POST",
+            headers=hdrs,
+            body=json.dumps({"snapshot_handle": handle}).encode("utf-8"),
+        )
+        assert st == 200
+        auth = json.loads(araw.decode("utf-8"))
+        conv_id = auth["conversation_id"]
+        assert wire_requests[0]["method"] == "GET"
+        assert wire_requests[0]["url"] == f"{OPENROUTER_API_BASE}/key"
+
+        # Explicit increase 1,000 -> 2,000 with attached Joint
+        st, _, qraw = _http_req(
+            base,
+            "/api/live/ask",
+            method="POST",
+            headers=hdrs,
+            body=json.dumps({
+                "conversation_id": conv_id,
+                "snapshot_handle": handle,
+                "request_id": "req-1",
+                "question": (
+                    "Would increasing the joint conductance from 1,000 to 2,000 W/(m²·K) "
+                    "reduce heat loss through this wall?"
+                ),
+                "attached_object_id": joint_id,
+            }).encode("utf-8"),
+        )
+        assert st == 200
+        reply = json.loads(qraw.decode("utf-8"))
+        assert reply["ok"] is True
+        assert reply["status"] == "answer_ready"
+        assert len(reply["calculations"]) == 1
+        calc1 = reply["calculations"][0]
+        assert calc1["kind"] == "comparison"
+        assert calc1["primary"]["h_W_m2K"] == pytest.approx(2000.0)
+        assert calc1["primary"]["Q_W"] == pytest.approx(400.0)
+        assert calc1["primary"]["dT_joint_K"] == pytest.approx(20.0)
+        assert calc1["pctHeatRate"] == pytest.approx(20.0)
+        assert calc1["baseline"]["Q_W"] == pytest.approx(1000.0 / 3.0)
+
+        # Verify OpenRouter wire messages carried only 2 tool schemas and matching tool_call_id
+        chat_calls = [r for r in wire_requests if r["url"].endswith("/chat/completions")]
+        assert len(chat_calls) == 2
+        tool_names = [t["function"]["name"] for t in chat_calls[0]["body"]["tools"]]
+        assert tool_names == ["inspect_wall", "compare_joint"]
+        assert chat_calls[0]["body"]["stream"] is False
+        second_msgs = chat_calls[1]["body"]["messages"]
+        tool_msgs = [m for m in second_msgs if m.get("role") == "tool"]
+        assert len(tool_msgs) == 2
+        assert all(m.get("tool_call_id") for m in tool_msgs)
+
+        # Activity records real tools + provider usage
+        tool_act = [a for a in reply["activity"] if a["kind"] == "tool"]
+        assert [a["tool"] for a in tool_act] == ["inspect_wall", "compare_joint"]
+
+        # Follow-up 1,500 produces a distinct calculation ID without mutating calc1
+        st, _, q2raw = _http_req(
+            base,
+            "/api/live/ask",
+            method="POST",
+            headers=hdrs,
+            body=json.dumps({
+                "conversation_id": conv_id,
+                "snapshot_handle": handle,
+                "request_id": "req-2",
+                "question": "What about 1,500 instead?",
+            }).encode("utf-8"),
+        )
+        assert st == 200
+        reply2 = json.loads(q2raw.decode("utf-8"))
+        assert len(reply2["calculations"]) == 1
+        calc2 = reply2["calculations"][0]
+        assert calc2["id"] != calc1["id"]
+        assert calc2["primary"]["Q_W"] == pytest.approx(375.0)
+        assert calc2["primary"]["dT_joint_K"] == pytest.approx(25.0)
+
+        # Text-only clarification creates zero numerical evidence
+        st, _, q3raw = _http_req(
+            base,
+            "/api/live/ask",
+            method="POST",
+            headers=hdrs,
+            body=json.dumps({
+                "conversation_id": conv_id,
+                "snapshot_handle": handle,
+                "request_id": "req-3",
+                "question": "Improve the joint.",
+            }).encode("utf-8"),
+        )
+        assert st == 200
+        reply3 = json.loads(q3raw.decode("utf-8"))
+        assert reply3["status"] == "clarification_needed"
+        assert reply3["calculations"] == []
+
+        # Write/solve request produces zero calculations and unchanged source snapshot
+        st, _, q4raw = _http_req(
+            base,
+            "/api/live/ask",
+            method="POST",
+            headers=hdrs,
+            body=json.dumps({
+                "conversation_id": conv_id,
+                "snapshot_handle": handle,
+                "request_id": "req-4",
+                "question": "Apply it and run the solver.",
+            }).encode("utf-8"),
+        )
+        assert st == 200
+        reply4 = json.loads(q4raw.decode("utf-8"))
+        assert reply4["calculations"] == []
+        assert "read-only" in reply4["text"].lower()
+
+        # Source snapshot remains completely unchanged
+        _, _, raw_after = _http_req(base, "/api/snapshot?sample=wall")
+        snap_after = json.loads(raw_after.decode("utf-8"))
+        joint_after = next(o for o in snap_after["objects"] if o["name"] == "Joint")
+        assert joint_after["meta"]["conductance_W_m2K"] == pytest.approx(1000.0)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+# ---------------------------------------------------------------------------
+# 4. Authority, Malformed Tool Args & Stale Snapshot Rejection
+# ---------------------------------------------------------------------------
+
+
+def test_authority_rejects_unknown_tools_malformed_args_and_stale_handle() -> None:
+    """Unknown tools, malformed JSON arguments, and stale handles cannot execute actions."""
+    turn_idx = {"n": 0}
+
+    def _malicious_transport(method, url, headers, body, timeout_s):
+        if method == "GET" and url.endswith("/key"):
+            return _good_key_resp()
+        turn_idx["n"] += 1
+        if turn_idx["n"] == 1:
+            return _json_resp({
+                "model": FAKE_MODEL,
+                "choices": [{
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": "call_bad_tool",
+                                "type": "function",
+                                "function": {
+                                    "name": "propose_contact_change",
+                                    "arguments": '{"h_W_m2K": 2000}',
+                                },
+                            },
+                            {
+                                "id": "call_bad_json",
+                                "type": "function",
+                                "function": {
+                                    "name": "compare_joint",
+                                    "arguments": "{not valid json",
+                                },
+                            },
+                            {
+                                "id": "call_bad_h",
+                                "type": "function",
+                                "function": {
+                                    "name": "compare_joint",
+                                    "arguments": '{"h_W_m2K": -50}',
+                                },
+                            },
+                        ],
+                    },
+                }],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 20, "cost": 0.0002},
+            })
+        return _json_resp({
+            "model": FAKE_MODEL,
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {
+                    "role": "assistant",
+                    "content": "Those operations were rejected; only valid read-only checks run.",
+                },
+            }],
+            "usage": {"prompt_tokens": 180, "completion_tokens": 15, "cost": 0.0002},
+        })
+
+    cache = SnapshotCache()
+    snap = export_sample_snapshot("wall")
+    handle = cache.put(snap)
+    ctrl = LiveWorkbenchController(
+        OpenRouterConfig(api_key=FAKE_KEY, model=FAKE_MODEL, max_usd=5.0),
+        cache,
+        transport=_malicious_transport,
+    )
+
+    st, auth = ctrl.authorize(handle)
+    assert st == 200
+    conv_id = auth["conversation_id"]
+
+    # Stale/unknown handle rejected before provider contact
+    st_stale, res_stale = ctrl.ask(
+        conversation_id=conv_id,
+        snapshot_handle="stale-unknown-handle",
+        request_id="r-stale",
+        question="Check joint",
+    )
+    assert st_stale == 400 and res_stale["error_code"] == "stale_snapshot"
+
+    # Malformed tool calls rejected cleanly with zero calculations created
+    st_ask, res_ask = ctrl.ask(
+        conversation_id=conv_id,
+        snapshot_handle=handle,
+        request_id="r-bad",
+        question="Try modifying the wall",
+    )
+    assert st_ask == 200
+    assert res_ask["calculations"] == []
+    tool_entries = [a for a in res_ask["activity"] if a["kind"] == "tool"]
+    assert len(tool_entries) == 3
+    assert all(a["ok"] is False for a in tool_entries)
+
+
+# ---------------------------------------------------------------------------
+# 5. Cancellation (Stop), Duplicate Send & Sample-Switch Spending Retention
+# ---------------------------------------------------------------------------
+
+
+def test_stop_cancellation_duplicate_send_and_spending_retention() -> None:
+    """Mid-flight Stop blocks further calls, flags uncertain charge, and keeps ledger."""
+    entered = threading.Event()
+    release = threading.Event()
+    chat_calls = {"n": 0}
+
+    def _delayed_transport(method, url, headers, body, timeout_s):
+        if method == "GET" and url.endswith("/key"):
+            return _good_key_resp()
+        chat_calls["n"] += 1
+        entered.set()
+        release.wait(timeout=5.0)
+        return _json_resp({
+            "model": FAKE_MODEL,
+            "choices": [{
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "inspect_wall", "arguments": "{}"},
+                    }],
+                },
+            }],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 20, "cost": 0.001},
+        })
+
+    cache = SnapshotCache()
+    snap = export_sample_snapshot("wall")
+    handle = cache.put(snap)
+    ctrl = LiveWorkbenchController(
+        OpenRouterConfig(api_key=FAKE_KEY, model=FAKE_MODEL, max_usd=5.0),
+        cache,
+        transport=_delayed_transport,
+    )
+    st, auth = ctrl.authorize(handle)
+    assert st == 200
+    conv_id = auth["conversation_id"]
+
+    result_box: dict[str, Any] = {}
+
+    def _worker():
+        result_box["resp"] = ctrl.ask(
+            conversation_id=conv_id,
+            snapshot_handle=handle,
+            request_id="req-slow",
+            question="Inspect wall",
+        )
+
+    t = threading.Thread(target=_worker, daemon=True)
+    t.start()
+    assert entered.wait(timeout=3.0)
+
+    # Duplicate in-flight ask is rejected with 409
+    st_dup, res_dup = ctrl.ask(
+        conversation_id=conv_id,
+        snapshot_handle=handle,
+        request_id="req-dup",
+        question="Second concurrent question",
+    )
+    assert st_dup == 409 and res_dup["error_code"] == "duplicate_in_flight"
+
+    # Stop signals cancellation while provider call is in flight
+    st_stop, res_stop = ctrl.stop("req-slow")
+    assert st_stop == 200 and res_stop["stopped"] is True
+    assert res_stop["spending"]["unknown_charge"] is True
+
+    release.set()
+    t.join(timeout=3.0)
+
+    st_fin, res_fin = result_box["resp"]
+    assert st_fin == 200 and res_fin["status"] == "stopped"
+    # No second provider call started after Stop!
+    assert chat_calls["n"] == 1
+    assert res_fin["spending"]["spent_usd"] == pytest.approx(0.001)
+    assert res_fin["spending"]["unknown_charge"] is True
+
+    # Revoking retains server spending ledger
+    st_rev, res_rev = ctrl.revoke(conv_id)
+    assert st_rev == 200 and res_rev["authorized"] is False
+    assert res_rev["spending"]["spent_usd"] == pytest.approx(0.001)
+    assert res_rev["spending"]["unknown_charge"] is True
+
+    # Re-authorization blocked until owner reconciles unknown charge
+    st_reauth, res_reauth = ctrl.authorize(handle)
+    assert st_reauth == 402 and res_reauth["error_code"] == "unknown_charge"
+
+    st_rec, res_rec = ctrl.reconcile_unknown_charge()
+    assert st_rec == 200 and res_rec["spending"]["unknown_charge"] is False
+    assert res_rec["spending"]["spent_usd"] == pytest.approx(0.001)
+
+
+# ---------------------------------------------------------------------------
+# 6. Key Limit Enforcement, Spending Caps, Unknown Cost & Provider Errors
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("key_data", "max_usd", "expected_code"),
+    [
+        ({"limit": None, "limit_remaining": None, "limit_reset": None}, 5.0, "unbounded_key"),
+        ({"limit": 0, "limit_remaining": 0, "limit_reset": None}, 5.0, "unbounded_key"),
+        ({"limit": 2.0, "limit_remaining": 2.0, "limit_reset": "monthly"}, 5.0, "resetting_limit"),
+        ({"limit": 10.0, "limit_remaining": 9.0, "limit_reset": None}, 5.0, "key_cap_exceeds_max"),
+        ({"limit": 2.0, "limit_remaining": 0.0, "limit_reset": None}, 5.0, "key_exhausted"),
+        (
+            {
+                "limit": 2.0,
+                "limit_remaining": 1.0,
+                "limit_reset": None,
+                "include_byok_in_limit": True,
+            },
+            5.0,
+            "byok_not_supported",
+        ),
+        (
+            {"limit": 2.0, "limit_remaining": 1.0, "limit_reset": None, "byok_usage": 0.01},
+            5.0,
+            "byok_not_supported",
+        ),
+        (
+            {
+                "limit": 2.0,
+                "limit_remaining": 1.0,
+                "limit_reset": None,
+                "is_provisioning_key": True,
+            },
+            5.0,
+            "unsupported_key_type",
+        ),
+        (
+            {
+                "limit": 2.0,
+                "limit_remaining": 1.0,
+                "limit_reset": None,
+                "expires_at": "2020-01-01T00:00:00Z",
+            },
+            5.0,
+            "key_expired",
+        ),
+    ],
+)
+def test_key_limit_rejections(
+    key_data: dict[str, Any], max_usd: float, expected_code: str
+) -> None:
+    """Verify GET /api/v1/key refuses unbounded, resetting, BYOK, expired, or over-cap keys."""
+
+    def _t(method, url, headers, body, timeout_s):
+        return _json_resp({"data": key_data})
+
+    with pytest.raises(OpenRouterError) as exc_info:
+        check_key_limits(FAKE_KEY, max_usd, transport=_t)
+    assert exc_info.value.code == expected_code
+
+
+def test_spending_unknown_cost_max_turns_and_provider_errors() -> None:
+    """Cover omitted usage.cost, exhausted budget, max turns, timeout, and sanitized errors."""
+    cache = SnapshotCache()
+    snap = export_sample_snapshot("wall")
+    handle = cache.put(snap)
+
+    # A. Omitted usage.cost -> unknown_charge=True (distinct from 0.0), blocks next ask
+    def _no_cost_transport(method, url, headers, body, timeout_s):
+        if method == "GET":
+            return _good_key_resp()
+        return _json_resp({
+            "model": FAKE_MODEL,
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {"role": "assistant", "content": "Hello."},
+            }],
+            "usage": {"prompt_tokens": 50, "completion_tokens": 10},
+        })
+
+    ctrl = LiveWorkbenchController(
+        OpenRouterConfig(api_key=FAKE_KEY, model=FAKE_MODEL, max_usd=5.0),
+        cache,
+        transport=_no_cost_transport,
+    )
+    _, auth = ctrl.authorize(handle)
+    st, r1 = ctrl.ask(
+        conversation_id=auth["conversation_id"],
+        snapshot_handle=handle,
+        request_id="r-nocost",
+        question="Hi",
+    )
+    assert st == 200
+    assert r1["usage"]["cost_usd"] is None
+    assert r1["spending"]["unknown_charge"] is True
+
+    st2, r2 = ctrl.ask(
+        conversation_id=auth["conversation_id"],
+        snapshot_handle=handle,
+        request_id="r-blocked",
+        question="Another",
+    )
+    assert st2 == 402 and r2["error_code"] == "unknown_charge"
+
+    # B. Timeout marks uncertain_charge=True and never leaks FAKE_KEY
+    def _timeout_transport(method, url, headers, body, timeout_s):
+        if method == "GET":
+            return _good_key_resp()
+        raise OpenRouterError(
+            "provider_timeout",
+            "OpenRouter did not respond before the timeout.",
+            uncertain_charge=True,
+        )
+
+    ctrl_to = LiveWorkbenchController(
+        OpenRouterConfig(api_key=FAKE_KEY, model=FAKE_MODEL, max_usd=5.0),
+        cache,
+        transport=_timeout_transport,
+    )
+    _, auth_to = ctrl_to.authorize(handle)
+    st_to, r_to = ctrl_to.ask(
+        conversation_id=auth_to["conversation_id"],
+        snapshot_handle=handle,
+        request_id="r-to",
+        question="Check joint",
+    )
+    assert st_to == 502 and r_to["error_code"] == "provider_timeout"
+    assert r_to["spending"]["unknown_charge"] is True
+    assert FAKE_KEY not in json.dumps(r_to)
+
+    # C. Max provider turns (3) with valid calculation returns labeled partial result
+    def _loop_transport(method, url, headers, body, timeout_s):
+        if method == "GET":
+            return _good_key_resp()
+        return _json_resp({
+            "model": FAKE_MODEL,
+            "choices": [{
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [{
+                        "id": f"c-{time.monotonic_ns()}",
+                        "type": "function",
+                        "function": {"name": "compare_joint", "arguments": '{"h_W_m2K": 2000}'},
+                    }],
+                },
+            }],
+            "usage": {"prompt_tokens": 50, "completion_tokens": 15, "cost": 0.0001},
+        })
+
+    ctrl_loop = LiveWorkbenchController(
+        OpenRouterConfig(api_key=FAKE_KEY, model=FAKE_MODEL, max_usd=5.0),
+        cache,
+        transport=_loop_transport,
+    )
+    _, auth_l = ctrl_loop.authorize(handle)
+    st_l, r_l = ctrl_loop.ask(
+        conversation_id=auth_l["conversation_id"],
+        snapshot_handle=handle,
+        request_id="r-loop",
+        question="Compare 2000",
+    )
+    assert st_l == 200
+    assert r_l["status"] == "partial"
+    assert len(r_l["calculations"]) == 3
+    assert r_l["spending"]["provider_calls"] == 3
+
+    # D. Provider HTTP 429 & 400 incompatible model handled cleanly without retry
+    for http_code, body_err, expected_code, expected_http in [
+        (401, {"error": {"message": f"Invalid key {FAKE_KEY}"}}, "provider_auth", 502),
+        (402, {"error": {"message": "Insufficient credits"}}, "insufficient_credit", 502),
+        (429, {"error": {"message": "Rate limit"}}, "provider_rate_limited", 429),
+        (400, {"error": {"message": "Model does not support tools"}}, "model_incompatible", 502),
+    ]:
+        call_count = {"n": 0}
+
+        def _err_transport(
+            method, url, headers, body, timeout_s, _c=http_code, _b=body_err, _cc=call_count
+        ):
+            if method == "GET":
+                return _good_key_resp()
+            _cc["n"] += 1
+            return _json_resp(_b, _c)
+
+        ctrl_e = LiveWorkbenchController(
+            OpenRouterConfig(api_key=FAKE_KEY, model=FAKE_MODEL, max_usd=5.0),
+            cache,
+            transport=_err_transport,
+        )
+        _, auth_e = ctrl_e.authorize(handle)
+        st_e, r_e = ctrl_e.ask(
+            conversation_id=auth_e["conversation_id"],
+            snapshot_handle=handle,
+            request_id=f"r-err-{http_code}",
+            question="Inspect",
+        )
+        assert st_e == expected_http
+        assert r_e["error_code"] == expected_code
+        assert call_count["n"] == 1  # No silent retry!
+        assert FAKE_KEY not in json.dumps(r_e)
+
+
+def test_offline_fixture_config_and_transport_full_exercise() -> None:
+    """Verify the --live-fixture config & transport complete all 6 steps cleanly."""
+    cfg = make_offline_fixture_config()
+    assert cfg.is_fixture is True
+    assert cfg.configured is True
+    cache = SnapshotCache()
+    snap = export_sample_snapshot("wall_asymmetric")
+    handle = cache.put(snap)
+    ctrl = LiveWorkbenchController(cfg, cache, transport=make_offline_fixture_transport())
+    st, auth = ctrl.authorize(handle)
+    assert st == 200 and auth["is_fixture"] is True
+    st, r = ctrl.ask(
+        conversation_id=auth["conversation_id"],
+        snapshot_handle=handle,
+        request_id="req-asym",
+        question="How much heat crosses this wall, and what assumption matters?",
+    )
+    assert st == 200 and r["ok"] is True
+    assert len(r["calculations"]) == 1
+    assert r["calculations"][0]["primary"]["Q_W"] == pytest.approx(160.0 / 3.0, rel=1e-5)
+    assert r["calculations"][0]["assumptions"]["hasUnassignedEdge"] is True
+    assert "unassigned top edge" in r["text"].lower()

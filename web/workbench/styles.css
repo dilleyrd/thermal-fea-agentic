@@ -263,10 +263,130 @@ small,
   white-space: nowrap;
 }
 
+.demo-badge.live-badge {
+  background: #1a3f66;
+  color: #d6ecff;
+  border-color: #3d75ab;
+}
+
+.demo-badge.fixture-badge {
+  background: #513815;
+  color: #ffe9be;
+  border-color: #b7852e;
+}
+
 .pill-demo {
   background: #e4f5f3;
   color: #005f62;
   border: 1px solid #a9dcd6;
+}
+
+.pill-live {
+  background: #e6f2fc;
+  color: #124878;
+  border: 1px solid #a7cce8;
+}
+
+.pill-fixture {
+  background: #fff4dc;
+  color: #8a4b00;
+  border: 1px solid #ebbf6a;
+}
+
+.mode-switch {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  padding: 6px 12px;
+  background: #f5f9fc;
+  border-bottom: 1px solid var(--line);
+  flex-shrink: 0;
+}
+
+.mode-switch button {
+  padding: 5px 8px;
+  font-size: 12.5px;
+  border-radius: 6px;
+  background: #ffffff;
+  border: 1px solid #d2dfe8;
+  color: #3e586d;
+}
+
+.mode-switch button.sel {
+  background: var(--accent-tint) !important;
+  border-color: #6abdb8;
+  color: #005a5e !important;
+  font-weight: 650;
+}
+
+.live-settings-disclosure {
+  margin-top: 6px;
+  border-top: 1px dashed #d5e2eb;
+  padding-top: 5px;
+}
+
+.live-settings-disclosure > summary {
+  font-size: 12px;
+  font-weight: 600;
+  color: #2f5168;
+  cursor: pointer;
+  padding: 2px 0;
+}
+
+.live-settings-body {
+  margin-top: 6px;
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: #f7fafc;
+  border: 1px solid #dce6ee;
+  font-size: 12px;
+}
+
+.live-calc-box {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: #f5fafb;
+  border: 1px solid #cfe3e5;
+  font-size: 12.5px;
+}
+
+.live-calc-box .calc-headline {
+  font-weight: 650;
+  color: #0b4f54;
+  margin-bottom: 4px;
+}
+
+.live-calc-box .calc-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+}
+
+.live-attach-tag {
+  display: inline-block;
+  margin-bottom: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: #d8e9f6;
+  color: #1f4e73;
+}
+
+.stop-btn {
+  padding: 2px 9px !important;
+  font-size: 12px !important;
+  background: #fef2f2 !important;
+  border-color: #e6a8a8 !important;
+  color: #9b1c1c !important;
+}
+
+.stop-btn:hover:not(:disabled) {
+  background: #fde2e2 !important;
+  color: #7f1d1d !important;
 }
 
 /* 5-stage stepper (~64px) */

@@ -107,6 +107,10 @@
         <span id="right-demo-pill" class="pill pill-demo" hidden>No live AI</span>
         <button id="activity-btn" type="button" class="link right" hidden>Activity ↗</button>
       </div>
+      <div id="mode-switch" class="mode-switch" role="tablist" aria-label="Assistant mode" hidden>
+        <button type="button" role="tab" data-assistant-mode="demo" aria-selected="true" class="sel">Guided demo</button>
+        <button type="button" role="tab" data-assistant-mode="live" aria-selected="false">Live · OpenRouter</button>
+      </div>
       <div id="right-scroll" class="scroll right-scroll">
         <div id="action" aria-live="polite"></div>
         <div id="chat-feed" class="chat-feed" hidden></div>
@@ -115,13 +119,14 @@
       <div id="assistant-dock" class="assistant-dock" hidden>
         <div id="dock-status" class="dock-status row" role="status">
           <span id="dock-status-text" class="grow"></span>
+          <button id="stop-btn" type="button" class="stop-btn" hidden>■ Stop</button>
           <button id="return-review-btn" type="button" class="link" hidden>Return to review ↓</button>
         </div>
         <div id="compose-box" class="compose-box">
-          <textarea id="ask-input" rows="2" placeholder="Ask about the wall or type “Set h to 1500”…" aria-label="Ask the guided assistant"></textarea>
+          <textarea id="ask-input" rows="2" placeholder="Ask about the wall or type “Set h to 1500”…" aria-label="Ask the assistant"></textarea>
           <div class="compose-actions row">
             <button id="attach-chip" type="button" class="attach-chip" title="Attach selected model object to your question"></button>
-            <button id="examples-btn" type="button" class="plain" title="Show supported scripted requests">Examples</button>
+            <button id="examples-btn" type="button" class="plain" title="Show example questions">Examples</button>
             <button id="send-btn" type="button" class="p right">Send ↑</button>
           </div>
         </div>

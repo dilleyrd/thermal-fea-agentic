@@ -38,6 +38,33 @@ export function createStore(initialState) {
   };
 }
 
+export function createEmptyLiveSession() {
+  return {
+    authorized: false,
+    conversationId: null,
+    snapshotHandle: null,
+    sampleKey: null,
+    model: "",
+    isFixture: false,
+    status: "ready",
+    busy: false,
+    activeRequestId: null,
+    currentQuestion: "",
+    messages: [],
+    calculationsById: new Map(),
+    activeCalcId: null,
+    activity: [],
+    error: null,
+  };
+}
+
+export function resolveLiveCalculation(liveSession, calcId) {
+  if (!liveSession || !calcId || !(liveSession.calculationsById instanceof Map)) {
+    return null;
+  }
+  return liveSession.calculationsById.get(calcId) || null;
+}
+
 export const store = createStore({
   snapshot: null,
   index: null,
@@ -64,7 +91,10 @@ export const store = createStore({
   hideLeft: false,
   hideRight: false,
   layersOpen: false,
+  assistantMode: "demo",
   demo: null,
+  liveStatus: null,
+  liveSession: createEmptyLiveSession(),
   attachedId: null,
   attachedName: null,
   evidenceCollapsed: false,

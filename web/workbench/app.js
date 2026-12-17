@@ -37,8 +37,10 @@ import {
   resetPanelRenderCache,
 } from "./panels.js";
 import {
+  createEmptyLiveSession,
   indexSnapshot,
   pickInitialObjectId,
+  resolveLiveCalculation,
   store,
 } from "./state.js";
 import {
@@ -53,6 +55,8 @@ const SVG_CY = 250;
 
 let _loadSeq = 0;
 let _activeAbort = null;
+let _liveAbort = null;
+let _liveEpoch = 0;
 
 function collectDom() {
   const byId = (id) => document.getElementById(id);
@@ -94,6 +98,7 @@ function collectDom() {
     rightTitle: byId("right-title"),
     rightDemoPill: byId("right-demo-pill"),
     activityBtn: byId("activity-btn"),
+    modeSwitch: byId("mode-switch"),
     rightScroll: byId("right-scroll"),
     action: byId("action"),
     chatFeed: byId("chat-feed"),
@@ -101,6 +106,7 @@ function collectDom() {
     assistantDock: byId("assistant-dock"),
     dockStatus: byId("dock-status"),
     dockStatusText: byId("dock-status-text"),
+    stopBtn: byId("stop-btn"),
     returnReviewBtn: byId("return-review-btn"),
     askInput: byId("ask-input"),
     attachChip: byId("attach-chip"),
@@ -177,6 +183,383 @@ async function fetchSamples() {
   }
 }
 
+async function fetchLiveStatus() {
+  try {
+    const res = await fetch("/api/live/status", { cache: "no-store" });
+    if (!res.ok) return null;
+    const data = await res.json();
+    if (data && typeof data === "object") {
+      store.setState({ liveStatus: data });
+      return data;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+async function postLiveApi(path, bodyObj, { signal } = {}) {
+  const token = store.getState().liveStatus?.csrf_token || "";
+  const res = await fetch(path, {
+    method: "POST",
+    cache: "no-store",
+    headers: {
+      "Content-Type": "application/json",
+      "X-ThermalFEA-Token": token,
+    },
+    body: JSON.stringify(bodyObj || {}),
+    signal,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (data?.spending) {
+    const cur = store.getState().liveStatus;
+    if (cur) {
+      store.setState({ liveStatus: { ...cur, spending: data.spending } });
+    }
+  }
+  return { ok: res.ok, status: res.status, data };
+}
+
+function revokeLiveOnServer(conversationId = null) {
+  const token = store.getState().liveStatus?.csrf_token || "";
+  if (!token) return;
+  postLiveApi("/api/live/revoke", conversationId ? { conversation_id: conversationId } : {}).catch(
+    () => {},
+  );
+}
+
+function invalidateLiveSession(dom, { nextMode = null, restoreDemo = false } = {}) {
+  _liveEpoch += 1;
+  if (_liveAbort) {
+    _liveAbort.abort();
+    _liveAbort = null;
+  }
+  const s = store.getState();
+  if (s.liveSession?.authorized || s.liveSession?.busy) {
+    revokeLiveOnServer(s.liveSession.conversationId);
+  }
+  resetPanelRenderCache();
+  if (dom.askInput) dom.askInput.value = "";
+  const patch = {
+    liveSession: createEmptyLiveSession(),
+    attachedId: null,
+    attachedName: null,
+    feedVersion: s.feedVersion + 1,
+  };
+  if (nextMode) patch.assistantMode = nextMode;
+  if (restoreDemo && s.snapshot) {
+    patch.demo = isDemoEligible(s.snapshot)
+      ? createInitialDemoState(s.snapshot, { seeded: true })
+      : null;
+  }
+  store.setState(patch);
+}
+
+async function handleLiveAuthorize(dom) {
+  const s = store.getState();
+  const handle = s.snapshot?.meta?.snapshot_handle || "";
+  if (!handle || s.liveSession?.busy) return;
+  const epoch = ++_liveEpoch;
+
+  store.setState({
+    liveSession: {
+      ...s.liveSession,
+      busy: true,
+      error: null,
+    },
+    feedVersion: s.feedVersion + 1,
+  });
+
+  try {
+    const { ok, data } = await postLiveApi("/api/live/authorize", {
+      snapshot_handle: handle,
+    });
+    if (epoch !== _liveEpoch) return;
+    if (!ok || !data?.authorized) {
+      store.setState((cur) => ({
+        liveSession: {
+          ...cur.liveSession,
+          authorized: false,
+          busy: false,
+          error: data?.error || "Could not authorize live OpenRouter session.",
+        },
+        feedVersion: cur.feedVersion + 1,
+      }));
+      return;
+    }
+    const fresh = createEmptyLiveSession();
+    fresh.authorized = true;
+    fresh.conversationId = data.conversation_id;
+    fresh.snapshotHandle = data.snapshot_handle;
+    fresh.sampleKey = data.sample_key;
+    fresh.model = data.model || "";
+    fresh.isFixture = Boolean(data.is_fixture);
+    fresh.status = "ready";
+    store.setState((cur) => ({
+      liveSession: fresh,
+      attachedId: null,
+      attachedName: null,
+      feedVersion: cur.feedVersion + 1,
+    }));
+    if (dom.askInput) dom.askInput.focus();
+  } catch (err) {
+    if (epoch !== _liveEpoch) return;
+    store.setState((cur) => ({
+      liveSession: {
+        ...cur.liveSession,
+        busy: false,
+        error: err?.message || "Network error while authorizing live session.",
+      },
+      feedVersion: cur.feedVersion + 1,
+    }));
+  }
+}
+
+async function handleLiveSend(dom) {
+  const s = store.getState();
+  const ls = s.liveSession;
+  if (s.assistantMode !== "live" || !ls?.authorized || ls.busy) return;
+  if (s.liveStatus?.spending?.unknown_charge) return;
+
+  const question = String(dom.askInput?.value || "").trim();
+  if (!question) return;
+
+  // Capture attached object strictly at Send time; later clicks cannot retarget.
+  const attachedObj =
+    s.attachedId && s.index ? s.index.objectsById.get(s.attachedId) || null : null;
+  const requestId = `req-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const epoch = _liveEpoch;
+
+  if (_liveAbort) _liveAbort.abort();
+  const abortCtrl = new AbortController();
+  _liveAbort = abortCtrl;
+
+  const nextMessages = [
+    ...ls.messages,
+    {
+      who: "user",
+      text: question,
+      attachedName: attachedObj?.name || null,
+    },
+  ];
+  if (dom.askInput) dom.askInput.value = "";
+
+  store.setState({
+    liveSession: {
+      ...ls,
+      busy: true,
+      activeRequestId: requestId,
+      status: "waiting",
+      currentQuestion: question,
+      messages: nextMessages,
+      error: null,
+    },
+    attachedId: null,
+    attachedName: null,
+    feedVersion: s.feedVersion + 1,
+  });
+
+  try {
+    const { ok, data } = await postLiveApi(
+      "/api/live/ask",
+      {
+        conversation_id: ls.conversationId,
+        snapshot_handle: ls.snapshotHandle,
+        request_id: requestId,
+        question,
+        attached_object_id: attachedObj?.id || null,
+      },
+      { signal: abortCtrl.signal },
+    );
+
+    const cur = store.getState();
+    if (
+      epoch !== _liveEpoch ||
+      cur.assistantMode !== "live" ||
+      cur.liveSession?.activeRequestId !== requestId
+    ) {
+      return;
+    }
+    _liveAbort = null;
+
+    const returnedCalcs = Array.isArray(data?.calculations) ? data.calculations : [];
+    const nextMap = new Map(cur.liveSession.calculationsById);
+    for (const c of returnedCalcs) {
+      if (c && c.id) nextMap.set(c.id, c);
+    }
+    const nextActivity = [
+      ...cur.liveSession.activity,
+      ...(Array.isArray(data?.activity) ? data.activity : []),
+    ];
+    const nextActiveCalcId =
+      data?.active_calculation_id && nextMap.has(data.active_calculation_id)
+        ? data.active_calculation_id
+        : cur.liveSession.activeCalcId;
+
+    if (data?.status === "stopped") {
+      const msgs = [
+        ...cur.liveSession.messages,
+        {
+          who: "assistant",
+          status: "stopped",
+          text: data.text || "Stopped before completing the request.",
+          calculations: returnedCalcs,
+        },
+      ];
+      store.setState({
+        liveSession: {
+          ...cur.liveSession,
+          busy: false,
+          activeRequestId: null,
+          status: "stopped",
+          messages: msgs,
+          calculationsById: nextMap,
+          activeCalcId: nextActiveCalcId,
+          activity: nextActivity,
+          error: null,
+        },
+        feedVersion: cur.feedVersion + 1,
+      });
+      return;
+    }
+
+    if (!ok || data?.status === "error" || !data?.ok) {
+      if (dom.askInput && !dom.askInput.value.trim()) {
+        dom.askInput.value = question;
+      }
+      store.setState({
+        liveSession: {
+          ...cur.liveSession,
+          busy: false,
+          activeRequestId: null,
+          status: "error",
+          calculationsById: nextMap,
+          activeCalcId: nextActiveCalcId,
+          activity: nextActivity,
+          error: data?.error || "OpenRouter request could not be completed.",
+        },
+        feedVersion: cur.feedVersion + 1,
+      });
+      return;
+    }
+
+    const replyText = String(data.text || "");
+    const askedNumeric =
+      /\b(heat|rate|watt|conductance|resistance|drop|delta|compare|doubl|halv|\d)\b/i.test(
+        question,
+      );
+    const hasNumbersInProse = /\b\d+(?:\.\d+)?\s*(?:W|K\/W|K|%|°C)\b/.test(replyText);
+    const unverifiedNote =
+      returnedCalcs.length === 0 && askedNumeric && hasNumbersInProse
+        ? "Unverified prose — no ThermalFEA calculation tool ran for this reply."
+        : null;
+
+    const msgs = [
+      ...cur.liveSession.messages,
+      {
+        who: "assistant",
+        status: data.status || "answer_ready",
+        text: replyText,
+        calculations: returnedCalcs,
+        unverifiedNote,
+      },
+    ];
+    store.setState({
+      liveSession: {
+        ...cur.liveSession,
+        busy: false,
+        activeRequestId: null,
+        status: data.status || "answer_ready",
+        messages: msgs,
+        calculationsById: nextMap,
+        activeCalcId: nextActiveCalcId,
+        activity: nextActivity,
+        error: null,
+      },
+      evidenceCollapsed: returnedCalcs.length > 0 ? false : cur.evidenceCollapsed,
+      feedVersion: cur.feedVersion + 1,
+    });
+  } catch (err) {
+    if (err?.name === "AbortError") return;
+    const cur = store.getState();
+    if (epoch !== _liveEpoch || cur.liveSession?.activeRequestId !== requestId) return;
+    _liveAbort = null;
+    if (dom.askInput && !dom.askInput.value.trim()) {
+      dom.askInput.value = question;
+    }
+    store.setState({
+      liveSession: {
+        ...cur.liveSession,
+        busy: false,
+        activeRequestId: null,
+        status: "error",
+        error: err?.message || "Could not reach the local ThermalFEA server.",
+      },
+      feedVersion: cur.feedVersion + 1,
+    });
+  }
+}
+
+async function handleLiveStop(dom) {
+  const s = store.getState();
+  const reqId = s.liveSession?.activeRequestId;
+  if (!s.liveSession?.busy) return;
+  _liveEpoch += 1;
+  if (_liveAbort) {
+    _liveAbort.abort();
+    _liveAbort = null;
+  }
+  store.setState((cur) => ({
+    liveSession: {
+      ...cur.liveSession,
+      busy: false,
+      activeRequestId: null,
+      status: "stopped",
+      messages: [
+        ...cur.liveSession.messages,
+        { who: "notice", text: "Stopped waiting for provider response." },
+      ],
+    },
+    feedVersion: cur.feedVersion + 1,
+  }));
+  try {
+    await postLiveApi("/api/live/stop", reqId ? { request_id: reqId } : {});
+  } catch {
+    // Server status will resync on next status fetch
+  }
+  await fetchLiveStatus();
+}
+
+async function handleLiveReconcile() {
+  try {
+    const { ok } = await postLiveApi("/api/live/reconcile", {});
+    if (ok) {
+      store.setState((cur) => ({
+        liveSession: {
+          ...cur.liveSession,
+          error: null,
+        },
+        feedVersion: cur.feedVersion + 1,
+      }));
+    }
+  } catch {
+    // Ignore transient error
+  }
+  await fetchLiveStatus();
+}
+
+async function switchAssistantMode(dom, targetMode) {
+  const s = store.getState();
+  if (!s.snapshot || !isDemoEligible(s.snapshot)) return;
+  if (s.assistantMode === targetMode) return;
+  if (targetMode === "live") {
+    invalidateLiveSession(dom, { nextMode: "live", restoreDemo: false });
+    await fetchLiveStatus();
+  } else {
+    invalidateLiveSession(dom, { nextMode: "demo", restoreDemo: true });
+  }
+}
+
 function snapshotSignature(snap) {
   if (!snap) return "";
   const src = snap.meta?.source || {};
@@ -233,16 +616,27 @@ async function loadSnapshot(
       snapshotSignature(prev.snapshot) === snapshotSignature(payload);
 
     let nextDemo = prev.demo;
+    let nextLiveSession = prev.liveSession;
+    let nextAssistantMode = prev.assistantMode;
     let nextAttachedId = prev.attachedId;
     let nextAttachedName = prev.attachedName;
     let nextFeedVersion = prev.feedVersion;
 
     if (!sameSnapshot) {
-      // Source changed or refreshed to a new build/revision: clear stale context, draft & demo
+      // Source changed or refreshed to a new build/revision: clear stale context, draft, demo & live session
+      if (prev.liveSession?.authorized || prev.liveSession?.busy) {
+        _liveEpoch += 1;
+        if (_liveAbort) {
+          _liveAbort.abort();
+          _liveAbort = null;
+        }
+        revokeLiveOnServer(prev.liveSession.conversationId);
+      }
       resetPanelRenderCache();
-      nextDemo = isDemoEligible(payload)
-        ? createInitialDemoState(payload, { seeded: true })
-        : null;
+      const eligible = isDemoEligible(payload);
+      nextDemo = eligible ? createInitialDemoState(payload, { seeded: true }) : null;
+      nextLiveSession = createEmptyLiveSession();
+      if (!eligible) nextAssistantMode = "demo";
       nextAttachedId = null;
       nextAttachedName = null;
       nextFeedVersion += 1;
@@ -285,7 +679,9 @@ async function loadSnapshot(
       selectedSample: activeSample,
       selectedId,
       tempUnit: unit,
+      assistantMode: nextAssistantMode,
       demo: nextDemo,
+      liveSession: nextLiveSession,
       attachedId: nextAttachedId,
       attachedName: nextAttachedName,
       feedVersion: nextFeedVersion,
@@ -390,7 +786,12 @@ function toggleFocusMode() {
 
 function handleSendMessage(dom, explicitText = null) {
   const state = store.getState();
-  if (!state.demo || !state.snapshot) return;
+  if (!state.snapshot) return;
+  if (state.assistantMode === "live" && isDemoEligible(state.snapshot)) {
+    handleLiveSend(dom);
+    return;
+  }
+  if (!state.demo) return;
   const raw = explicitText != null ? explicitText : dom.askInput?.value || "";
   const message = String(raw).trim();
   if (!message) return;
@@ -523,6 +924,10 @@ function wireEvents(dom) {
     dom.startOverBtn.addEventListener("click", () => {
       const s = store.getState();
       if (!s.snapshot || !isDemoEligible(s.snapshot)) return;
+      if (s.assistantMode === "live") {
+        invalidateLiveSession(dom, { nextMode: "live", restoreDemo: false });
+        return;
+      }
       resetPanelRenderCache();
       const freshDemo = createInitialDemoState(s.snapshot, { seeded: false });
       if (dom.askInput) dom.askInput.value = "";
@@ -535,6 +940,21 @@ function wireEvents(dom) {
     });
   }
 
+  if (dom.modeSwitch) {
+    dom.modeSwitch.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-assistant-mode]");
+      if (!btn) return;
+      const mode = btn.getAttribute("data-assistant-mode");
+      if (mode === "demo" || mode === "live") {
+        switchAssistantMode(dom, mode);
+      }
+    });
+  }
+
+  if (dom.stopBtn) {
+    dom.stopBtn.addEventListener("click", () => handleLiveStop(dom));
+  }
+
   dom.refreshBtn.addEventListener("click", () => {
     loadSnapshot(dom, store.getState().selectedSample, {
       preserveSelection: true,
@@ -542,7 +962,8 @@ function wireEvents(dom) {
   });
 
   dom.helpBtn.addEventListener("click", () => {
-    const info = buildHelpContent(Boolean(store.getState().demo));
+    const s = store.getState();
+    const info = buildHelpContent(Boolean(s.demo), s.assistantMode);
     openModal(dom, info.title, info.html);
   });
 
@@ -554,7 +975,11 @@ function wireEvents(dom) {
   if (dom.activityBtn) {
     dom.activityBtn.addEventListener("click", () => {
       const s = store.getState();
-      const info = buildActivityModalContent(s.demo, s.snapshot);
+      const info = buildActivityModalContent(s.demo, s.snapshot, {
+        assistantMode: s.assistantMode,
+        liveSession: s.liveSession,
+        liveStatus: s.liveStatus,
+      });
       openModal(dom, info.title, info.html);
     });
   }
@@ -580,7 +1005,13 @@ function wireEvents(dom) {
     if (!btn) return;
     const idx = Number(btn.getAttribute("data-stage-index"));
     const s = store.getState();
-    const content = buildStageModalContent(s.snapshot, idx, s.demo);
+    const content = buildStageModalContent(
+      s.snapshot,
+      idx,
+      s.demo,
+      s.assistantMode,
+      s.liveSession,
+    );
     if (content) openModal(dom, content.title, content.html);
   });
 
@@ -621,7 +1052,11 @@ function wireEvents(dom) {
     const state = store.getState();
     if (action === "locate" && state.selectedId) {
       locateObject(dom, state.selectedId);
-    } else if (action === "ask-about" && state.selectedId && state.demo) {
+    } else if (
+      action === "ask-about" &&
+      state.selectedId &&
+      (state.demo || (state.assistantMode === "live" && isDemoEligible(state.snapshot)))
+    ) {
       const obj = state.index?.objectsById.get(state.selectedId);
       if (!obj) return;
       store.setState({
@@ -632,7 +1067,7 @@ function wireEvents(dom) {
         focusSaved: null,
       });
       if (dom.askInput) {
-        if (!dom.askInput.value.trim()) {
+        if (!dom.askInput.value.trim() && state.assistantMode !== "live") {
           dom.askInput.value = "Explain this selection";
         }
         dom.askInput.focus();
@@ -749,7 +1184,16 @@ function wireEvents(dom) {
       const info = buildUnderTheHoodContent(s.snapshot);
       openModal(dom, info.title, info.html);
     } else if (action === "open-method") {
-      const info = buildMethodModalContent(s.snapshot, s.demo, s.tempUnit);
+      const activeLiveEv =
+        s.assistantMode === "live"
+          ? resolveLiveCalculation(s.liveSession, s.liveSession?.activeCalcId)
+          : null;
+      const info = buildMethodModalContent(
+        s.snapshot,
+        s.assistantMode === "live" ? null : s.demo,
+        s.tempUnit,
+        activeLiveEv,
+      );
       openModal(dom, info.title, info.html);
     } else if (action === "toggle-evidence") {
       store.setState((cur) => ({
@@ -762,12 +1206,49 @@ function wireEvents(dom) {
 
   // Right Study Assistant / Review actions (Locate, Proposal Details, Method, Demo buttons)
   const handleRightClick = (e) => {
+    const liveActionBtn = e.target.closest("[data-live-action]");
+    if (liveActionBtn) {
+      const act = liveActionBtn.getAttribute("data-live-action");
+      if (act === "authorize") {
+        handleLiveAuthorize(dom);
+      } else if (act === "revoke") {
+        invalidateLiveSession(dom, { nextMode: "live", restoreDemo: false });
+      } else if (act === "reconcile") {
+        handleLiveReconcile();
+      }
+      return;
+    }
+
+    const liveFillBtn = e.target.closest("[data-live-fill]");
+    if (liveFillBtn) {
+      const text = liveFillBtn.getAttribute("data-live-fill") || "";
+      if (dom.askInput && text) {
+        dom.askInput.value = text;
+        dom.askInput.focus();
+      }
+      return;
+    }
+
     const methodBtn = e.target.closest('[data-action="open-method"]');
     if (methodBtn) {
       const s = store.getState();
       const calcId = methodBtn.getAttribute("data-calc-id");
-      const evidence = calcId ? resolveMessageCalculation(s.demo, calcId) : null;
-      const info = buildMethodModalContent(s.snapshot, s.demo, s.tempUnit, evidence);
+      const inLive = s.assistantMode === "live" && isDemoEligible(s.snapshot);
+      let evidence = null;
+      if (calcId) {
+        evidence = inLive
+          ? resolveLiveCalculation(s.liveSession, calcId)
+          : resolveMessageCalculation(s.demo, calcId);
+      } else if (inLive) {
+        evidence = resolveLiveCalculation(s.liveSession, s.liveSession?.activeCalcId);
+      }
+      const info = buildMethodModalContent(
+        s.snapshot,
+        inLive ? null : s.demo,
+        s.tempUnit,
+        evidence,
+        { missingCalcId: calcId && !evidence ? calcId : null },
+      );
       openModal(dom, info.title, info.html);
       return;
     }
@@ -910,7 +1391,8 @@ function wireEvents(dom) {
   }
   if (dom.examplesBtn) {
     dom.examplesBtn.addEventListener("click", () => {
-      const info = buildExamplesModalContent();
+      const s = store.getState();
+      const info = buildExamplesModalContent(s.assistantMode, s.snapshot);
       openModal(dom, info.title, info.html);
     });
   }
@@ -933,9 +1415,26 @@ function wireEvents(dom) {
         const s = store.getState();
         if (s.snapshot) {
           renderViewport(dom, s);
-          if (!s.evidenceCollapsed && s.demo?.comparison && s.demo?.analytical) {
+          if (!s.evidenceCollapsed) {
             const chartEl = dom.readout.querySelector("#ev-chart");
-            renderComparisonChart(chartEl, s.demo.analytical, s.demo.comparison, s.tempUnit);
+            if (s.assistantMode === "live") {
+              const ev = resolveLiveCalculation(s.liveSession, s.liveSession?.activeCalcId);
+              if (ev?.kind === "comparison" && ev.baseline) {
+                renderComparisonChart(
+                  chartEl,
+                  {
+                    totalWidth_m: ev.inputs.leftPart.width_m + ev.inputs.rightPart.width_m,
+                    T_left_K: ev.inputs.T_left_K,
+                    T_right_K: ev.inputs.T_right_K,
+                    leftPart: ev.inputs.leftPart,
+                  },
+                  { before: ev.baseline, after: ev.primary },
+                  s.tempUnit,
+                );
+              }
+            } else if (s.demo?.comparison && s.demo?.analytical) {
+              renderComparisonChart(chartEl, s.demo.analytical, s.demo.comparison, s.tempUnit);
+            }
           }
         }
       });
@@ -971,7 +1470,10 @@ async function init() {
   store.subscribe((state) => renderAll(dom, state));
   wireEvents(dom);
 
-  const { samples, defaultSample } = await fetchSamples();
+  const [{ samples, defaultSample }] = await Promise.all([
+    fetchSamples(),
+    fetchLiveStatus(),
+  ]);
   const sampleKeys = samples.map((s) => s.key || s.sample_key).filter(Boolean);
 
   let initialSample = null;

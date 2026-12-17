@@ -1,0 +1,562 @@
+"""Minimal OpenRouter wire adapter for Workbench Increment 2B.
+
+Uses only the Python standard library (``urllib.request``) behind an injectable
+``transport`` function so all automated tests and offline browser fixtures run
+with zero remote network traffic and zero credentials.
+
+Environment settings (read in Python only; never returned to the browser):
+  - ``OPENROUTER_API_KEY``: dedicated non-resetting, capped standard key (no BYOK).
+  - ``THERMALFEA_OPENROUTER_MODEL``: single owner-configured OpenRouter model ID.
+  - ``THERMALFEA_OPENROUTER_MAX_USD``: positive USD spending ceiling for this server.
+"""
+
+from __future__ import annotations
+
+import datetime as _dt
+import json
+import math
+import os
+import socket
+import time
+import urllib.error
+import urllib.request
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any
+
+OPENROUTER_API_BASE = "https://openrouter.ai/api/v1"
+DEFAULT_TIMEOUT_S = 45.0
+DEFAULT_MAX_OUTPUT_TOKENS = 700
+
+#: Outbound transport: (method, url, headers, body, timeout_s) -> (status, headers, body)
+HttpTransport = Callable[
+    [str, str, dict[str, str], bytes | None, float],
+    tuple[int, dict[str, str], bytes],
+]
+
+
+class OpenRouterError(Exception):
+    """Sanitized provider/configuration failure (never includes raw secrets)."""
+
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        uncertain_charge: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.uncertain_charge = uncertain_charge
+
+
+@dataclass(frozen=True)
+class OpenRouterConfig:
+    """Owner-supplied OpenRouter configuration loaded from environment variables."""
+
+    api_key: str | None
+    model: str | None
+    max_usd: float | None
+    is_fixture: bool = False
+
+    @property
+    def configured(self) -> bool:
+        return bool(
+            self.api_key
+            and self.model
+            and self.max_usd is not None
+            and math.isfinite(self.max_usd)
+            and self.max_usd > 0.0
+        )
+
+    def missing_reasons(self) -> list[str]:
+        reasons: list[str] = []
+        if not self.api_key:
+            reasons.append("OPENROUTER_API_KEY is not set")
+        if not self.model:
+            reasons.append("THERMALFEA_OPENROUTER_MODEL is not set")
+        if self.max_usd is None or not math.isfinite(self.max_usd) or self.max_usd <= 0.0:
+            reasons.append("THERMALFEA_OPENROUTER_MAX_USD must be a positive USD amount")
+        return reasons
+
+    def public_summary(self) -> dict[str, Any]:
+        """Return safe configuration metadata for the browser (NEVER includes api_key)."""
+        return {
+            "configured": self.configured,
+            "key_present": bool(self.api_key),
+            "model": self.model or "",
+            "max_usd": self.max_usd,
+            "is_fixture": self.is_fixture,
+            "missing_reasons": self.missing_reasons(),
+        }
+
+
+def load_openrouter_config(env: dict[str, str] | None = None) -> OpenRouterConfig:
+    """Load OpenRouter configuration from ``os.environ`` (or provided mapping)."""
+    src = os.environ if env is None else env
+    raw_key = str(src.get("OPENROUTER_API_KEY") or "").strip()
+    raw_model = str(src.get("THERMALFEA_OPENROUTER_MODEL") or "").strip()
+    raw_max = str(src.get("THERMALFEA_OPENROUTER_MAX_USD") or "").strip()
+    max_usd: float | None = None
+    if raw_max:
+        try:
+            val = float(raw_max)
+            if math.isfinite(val) and val > 0.0:
+                max_usd = val
+        except ValueError:
+            max_usd = None
+    return OpenRouterConfig(
+        api_key=raw_key or None,
+        model=raw_model or None,
+        max_usd=max_usd,
+        is_fixture=False,
+    )
+
+
+@dataclass(frozen=True)
+class KeyLimitInfo:
+    """Verified non-resetting key spending limit returned by ``GET /api/v1/key``."""
+
+    limit_usd: float
+    limit_remaining_usd: float
+    usage_usd: float | None
+
+
+@dataclass(frozen=True)
+class ParsedToolCall:
+    """One validated tool call requested by the model."""
+
+    call_id: str
+    name: str
+    raw_arguments: str
+    arguments: dict[str, Any] | None
+    parse_error: str | None = None
+
+
+@dataclass
+class ChatTurn:
+    """One non-streaming OpenRouter Chat Completions response."""
+
+    text: str
+    tool_calls: list[ParsedToolCall]
+    assistant_message: dict[str, Any]
+    model: str
+    finish_reason: str
+    usage: dict[str, Any] = field(default_factory=dict)
+    cost_usd: float | None = None
+    elapsed_s: float = 0.0
+
+
+def _sanitize_error_detail(text: str, api_key: str | None) -> str:
+    cleaned = text or ""
+    if api_key and api_key in cleaned:
+        cleaned = cleaned.replace(api_key, "[REDACTED]")
+    return cleaned[:220]
+
+
+def stdlib_https_transport(
+    method: str,
+    url: str,
+    headers: dict[str, str],
+    body: bytes | None,
+    timeout_s: float,
+) -> tuple[int, dict[str, str], bytes]:
+    """Perform one real HTTPS request against OpenRouter's fixed base URL."""
+    if not url.startswith(OPENROUTER_API_BASE + "/"):
+        raise OpenRouterError(
+            "invalid_url",
+            "Outbound requests are restricted to OpenRouter HTTPS API.",
+        )
+    req = urllib.request.Request(url, data=body, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            status = int(getattr(resp, "status", 200))
+            resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+            return status, resp_headers, resp.read()
+    except urllib.error.HTTPError as exc:
+        resp_body = b""
+        try:
+            resp_body = exc.read()
+        except Exception:  # noqa: BLE001
+            resp_body = b""
+        resp_headers = {k.lower(): v for k, v in (exc.headers.items() if exc.headers else [])}
+        return int(exc.code), resp_headers, resp_body
+    except TimeoutError as exc:
+        raise OpenRouterError(
+            "provider_timeout",
+            "OpenRouter did not respond before the timeout.",
+            uncertain_charge=True,
+        ) from exc
+    except urllib.error.URLError as exc:
+        if isinstance(exc.reason, (TimeoutError, socket.timeout)):
+            raise OpenRouterError(
+                "provider_timeout",
+                "OpenRouter did not respond before the timeout.",
+                uncertain_charge=True,
+            ) from exc
+        raise OpenRouterError(
+            "provider_network",
+            "Could not reach OpenRouter over HTTPS (network or DNS error).",
+            uncertain_charge=False,
+        ) from exc
+
+
+def _auth_headers(api_key: str, *, include_json: bool = False) -> dict[str, str]:
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "X-Title": "ThermalFEA Workbench",
+    }
+    if include_json:
+        headers["Content-Type"] = "application/json"
+    return headers
+
+
+def _parse_iso_utc(raw: Any) -> _dt.datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = _dt.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=_dt.UTC)
+    return dt.astimezone(_dt.UTC)
+
+
+def _is_finite_number(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+
+
+def check_key_limits(
+    api_key: str,
+    max_usd: float,
+    *,
+    transport: HttpTransport = stdlib_https_transport,
+    timeout_s: float = DEFAULT_TIMEOUT_S,
+) -> KeyLimitInfo:
+    """Verify dedicated, non-resetting, capped OpenRouter key metadata before inference (B6)."""
+    if not api_key:
+        raise OpenRouterError("missing_key", "OPENROUTER_API_KEY is not configured.")
+    if not _is_finite_number(max_usd) or float(max_usd) <= 0.0:
+        raise OpenRouterError("invalid_max_usd", "THERMALFEA_OPENROUTER_MAX_USD must be positive.")
+
+    url = f"{OPENROUTER_API_BASE}/key"
+    status, _hdrs, raw = transport("GET", url, _auth_headers(api_key), None, timeout_s)
+    if status in (401, 403):
+        raise OpenRouterError(
+            "provider_auth",
+            "OpenRouter rejected the configured API key (unauthorized or expired).",
+        )
+    if status == 429:
+        raise OpenRouterError("provider_rate_limited", "OpenRouter rate-limited the key check.")
+    if status != 200:
+        raise OpenRouterError(
+            "key_check_failed",
+            f"OpenRouter key limit verification failed (HTTP {status}).",
+        )
+
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        raise OpenRouterError(
+            "invalid_key_response",
+            "OpenRouter returned unreadable key metadata.",
+        ) from exc
+
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(data, dict):
+        raise OpenRouterError("invalid_key_response", "OpenRouter key metadata is missing 'data'.")
+
+    if data.get("is_provisioning_key") is True:
+        raise OpenRouterError(
+            "unsupported_key_type",
+            "Use a dedicated standard OpenRouter inference key, not a provisioning key.",
+        )
+
+    # Reject BYOK configurations for this exercise (B6).
+    byok_used = data.get("byok_usage")
+    has_byok = data.get("include_byok_in_limit") is True or (
+        _is_finite_number(byok_used) and float(byok_used) > 0.0
+    )
+    if has_byok:
+        raise OpenRouterError(
+            "byok_not_supported",
+            "Use a dedicated standard OpenRouter key without BYOK for this workbench.",
+        )
+
+    # Reject expired keys if expires_at is present.
+    expires_raw = data.get("expires_at")
+    if expires_raw is not None:
+        expires_dt = _parse_iso_utc(expires_raw)
+        if expires_dt is None:
+            raise OpenRouterError(
+                "unverifiable_expiry",
+                "OpenRouter key expiration timestamp could not be verified.",
+            )
+        if expires_dt <= _dt.datetime.now(_dt.UTC):
+            raise OpenRouterError("key_expired", "Configured OpenRouter key has expired.")
+
+    # Reject resetting limits (must be a fixed, non-resetting cap).
+    limit_reset = data.get("limit_reset")
+    if limit_reset not in (None, "", "none"):
+        raise OpenRouterError(
+            "resetting_limit",
+            f"OpenRouter key uses a resetting limit ({limit_reset!r}); use a non-resetting cap.",
+        )
+
+    limit_val = data.get("limit")
+    rem_val = data.get("limit_remaining")
+    if not _is_finite_number(limit_val) or float(limit_val) <= 0.0:
+        raise OpenRouterError(
+            "unbounded_key",
+            "OpenRouter key has no positive spending cap; set a non-resetting USD limit.",
+        )
+    if not _is_finite_number(rem_val):
+        raise OpenRouterError(
+            "unverifiable_limit",
+            "OpenRouter key metadata did not report remaining USD allowance.",
+        )
+
+    limit_usd = float(limit_val)
+    rem_usd = float(rem_val)
+    if rem_usd <= 0.0:
+        raise OpenRouterError(
+            "key_exhausted",
+            "Configured OpenRouter key has no remaining credit limit.",
+        )
+    if limit_usd > float(max_usd) + 1e-9:
+        raise OpenRouterError(
+            "key_cap_exceeds_max",
+            (
+                f"OpenRouter key cap (${limit_usd:.2f}) exceeds THERMALFEA_OPENROUTER_MAX_USD "
+                f"(${float(max_usd):.2f}). Lower the key cap or raise the configured maximum."
+            ),
+        )
+
+    usage_raw = data.get("usage")
+    usage_usd = float(usage_raw) if _is_finite_number(usage_raw) else None
+    return KeyLimitInfo(limit_usd=limit_usd, limit_remaining_usd=rem_usd, usage_usd=usage_usd)
+
+
+def chat_completion(
+    api_key: str,
+    model: str,
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]],
+    *,
+    max_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
+    timeout_s: float = DEFAULT_TIMEOUT_S,
+    transport: HttpTransport = stdlib_https_transport,
+) -> ChatTurn:
+    """Execute one non-streaming OpenRouter Chat Completions turn with tools."""
+    url = f"{OPENROUTER_API_BASE}/chat/completions"
+    body_obj = {
+        "model": model,
+        "messages": messages,
+        "tools": tools,
+        "tool_choice": "auto",
+        "max_tokens": int(max_tokens),
+        "temperature": 0.2,
+        "stream": False,
+    }
+    body_bytes = json.dumps(body_obj, allow_nan=False).encode("utf-8")
+
+    t0 = time.perf_counter()
+    try:
+        status, _hdrs, raw = transport(
+            "POST",
+            url,
+            _auth_headers(api_key, include_json=True),
+            body_bytes,
+            timeout_s,
+        )
+    except OpenRouterError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        detail = _sanitize_error_detail(str(exc), api_key)
+        raise OpenRouterError(
+            "provider_transport_error",
+            f"Unexpected transport error while contacting OpenRouter: {detail}",
+            uncertain_charge=True,
+        ) from exc
+    elapsed_s = time.perf_counter() - t0
+
+    if status != 200:
+        err_msg = ""
+        try:
+            err_json = json.loads(raw.decode("utf-8"))
+            if isinstance(err_json, dict):
+                inner = err_json.get("error")
+                if isinstance(inner, dict):
+                    err_msg = str(inner.get("message") or "")
+                elif isinstance(inner, str):
+                    err_msg = inner
+        except Exception:  # noqa: BLE001
+            err_msg = ""
+        err_lower = err_msg.lower()
+        if status in (401, 403):
+            raise OpenRouterError(
+                "provider_auth",
+                "OpenRouter rejected the request (invalid or expired API key).",
+            )
+        if status == 402:
+            raise OpenRouterError(
+                "insufficient_credit",
+                "OpenRouter reported insufficient credit or key spending limit reached.",
+            )
+        if status == 429:
+            raise OpenRouterError(
+                "provider_rate_limited",
+                "OpenRouter rate-limited this request. Wait briefly and try again.",
+            )
+        if status in (400, 404) and any(
+            k in err_lower for k in ("tool", "function", "model", "not found", "unsupported")
+        ):
+            raise OpenRouterError(
+                "model_incompatible",
+                (
+                    "The configured OpenRouter model does not support the requested "
+                    "tool-calling interface or was not found."
+                ),
+            )
+        if status >= 500:
+            raise OpenRouterError(
+                "provider_server_error",
+                f"OpenRouter returned server error HTTP {status}.",
+                uncertain_charge=True,
+            )
+        raise OpenRouterError(
+            "provider_error",
+            f"OpenRouter request failed (HTTP {status}).",
+        )
+
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        raise OpenRouterError(
+            "invalid_response",
+            "OpenRouter returned invalid JSON.",
+            uncertain_charge=True,
+        ) from exc
+
+    if not isinstance(payload, dict):
+        raise OpenRouterError(
+            "invalid_response",
+            "OpenRouter returned an unexpected payload type.",
+            uncertain_charge=True,
+        )
+    if "error" in payload and not payload.get("choices"):
+        raise OpenRouterError(
+            "provider_error",
+            "OpenRouter returned an error response without a completion choice.",
+            uncertain_charge=True,
+        )
+
+    choices = payload.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        raise OpenRouterError(
+            "invalid_response",
+            "OpenRouter response did not include a completion choice.",
+            uncertain_charge=True,
+        )
+    choice = choices[0]
+    msg = choice.get("message")
+    if not isinstance(msg, dict):
+        raise OpenRouterError(
+            "invalid_response",
+            "OpenRouter choice is missing an assistant message.",
+            uncertain_charge=True,
+        )
+
+    finish_reason = str(choice.get("finish_reason") or "")
+    raw_content = msg.get("content")
+    if isinstance(raw_content, str):
+        text = raw_content.strip()
+    elif isinstance(raw_content, list):
+        parts = [
+            str(b.get("text") or "")
+            for b in raw_content
+            if isinstance(b, dict) and b.get("type") == "text"
+        ]
+        text = "".join(parts).strip()
+    else:
+        text = ""
+
+    parsed_calls: list[ParsedToolCall] = []
+    wire_calls: list[dict[str, Any]] = []
+    raw_tool_calls = msg.get("tool_calls")
+    if isinstance(raw_tool_calls, list):
+        for idx, tc in enumerate(raw_tool_calls):
+            if not isinstance(tc, dict):
+                continue
+            fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+            call_id = str(tc.get("id") or f"call_{idx + 1}")
+            name = str(fn.get("name") or "").strip()
+            raw_args = fn.get("arguments")
+            if isinstance(raw_args, dict):
+                args_str = json.dumps(raw_args, allow_nan=False)
+                args_obj: dict[str, Any] | None = raw_args
+                parse_err = None
+            elif isinstance(raw_args, str):
+                args_str = raw_args
+                try:
+                    decoded = json.loads(raw_args) if raw_args.strip() else {}
+                    if isinstance(decoded, dict):
+                        args_obj = decoded
+                        parse_err = None
+                    else:
+                        args_obj = None
+                        parse_err = "Tool arguments must decode to a JSON object."
+                except Exception:  # noqa: BLE001
+                    args_obj = None
+                    parse_err = "Tool arguments were not valid JSON."
+            else:
+                args_str = "{}"
+                args_obj = None
+                parse_err = "Tool arguments were missing or non-string."
+
+            parsed_calls.append(
+                ParsedToolCall(
+                    call_id=call_id,
+                    name=name,
+                    raw_arguments=args_str,
+                    arguments=args_obj,
+                    parse_error=parse_err,
+                )
+            )
+            wire_calls.append({
+                "id": call_id,
+                "type": "function",
+                "function": {"name": name, "arguments": args_str},
+            })
+
+    assistant_message: dict[str, Any] = {"role": "assistant", "content": text or None}
+    if wire_calls:
+        assistant_message["tool_calls"] = wire_calls
+
+    usage_raw = payload.get("usage")
+    usage: dict[str, Any] = {}
+    cost_usd: float | None = None
+    if isinstance(usage_raw, dict):
+        for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+            if _is_finite_number(usage_raw.get(key)):
+                usage[key] = int(usage_raw[key])
+        raw_cost = usage_raw.get("cost")
+        if _is_finite_number(raw_cost) and float(raw_cost) >= 0.0:
+            cost_usd = float(raw_cost)
+            usage["cost_usd"] = cost_usd
+
+    resp_model = str(payload.get("model") or model)
+    return ChatTurn(
+        text=text,
+        tool_calls=parsed_calls,
+        assistant_message=assistant_message,
+        model=resp_model,
+        finish_reason=finish_reason,
+        usage=usage,
+        cost_usd=cost_usd,
+        elapsed_s=elapsed_s,
+    )

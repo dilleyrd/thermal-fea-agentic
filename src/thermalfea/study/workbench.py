@@ -29,6 +29,8 @@ import json
 import logging
 import math
 import mimetypes
+import os
+import secrets
 import socketserver
 import sys
 import tempfile
@@ -48,9 +50,21 @@ from ..model.identity import ensure_ids
 from ..model.model import Model
 from ..model.serialize import from_json, to_json
 from . import Study, authority, inspect, open_study
+from .openrouter_adapter import (
+    HttpTransport,
+    OpenRouterConfig,
+    load_openrouter_config,
+    stdlib_https_transport,
+)
 from .record import SCHEMA as STUDY_SCHEMA
 from .record import now, physical_digest
 from .samples import SAMPLES, build_sample
+from .workbench_live import (
+    LiveWorkbenchController,
+    SnapshotCache,
+    make_offline_fixture_config,
+    make_offline_fixture_transport,
+)
 
 log = logging.getLogger(__name__)
 
@@ -1694,8 +1708,11 @@ def export_study_snapshot(path: str | Path) -> dict[str, Any]:
 
 
 class _ReusableTCPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
-    allow_reuse_address = True
+    allow_reuse_address = os.name != "nt"
     daemon_threads = True
+
+
+_MAX_LIVE_POST_BYTES = 16 * 1024
 
 
 def create_workbench_server(
@@ -1706,8 +1723,10 @@ def create_workbench_server(
     web_dir: Path | None = None,
     available_samples: list[dict[str, str]] | None = None,
     default_sample: str | None = None,
+    live_config: OpenRouterConfig | None = None,
+    live_transport: HttpTransport | None = None,
 ) -> _ReusableTCPServer:
-    """Create a localhost-only stdlib HTTP server for ``web/workbench`` and ``/api/snapshot``."""
+    """Create a localhost-only stdlib HTTP server for ``web/workbench`` and Workbench APIs."""
     static_root = (web_dir or _repo_web_dir()).resolve()
     samples_payload = available_samples or []
     sample_keys = {s.get("key") for s in samples_payload if s.get("key")}
@@ -1716,10 +1735,79 @@ def create_workbench_server(
         else (samples_payload[0]["key"] if samples_payload else None)
     )
     build_lock = threading.Lock()
+    csrf_token = secrets.token_urlsafe(24)
+    snapshot_cache = SnapshotCache()
+    live_controller = LiveWorkbenchController(
+        live_config if live_config is not None else load_openrouter_config(),
+        snapshot_cache,
+        transport=live_transport if live_transport is not None else stdlib_https_transport,
+    )
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             log.debug("workbench http: " + format, *args)
+
+        def _expected_hosts(self) -> set[str]:
+            actual_port = int(self.server.server_address[1])
+            return {f"127.0.0.1:{actual_port}", f"localhost:{actual_port}"}
+
+        def _expected_origins(self) -> set[str]:
+            return {f"http://{h}" for h in self._expected_hosts()}
+
+        def _check_same_origin(self, *, require_token: bool) -> tuple[bool, int, str]:
+            host_hdr = (self.headers.get("Host") or "").strip().lower()
+            if host_hdr not in self._expected_hosts():
+                return False, 403, "Rejected request with unexpected Host header."
+
+            origin_hdr = (self.headers.get("Origin") or "").strip().lower()
+            if origin_hdr and origin_hdr not in self._expected_origins():
+                return False, 403, "Rejected cross-origin request."
+
+            fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            if fetch_site and fetch_site not in ("same-origin", "none"):
+                return False, 403, "Rejected cross-site request."
+
+            if require_token:
+                supplied = (self.headers.get("X-ThermalFEA-Token") or "").strip()
+                if not supplied or not secrets.compare_digest(supplied, csrf_token):
+                    return False, 403, "Missing or invalid X-ThermalFEA-Token header."
+            return True, 200, ""
+
+        def _read_json_body(self) -> tuple[dict[str, Any] | None, int, str]:
+            ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if ctype != "application/json":
+                return None, 415, "Content-Type must be application/json."
+            raw_len = self.headers.get("Content-Length")
+            if raw_len is None:
+                return None, 411, "Content-Length header is required."
+            try:
+                length = int(raw_len)
+            except ValueError:
+                return None, 400, "Invalid Content-Length header."
+            if length < 0 or length > _MAX_LIVE_POST_BYTES:
+                return None, 413, f"Request body exceeds {_MAX_LIVE_POST_BYTES} bytes."
+            raw = self.rfile.read(length) if length > 0 else b"{}"
+            try:
+                obj = json.loads(raw.decode("utf-8"))
+            except Exception:  # noqa: BLE001
+                return None, 400, "Request body must be valid UTF-8 JSON."
+            if not isinstance(obj, dict):
+                return None, 400, "JSON request body must be an object."
+            return obj, 200, ""
+
+        def _drain_small_body(self) -> None:
+            raw_len = self.headers.get("Content-Length")
+            if raw_len is None:
+                return
+            try:
+                length = int(raw_len)
+            except ValueError:
+                return
+            if 0 < length <= 64 * 1024:
+                try:
+                    self.rfile.read(length)
+                except Exception:  # noqa: BLE001
+                    pass
 
         def _send_bytes(self, code: int, body: bytes, content_type: str) -> None:
             self.send_response(code)
@@ -1727,10 +1815,14 @@ def create_workbench_server(
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
-            self.wfile.write(body)
+            # Chunk writes at 16 KiB to avoid Windows loopback stalls on single >64 KiB sends.
+            view = memoryview(body)
+            for offset in range(0, len(view), 16384):
+                self.wfile.write(view[offset : offset + 16384])
+            self.wfile.flush()
 
         def _send_json(self, code: int, payload: Any) -> None:
-            raw = json.dumps(payload, indent=2, allow_nan=False).encode("utf-8")
+            raw = json.dumps(payload, separators=(",", ":"), allow_nan=False).encode("utf-8")
             self._send_bytes(code, raw, "application/json; charset=utf-8")
 
         def do_GET(self) -> None:  # noqa: N802
@@ -1746,7 +1838,12 @@ def create_workbench_server(
                 try:
                     with build_lock:
                         snap = snapshot_loader(sample_q)
-                    self._send_json(200, snap)
+                    handle = snapshot_cache.put(snap)
+                    out_snap = dict(snap)
+                    out_meta = dict(snap.get("meta") or {})
+                    out_meta["snapshot_handle"] = handle
+                    out_snap["meta"] = out_meta
+                    self._send_json(200, out_snap)
                 except Exception as exc:  # noqa: BLE001
                     log.exception("failed to build workbench snapshot")
                     self._send_json(500, {"error": str(exc)})
@@ -1756,6 +1853,13 @@ def create_workbench_server(
                     200,
                     {"samples": samples_payload, "default_sample": effective_default},
                 )
+                return
+            if route == "/api/live/status":
+                ok, code, msg = self._check_same_origin(require_token=False)
+                if not ok:
+                    self._send_json(code, {"error": msg})
+                    return
+                self._send_json(200, live_controller.status_payload(csrf_token))
                 return
             rel = "index.html" if route in ("", "/") else route.lstrip("/")
             target = (static_root / rel).resolve()
@@ -1771,7 +1875,65 @@ def create_workbench_server(
                 ctype = "text/html; charset=utf-8"
             self._send_bytes(200, target.read_bytes(), ctype or "application/octet-stream")
 
-    return _ReusableTCPServer((host, port), Handler)
+        def do_POST(self) -> None:  # noqa: N802
+            parsed = urllib.parse.urlparse(self.path)
+            route = parsed.path
+            if not route.startswith("/api/live/"):
+                self._drain_small_body()
+                self._send_json(404, {"error": f"not found: {route}"})
+                return
+            ok, code, msg = self._check_same_origin(require_token=True)
+            if not ok:
+                self._drain_small_body()
+                self._send_json(code, {"error_code": "forbidden", "error": msg})
+                return
+            body, bcode, bmsg = self._read_json_body()
+            if body is None:
+                self._drain_small_body()
+                self._send_json(bcode, {"error_code": "invalid_body", "error": bmsg})
+                return
+
+            if route == "/api/live/authorize":
+                status_code, payload = live_controller.authorize(
+                    str(body.get("snapshot_handle") or ""),
+                )
+                self._send_json(status_code, payload)
+                return
+            if route == "/api/live/revoke":
+                cid = body.get("conversation_id")
+                status_code, payload = live_controller.revoke(
+                    str(cid) if isinstance(cid, str) and cid.strip() else None,
+                )
+                self._send_json(status_code, payload)
+                return
+            if route == "/api/live/stop":
+                rid = body.get("request_id")
+                status_code, payload = live_controller.stop(
+                    str(rid) if isinstance(rid, str) and rid.strip() else None,
+                )
+                self._send_json(status_code, payload)
+                return
+            if route == "/api/live/reconcile":
+                status_code, payload = live_controller.reconcile_unknown_charge()
+                self._send_json(status_code, payload)
+                return
+            if route == "/api/live/ask":
+                attached = body.get("attached_object_id")
+                status_code, payload = live_controller.ask(
+                    conversation_id=str(body.get("conversation_id") or ""),
+                    snapshot_handle=str(body.get("snapshot_handle") or ""),
+                    request_id=str(body.get("request_id") or ""),
+                    question=str(body.get("question") or ""),
+                    attached_object_id=attached if attached is not None else None,
+                )
+                self._send_json(status_code, payload)
+                return
+            self._send_json(404, {"error": f"not found: {route}"})
+
+    server = _ReusableTCPServer((host, port), Handler)
+    server.csrf_token = csrf_token  # type: ignore[attr-defined]
+    server.live_controller = live_controller  # type: ignore[attr-defined]
+    return server
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1793,6 +1955,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--serve", action="store_true", help="Serve the Workbench on 127.0.0.1.")
     parser.add_argument("--port", type=int, default=8765, help="Localhost port (default: 8765).")
     parser.add_argument("--no-open", action="store_true", help="Do not auto-open the browser.")
+    parser.add_argument(
+        "--live-fixture",
+        action="store_true",
+        help="Offline test harness: use a simulated OpenRouter transport (no network or API key).",
+    )
     args = parser.parse_args(argv)
 
     is_sample_mode = not (args.model or args.study)
@@ -1821,12 +1988,16 @@ def main(argv: list[str] | None = None) -> int:
             if is_sample_mode
             else []
         )
+        live_cfg = make_offline_fixture_config() if args.live_fixture else None
+        live_tr = make_offline_fixture_transport() if args.live_fixture else None
         server = create_workbench_server(
             _load,
             host="127.0.0.1",
             port=args.port,
             available_samples=sample_list,
             default_sample=args.sample if is_sample_mode else None,
+            live_config=live_cfg,
+            live_transport=live_tr,
         )
         host, port = server.server_address[:2]
         url = (
@@ -1834,7 +2005,12 @@ def main(argv: list[str] | None = None) -> int:
             if is_sample_mode
             else f"http://{host}:{port}/"
         )
-        sys.stdout.write(f"ThermalFEA Workbench (read-only) serving at {url}\n")
+        mode_note = (
+            "read-only + OFFLINE LIVE TEST FIXTURE (no network)"
+            if args.live_fixture
+            else "read-only"
+        )
+        sys.stdout.write(f"ThermalFEA Workbench ({mode_note}) serving at {url}\n")
         sys.stdout.write("Press Ctrl+C to stop.\n")
         sys.stdout.flush()
         if not args.no_open:

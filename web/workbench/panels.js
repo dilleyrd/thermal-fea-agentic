@@ -11,6 +11,7 @@ import {
   compute1DConduction,
   extractAnalyticalModel,
   formatAnalyticalUnitsNote,
+  isDemoEligible,
 } from "./assistant_demo.js";
 import {
   extractObjectiveText,
@@ -19,9 +20,39 @@ import {
   formatNumber,
   formatTemp,
   normalizeUnits,
+  resolveLiveCalculation,
   shortBuildId,
 } from "./state.js";
 import { esc } from "./viewport.js";
+
+const LIVE_EXAMPLES_REF = [
+  "What connects these parts?",
+  "Would increasing the joint conductance from 1,000 to 2,000 W/(m²·K) reduce heat loss through this wall?",
+  "What about 1,500 instead?",
+  "Improve the joint.",
+  "Apply it and run the solver.",
+];
+
+const LIVE_EXAMPLES_ASYM = [
+  "How much heat crosses this wall, and what assumption matters?",
+  "What connects these parts?",
+  "Would increasing the joint conductance from 600 to 1,200 W/(m²·K) reduce heat loss through this wall?",
+  "Improve the joint.",
+  "Apply it and run the solver.",
+];
+
+function liveExamplesForSnapshot(snapshot) {
+  return snapshot?.meta?.source?.sample_key === "wall_asymmetric"
+    ? LIVE_EXAMPLES_ASYM
+    : LIVE_EXAMPLES_REF;
+}
+
+function formatUsd(val) {
+  if (typeof val !== "number" || !Number.isFinite(val)) return "Unknown";
+  if (val === 0) return "$0.00";
+  if (Math.abs(val) < 0.01) return `$${val.toFixed(4)}`;
+  return `$${val.toFixed(2)}`;
+}
 
 const GROUP_ORDER = [
   "Parts",
@@ -93,7 +124,7 @@ function statusPill(status) {
 }
 
 export function renderHeader(dom, state) {
-  const { samples, selectedSample, snapshot, tempUnit, demo } = state;
+  const { samples, selectedSample, snapshot, tempUnit, demo, assistantMode, liveStatus, liveSession } = state;
 
   if (Array.isArray(samples) && samples.length > 0) {
     dom.sampleSelect.hidden = false;
@@ -126,13 +157,54 @@ export function renderHeader(dom, state) {
     dom.revisionBadge.textContent = "";
   }
 
-  const inDemo = Boolean(demo);
-  if (dom.demoBadge) dom.demoBadge.hidden = !inDemo;
-  if (dom.startOverBtn) dom.startOverBtn.hidden = !inDemo;
+  const sampleEligible = isDemoEligible(snapshot);
+  const inLive = sampleEligible && assistantMode === "live";
+  const inDemo = sampleEligible && !inLive && Boolean(demo);
+  const isFixture = Boolean(liveStatus?.config?.is_fixture || liveSession?.isFixture);
+
+  if (dom.demoBadge) {
+    dom.demoBadge.hidden = !sampleEligible;
+    dom.demoBadge.classList.toggle("live-badge", inLive && !isFixture);
+    dom.demoBadge.classList.toggle("fixture-badge", inLive && isFixture);
+    if (inLive) {
+      dom.demoBadge.textContent = isFixture
+        ? "Offline fixture · simulated OpenRouter"
+        : "Live · OpenRouter (read-only)";
+      dom.demoBadge.title = isFixture
+        ? "Offline test fixture using simulated OpenRouter responses — no remote network calls"
+        : "Read-only Live OpenRouter conversation — source model cannot be modified";
+    } else if (inDemo) {
+      dom.demoBadge.textContent = "Guided demo · no live AI";
+      dom.demoBadge.title = "Scripted local walkthrough — no live AI model";
+    }
+  }
+  if (dom.startOverBtn) {
+    dom.startOverBtn.hidden = !sampleEligible;
+    dom.startOverBtn.title = inLive
+      ? "Clear this live conversation and withdraw consent without altering the loaded model"
+      : "Reset the guided conversation without altering the loaded model";
+  }
   if (dom.readonlyBadge) {
-    dom.readonlyBadge.title = inDemo
-      ? "Source study files are never modified; demo choices stay in a temporary comparison case"
-      : "Browser workbench inspects models and studies without modifying files";
+    dom.readonlyBadge.title = inLive
+      ? "Live OpenRouter mode is strictly read-only; source files and studies are never modified"
+      : inDemo
+        ? "Source study files are never modified; demo choices stay in a temporary comparison case"
+        : "Browser workbench inspects models and studies without modifying files";
+  }
+
+  if (dom.modeSwitch) {
+    dom.modeSwitch.hidden = !sampleEligible;
+    const demoBtn = dom.modeSwitch.querySelector('[data-assistant-mode="demo"]');
+    const liveBtn = dom.modeSwitch.querySelector('[data-assistant-mode="live"]');
+    if (demoBtn) {
+      demoBtn.classList.toggle("sel", !inLive);
+      demoBtn.setAttribute("aria-selected", String(!inLive));
+    }
+    if (liveBtn) {
+      liveBtn.classList.toggle("sel", inLive);
+      liveBtn.setAttribute("aria-selected", String(inLive));
+      liveBtn.textContent = isFixture ? "Live · Fixture" : "Live · OpenRouter";
+    }
   }
 
   dom.unitSelect.value = tempUnit;
@@ -146,8 +218,11 @@ export function renderStepper(dom, state) {
     return;
   }
 
-  const demo = state.demo;
+  const sampleEligible = isDemoEligible(state.snapshot);
+  const inLive = sampleEligible && state.assistantMode === "live";
+  const demo = inLive ? null : state.demo;
   const demoPhase = demo?.phase || null;
+  const liveHasCalc = Boolean(inLive && state.liveSession?.activeCalcId);
 
   dom.steps.innerHTML = rawStages
     .map((stage, idx) => {
@@ -158,6 +233,21 @@ export function renderStepper(dom, state) {
       let tone = baseTone;
       let note = stage.note || stage.state;
       let demoTag = false;
+
+      if (inLive) {
+        if (id === "solve" && liveHasCalc) {
+          isCurrent = false;
+          isComplete = false;
+          note = "Live: Analytical (no FEM)";
+          demoTag = true;
+        } else if (id === "evaluate" && liveHasCalc) {
+          isCurrent = true;
+          isComplete = false;
+          tone = "teal";
+          note = "Live: 1D estimate";
+          demoTag = true;
+        }
+      }
 
       // Never mark FEM Solve or Evaluate complete from an analytical demo comparison.
       if (demo && demoPhase) {
@@ -443,10 +533,11 @@ export function renderInspector(dom, state) {
 
   const techFieldsHtml = techFields.map((f) => renderFieldRow(f, tempUnit)).join("");
   const primaryFieldsHtml = primaryFields.map((f) => renderFieldRow(f, tempUnit)).join("");
-  const askButton = demo
+  const canAsk = Boolean(demo) || (state.assistantMode === "live" && isDemoEligible(state.snapshot));
+  const askButton = canAsk
     ? '<button type="button" class="p" data-action="ask-about">Ask about this</button>'
     : "";
-  const locateCls = demo ? "" : "p";
+  const locateCls = canAsk ? "" : "p";
 
   // Preserve inspector scroll on unrelated redraws; reset to top only when selectedId changes.
   const prevScroll = dom.inspector.scrollTop;
@@ -617,7 +708,16 @@ export function renderComparisonChart(svgEl, analytical, comparison, tempUnit) {
 }
 
 export function renderReadout(dom, state) {
-  const { snapshot, index, selectedId, tempUnit, demo, evidenceCollapsed } = state;
+  const {
+    snapshot,
+    index,
+    selectedId,
+    tempUnit,
+    demo,
+    assistantMode,
+    liveSession,
+    evidenceCollapsed,
+  } = state;
   if (!snapshot) {
     dom.readout.innerHTML = "";
     return;
@@ -627,8 +727,17 @@ export function renderReadout(dom, state) {
   const counts = meta.counts || {};
   const runsCount = (snapshot.study?.runs || []).length;
   const geom = summarizeGeometryForReadout(snapshot);
-  const analytical = demo ? demo.analytical || extractAnalyticalModel(snapshot) : null;
-  const comparison = demo?.comparison || null;
+  const sampleEligible = isDemoEligible(snapshot);
+  const inLive = sampleEligible && assistantMode === "live";
+  const activeLiveEv = inLive
+    ? resolveLiveCalculation(liveSession, liveSession?.activeCalcId)
+    : null;
+  const analytical = inLive
+    ? extractAnalyticalModel(snapshot)
+    : demo
+      ? demo.analytical || extractAnalyticalModel(snapshot)
+      : null;
+  const comparison = !inLive ? demo?.comparison || null : null;
 
   const uncovCount = Number(counts.uncovered_exteriors ?? 0);
   const uncovGroups = Number(counts.uncovered_edge_groups ?? 0);
@@ -658,21 +767,105 @@ export function renderReadout(dom, state) {
     `;
   }
 
-  const methodBtn = analytical
-    ? '<button type="button" class="link" data-action="open-method">Method ↗</button>'
-    : "";
+  const methodBtn =
+    activeLiveEv || analytical
+      ? '<button type="button" class="link" data-action="open-method">Method ↗</button>'
+      : "";
   const chevron = evidenceCollapsed ? "⌃" : "⌄";
-  const headerTitle = comparison
-    ? "Before & after · Analytical 1D steady conduction (demo)"
-    : demo && demo.phase === "applied"
-      ? "Simulated demo case ready · Comparison not yet run"
-      : analytical
-        ? `${meta.model_name || "Wall"} · Baseline geometry & analytical check`
-        : meta.model_name || "Model summary";
+  const headerTitle =
+    inLive && activeLiveEv
+      ? activeLiveEv.kind === "comparison"
+        ? "Baseline & Hypothetical · 1D steady estimate · No FEM solve"
+        : "Baseline · 1D steady estimate · No FEM solve"
+      : comparison
+        ? "Before & after · Analytical 1D steady conduction (demo)"
+        : !inLive && demo && demo.phase === "applied"
+          ? "Simulated demo case ready · Comparison not yet run"
+          : analytical
+            ? `${meta.model_name || "Wall"} · Baseline geometry & analytical check`
+            : meta.model_name || "Model summary";
 
   let bodyHtml = "";
+  let liveChartPair = null;
   if (!evidenceCollapsed) {
-    if (comparison && analytical) {
+    if (inLive && activeLiveEv && activeLiveEv.kind === "comparison" && activeLiveEv.baseline) {
+      const b = activeLiveEv.baseline;
+      const a = activeLiveEv.primary;
+      const pct = Number(activeLiveEv.pctHeatRate || 0);
+      const sign = pct >= 0 ? "+" : "";
+      const revTag =
+        activeLiveEv.sourceRevision != null ? `r${activeLiveEv.sourceRevision}` : "baseline";
+      const assumeNote = activeLiveEv.assumptions?.hasUnassignedEdge
+        ? '<span class="pill pill-implicit">Assumes zero flux on unassigned top edge (implicit q = 0; not assigned insulation)</span>'
+        : "";
+      liveChartPair = {
+        model: {
+          totalWidth_m:
+            activeLiveEv.inputs.leftPart.width_m + activeLiveEv.inputs.rightPart.width_m,
+          T_left_K: activeLiveEv.inputs.T_left_K,
+          T_right_K: activeLiveEv.inputs.T_right_K,
+          leftPart: activeLiveEv.inputs.leftPart,
+        },
+        comp: { before: b, after: a },
+      };
+      bodyHtml = `
+        <div class="ev-body">
+          <div class="m">
+            <div class="m-cell">
+              <small>Heat rate (Hypothetical)</small>
+              <b><span class="val-unit">${esc(a.Q_W.toFixed(2))} W</span></b>
+              <small class="delta-sub">Baseline (${esc(revTag)}): ${esc(b.Q_W.toFixed(2))} W (${esc(`${sign}${pct.toFixed(1)}%`)})</small>
+            </div>
+            <div class="m-cell">
+              <small>Joint drop ΔT</small>
+              <b><span class="val-unit">${esc(a.dT_joint_K.toFixed(2))} K</span></b>
+              <small class="delta-sub">Baseline (${esc(revTag)}): ${esc(b.dT_joint_K.toFixed(2))} K</small>
+            </div>
+            <div class="m-cell">
+              <small>Joint R / Total R</small>
+              <b><span class="val-unit">${esc(a.R_joint_K_W.toFixed(3))}</span> <span class="val-unit sub-val">/ ${esc(a.R_total_K_W.toFixed(3))} K/W</span></b>
+              <small class="delta-sub">Baseline: ${esc(b.R_joint_K_W.toFixed(3))} / ${esc(b.R_total_K_W.toFixed(3))} K/W</small>
+            </div>
+          </div>
+          <svg id="ev-chart" class="ev-chart" aria-label="Analytical temperature profile versus physical distance"></svg>
+          <div class="sel-measure-bar">
+            <span class="pill pill-demo">1D steady estimate · No FEM solve</span>
+            ${assumeNote}
+            <span class="sub right">h: ${esc(formatNumber(b.h_W_m2K, 6))} → ${esc(formatNumber(a.h_W_m2K, 6))} W/(m²·K)</span>
+          </div>
+        </div>
+      `;
+    } else if (inLive && activeLiveEv) {
+      const a = activeLiveEv.primary;
+      const revTag =
+        activeLiveEv.sourceRevision != null ? `r${activeLiveEv.sourceRevision}` : "baseline";
+      const assumeNote = activeLiveEv.assumptions?.hasUnassignedEdge
+        ? '<span class="pill pill-implicit">Assumes zero flux on unassigned top edge (implicit q = 0; not assigned insulation)</span>'
+        : "";
+      bodyHtml = `
+        <div class="ev-body">
+          <div class="m">
+            <div class="m-cell">
+              <small>Heat rate (Baseline ${esc(revTag)})</small>
+              <b><span class="val-unit">${esc(a.Q_W.toFixed(2))} W</span></b>
+            </div>
+            <div class="m-cell">
+              <small>Joint drop ΔT</small>
+              <b><span class="val-unit">${esc(a.dT_joint_K.toFixed(2))} K</span></b>
+            </div>
+            <div class="m-cell">
+              <small>Joint R / Total R</small>
+              <b><span class="val-unit">${esc(a.R_joint_K_W.toFixed(3))}</span> <span class="val-unit sub-val">/ ${esc(a.R_total_K_W.toFixed(3))} K/W</span></b>
+            </div>
+          </div>
+          <div class="sel-measure-bar">
+            <span class="pill pill-demo">1D steady estimate · No FEM solve</span>
+            ${assumeNote}
+            <span class="sub right">Baseline h = ${esc(formatNumber(a.h_W_m2K, 6))} W/(m²·K)</span>
+          </div>
+        </div>
+      `;
+    } else if (comparison && analytical) {
       const b = comparison.before;
       const a = comparison.after;
       const pct = comparison.pctHeatRate;
@@ -776,7 +969,10 @@ export function renderReadout(dom, state) {
     ${bodyHtml}
   `;
 
-  if (!evidenceCollapsed && comparison && analytical) {
+  if (!evidenceCollapsed && liveChartPair) {
+    const chartEl = dom.readout.querySelector("#ev-chart");
+    renderComparisonChart(chartEl, liveChartPair.model, liveChartPair.comp, tempUnit);
+  } else if (!evidenceCollapsed && comparison && analytical) {
     const chartEl = dom.readout.querySelector("#ev-chart");
     renderComparisonChart(chartEl, analytical, comparison, tempUnit);
   }
@@ -1388,8 +1584,317 @@ function buildStudyDisclosureSections(snapshot, state, { includeObjective, inclu
   return sections;
 }
 
+function buildLiveSettingsHtml(liveStatus, liveSession) {
+  const cfg = liveStatus?.config || {};
+  const spending = liveStatus?.spending || {};
+  const isFixture = Boolean(cfg.is_fixture || liveSession?.isFixture);
+  const modelText = cfg.model || liveSession?.model || "Not configured";
+  const keyText = isFixture
+    ? "Offline fixture (no real key)"
+    : cfg.key_present
+      ? "Configured (Python env)"
+      : "Not set";
+  const capText =
+    typeof cfg.max_usd === "number" && Number.isFinite(cfg.max_usd)
+      ? formatUsd(cfg.max_usd)
+      : "Not set";
+  const spendText = spending.unknown_charge
+    ? "Unknown — reconcile required"
+    : formatUsd(typeof spending.spent_usd === "number" ? spending.spent_usd : 0);
+  const keyRemRow =
+    typeof spending.key_remaining_usd === "number" && typeof spending.key_limit_usd === "number"
+      ? `<div class="kv"><span>Key remaining</span><b>${esc(formatUsd(spending.key_remaining_usd))} / ${esc(formatUsd(spending.key_limit_usd))}</b></div>`
+      : "";
+  const callsCount = Number(spending.provider_calls || 0);
+  const tokensTotal =
+    Number(spending.prompt_tokens || 0) + Number(spending.completion_tokens || 0);
+
+  const actions = [];
+  if (liveSession?.authorized) {
+    actions.push('<button type="button" data-live-action="revoke">Revoke consent</button>');
+  }
+  if (spending.unknown_charge) {
+    actions.push(
+      '<button type="button" class="p" data-live-action="reconcile">Acknowledge &amp; reconcile</button>',
+    );
+  }
+
+  return `
+    <details class="live-settings-disclosure">
+      <summary>Live settings &amp; spending · ${esc(modelText)} · ${esc(spendText)}</summary>
+      <div class="live-settings-body">
+        <div class="kv"><span>Model ID</span><b class="mono">${esc(modelText)}</b></div>
+        <div class="kv"><span>API key</span><b>${esc(keyText)}</b></div>
+        <div class="kv"><span>Spending limit</span><b>${esc(capText)}</b></div>
+        <div class="kv"><span>Reported spend</span><b>${esc(spendText)}</b></div>
+        ${keyRemRow}
+        <div class="kv"><span>Calls / tokens</span><b>${callsCount} / ${esc(formatNumber(tokensTotal, 6))}</b></div>
+        <p class="calc-note">
+          <b>What leaves this machine:</b> Messages, recent conversation, explicitly attached
+          object properties, and read-only tool outputs may reach OpenRouter and its downstream
+          inference provider. Source files and full snapshots are never sent.
+        </p>
+        ${
+          spending.unknown_charge && spending.unknown_charge_reason
+            ? `<div class="form-error">${esc(spending.unknown_charge_reason)}</div>`
+            : ""
+        }
+        ${actions.length ? `<div class="buttons" style="margin-top:8px">${actions.join("")}</div>` : ""}
+      </div>
+    </details>
+  `;
+}
+
+function buildLiveCalcCardHtml(calc) {
+  if (!calc || !calc.primary) return "";
+  const p = calc.primary;
+  const b = calc.baseline;
+  const hasUnassigned = Boolean(calc.assumptions?.hasUnassignedEdge);
+  const assumeHtml = hasUnassigned
+    ? '<div class="calc-note" style="color:#8f4700">Assumes zero flux on unassigned top edge (1D steady formulation; implicit q = 0, not assigned insulation).</div>'
+    : "";
+
+  if (calc.kind === "comparison" && b) {
+    const pct = Number(calc.pctHeatRate || 0);
+    const dir = pct >= 0 ? "increases" : "decreases";
+    return `
+      <div class="live-calc-box">
+        <div class="calc-headline">ThermalFEA calculation · Heat rate ${esc(dir)} <span class="val-unit">${esc(Math.abs(pct).toFixed(1))}%</span></div>
+        <div class="calc-metrics">
+          <span><b>Baseline:</b> h = ${esc(formatNumber(b.h_W_m2K, 6))} → Q = <span class="val-unit">${esc(b.Q_W.toFixed(2))} W</span>, ΔT = <span class="val-unit">${esc(b.dT_joint_K.toFixed(2))} K</span></span>
+          <span><b>Hypothetical:</b> h = ${esc(formatNumber(p.h_W_m2K, 6))} → Q = <span class="val-unit">${esc(p.Q_W.toFixed(2))} W</span>, ΔT = <span class="val-unit">${esc(p.dT_joint_K.toFixed(2))} K</span></span>
+        </div>
+        ${assumeHtml}
+        <div class="row wrap" style="margin-top:5px">
+          <span class="sub">1D steady estimate · No FEM solve</span>
+          <button type="button" class="link right" data-action="open-method" data-calc-id="${esc(calc.id)}">Show calculation ↗</button>
+        </div>
+      </div>
+    `;
+  }
+
+  return `
+    <div class="live-calc-box">
+      <div class="calc-headline">ThermalFEA baseline calculation · Q = <span class="val-unit">${esc(p.Q_W.toFixed(2))} W</span>, ΔT = <span class="val-unit">${esc(p.dT_joint_K.toFixed(2))} K</span></div>
+      <div class="calc-metrics">
+        <span>h = <span class="val-unit">${esc(formatNumber(p.h_W_m2K, 6))} W/(m²·K)</span></span>
+        <span>R_joint = <span class="val-unit">${esc(p.R_joint_K_W.toFixed(3))} K/W</span></span>
+        <span>R_total = <span class="val-unit">${esc(p.R_total_K_W.toFixed(3))} K/W</span></span>
+      </div>
+      ${assumeHtml}
+      <div class="row wrap" style="margin-top:5px">
+        <span class="sub">1D steady estimate · No FEM solve</span>
+        <button type="button" class="link right" data-action="open-method" data-calc-id="${esc(calc.id)}">Show calculation ↗</button>
+      </div>
+    </div>
+  `;
+}
+
+function renderLiveStudyPane(dom, state) {
+  const { snapshot, liveStatus, liveSession } = state;
+  const study = snapshot.study || {};
+  const cfg = liveStatus?.config || {};
+  const spending = liveStatus?.spending || {};
+  const isFixture = Boolean(cfg.is_fixture || liveSession?.isFixture);
+  const revLabel = study.revision != null ? `r${study.revision}` : "baseline";
+  const objectiveText = extractObjectiveText(study);
+  const currentQuestion = liveSession?.currentQuestion
+    ? String(liveSession.currentQuestion).trim()
+    : "";
+
+  if (dom.rightTitle) dom.rightTitle.textContent = "✧ Study assistant";
+  if (dom.rightDemoPill) {
+    dom.rightDemoPill.hidden = false;
+    dom.rightDemoPill.textContent = isFixture ? "Offline fixture" : "Live · Read-only";
+    dom.rightDemoPill.className = isFixture ? "pill pill-fixture" : "pill pill-live";
+  }
+  if (dom.activityBtn) dom.activityBtn.hidden = false;
+  if (dom.chatFeed) dom.chatFeed.hidden = false;
+  if (dom.assistantDock) dom.assistantDock.hidden = false;
+
+  const settingsWasOpen = Boolean(
+    dom.action.querySelector(".live-settings-disclosure")?.open,
+  );
+  dom.action.innerHTML = `
+    <div class="assistant-context-bar">
+      <div class="row wrap">
+        <span class="pill ${isFixture ? "pill-fixture" : "pill-live"}">${
+          isFixture
+            ? "Offline test fixture · simulated OpenRouter"
+            : "Live · OpenRouter (read-only)"
+        }</span>
+        <span class="sub right">Source ${esc(revLabel)} unchanged</span>
+      </div>
+      ${objectiveText ? `<div class="context-objective"><b>Sample objective:</b> ${esc(objectiveText)}</div>` : ""}
+      ${currentQuestion ? `<div class="context-question"><b>Current question:</b> ${esc(currentQuestion)}</div>` : ""}
+      ${buildLiveSettingsHtml(liveStatus, liveSession)}
+    </div>
+  `;
+  if (settingsWasOpen) {
+    const det = dom.action.querySelector(".live-settings-disclosure");
+    if (det) det.open = true;
+  }
+
+  const feedKey = [
+    "live",
+    state.feedVersion,
+    state.tempUnit,
+    liveSession?.authorized ? 1 : 0,
+    liveSession?.busy ? 1 : 0,
+    liveSession?.status || "",
+    liveSession?.error || "",
+    cfg.configured ? 1 : 0,
+    spending.unknown_charge ? 1 : 0,
+    snapshot.geometry?.build_id || "",
+  ].join("|");
+
+  if (feedKey !== _lastFeedRenderKey) {
+    _lastFeedRenderKey = feedKey;
+    if (!liveSession?.authorized) {
+      const sampleLabel =
+        snapshot.meta?.source?.label || snapshot.meta?.model_name || "sample wall";
+      const missingList =
+        Array.isArray(cfg.missing_reasons) && cfg.missing_reasons.length
+          ? `<div class="form-error"><b>Configuration required:</b> ${esc(cfg.missing_reasons.join("; "))}.</div>`
+          : "";
+      const unknownBlock = spending.unknown_charge
+        ? `<div class="form-error">
+            ${esc(spending.unknown_charge_reason || "An earlier request ended with an unknown charge.")}
+            <div class="buttons" style="margin-top:6px">
+              <button type="button" class="p" data-live-action="reconcile">Acknowledge &amp; reconcile</button>
+            </div>
+          </div>`
+        : "";
+      const errBlock = liveSession?.error
+        ? `<div class="form-error" role="alert">${esc(liveSession.error)}</div>`
+        : "";
+      const canAuthorize = Boolean(cfg.configured) && !spending.unknown_charge && !liveSession?.busy;
+      dom.chatFeed.innerHTML = `
+        <div class="decision-card ${isFixture ? "" : "good"}">
+          <div class="kicker">${
+            isFixture
+              ? "Offline test fixture · simulated OpenRouter"
+              : "Explicit consent required · Live OpenRouter"
+          }</div>
+          <h3>Authorize read-only conversation</h3>
+          <p class="card-copy">
+            Model: <span class="mono">${esc(cfg.model || "Not configured")}</span><br>
+            Active wall: <b>${esc(sampleLabel)}</b> (${esc(revLabel)}, read-only)<br>
+            Spending limit: <b>${esc(typeof cfg.max_usd === "number" ? formatUsd(cfg.max_usd) : "Not set")}</b>
+          </p>
+          <p class="card-copy">
+            ${
+              isFixture
+                ? "This isolated offline fixture exercises the real browser, HTTP handler, OpenRouter wire adapter, and Python analytical tools without contacting OpenRouter or spending funds."
+                : "Authorizing starts a fresh read-only conversation and verifies your dedicated capped OpenRouter key. Your messages, recent conversation, explicitly attached object properties, and read-only tool outputs may reach OpenRouter and its downstream inference provider."
+            }
+          </p>
+          <p class="calc-note">
+            No automatic greeting is sent. Source model files, proposals, and finite-element solves cannot be modified or dispatched from live chat.
+          </p>
+          ${missingList}
+          ${unknownBlock}
+          ${errBlock}
+          <div class="buttons">
+            <button type="button" class="p" data-live-action="authorize" ${canAuthorize ? "" : "disabled"}>${
+              isFixture ? "Authorize offline fixture" : "Authorize live session"
+            }</button>
+          </div>
+        </div>
+      `;
+    } else {
+      const msgHtml = (liveSession.messages || [])
+        .map((m) => {
+          if (m.who === "notice") {
+            return `<div class="chat-notice">${esc(m.text)}</div>`;
+          }
+          if (m.who === "user") {
+            const attachTag = m.attachedName
+              ? `<div><span class="live-attach-tag">Attached: ${esc(m.attachedName)}</span></div>`
+              : "";
+            return `<div class="chat-bubble user">
+              <div class="chat-author">You</div>
+              ${attachTag}
+              <div class="chat-text">${esc(m.text)}</div>
+            </div>`;
+          }
+          const badge =
+            m.status === "partial"
+              ? '<div style="margin-bottom:4px"><span class="pill pill-implicit">Partial result</span></div>'
+              : m.status === "stopped"
+                ? '<div style="margin-bottom:4px"><span class="pill pill-unavail">Stopped</span></div>'
+                : "";
+          const calcHtml = (m.calculations || []).map(buildLiveCalcCardHtml).join("");
+          const unverifiedHtml = m.unverifiedNote
+            ? `<div class="calc-note">${esc(m.unverifiedNote)}</div>`
+            : "";
+          const authorLabel = isFixture
+            ? "✧ Offline fixture assistant"
+            : "✧ Live assistant";
+          return `<div class="chat-bubble assistant">
+            <div class="chat-author">${esc(authorLabel)}</div>
+            ${badge}
+            <div class="chat-text">${esc(m.text)}</div>
+            ${calcHtml}
+            ${unverifiedHtml}
+          </div>`;
+        })
+        .join("");
+
+      const samplePrompts = liveExamplesForSnapshot(snapshot);
+      const emptyStarters =
+        (liveSession.messages || []).length === 0
+          ? `<div class="starter-choices">
+              <div class="starter-label">Suggested wall questions (fills composer)</div>
+              ${samplePrompts
+                .slice(0, 3)
+                .map(
+                  (ex) =>
+                    `<button type="button" class="choice-btn" data-live-fill="${esc(ex)}">${esc(ex)}</button>`,
+                )
+                .join("")}
+            </div>`
+          : "";
+
+      const errBanner = liveSession.error
+        ? `<div class="form-error" role="alert">
+            <div>${esc(liveSession.error)}</div>
+            ${
+              spending.unknown_charge
+                ? '<div class="buttons" style="margin-top:6px"><button type="button" class="p" data-live-action="reconcile">Acknowledge &amp; reconcile</button></div>'
+                : ""
+            }
+          </div>`
+        : "";
+
+      dom.chatFeed.innerHTML = `${msgHtml}${emptyStarters}${errBanner}`;
+    }
+
+    if (state.feedVersion !== _lastScrolledFeedVersion) {
+      _lastScrolledFeedVersion = state.feedVersion;
+      if (dom.rightScroll) {
+        const bubbles = dom.chatFeed.querySelectorAll(".chat-bubble, .chat-notice, .form-error");
+        const lastEl = bubbles[bubbles.length - 1];
+        if (lastEl) {
+          lastEl.scrollIntoView({ block: "nearest" });
+        } else {
+          dom.rightScroll.scrollTop = 0;
+        }
+      }
+    }
+  }
+
+  const sections = buildStudyDisclosureSections(snapshot, state, {
+    includeObjective: false,
+    includeUncovered: true,
+  });
+  dom.studyScroll.innerHTML = sections.join("");
+
+  renderComposerDock(dom, state);
+}
+
 export function renderStudyPane(dom, state) {
-  const { snapshot, demo } = state;
+  const { snapshot, demo, assistantMode } = state;
   if (!snapshot) {
     dom.action.innerHTML = "";
     if (dom.chatFeed) {
@@ -1398,6 +1903,12 @@ export function renderStudyPane(dom, state) {
     }
     if (dom.assistantDock) dom.assistantDock.hidden = true;
     dom.studyScroll.innerHTML = "";
+    return;
+  }
+
+  const sampleEligible = isDemoEligible(snapshot);
+  if (sampleEligible && assistantMode === "live") {
+    renderLiveStudyPane(dom, state);
     return;
   }
 
@@ -1439,7 +1950,7 @@ export function renderStudyPane(dom, state) {
       <div class="study-section">
         <div class="info-banner">
           <b>Read-only file inspection</b>
-          <span>Guided conversation is available on the built-in samples (<span class="mono">--sample wall</span> or <span class="mono">--sample wall_asymmetric</span>). Imported <span class="mono">.tfea</span> and <span class="mono">.tfstudy</span> files do not run demo decisions or scripted transcripts.</span>
+          <span>Both guided demo and Live · OpenRouter conversation are limited to the two built-in wall samples (<span class="mono">--sample wall</span> or <span class="mono">--sample wall_asymmetric</span>). Imported <span class="mono">.tfea</span> and <span class="mono">.tfstudy</span> files remain strictly read-only.</span>
         </div>
       </div>
     `;
@@ -1451,9 +1962,13 @@ export function renderStudyPane(dom, state) {
     return;
   }
 
-  // Built-in sample: Unified Study Assistant conversational workspace
+  // Built-in sample: Unified Study Assistant conversational workspace (Guided demo)
   if (dom.rightTitle) dom.rightTitle.textContent = "✧ Study assistant";
-  if (dom.rightDemoPill) dom.rightDemoPill.hidden = false;
+  if (dom.rightDemoPill) {
+    dom.rightDemoPill.hidden = false;
+    dom.rightDemoPill.textContent = "No live AI";
+    dom.rightDemoPill.className = "pill pill-demo";
+  }
   if (dom.activityBtn) dom.activityBtn.hidden = false;
   if (dom.chatFeed) dom.chatFeed.hidden = false;
   if (dom.assistantDock) dom.assistantDock.hidden = false;
@@ -1551,37 +2066,106 @@ export function renderStudyPane(dom, state) {
  * WITHOUT replacing `#ask-input` or disturbing typed drafts, height, or focus.
  */
 export function renderComposerDock(dom, state) {
-  if (!dom.assistantDock || !state.demo) return;
-  const demo = state.demo;
-  const statusMap = {
-    ready: { text: "Your turn · ask about the model or preview a conductance", wait: false },
-    coverage: { text: "Your turn · confirm the unassigned top-edge assumption", wait: true },
-    coverage_stopped: { text: "Stopped · top edge left unresolved", wait: true },
-    clarify: { text: "Your turn · clarify your goal", wait: true },
-    review: { text: "Your turn · review demo proposal (source unchanged)", wait: true },
-    applied: { text: "Your turn · run analytical comparison or undo", wait: false },
-    compared: { text: "Analytical comparison ready · inspect results or undo", wait: false },
-    declined: { text: "Declined in demo · ask another question", wait: false },
-  };
-  const info = statusMap[demo.phase] || statusMap.ready;
+  const sampleEligible = isDemoEligible(state.snapshot);
+  const inLive = sampleEligible && state.assistantMode === "live";
+  if (!dom.assistantDock || (!state.demo && !inLive)) return;
 
-  if (dom.dockStatus) {
-    dom.dockStatus.classList.toggle("wait", Boolean(info.wait));
-  }
-  if (dom.dockStatusText) {
-    dom.dockStatusText.textContent = info.text;
-  }
-  if (dom.returnReviewBtn) {
-    const hasDecision = !["ready", "declined"].includes(demo.phase);
-    dom.returnReviewBtn.hidden = !hasDecision;
-    dom.returnReviewBtn.textContent =
-      demo.phase === "review"
-        ? "Return to review ↓"
-        : demo.phase === "coverage"
-          ? "Show warning ↓"
-          : demo.phase === "clarify"
-            ? "Show question ↓"
-            : "Show decision ↓";
+  if (inLive) {
+    const ls = state.liveSession || {};
+    const cfg = state.liveStatus?.config || {};
+    const spending = state.liveStatus?.spending || {};
+    const isFixture = Boolean(cfg.is_fixture || ls.isFixture);
+    let text;
+    let wait = false;
+    if (!ls.authorized) {
+      text = "Authorize live session above before sending a question";
+      wait = true;
+    } else if (ls.busy) {
+      text = isFixture ? "Waiting for offline fixture…" : "Waiting for OpenRouter…";
+      wait = true;
+    } else if (spending.unknown_charge) {
+      text = "Blocked · reconcile unknown charge in Live settings before sending";
+      wait = true;
+    } else if (ls.status === "clarification_needed") {
+      text = "Your clarification needed · reply below";
+      wait = true;
+    } else if (ls.status === "answer_ready") {
+      text = "Answer ready · inspect evidence or ask a follow-up";
+    } else if (ls.status === "partial") {
+      text = "Partial result · calculated evidence is shown above";
+      wait = true;
+    } else if (ls.status === "stopped") {
+      text = "Stopped · ask another question or inspect prior evidence";
+      wait = true;
+    } else if (ls.status === "error") {
+      text = "Couldn’t complete · your draft is preserved";
+      wait = true;
+    } else {
+      text = "Ready · ask about this wall or attach an object";
+    }
+
+    if (dom.dockStatus) dom.dockStatus.classList.toggle("wait", wait);
+    if (dom.dockStatusText) dom.dockStatusText.textContent = text;
+    if (dom.returnReviewBtn) dom.returnReviewBtn.hidden = true;
+    if (dom.stopBtn) {
+      dom.stopBtn.hidden = !ls.busy;
+      dom.stopBtn.disabled = false;
+    }
+    if (dom.askInput) {
+      dom.askInput.placeholder = ls.authorized
+        ? "Ask about the wall (e.g. “What connects these parts?”)…"
+        : "Authorize live session above to ask a question…";
+      dom.askInput.disabled = !ls.authorized;
+    }
+    if (dom.sendBtn) {
+      dom.sendBtn.disabled = !ls.authorized || Boolean(ls.busy) || Boolean(spending.unknown_charge);
+    }
+    if (dom.examplesBtn) {
+      dom.examplesBtn.disabled = !ls.authorized || Boolean(ls.busy);
+      dom.examplesBtn.title = "Fill composer with an example wall question";
+    }
+  } else {
+    const demo = state.demo;
+    const statusMap = {
+      ready: { text: "Your turn · ask about the model or preview a conductance", wait: false },
+      coverage: { text: "Your turn · confirm the unassigned top-edge assumption", wait: true },
+      coverage_stopped: { text: "Stopped · top edge left unresolved", wait: true },
+      clarify: { text: "Your turn · clarify your goal", wait: true },
+      review: { text: "Your turn · review demo proposal (source unchanged)", wait: true },
+      applied: { text: "Your turn · run analytical comparison or undo", wait: false },
+      compared: { text: "Analytical comparison ready · inspect results or undo", wait: false },
+      declined: { text: "Declined in demo · ask another question", wait: false },
+    };
+    const info = statusMap[demo.phase] || statusMap.ready;
+
+    if (dom.dockStatus) {
+      dom.dockStatus.classList.toggle("wait", Boolean(info.wait));
+    }
+    if (dom.dockStatusText) {
+      dom.dockStatusText.textContent = info.text;
+    }
+    if (dom.stopBtn) dom.stopBtn.hidden = true;
+    if (dom.askInput) {
+      dom.askInput.disabled = false;
+      dom.askInput.placeholder = "Ask about the wall or type “Set h to 1500”…";
+    }
+    if (dom.sendBtn) dom.sendBtn.disabled = false;
+    if (dom.examplesBtn) {
+      dom.examplesBtn.disabled = false;
+      dom.examplesBtn.title = "Show supported scripted requests";
+    }
+    if (dom.returnReviewBtn) {
+      const hasDecision = !["ready", "declined"].includes(demo.phase);
+      dom.returnReviewBtn.hidden = !hasDecision;
+      dom.returnReviewBtn.textContent =
+        demo.phase === "review"
+          ? "Return to review ↓"
+          : demo.phase === "coverage"
+            ? "Show warning ↓"
+            : demo.phase === "clarify"
+              ? "Show question ↓"
+              : "Show decision ↓";
+    }
   }
 
   // Resolve attachedId strictly against active snapshot index (never substitute by name)
@@ -1615,7 +2199,7 @@ export function renderComposerDock(dom, state) {
 }
 
 export function renderFooter(dom, state) {
-  const { snapshot, demo } = state;
+  const { snapshot, demo, assistantMode, liveStatus, liveSession } = state;
   if (!snapshot) {
     dom.status.textContent = state.error
       ? "● Snapshot error"
@@ -1625,16 +2209,26 @@ export function renderFooter(dom, state) {
   }
   const meta = snapshot.meta || {};
   const buildShort = shortBuildId(snapshot.geometry?.build_id);
-  dom.status.textContent = demo
-    ? `● Guided demo · build ${buildShort}`
-    : `● Live snapshot · build ${buildShort}`;
+  const inLive = isDemoEligible(snapshot) && assistantMode === "live";
+  const isFixture = Boolean(liveStatus?.config?.is_fixture || liveSession?.isFixture);
+  dom.status.textContent = inLive
+    ? isFixture
+      ? `● Offline fixture · build ${buildShort}`
+      : `● Live OpenRouter · build ${buildShort}`
+    : demo
+      ? `● Guided demo · build ${buildShort}`
+      : `● Live snapshot · build ${buildShort}`;
 
   const depthText =
     meta.depth_m != null
       ? `${formatNumber(meta.depth_m * 1000, 4)} mm depth`
       : "Axisymmetric";
   const cap = (s) => (s ? s.charAt(0).toUpperCase() + s.slice(1) : "");
-  const modeSuffix = demo ? " · No live AI · No FEM solve" : "";
+  const modeSuffix = inLive
+    ? " · Read-only · No FEM solve"
+    : demo
+      ? " · No live AI · No FEM solve"
+      : "";
   dom.basisSummary.textContent = `${cap(meta.analysis || "planar")} · ${depthText} · ${cap(meta.solution_kind || "steady")} · ${meta.internal_units || "SI"}${modeSuffix}`;
 }
 
@@ -1645,7 +2239,19 @@ export function openModal(dom, title, bodyHtml) {
   dom.modal.scrollTop = 0;
 }
 
-export function buildMethodModalContent(snapshot, demo, tempUnit, explicitEvidence = null) {
+export function buildMethodModalContent(
+  snapshot,
+  demo,
+  tempUnit,
+  explicitEvidence = null,
+  { missingCalcId = null } = {},
+) {
+  if (missingCalcId && !explicitEvidence) {
+    return {
+      title: "Calculation unavailable",
+      html: `<p>Recorded calculation <span class="mono">${esc(missingCalcId)}</span> is no longer available in this session. No other calculation was substituted.</p>`,
+    };
+  }
   let evidence = explicitEvidence;
 
   // When no message-specific evidence is supplied (e.g. Evidence panel Method ↗),
@@ -1701,6 +2307,7 @@ export function buildMethodModalContent(snapshot, demo, tempUnit, explicitEviden
   const shown = evidence.primary;
   const baseRef = evidence.baseline;
   const revTag = evidence.sourceRevision != null ? `r${evidence.sourceRevision}` : "baseline";
+  const targetLabel = evidence.targetName || inp.contactName || "Joint";
   const provenanceNote = explicitEvidence
     ? `<p class="sub"><b>Recorded evidence:</b> Opened from its original conversation message (source ${esc(revTag)}; independent of any later proposal, comparison, or selection).</p>`
     : "";
@@ -1709,10 +2316,11 @@ export function buildMethodModalContent(snapshot, demo, tempUnit, explicitEviden
     : "";
 
   return {
-    title: "Analytical · 1D steady conduction",
+    title: "1D steady estimate · No FEM solve",
     html: `
       <p>${esc(formatAnalyticalUnitsNote())}</p>
       ${provenanceNote}
+      <p><b>Target:</b> ${esc(targetLabel)} · <b>Reference revision:</b> ${esc(revTag)}</p>
       <p><b>Boundary assumption:</b> ${esc(evidence.assumptions.boundaryBasis)}</p>
       <p><b>Displayed calculation:</b> ${esc(evidence.label)}</p>
       ${baselineRefNote}
@@ -1738,7 +2346,58 @@ Q = (T_hot − T_cold) / R_total
   };
 }
 
-export function buildActivityModalContent(demo, snapshot) {
+export function buildActivityModalContent(
+  demo,
+  snapshot,
+  { assistantMode = "demo", liveSession = null, liveStatus = null } = {},
+) {
+  if (assistantMode === "live" && isDemoEligible(snapshot)) {
+    const revLabel = snapshot?.study?.revision != null ? `r${snapshot.study.revision}` : "baseline";
+    const spending = liveStatus?.spending || {};
+    const cfg = liveStatus?.config || {};
+    const isFixture = Boolean(cfg.is_fixture || liveSession?.isFixture);
+    const items = liveSession?.activity || [];
+    const spendText = spending.unknown_charge
+      ? "Unknown — reconcile required"
+      : formatUsd(typeof spending.spent_usd === "number" ? spending.spent_usd : 0);
+    const rows = items.length
+      ? items
+          .map((item, idx) => {
+            if (item.kind === "tool") {
+              return `<tr>
+                <td>${idx + 1}</td>
+                <td><span class="mono">${esc(item.tool || "tool")}</span></td>
+                <td>${esc(item.description || "")}${item.target ? `<br><small>Target: ${esc(item.target)}</small>` : ""}</td>
+                <td><span class="pill ${item.ok ? "pill-resolved" : "pill-warn"}">${esc(item.outcome || "ok")}</span></td>
+                <td>${esc(String(item.elapsed_ms ?? 0))} ms</td>
+              </tr>`;
+            }
+            const costStr =
+              typeof item.cost_usd === "number" && Number.isFinite(item.cost_usd)
+                ? formatUsd(item.cost_usd)
+                : "Unknown";
+            return `<tr>
+              <td>${idx + 1}</td>
+              <td><span class="pill ${isFixture ? "pill-fixture" : "pill-live"}">Provider</span></td>
+              <td>${esc(item.description || "Model call")}<br><small class="mono">${esc(item.model || cfg.model || "")}</small></td>
+              <td><span class="pill pill-unavail">${esc(item.outcome || "stop")}</span></td>
+              <td>${esc(String(item.elapsed_ms ?? 0))} ms<br><small>${Number(item.prompt_tokens || 0)} in / ${Number(item.completion_tokens || 0)} out · ${esc(costStr)}</small></td>
+            </tr>`;
+          })
+          .join("")
+      : '<tr><td colspan="5" class="sub">No provider or tool calls recorded in this live conversation yet.</td></tr>';
+    return {
+      title: isFixture ? "Offline fixture activity" : "Live OpenRouter activity",
+      html: `
+        <p>Retrospective tool and provider operations recorded for this conversation (source <b>${esc(revLabel)}</b> unchanged). Private reasoning, hidden prompts, and credentials are never recorded or displayed.</p>
+        <p class="sub">Server totals: <b>${Number(spending.provider_calls || 0)}</b> provider call(s) · <b>${Number(spending.prompt_tokens || 0)}</b> prompt / <b>${Number(spending.completion_tokens || 0)}</b> completion tokens · Reported spend: <b>${esc(spendText)}</b>.</p>
+        <table>
+          <tr><th>#</th><th>Operation</th><th>Description &amp; target</th><th>Outcome</th><th>Timing &amp; usage</th></tr>
+          ${rows}
+        </table>
+      `,
+    };
+  }
   if (!demo) {
     return { title: "Study activity", html: "<p>No guided session activity recorded.</p>" };
   }
@@ -1761,7 +2420,25 @@ export function buildActivityModalContent(demo, snapshot) {
   };
 }
 
-export function buildExamplesModalContent() {
+export function buildExamplesModalContent(assistantMode = "demo", snapshot = null) {
+  if (assistantMode === "live") {
+    const prompts = liveExamplesForSnapshot(snapshot);
+    return {
+      title: "Example wall questions (read-only)",
+      html: `
+        <p>Choose an example to fill the composer, edit it if you wish, and press <b>Send ↑</b>. Live mode is read-only and uses ThermalFEA's two inspection/comparison tools.</p>
+        <div class="examples-list">
+          ${prompts
+            .map(
+              (ex) =>
+                `<button type="button" class="choice-btn" data-fill-prompt="${esc(ex)}">${esc(ex)}</button>`,
+            )
+            .join("")}
+        </div>
+        <p class="sub" style="margin-top:10px">Tip: Select any object in the drawing or Model Explorer and click <b>+ Attach</b> or <b>Ask about this</b> to bind it to your question.</p>
+      `,
+    };
+  }
   return {
     title: "Supported scripted requests",
     html: `
@@ -1816,7 +2493,13 @@ export function buildProposalDetailsModal(snapshot, proposal) {
   };
 }
 
-export function buildStageModalContent(snapshot, stageIndex, demo = null) {
+export function buildStageModalContent(
+  snapshot,
+  stageIndex,
+  demo = null,
+  assistantMode = "demo",
+  liveSession = null,
+) {
   const stages = snapshot?.study?.workflow?.stages || [];
   const stage = stages[stageIndex];
   if (!stage) return null;
@@ -1844,9 +2527,12 @@ export function buildStageModalContent(snapshot, stageIndex, demo = null) {
         : "No solved FEM results or verification verdicts recorded yet.",
   };
 
-  const demoNote = demo
-    ? `<p><b>Guided demo status:</b> Phase is <span class="mono">${esc(demo.phase)}</span> (simulated comparison only; does not mark FEM Solve, verification, or analyst acceptance complete).</p>`
-    : "";
+  const demoNote =
+    assistantMode === "live" && isDemoEligible(snapshot)
+      ? `<p><b>Live mode status:</b> ${liveSession?.authorized ? "Read-only conversation authorized" : "Not yet authorized"} (hypothetical 1D estimates only; never modifies the source model or marks FEM Solve/Evaluate complete).</p>`
+      : demo
+        ? `<p><b>Guided demo status:</b> Phase is <span class="mono">${esc(demo.phase)}</span> (simulated comparison only; does not mark FEM Solve, verification, or analyst acceptance complete).</p>`
+        : "";
 
   return {
     title: `${stage.label} · ${stage.note || stage.state}`,
@@ -1934,9 +2620,20 @@ export function buildUnderTheHoodContent(snapshot) {
   };
 }
 
-export function buildHelpContent(inDemo = false) {
-  const demoTips = inDemo
-    ? `
+export function buildHelpContent(inDemo = false, assistantMode = "demo") {
+  const modeTips =
+    assistantMode === "live"
+      ? `
+      <h3>Live · OpenRouter mode (read-only)</h3>
+      <ul>
+        <li><b>Explicit consent:</b> No provider request (including key checks) occurs until you explicitly authorize the named model and active sample wall.</li>
+        <li><b>Two read-only tools:</b> The model can only call ThermalFEA's <span class="mono">inspect_wall</span> and <span class="mono">compare_joint</span> tools over the cached snapshot. Source files, proposals, and FEM solves remain untouched.</li>
+        <li><b>Inspectable evidence:</b> Every numerical comparison carries an immutable calculation ID and opens its exact SI inputs via <b>Show calculation ↗</b>, independent of later follow-ups.</li>
+        <li><b>Spending &amp; Stop:</b> Open <b>Live settings &amp; spending</b> to inspect reported usage or revoke consent. Use <b>■ Stop</b> while waiting to cancel further calls.</li>
+      </ul>
+    `
+      : inDemo
+        ? `
       <h3>Guided demo walkthrough</h3>
       <ul>
         <li><b>No live AI:</b> Replies in Study Assistant are local scripted responses on the two built-in wall samples.</li>
@@ -1945,12 +2642,12 @@ export function buildHelpContent(inDemo = false) {
         <li><b>Analytical comparison:</b> Uses 1D steady conduction on actual backend SI inputs. Original study data and FEM availability remain untouched.</li>
       </ul>
     `
-    : "";
+        : "";
   return {
     title: "ThermalFEA Workbench · Guide",
     html: `
       <p>This browser workbench inspects ThermalFEA models, boundary conditions, and study proposals using live OpenCASCADE/Gmsh geometry without modifying source files.</p>
-      ${demoTips}
+      ${modeTips}
       <h3>Viewport &amp; inspection controls</h3>
       <ul>
         <li><b>Synchronized selection:</b> Click parts, contacts, boundary conditions, or uncovered exteriors in the Model Explorer or directly on the geometry canvas.</li>
