@@ -49,8 +49,9 @@ Live mode stays disabled and makes **zero** outbound requests (not even a key ch
 
 **Safe key practices:**
 
-- Create a **dedicated, standard, non-resetting, dollar-capped** OpenRouter key specifically for this workbench (no BYOK, no provisioning key, no monthly/daily resetting cap).
-- Set the key's OpenRouter USD limit at or below `THERMALFEA_OPENROUTER_MAX_USD`. On authorization, ThermalFEA queries `GET https://openrouter.ai/api/v1/key` and refuses unbounded, resetting, expired, exhausted, BYOK, provisioning, or over-cap keys.
+- Use a **dedicated OpenRouter account or workspace with no configured BYOK provider credentials**, and create a **dedicated, standard, non-resetting, dollar-capped** OpenRouter key specifically for this workbench (no provisioning key, no monthly/daily resetting cap).
+- Set the key's OpenRouter USD limit at or below `THERMALFEA_OPENROUTER_MAX_USD`. On authorization, ThermalFEA queries `GET https://openrouter.ai/api/v1/key` and refuses unbounded, resetting, expired, exhausted, provisioning, or over-cap keys, as well as keys that report `include_byok_in_limit: true` or positive `byok_usage*`.
+- **Important BYOK limit of key metadata:** `GET /api/v1/key` does **not** conclusively prove that no BYOK provider credentials exist on your OpenRouter account or workspace. A brand-new key on a workspace with configured BYOK credentials still reports `byok_usage: 0`, and when `include_byok_in_limit` is `false` (the default), BYOK spend bypasses the key's OpenRouter credit cap. Ensuring no BYOK credentials are configured on the account/workspace is therefore an owner precondition rather than something ThermalFEA can verify via API.
 - Never commit keys to the repository, paste them into browser inputs, or include them in screenshots.
 
 ---

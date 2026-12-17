@@ -674,23 +674,158 @@ class LiveWorkbenchController:
                             "spending": self._spending_dict_locked(),
                         }
 
-                if turn.finish_reason in ("content_filter", "refusal"):
+                usage_summary = {
+                    "prompt_tokens": turn_prompt_tokens,
+                    "completion_tokens": turn_completion_tokens,
+                    "cost_usd": turn_cost_usd,
+                    "elapsed_ms": round(turn_elapsed_s * 1000.0, 1),
+                }
+                finish_reason = (turn.finish_reason or "").strip().lower()
+
+                # WB-11: Explicitly distinguish refusal, provider error, truncation, and success.
+                if finish_reason in ("content_filter", "refusal"):
                     with self._lock:
                         return 200, {
                             "ok": False,
-                            "status": "error",
+                            "status": "refusal",
+                            "termination": finish_reason,
                             "error_code": "provider_refusal",
-                            "error": "The provider declined to answer this request.",
+                            "error": "The provider declined or filtered this response.",
+                            "text": (
+                                "Partial result: ThermalFEA completed the analytical calculation "
+                                "before the provider declined to continue."
+                                if calculations
+                                else ""
+                            ),
                             "request_id": request_id,
+                            "conversation_id": conversation_id,
                             "calculations": calculations,
+                            "has_new_calculation": bool(calculations),
                             "active_calculation_id": _last_calc_id(),
                             "activity": activity,
+                            "model": actual_model,
+                            "usage": usage_summary,
                             "spending": self._spending_dict_locked(),
                         }
+
+                if finish_reason == "error" or turn.choice_error:
+                    with self._lock:
+                        spending = self._spending_dict_locked()
+                    if calculations:
+                        return 200, {
+                            "ok": True,
+                            "status": "partial",
+                            "termination": "error",
+                            "error_code": "provider_finish_error",
+                            "error": (
+                                "OpenRouter terminated generation with a provider error; "
+                                "preserving ThermalFEA's completed calculation."
+                            ),
+                            "text": (
+                                "Partial result: ThermalFEA completed the analytical calculation, "
+                                "but OpenRouter terminated generation with a provider error."
+                            ),
+                            "request_id": request_id,
+                            "conversation_id": conversation_id,
+                            "attached_name": attached_info["name"] if attached_info else None,
+                            "calculations": calculations,
+                            "has_new_calculation": True,
+                            "active_calculation_id": _last_calc_id(),
+                            "activity": activity,
+                            "model": actual_model,
+                            "usage": usage_summary,
+                            "spending": spending,
+                        }
+                    return 502, {
+                        "ok": False,
+                        "status": "error",
+                        "termination": "error",
+                        "error_code": "provider_finish_error",
+                        "error": "OpenRouter terminated generation with a provider error.",
+                        "request_id": request_id,
+                        "conversation_id": conversation_id,
+                        "calculations": [],
+                        "has_new_calculation": False,
+                        "active_calculation_id": None,
+                        "activity": activity,
+                        "model": actual_model,
+                        "usage": usage_summary,
+                        "spending": spending,
+                    }
+
+                if finish_reason == "length":
+                    with self._lock:
+                        spending = self._spending_dict_locked()
+                    partial_text = turn.text.strip()
+                    if not partial_text:
+                        partial_text = (
+                            "Partial result: ThermalFEA completed the analytical calculation, "
+                            "but the model reached its output token limit before summarizing."
+                            if calculations
+                            else (
+                                "Partial result: the model reached its output token limit "
+                                "before completing the answer."
+                            )
+                        )
+                    return 200, {
+                        "ok": True,
+                        "status": "partial",
+                        "termination": "length",
+                        "truncated": True,
+                        "request_id": request_id,
+                        "conversation_id": conversation_id,
+                        "text": partial_text,
+                        "attached_name": attached_info["name"] if attached_info else None,
+                        "calculations": calculations,
+                        "has_new_calculation": bool(calculations),
+                        "active_calculation_id": _last_calc_id(),
+                        "activity": activity,
+                        "model": actual_model,
+                        "usage": usage_summary,
+                        "spending": spending,
+                    }
 
                 # If no tool calls, finalize the turn!
                 if not turn.tool_calls:
                     final_text = turn.text.strip()
+                    if finish_reason not in ("", "stop"):
+                        with self._lock:
+                            spending = self._spending_dict_locked()
+                        if final_text or calculations:
+                            return 200, {
+                                "ok": True,
+                                "status": "partial",
+                                "termination": finish_reason,
+                                "request_id": request_id,
+                                "conversation_id": conversation_id,
+                                "text": final_text or (
+                                    "Partial result: provider ended with unexpected status "
+                                    f"({finish_reason})."
+                                ),
+                                "attached_name": (
+                                    attached_info["name"] if attached_info else None
+                                ),
+                                "calculations": calculations,
+                                "has_new_calculation": bool(calculations),
+                                "active_calculation_id": _last_calc_id(),
+                                "activity": activity,
+                                "model": actual_model,
+                                "usage": usage_summary,
+                                "spending": spending,
+                            }
+                        return 502, {
+                            "ok": False,
+                            "status": "error",
+                            "termination": finish_reason,
+                            "error_code": "unexpected_termination",
+                            "error": (
+                                f"OpenRouter stopped unexpectedly (finish_reason={finish_reason})."
+                            ),
+                            "request_id": request_id,
+                            "activity": activity,
+                            "spending": spending,
+                        }
+
                     if not final_text and calculations:
                         last_ev = calculations[-1]
                         final_text = (
@@ -703,6 +838,7 @@ class LiveWorkbenchController:
                             return 502, {
                                 "ok": False,
                                 "status": "error",
+                                "termination": finish_reason or "stop",
                                 "error_code": "empty_response",
                                 "error": (
                                     "OpenRouter returned an empty response with no tool results."
@@ -715,7 +851,8 @@ class LiveWorkbenchController:
                         is_clarify = (not calculations) and ("?" in final_text)
                         status_word = "clarification_needed" if is_clarify else "answer_ready"
 
-                    # Persist one compact complete exchange in server history
+                    # Persist one compact complete exchange in server history (text only;
+                    # internal reasoning_details are never persisted across turns, WB-12).
                     hist_assistant_text = final_text
                     if calculations:
                         calc_notes = "; ".join(
@@ -740,20 +877,17 @@ class LiveWorkbenchController:
                     return 200, {
                         "ok": True,
                         "status": status_word,
+                        "termination": finish_reason or "stop",
                         "request_id": request_id,
                         "conversation_id": conversation_id,
                         "text": final_text,
                         "attached_name": attached_info["name"] if attached_info else None,
                         "calculations": calculations,
-                        "active_calculation_id": calculations[-1]["id"] if calculations else None,
+                        "has_new_calculation": bool(calculations),
+                        "active_calculation_id": _last_calc_id(),
                         "activity": activity,
                         "model": actual_model,
-                        "usage": {
-                            "prompt_tokens": turn_prompt_tokens,
-                            "completion_tokens": turn_completion_tokens,
-                            "cost_usd": turn_cost_usd,
-                            "elapsed_ms": round(turn_elapsed_s * 1000.0, 1),
-                        },
+                        "usage": usage_summary,
                         "spending": spending,
                     }
 

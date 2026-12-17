@@ -991,3 +991,364 @@ def test_offline_fixture_config_and_transport_full_exercise() -> None:
     assert r["calculations"][0]["primary"]["Q_W"] == pytest.approx(160.0 / 3.0, rel=1e-5)
     assert r["calculations"][0]["assumptions"]["hasUnassignedEdge"] is True
     assert "unassigned top edge" in r["text"].lower()
+
+
+# ---------------------------------------------------------------------------
+# 7. WB-11 through WB-14 Corrective Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def test_wb11_provider_termination_handling() -> None:
+    """WB-11: Distinguish stop, length truncation, provider error, and refusal."""
+    cache = SnapshotCache()
+    snap = export_sample_snapshot("wall")
+    handle = cache.put(snap)
+
+    def _run_sequence(responses: list[dict[str, Any]]) -> tuple[int, dict[str, Any], int]:
+        idx = {"n": 0}
+
+        def _transport(method, url, headers, body, timeout_s):
+            if method == "GET":
+                return _good_key_resp()
+            payload = responses[idx["n"]]
+            idx["n"] += 1
+            return _json_resp(payload)
+
+        ctrl = LiveWorkbenchController(
+            OpenRouterConfig(api_key=FAKE_KEY, model=FAKE_MODEL, max_usd=5.0),
+            cache,
+            transport=_transport,
+        )
+        _, auth = ctrl.authorize(handle)
+        st, reply = ctrl.ask(
+            conversation_id=auth["conversation_id"],
+            snapshot_handle=handle,
+            request_id="req-wb11",
+            question="Compare h = 2000",
+        )
+        hist_len = len(ctrl._conv.exchanges) if ctrl._conv else 0
+        return st, reply, hist_len
+
+    tool_turn = {
+        "model": FAKE_MODEL,
+        "choices": [{
+            "finish_reason": "tool_calls",
+            "message": {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{
+                    "id": "call_wb11",
+                    "type": "function",
+                    "function": {"name": "compare_joint", "arguments": '{"h_W_m2K": 2000}'},
+                }],
+            },
+        }],
+        "usage": {"prompt_tokens": 80, "completion_tokens": 20, "cost": 0.0002},
+    }
+
+    # 1. finish_reason="length" with partial text, no prior calculation -> partial (not ready)
+    st, r, hlen = _run_sequence([{
+        "model": FAKE_MODEL,
+        "choices": [{
+            "finish_reason": "length",
+            "message": {"role": "assistant", "content": "Heat loss increases because"},
+        }],
+        "usage": {"prompt_tokens": 80, "completion_tokens": 700, "cost": 0.0005},
+    }])
+    assert st == 200
+    assert r["status"] == "partial"
+    assert r["termination"] == "length"
+    assert r["truncated"] is True
+    assert r["has_new_calculation"] is False
+    assert r["calculations"] == []
+    assert "Heat loss increases because" in r["text"]
+    assert hlen == 0  # Truncated turn is not persisted into conversation history
+
+    # 2. finish_reason="length" after valid calculation -> preserves 400 W evidence as partial
+    st, r, hlen = _run_sequence([
+        tool_turn,
+        {
+            "model": FAKE_MODEL,
+            "choices": [{
+                "finish_reason": "length",
+                "message": {"role": "assistant", "content": "Doubling h raises Q to 400 W and"},
+            }],
+            "usage": {"prompt_tokens": 120, "completion_tokens": 700, "cost": 0.0005},
+        },
+    ])
+    assert st == 200
+    assert r["status"] == "partial"
+    assert r["termination"] == "length"
+    assert r["truncated"] is True
+    assert r["has_new_calculation"] is True
+    assert len(r["calculations"]) == 1
+    assert r["calculations"][0]["primary"]["Q_W"] == pytest.approx(400.0)
+    assert r["active_calculation_id"] == r["calculations"][0]["id"]
+    assert hlen == 0
+
+    # 3. finish_reason="error" with partial text, no calculation -> HTTP 502 error (not ready)
+    st, r, hlen = _run_sequence([{
+        "model": FAKE_MODEL,
+        "choices": [{
+            "finish_reason": "error",
+            "message": {"role": "assistant", "content": "Partial corrupted text"},
+        }],
+        "usage": {"prompt_tokens": 80, "completion_tokens": 10, "cost": 0.0001},
+    }])
+    assert st == 502
+    assert r["ok"] is False
+    assert r["status"] == "error"
+    assert r["termination"] == "error"
+    assert r["error_code"] == "provider_finish_error"
+    assert hlen == 0
+
+    # 4. finish_reason="error" after valid calculation -> preserves 400 W evidence as partial
+    st, r, hlen = _run_sequence([
+        tool_turn,
+        {
+            "model": FAKE_MODEL,
+            "choices": [{
+                "finish_reason": "error",
+                "message": {"role": "assistant", "content": "Cut off mid-stream"},
+            }],
+            "usage": {"prompt_tokens": 120, "completion_tokens": 10, "cost": 0.0002},
+        },
+    ])
+    assert st == 200
+    assert r["status"] == "partial"
+    assert r["termination"] == "error"
+    assert r["error_code"] == "provider_finish_error"
+    assert len(r["calculations"]) == 1
+    assert r["calculations"][0]["primary"]["Q_W"] == pytest.approx(400.0)
+    assert hlen == 0
+
+    # 5. finish_reason="content_filter" after valid calc -> refusal + preserved 400 W evidence
+    st, r, hlen = _run_sequence([
+        tool_turn,
+        {
+            "model": FAKE_MODEL,
+            "choices": [{
+                "finish_reason": "content_filter",
+                "message": {"role": "assistant", "content": ""},
+            }],
+            "usage": {"prompt_tokens": 120, "completion_tokens": 5, "cost": 0.0001},
+        },
+    ])
+    assert st == 200
+    assert r["ok"] is False
+    assert r["status"] == "refusal"
+    assert r["termination"] == "content_filter"
+    assert r["error_code"] == "provider_refusal"
+    assert len(r["calculations"]) == 1
+    assert r["calculations"][0]["primary"]["Q_W"] == pytest.approx(400.0)
+    assert hlen == 0
+
+    # 6. Normal finish_reason="stop" -> answer_ready and persisted to history
+    st, r, hlen = _run_sequence([
+        tool_turn,
+        {
+            "model": FAKE_MODEL,
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {"role": "assistant", "content": "Heat rate rises to 400.00 W (+20%)."},
+            }],
+            "usage": {"prompt_tokens": 120, "completion_tokens": 20, "cost": 0.0002},
+        },
+    ])
+    assert st == 200
+    assert r["ok"] is True
+    assert r["status"] == "answer_ready"
+    assert r["termination"] == "stop"
+    assert r["has_new_calculation"] is True
+    assert hlen == 1
+
+
+def test_wb12_reasoning_details_preserved_in_active_tool_loop_only() -> None:
+    """WB-12: Echo reasoning_details in active tool loop; exclude from UI, activity & history."""
+    outbound_payloads: list[dict[str, Any]] = []
+    reasoning_blocks = [
+        {
+            "type": "reasoning.encrypted",
+            "id": "rs_enc_1",
+            "data": "OPAQUE_THOUGHT_SIGNATURE_ABC123",
+        },
+        {
+            "type": "reasoning.text",
+            "text": "PRIVATE_MODEL_CHAIN_OF_THOUGHT",
+        },
+    ]
+
+    def _reasoning_transport(method, url, headers, body, timeout_s):
+        if method == "GET":
+            return _good_key_resp()
+        req = json.loads((body or b"{}").decode("utf-8"))
+        outbound_payloads.append(req)
+        n = len(outbound_payloads)
+        if n == 1:
+            return _json_resp({
+                "model": "reasoning/test-model",
+                "choices": [{
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "reasoning": "PRIVATE_PLAIN_REASONING_TRACE",
+                        "reasoning_details": reasoning_blocks,
+                        "tool_calls": [{
+                            "id": "call_r1",
+                            "type": "function",
+                            "extra_content": {"google": {"thought_signature": "TC_SIG_999"}},
+                            "function": {
+                                "name": "compare_joint",
+                                "arguments": '{"h_W_m2K": 2000}',
+                            },
+                        }],
+                    },
+                }],
+                "usage": {"prompt_tokens": 90, "completion_tokens": 45, "cost": 0.0003},
+            })
+        if n == 2:
+            return _json_resp({
+                "model": "reasoning/test-model",
+                "choices": [{
+                    "finish_reason": "stop",
+                    "message": {
+                        "role": "assistant",
+                        "content": "Doubling h increases heat rate by 20.0% to 400.00 W.",
+                        "reasoning": "FINAL_TURN_PRIVATE_REASONING",
+                        "reasoning_details": [
+                            {"type": "reasoning.text", "text": "FINAL_TURN_PRIVATE_BLOCK"}
+                        ],
+                    },
+                }],
+                "usage": {"prompt_tokens": 160, "completion_tokens": 35, "cost": 0.0003},
+            })
+        return _json_resp({
+            "model": "reasoning/test-model",
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {"role": "assistant", "content": "Follow-up acknowledged."},
+            }],
+            "usage": {"prompt_tokens": 140, "completion_tokens": 10, "cost": 0.0001},
+        })
+
+    cache = SnapshotCache()
+    snap = export_sample_snapshot("wall")
+    handle = cache.put(snap)
+    ctrl = LiveWorkbenchController(
+        OpenRouterConfig(api_key=FAKE_KEY, model="reasoning/test-model", max_usd=5.0),
+        cache,
+        transport=_reasoning_transport,
+    )
+    _, auth = ctrl.authorize(handle)
+    conv_id = auth["conversation_id"]
+
+    # Ask 1: triggers tool call + second provider turn
+    st1, r1 = ctrl.ask(
+        conversation_id=conv_id,
+        snapshot_handle=handle,
+        request_id="req-r1",
+        question="Compare h = 2000",
+    )
+    assert st1 == 200 and r1["status"] == "answer_ready"
+    assert len(outbound_payloads) == 2
+
+    # Inspect 2nd outbound payload: assistant message MUST preserve reasoning_details verbatim
+    second_msgs = outbound_payloads[1]["messages"]
+    echoed_asst = next(m for m in second_msgs if m.get("role") == "assistant")
+    assert echoed_asst["reasoning_details"] == reasoning_blocks
+    assert echoed_asst["reasoning"] == "PRIVATE_PLAIN_REASONING_TRACE"
+    assert echoed_asst["tool_calls"][0]["extra_content"] == {
+        "google": {"thought_signature": "TC_SIG_999"}
+    }
+
+    # Strict exclusion from UI response payload and Activity log
+    serialized_reply = json.dumps(r1)
+    for secret_str in (
+        "reasoning_details",
+        "OPAQUE_THOUGHT_SIGNATURE_ABC123",
+        "PRIVATE_MODEL_CHAIN_OF_THOUGHT",
+        "PRIVATE_PLAIN_REASONING_TRACE",
+        "TC_SIG_999",
+        "FINAL_TURN_PRIVATE_REASONING",
+        "FINAL_TURN_PRIVATE_BLOCK",
+    ):
+        assert secret_str not in serialized_reply
+
+    # Strict exclusion from persistent server history and subsequent follow-up requests
+    assert ctrl._conv is not None and len(ctrl._conv.exchanges) == 1
+    persisted_asst = ctrl._conv.exchanges[0][1]
+    assert set(persisted_asst.keys()) == {"role", "content"}
+    assert "PRIVATE" not in json.dumps(persisted_asst)
+
+    st2, r2 = ctrl.ask(
+        conversation_id=conv_id,
+        snapshot_handle=handle,
+        request_id="req-r2",
+        question="Thanks, any caveat?",
+    )
+    assert st2 == 200 and r2["status"] == "answer_ready"
+    assert len(outbound_payloads) == 3
+    followup_serialized = json.dumps(outbound_payloads[2])
+    assert "reasoning_details" not in followup_serialized
+    assert "OPAQUE_THOUGHT_SIGNATURE_ABC123" not in followup_serialized
+    assert "FINAL_TURN_PRIVATE_REASONING" not in followup_serialized
+
+
+def test_wb13_unsupported_percentage_response_marks_no_new_calculation() -> None:
+    """WB-13: Unsupported prose like 'It increases by 20%.' produces has_new_calculation=False."""
+
+    def _no_tool_transport(method, url, headers, body, timeout_s):
+        if method == "GET":
+            return _good_key_resp()
+        return _json_resp({
+            "model": FAKE_MODEL,
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {"role": "assistant", "content": "It increases by 20%."},
+            }],
+            "usage": {"prompt_tokens": 90, "completion_tokens": 12, "cost": 0.0001},
+        })
+
+    cache = SnapshotCache()
+    snap = export_sample_snapshot("wall")
+    handle = cache.put(snap)
+    ctrl = LiveWorkbenchController(
+        OpenRouterConfig(api_key=FAKE_KEY, model=FAKE_MODEL, max_usd=5.0),
+        cache,
+        transport=_no_tool_transport,
+    )
+    _, auth = ctrl.authorize(handle)
+    st, r = ctrl.ask(
+        conversation_id=auth["conversation_id"],
+        snapshot_handle=handle,
+        request_id="req-wb13",
+        question="What about 1500 instead?",
+    )
+    assert st == 200
+    assert r["text"] == "It increases by 20%."
+    assert r["calculations"] == []
+    assert r["has_new_calculation"] is False
+    assert r["active_calculation_id"] is None
+
+
+def test_wb14_byok_usage_variants_and_honest_message() -> None:
+    """WB-14: Reject observed BYOK usage fields with an honest workspace-level requirement."""
+    for field_name in ("byok_usage_daily", "byok_usage_weekly", "byok_usage_monthly"):
+        def _t(method, url, headers, body, timeout_s, _f=field_name):
+            return _json_resp({
+                "data": {
+                    "limit": 5.0,
+                    "limit_remaining": 4.0,
+                    "limit_reset": None,
+                    "include_byok_in_limit": False,
+                    "byok_usage": 0.0,
+                    _f: 0.02,
+                }
+            })
+
+        with pytest.raises(OpenRouterError) as exc_info:
+            check_key_limits(FAKE_KEY, 5.0, transport=_t)
+        assert exc_info.value.code == "byok_not_supported"
+        assert "workspace" in str(exc_info.value).lower()
+

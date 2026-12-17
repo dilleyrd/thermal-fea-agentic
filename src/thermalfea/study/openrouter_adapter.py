@@ -12,6 +12,7 @@ Environment settings (read in Python only; never returned to the browser):
 
 from __future__ import annotations
 
+import copy
 import datetime as _dt
 import json
 import math
@@ -142,6 +143,7 @@ class ChatTurn:
     assistant_message: dict[str, Any]
     model: str
     finish_reason: str
+    choice_error: str | None = None
     usage: dict[str, Any] = field(default_factory=dict)
     cost_usd: float | None = None
     elapsed_s: float = 0.0
@@ -237,7 +239,16 @@ def check_key_limits(
     transport: HttpTransport = stdlib_https_transport,
     timeout_s: float = DEFAULT_TIMEOUT_S,
 ) -> KeyLimitInfo:
-    """Verify dedicated, non-resetting, capped OpenRouter key metadata before inference (B6)."""
+    """Verify dedicated, non-resetting, capped OpenRouter key metadata before inference (B6).
+
+    Note on BYOK (WB-14): ``GET /api/v1/key`` only reports ``include_byok_in_limit``
+    (whether BYOK charges count against the key cap) and historical ``byok_usage*``
+    totals. Seeing ``include_byok_in_limit=False`` and ``byok_usage=0`` does NOT
+    conclusively establish that the OpenRouter account or workspace has no configured
+    BYOK provider credentials. This check rejects observed BYOK usage or BYOK limit
+    tracking, and relies on the owner using a dedicated OpenRouter account/workspace
+    without configured BYOK credentials.
+    """
     if not api_key:
         raise OpenRouterError("missing_key", "OPENROUTER_API_KEY is not configured.")
     if not _is_finite_number(max_usd) or float(max_usd) <= 0.0:
@@ -276,15 +287,25 @@ def check_key_limits(
             "Use a dedicated standard OpenRouter inference key, not a provisioning key.",
         )
 
-    # Reject BYOK configurations for this exercise (B6).
-    byok_used = data.get("byok_usage")
-    has_byok = data.get("include_byok_in_limit") is True or (
-        _is_finite_number(byok_used) and float(byok_used) > 0.0
+    # Reject keys with observed BYOK usage or BYOK limit tracking (WB-14).
+    # Note: include_byok_in_limit=False and byok_usage=0 do NOT prove that the
+    # OpenRouter account/workspace has no BYOK credentials configured.
+    byok_fields = (
+        "byok_usage",
+        "byok_usage_daily",
+        "byok_usage_weekly",
+        "byok_usage_monthly",
     )
-    if has_byok:
+    observed_byok_usage = any(
+        _is_finite_number(data.get(k)) and float(data[k]) > 0.0 for k in byok_fields
+    )
+    if data.get("include_byok_in_limit") is True or observed_byok_usage:
         raise OpenRouterError(
             "byok_not_supported",
-            "Use a dedicated standard OpenRouter key without BYOK for this workbench.",
+            (
+                "OpenRouter key reports BYOK usage or BYOK limit tracking; use a dedicated "
+                "OpenRouter account or workspace without configured BYOK credentials."
+            ),
         )
 
     # Reject expired keys if expires_at is present.
@@ -471,7 +492,19 @@ def chat_completion(
             uncertain_charge=True,
         )
 
-    finish_reason = str(choice.get("finish_reason") or "")
+    finish_reason = str(choice.get("finish_reason") or "").strip().lower()
+    raw_choice_err = choice.get("error")
+    choice_error: str | None = None
+    if isinstance(raw_choice_err, dict):
+        choice_error = _sanitize_error_detail(
+            str(raw_choice_err.get("message") or raw_choice_err.get("code") or "provider error"),
+            api_key,
+        )
+    elif isinstance(raw_choice_err, str) and raw_choice_err.strip():
+        choice_error = _sanitize_error_detail(raw_choice_err.strip(), api_key)
+    if choice_error and not finish_reason:
+        finish_reason = "error"
+
     raw_content = msg.get("content")
     if isinstance(raw_content, str):
         text = raw_content.strip()
@@ -527,15 +560,27 @@ def chat_completion(
                     parse_error=parse_err,
                 )
             )
-            wire_calls.append({
-                "id": call_id,
-                "type": "function",
-                "function": {"name": name, "arguments": args_str},
-            })
+            # Preserve provider-specific tool_call fields (e.g. thought signatures) for active loop
+            wire_tc = copy.deepcopy(tc)
+            wire_tc["id"] = call_id
+            wire_tc["type"] = str(tc.get("type") or "function")
+            wire_fn = copy.deepcopy(fn) if isinstance(fn, dict) else {}
+            wire_fn["name"] = name
+            wire_fn["arguments"] = args_str
+            wire_tc["function"] = wire_fn
+            wire_calls.append(wire_tc)
 
-    assistant_message: dict[str, Any] = {"role": "assistant", "content": text or None}
+    # Preserve assistant message fields required by OpenRouter reasoning models during an
+    # active tool-calling exchange (WB-12). Kept internal; never exposed to UI/activity/history.
+    preserved_content: Any = copy.deepcopy(raw_content) if raw_content is not None else None
+    if isinstance(preserved_content, str) and not preserved_content.strip():
+        preserved_content = None
+    assistant_message: dict[str, Any] = {"role": "assistant", "content": preserved_content}
     if wire_calls:
         assistant_message["tool_calls"] = wire_calls
+    for reasoning_key in ("reasoning_details", "reasoning", "reasoning_content"):
+        if reasoning_key in msg and msg[reasoning_key] is not None:
+            assistant_message[reasoning_key] = copy.deepcopy(msg[reasoning_key])
 
     usage_raw = payload.get("usage")
     usage: dict[str, Any] = {}
@@ -556,6 +601,7 @@ def chat_completion(
         assistant_message=assistant_message,
         model=resp_model,
         finish_reason=finish_reason,
+        choice_error=choice_error,
         usage=usage,
         cost_usd=cost_usd,
         elapsed_s=elapsed_s,

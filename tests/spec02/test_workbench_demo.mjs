@@ -26,7 +26,11 @@ import {
   updateDraftConductance,
   validateConductanceInput,
 } from "../../web/workbench/assistant_demo.js";
-import { buildMethodModalContent } from "../../web/workbench/panels.js";
+import {
+  buildMethodModalContent,
+  renderStudyPane,
+  resetPanelRenderCache,
+} from "../../web/workbench/panels.js";
 
 function approx(actual, expected, tol = 1e-4, label = "") {
   assert.ok(
@@ -687,4 +691,130 @@ test("WB-10: transition notice, current question, and asymmetric boundary assump
     resolveMessageCalculation(ast, asymCompCalc.id).assumptions.topEdgeAssumed,
     true,
   );
+});
+
+test("WB-11 & WB-13: live renderer flags unverified prose without calculations and partial/refusal states", () => {
+  const snap = makeWallSnapshot();
+  const fakeEl = () => ({
+    innerHTML: "",
+    textContent: "",
+    hidden: false,
+    className: "",
+    disabled: false,
+    placeholder: "",
+    title: "",
+    scrollTop: 0,
+    scrollHeight: 0,
+    classList: {
+      toggle() {},
+      add() {},
+      remove() {},
+    },
+    querySelector() {
+      return null;
+    },
+    querySelectorAll() {
+      return [];
+    },
+  });
+  const dom = {
+    rightTitle: fakeEl(),
+    rightDemoPill: fakeEl(),
+    activityBtn: fakeEl(),
+    action: fakeEl(),
+    chatFeed: fakeEl(),
+    studyScroll: fakeEl(),
+    assistantDock: fakeEl(),
+    dockStatus: fakeEl(),
+    dockStatusText: fakeEl(),
+    stopBtn: fakeEl(),
+    returnReviewBtn: fakeEl(),
+    askInput: fakeEl(),
+    sendBtn: fakeEl(),
+    examplesBtn: fakeEl(),
+    attachChip: fakeEl(),
+    rightScroll: fakeEl(),
+  };
+
+  const mRef = extractAnalyticalModel(snap);
+  const c2000 = compute1DConduction(mRef, 2000);
+  const cBase = compute1DConduction(mRef, 1000);
+  const sampleCalc = {
+    id: "live-calc-1",
+    kind: "comparison",
+    label: "Hypothetical 1D steady estimate (r6: h = 1,000 → 2,000 W/(m²·K))",
+    sourceRevision: 6,
+    pctHeatRate: 20.0,
+    assumptions: { hasUnassignedEdge: false, boundaryBasis: "Explicit adiabatic." },
+    primary: c2000,
+    baseline: cBase,
+  };
+
+  resetPanelRenderCache();
+  renderStudyPane(dom, {
+    snapshot: snap,
+    index: null,
+    tempUnit: "K",
+    assistantMode: "live",
+    demo: null,
+    liveStatus: {
+      config: { configured: true, model: "test/model", max_usd: 5.0, is_fixture: false },
+      spending: { spent_usd: 0.001, provider_calls: 2, prompt_tokens: 100, completion_tokens: 20 },
+    },
+    liveSession: {
+      authorized: true,
+      conversationId: "conv-1",
+      model: "test/model",
+      status: "partial",
+      busy: false,
+      currentQuestion: "What about 1500 instead?",
+      messages: [
+        { who: "user", text: "What about 1500 instead?" },
+        {
+          who: "assistant",
+          status: "answer_ready",
+          text: "It increases by 20%.",
+          calculations: [],
+          hasNewCalculation: false,
+        },
+        {
+          who: "assistant",
+          status: "partial",
+          termination: "length",
+          truncated: true,
+          text: "Doubling h raises Q to 400 W and",
+          calculations: [sampleCalc],
+          hasNewCalculation: true,
+        },
+        {
+          who: "assistant",
+          status: "refusal",
+          termination: "content_filter",
+          text: "The provider declined or filtered this response.",
+          calculations: [],
+          hasNewCalculation: false,
+        },
+      ],
+      calculationsById: new Map([[sampleCalc.id, sampleCalc]]),
+      activeCalcId: sampleCalc.id,
+      activity: [],
+      error: null,
+    },
+    feedVersion: 1,
+  });
+
+  // WB-13: "It increases by 20%." with no calculations shows explicit no-calculation/unverified note
+  assert.ok(
+    dom.chatFeed.innerHTML.includes("No new ThermalFEA calculation ran for this reply"),
+    "unverified prose indicator must render whenever no new ThermalFEA calculation ran",
+  );
+  // WB-11: truncated partial reply displays explicit truncation pill AND preserves 400 W calculation
+  assert.ok(dom.chatFeed.innerHTML.includes("Partial · truncated at token limit"));
+  assert.ok(dom.chatFeed.innerHTML.includes("400.00 W"));
+  assert.ok(dom.chatFeed.innerHTML.includes('data-calc-id="live-calc-1"'));
+  // WB-11: refusal displays explicit provider refusal pill
+  assert.ok(dom.chatFeed.innerHTML.includes("Provider refusal"));
+  // WB-14: Live settings disclosure documents workspace-level BYOK limitation accurately
+  const actionText = dom.action.innerHTML.replace(/\s+/g, " ");
+  assert.ok(actionText.includes("dedicated OpenRouter account or workspace without configured BYOK"));
 });

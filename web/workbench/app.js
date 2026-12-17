@@ -423,6 +423,41 @@ async function handleLiveSend(dom) {
       return;
     }
 
+    if (data?.status === "refusal") {
+      if (dom.askInput && !dom.askInput.value.trim()) {
+        dom.askInput.value = question;
+      }
+      const msgs = returnedCalcs.length
+        ? [
+            ...cur.liveSession.messages,
+            {
+              who: "assistant",
+              status: "refusal",
+              termination: data.termination || "refusal",
+              text: data.text || "The provider declined or filtered this response.",
+              calculations: returnedCalcs,
+              hasNewCalculation: true,
+            },
+          ]
+        : cur.liveSession.messages;
+      store.setState({
+        liveSession: {
+          ...cur.liveSession,
+          busy: false,
+          activeRequestId: null,
+          status: "refusal",
+          messages: msgs,
+          calculationsById: nextMap,
+          activeCalcId: nextActiveCalcId,
+          activity: nextActivity,
+          error: data?.error || "The provider declined or filtered this response.",
+        },
+        evidenceCollapsed: returnedCalcs.length > 0 ? false : cur.evidenceCollapsed,
+        feedVersion: cur.feedVersion + 1,
+      });
+      return;
+    }
+
     if (!ok || data?.status === "error" || !data?.ok) {
       if (dom.askInput && !dom.askInput.value.trim()) {
         dom.askInput.value = question;
@@ -444,24 +479,17 @@ async function handleLiveSend(dom) {
     }
 
     const replyText = String(data.text || "");
-    const askedNumeric =
-      /\b(heat|rate|watt|conductance|resistance|drop|delta|compare|doubl|halv|\d)\b/i.test(
-        question,
-      );
-    const hasNumbersInProse = /\b\d+(?:\.\d+)?\s*(?:W|K\/W|K|%|°C)\b/.test(replyText);
-    const unverifiedNote =
-      returnedCalcs.length === 0 && askedNumeric && hasNumbersInProse
-        ? "Unverified prose — no ThermalFEA calculation tool ran for this reply."
-        : null;
-
+    const hasNewCalculation = returnedCalcs.length > 0;
     const msgs = [
       ...cur.liveSession.messages,
       {
         who: "assistant",
         status: data.status || "answer_ready",
+        termination: data.termination || null,
+        truncated: Boolean(data.truncated),
         text: replyText,
         calculations: returnedCalcs,
-        unverifiedNote,
+        hasNewCalculation,
       },
     ];
     store.setState({
@@ -474,9 +502,9 @@ async function handleLiveSend(dom) {
         calculationsById: nextMap,
         activeCalcId: nextActiveCalcId,
         activity: nextActivity,
-        error: null,
+        error: data.status === "partial" && data.error ? data.error : null,
       },
-      evidenceCollapsed: returnedCalcs.length > 0 ? false : cur.evidenceCollapsed,
+      evidenceCollapsed: hasNewCalculation ? false : cur.evidenceCollapsed,
       feedVersion: cur.feedVersion + 1,
     });
   } catch (err) {

@@ -1634,6 +1634,11 @@ function buildLiveSettingsHtml(liveStatus, liveSession) {
           object properties, and read-only tool outputs may reach OpenRouter and its downstream
           inference provider. Source files and full snapshots are never sent.
         </p>
+        <p class="calc-note">
+          <b>BYOK scope:</b> OpenRouter key metadata checks key cap and observed BYOK usage, but
+          cannot confirm that no BYOK provider credentials exist on your workspace. Use a dedicated
+          OpenRouter account or workspace without configured BYOK credentials.
+        </p>
         ${
           spending.unknown_charge && spending.unknown_charge_reason
             ? `<div class="form-error">${esc(spending.unknown_charge_reason)}</div>`
@@ -1790,7 +1795,7 @@ function renderLiveStudyPane(dom, state) {
             }
           </p>
           <p class="calc-note">
-            No automatic greeting is sent. Source model files, proposals, and finite-element solves cannot be modified or dispatched from live chat.
+            No automatic greeting is sent. Source model files, proposals, and finite-element solves cannot be modified or dispatched from live chat. Use a dedicated OpenRouter account or workspace without configured BYOK credentials.
           </p>
           ${missingList}
           ${unknownBlock}
@@ -1818,16 +1823,31 @@ function renderLiveStudyPane(dom, state) {
               <div class="chat-text">${esc(m.text)}</div>
             </div>`;
           }
-          const badge =
-            m.status === "partial"
-              ? '<div style="margin-bottom:4px"><span class="pill pill-implicit">Partial result</span></div>'
-              : m.status === "stopped"
-                ? '<div style="margin-bottom:4px"><span class="pill pill-unavail">Stopped</span></div>'
-                : "";
-          const calcHtml = (m.calculations || []).map(buildLiveCalcCardHtml).join("");
-          const unverifiedHtml = m.unverifiedNote
-            ? `<div class="calc-note">${esc(m.unverifiedNote)}</div>`
-            : "";
+          let badge = "";
+          if (m.status === "partial") {
+            if (m.termination === "length" || m.truncated) {
+              badge =
+                '<div style="margin-bottom:4px"><span class="pill pill-implicit">Partial · truncated at token limit</span></div>';
+            } else if (m.termination === "error") {
+              badge =
+                '<div style="margin-bottom:4px"><span class="pill pill-warn">Partial · provider error</span></div>';
+            } else {
+              badge =
+                '<div style="margin-bottom:4px"><span class="pill pill-implicit">Partial result</span></div>';
+            }
+          } else if (m.status === "refusal") {
+            badge =
+              '<div style="margin-bottom:4px"><span class="pill pill-warn">Provider refusal</span></div>';
+          } else if (m.status === "stopped") {
+            badge =
+              '<div style="margin-bottom:4px"><span class="pill pill-unavail">Stopped</span></div>';
+          }
+          const calcs = Array.isArray(m.calculations) ? m.calculations : [];
+          const calcHtml = calcs.map(buildLiveCalcCardHtml).join("");
+          const noCalcHtml =
+            calcs.length === 0 && m.status !== "stopped" && m.status !== "refusal"
+              ? '<div class="no-calc-note">No new ThermalFEA calculation ran for this reply · Model text only (unverified)</div>'
+              : "";
           const authorLabel = isFixture
             ? "✧ Offline fixture assistant"
             : "✧ Live assistant";
@@ -1836,7 +1856,7 @@ function renderLiveStudyPane(dom, state) {
             ${badge}
             <div class="chat-text">${esc(m.text)}</div>
             ${calcHtml}
-            ${unverifiedHtml}
+            ${noCalcHtml}
           </div>`;
         })
         .join("");
@@ -2092,7 +2112,10 @@ export function renderComposerDock(dom, state) {
     } else if (ls.status === "answer_ready") {
       text = "Answer ready · inspect evidence or ask a follow-up";
     } else if (ls.status === "partial") {
-      text = "Partial result · calculated evidence is shown above";
+      text = "Partial result · response was truncated or interrupted";
+      wait = true;
+    } else if (ls.status === "refusal") {
+      text = "Provider declined · rephrase or ask another question";
       wait = true;
     } else if (ls.status === "stopped") {
       text = "Stopped · ask another question or inspect prior evidence";
