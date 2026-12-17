@@ -13,6 +13,7 @@ import {
   formatAnalyticalUnitsNote,
   isDemoEligible,
 } from "./assistant_demo.js";
+import { renderSafeMarkdown } from "./markdown.js";
 import {
   extractObjectiveText,
   formatInspectorField,
@@ -26,9 +27,13 @@ import {
 import { esc } from "./viewport.js";
 
 const LIVE_EXAMPLES_REF = [
+  "Explain the baseline wall in a table.",
+  "Estimate the impact on heat transfer if the HotSlab was twice as thick.",
+  "Can you independently verify your estimate of 250 W using the engineering calculation tools available to you? Explain your verification method and identify any limitations in its applicability.",
   "What connects these parts?",
   "Would increasing the joint conductance from 1,000 to 2,000 W/(m²·K) reduce heat loss through this wall?",
   "What about 1,500 instead?",
+  "Compare h = 500 W/(m²·K).",
   "Improve the joint.",
   "Apply it and run the solver.",
 ];
@@ -47,11 +52,44 @@ function liveExamplesForSnapshot(snapshot) {
     : LIVE_EXAMPLES_REF;
 }
 
-function formatUsd(val) {
+function formatUsd(val, { approximate = false } = {}) {
   if (typeof val !== "number" || !Number.isFinite(val)) return "Unknown";
-  if (val === 0) return "$0.00";
-  if (Math.abs(val) < 0.01) return `$${val.toFixed(4)}`;
-  return `$${val.toFixed(2)}`;
+  const prefix = approximate ? "≈ " : "";
+  if (val === 0) return `${prefix}$0.00`;
+  if (Math.abs(val) < 0.01) return `${prefix}$${val.toFixed(4)}`;
+  return `${prefix}$${val.toFixed(4)}`;
+}
+
+function formatDurationMs(ms) {
+  if (typeof ms !== "number" || !Number.isFinite(ms)) return "—";
+  if (ms >= 1000) return `${(ms / 1000).toFixed(2)} s`;
+  return `${ms.toFixed(1)} ms`;
+}
+
+function formatCompactQuestionSummary(trace) {
+  if (!trace || !trace.counts || !trace.limits) return "";
+  const c = trace.counts;
+  const lim = trace.limits;
+  const sum = trace.summary || {};
+  const parts = [
+    `${c.provider_calls}/${lim.max_provider_calls} model call${c.provider_calls === 1 ? "" : "s"}`,
+    `${c.tool_attempts}/${lim.max_tool_calls} tool attempt${c.tool_attempts === 1 ? "" : "s"}`,
+  ];
+  if (c.tool_rejected > 0) parts.push(`${c.tool_rejected} rejected`);
+  if (c.tool_skipped > 0) parts.push(`${c.tool_skipped} skipped`);
+  if (typeof sum.provider_time_ms === "number") {
+    parts.push(`${formatDurationMs(sum.provider_time_ms)} provider time`);
+  }
+  if (sum.cost_complete && typeof sum.cost_usd === "number") {
+    parts.push(formatUsd(sum.cost_usd, { approximate: Boolean(sum.cost_approximate) }));
+  } else if (sum.cost_known_calls > 0 && typeof sum.cost_usd === "number") {
+    parts.push(
+      `${formatUsd(sum.cost_usd, { approximate: true })} (${sum.cost_known_calls}/${c.provider_calls} calls; partial)`,
+    );
+  } else if (c.provider_calls > 0) {
+    parts.push("cost unknown");
+  }
+  return parts.join(" · ");
 }
 
 const GROUP_ORDER = [
@@ -774,9 +812,10 @@ export function renderReadout(dom, state) {
   const chevron = evidenceCollapsed ? "⌃" : "⌄";
   const headerTitle =
     inLive && activeLiveEv
-      ? activeLiveEv.kind === "comparison"
-        ? "Baseline & Hypothetical · 1D steady estimate · No FEM solve"
-        : "Baseline · 1D steady estimate · No FEM solve"
+      ? activeLiveEv.executedCase ||
+        (activeLiveEv.kind === "comparison"
+          ? "Baseline & Hypothetical · 1D steady estimate · No FEM solve"
+          : "Baseline · 1D steady estimate · No FEM solve")
       : comparison
         ? "Before & after · Analytical 1D steady conduction (demo)"
         : !inLive && demo && demo.phase === "applied"
@@ -798,6 +837,9 @@ export function renderReadout(dom, state) {
       const assumeNote = activeLiveEv.assumptions?.hasUnassignedEdge
         ? '<span class="pill pill-implicit">Assumes zero flux on unassigned top edge (implicit q = 0; not assigned insulation)</span>'
         : "";
+      const basisSub = activeLiveEv.assistantBasisNote
+        ? `<div class="calc-note" style="margin-top:4px"><b>Assistant-stated applicability:</b> ${esc(activeLiveEv.assistantBasisNote)}</div>`
+        : "";
       liveChartPair = {
         model: {
           totalWidth_m:
@@ -812,12 +854,12 @@ export function renderReadout(dom, state) {
         <div class="ev-body">
           <div class="m">
             <div class="m-cell">
-              <small>Heat rate (Hypothetical)</small>
+              <small>Heat rate (Joint trial)</small>
               <b><span class="val-unit">${esc(a.Q_W.toFixed(2))} W</span></b>
               <small class="delta-sub">Baseline (${esc(revTag)}): ${esc(b.Q_W.toFixed(2))} W (${esc(`${sign}${pct.toFixed(1)}%`)})</small>
             </div>
             <div class="m-cell">
-              <small>Joint drop ΔT</small>
+              <small>Joint temperature drop</small>
               <b><span class="val-unit">${esc(a.dT_joint_K.toFixed(2))} K</span></b>
               <small class="delta-sub">Baseline (${esc(revTag)}): ${esc(b.dT_joint_K.toFixed(2))} K</small>
             </div>
@@ -828,6 +870,7 @@ export function renderReadout(dom, state) {
             </div>
           </div>
           <svg id="ev-chart" class="ev-chart" aria-label="Analytical temperature profile versus physical distance"></svg>
+          ${basisSub}
           <div class="sel-measure-bar">
             <span class="pill pill-demo">1D steady estimate · No FEM solve</span>
             ${assumeNote}
@@ -850,7 +893,7 @@ export function renderReadout(dom, state) {
               <b><span class="val-unit">${esc(a.Q_W.toFixed(2))} W</span></b>
             </div>
             <div class="m-cell">
-              <small>Joint drop ΔT</small>
+              <small>Joint temperature drop</small>
               <b><span class="val-unit">${esc(a.dT_joint_K.toFixed(2))} K</span></b>
             </div>
             <div class="m-cell">
@@ -1603,6 +1646,10 @@ function buildLiveSettingsHtml(liveStatus, liveSession) {
       ? formatNumber(cfg.max_output_tokens, 6)
       : "4,096";
   const effortText = cfg.reasoning_effort ? String(cfg.reasoning_effort) : "Provider default";
+  const maxProvCalls =
+    typeof cfg.max_provider_calls_per_ask === "number" ? cfg.max_provider_calls_per_ask : 3;
+  const maxToolCalls =
+    typeof cfg.max_tool_calls_per_ask === "number" ? cfg.max_tool_calls_per_ask : 4;
   const spendText = spending.unknown_charge
     ? "Unknown — reconcile required"
     : formatUsd(typeof spending.spent_usd === "number" ? spending.spent_usd : 0);
@@ -1632,10 +1679,11 @@ function buildLiveSettingsHtml(liveStatus, liveSession) {
         <div class="kv"><span>API key</span><b>${esc(keyText)}</b></div>
         <div class="kv"><span>Max output tokens</span><b>${esc(maxOutText)}</b></div>
         <div class="kv"><span>Reasoning effort</span><b>${esc(effortText)}</b></div>
+        <div class="kv"><span>Per-question limits</span><b>${esc(`${maxProvCalls} model calls · ${maxToolCalls} tool attempts`)}</b></div>
         <div class="kv"><span>Spending limit</span><b>${esc(capText)}</b></div>
-        <div class="kv"><span>Reported spend</span><b>${esc(spendText)}</b></div>
+        <div class="kv"><span>Cumulative server spend</span><b>${esc(spendText)}</b></div>
         ${keyRemRow}
-        <div class="kv"><span>Calls / tokens</span><b>${callsCount} / ${esc(formatNumber(tokensTotal, 6))}</b></div>
+        <div class="kv"><span>Server calls / tokens</span><b>${callsCount} / ${esc(formatNumber(tokensTotal, 6))}</b></div>
         <p class="calc-note">
           <b>What leaves this machine:</b> Messages, recent conversation, explicitly attached
           object properties, and read-only tool outputs may reach OpenRouter and its downstream
@@ -1665,17 +1713,24 @@ function buildLiveCalcCardHtml(calc) {
   const assumeHtml = hasUnassigned
     ? '<div class="calc-note" style="color:#8f4700">Assumes zero flux on unassigned top edge (1D steady formulation; implicit q = 0, not assigned insulation).</div>'
     : "";
+  const basisNoteHtml = calc.assistantBasisNote
+    ? `<div class="basis-attr-note"><b>Assistant-stated applicability:</b> ${esc(calc.assistantBasisNote)}</div>`
+    : "";
 
   if (calc.kind === "comparison" && b) {
     const pct = Number(calc.pctHeatRate || 0);
     const dir = pct >= 0 ? "increases" : "decreases";
+    const headline =
+      calc.executedCase ||
+      `ThermalFEA · Joint trial only · h = ${formatNumber(p.h_W_m2K, 6)} W/(m²·K)`;
     return `
       <div class="live-calc-box">
-        <div class="calc-headline">ThermalFEA calculation · Heat rate ${esc(dir)} <span class="val-unit">${esc(Math.abs(pct).toFixed(1))}%</span></div>
+        <div class="calc-headline">${esc(headline)} · Heat rate ${esc(dir)} <span class="val-unit">${esc(Math.abs(pct).toFixed(1))}%</span></div>
         <div class="calc-metrics">
-          <span><b>Baseline:</b> h = ${esc(formatNumber(b.h_W_m2K, 6))} → Q = <span class="val-unit">${esc(b.Q_W.toFixed(2))} W</span>, ΔT = <span class="val-unit">${esc(b.dT_joint_K.toFixed(2))} K</span></span>
-          <span><b>Hypothetical:</b> h = ${esc(formatNumber(p.h_W_m2K, 6))} → Q = <span class="val-unit">${esc(p.Q_W.toFixed(2))} W</span>, ΔT = <span class="val-unit">${esc(p.dT_joint_K.toFixed(2))} K</span></span>
+          <span><b>Baseline:</b> h = ${esc(formatNumber(b.h_W_m2K, 6))} → Q = <span class="val-unit">${esc(b.Q_W.toFixed(2))} W</span>, Joint temperature drop = <span class="val-unit">${esc(b.dT_joint_K.toFixed(2))} K</span></span>
+          <span><b>Joint trial:</b> h = ${esc(formatNumber(p.h_W_m2K, 6))} → Q = <span class="val-unit">${esc(p.Q_W.toFixed(2))} W</span>, Joint temperature drop = <span class="val-unit">${esc(p.dT_joint_K.toFixed(2))} K</span></span>
         </div>
+        ${basisNoteHtml}
         ${assumeHtml}
         <div class="row wrap" style="margin-top:5px">
           <span class="sub">1D steady estimate · No FEM solve</span>
@@ -1685,14 +1740,19 @@ function buildLiveCalcCardHtml(calc) {
     `;
   }
 
+  const baseHeadline =
+    calc.executedCase ||
+    `ThermalFEA · Baseline only · h = ${formatNumber(p.h_W_m2K, 6)} W/(m²·K)`;
   return `
     <div class="live-calc-box">
-      <div class="calc-headline">ThermalFEA baseline calculation · Q = <span class="val-unit">${esc(p.Q_W.toFixed(2))} W</span>, ΔT = <span class="val-unit">${esc(p.dT_joint_K.toFixed(2))} K</span></div>
+      <div class="calc-headline">${esc(baseHeadline)}</div>
       <div class="calc-metrics">
-        <span>h = <span class="val-unit">${esc(formatNumber(p.h_W_m2K, 6))} W/(m²·K)</span></span>
+        <span>Q = <span class="val-unit">${esc(p.Q_W.toFixed(2))} W</span></span>
+        <span>Joint temperature drop = <span class="val-unit">${esc(p.dT_joint_K.toFixed(2))} K</span></span>
         <span>R_joint = <span class="val-unit">${esc(p.R_joint_K_W.toFixed(3))} K/W</span></span>
         <span>R_total = <span class="val-unit">${esc(p.R_total_K_W.toFixed(3))} K/W</span></span>
       </div>
+      ${basisNoteHtml}
       ${assumeHtml}
       <div class="row wrap" style="margin-top:5px">
         <span class="sub">1D steady estimate · No FEM solve</span>
@@ -1793,6 +1853,7 @@ function renderLiveStudyPane(dom, state) {
             Model: <span class="mono">${esc(cfg.model || "Not configured")}</span><br>
             Active wall: <b>${esc(sampleLabel)}</b> (${esc(revLabel)}, read-only)<br>
             Max output tokens: <b>${esc(typeof cfg.max_output_tokens === "number" ? formatNumber(cfg.max_output_tokens, 6) : "4,096")}</b> · Reasoning effort: <b>${esc(cfg.reasoning_effort || "Provider default")}</b><br>
+            Per-question limits: <b>${esc(`${cfg.max_provider_calls_per_ask ?? 3} model calls · ${cfg.max_tool_calls_per_ask ?? 4} tool attempts`)}</b><br>
             Spending limit: <b>${esc(typeof cfg.max_usd === "number" ? formatUsd(cfg.max_usd) : "Not set")}</b>
           </p>
           <p class="card-copy">
@@ -1852,23 +1913,42 @@ function renderLiveStudyPane(dom, state) {
           }
           const calcs = Array.isArray(m.calculations) ? m.calculations : [];
           const calcHtml = calcs.map(buildLiveCalcCardHtml).join("");
+          const basisDisclaimer = calcs.length
+            ? '<div class="calc-basis-note">Linked ThermalFEA calculations establish only the literal cases shown above; separate derived estimates or advice remain assistant interpretation.</div>'
+            : "";
           const truncHtml = m.truncationNotice
             ? `<div class="truncation-note" role="status">${esc(m.truncationNotice)}</div>`
             : "";
+          const limitHtml =
+            m.limitNotice && !m.truncationNotice
+              ? `<div class="truncation-note" role="status">${esc(m.limitNotice)}</div>`
+              : "";
           const noCalcHtml =
             calcs.length === 0 && m.status !== "stopped" && m.status !== "refusal"
               ? '<div class="no-calc-note">No new ThermalFEA calculation ran for this reply · Model text only (unverified)</div>'
               : "";
+          const traceSummary = m.trace ? formatCompactQuestionSummary(m.trace) : "";
+          const traceBarHtml =
+            m.trace && traceSummary
+              ? `<div class="q-summary-bar row wrap">
+                  <span class="sub">${esc(traceSummary)}</span>
+                  <button type="button" class="link right" data-action="open-question-activity" data-request-id="${esc(m.trace.request_id)}">Inspect Activity ↗</button>
+                </div>`
+              : "";
           const authorLabel = isFixture
             ? "✧ Offline fixture assistant"
             : "✧ Live assistant";
+          const bodyMarkup = renderSafeMarkdown(m.text);
           return `<div class="chat-bubble assistant">
             <div class="chat-author">${esc(authorLabel)}</div>
             ${badge}
-            <div class="chat-text">${esc(m.text)}</div>
+            <div class="chat-md">${bodyMarkup}</div>
             ${calcHtml}
+            ${basisDisclaimer}
             ${truncHtml}
+            ${limitHtml}
             ${noCalcHtml}
+            ${traceBarHtml}
           </div>`;
         })
         .join("");
@@ -1903,8 +1983,13 @@ function renderLiveStudyPane(dom, state) {
     }
 
     if (state.feedVersion !== _lastScrolledFeedVersion) {
+      const wasNearBottom =
+        !dom.rightScroll ||
+        dom.rightScroll.scrollHeight -
+          (dom.rightScroll.scrollTop + (dom.rightScroll.clientHeight || 0)) <
+          160;
       _lastScrolledFeedVersion = state.feedVersion;
-      if (dom.rightScroll) {
+      if (dom.rightScroll && wasNearBottom) {
         const bubbles = dom.chatFeed.querySelectorAll(".chat-bubble, .chat-notice, .form-error");
         const lastEl = bubbles[bubbles.length - 1];
         if (lastEl) {
@@ -2346,8 +2431,14 @@ export function buildMethodModalContent(
   const provenanceNote = explicitEvidence
     ? `<p class="sub"><b>Recorded evidence:</b> Opened from its original conversation message (source ${esc(revTag)}; independent of any later proposal, comparison, or selection).</p>`
     : "";
+  const executedCaseNote = evidence.executedCase
+    ? `<p><b>Executed case:</b> ${esc(evidence.executedCase)}</p>`
+    : "";
+  const basisNoteModal = evidence.assistantBasisNote
+    ? `<p class="basis-attr-note"><b>Assistant-stated applicability:</b> ${esc(evidence.assistantBasisNote)} <i>(Attributed to assistant; ThermalFEA evaluated only the literal case above.)</i></p>`
+    : "";
   const baselineRefNote = baseRef
-    ? `<p><b>Compared against source baseline (${esc(revTag)}):</b> h = ${esc(formatNumber(baseRef.h_W_m2K, 6))} W/(m²·K), Q = ${esc(baseRef.Q_W.toFixed(2))} W, ΔT_joint = ${esc(baseRef.dT_joint_K.toFixed(2))} K, R_total = ${esc(baseRef.R_total_K_W.toFixed(6))} K/W.</p>`
+    ? `<p><b>Compared against source baseline (${esc(revTag)}):</b> h = ${esc(formatNumber(baseRef.h_W_m2K, 6))} W/(m²·K), Q = ${esc(baseRef.Q_W.toFixed(2))} W, Joint temperature drop = ${esc(baseRef.dT_joint_K.toFixed(2))} K, R_total = ${esc(baseRef.R_total_K_W.toFixed(6))} K/W.</p>`
     : "";
 
   return {
@@ -2355,6 +2446,8 @@ export function buildMethodModalContent(
     html: `
       <p>${esc(formatAnalyticalUnitsNote())}</p>
       ${provenanceNote}
+      ${executedCaseNote}
+      ${basisNoteModal}
       <p><b>Target:</b> ${esc(targetLabel)} · <b>Reference revision:</b> ${esc(revTag)}</p>
       <p><b>Boundary assumption:</b> ${esc(evidence.assumptions.boundaryBasis)}</p>
       <p><b>Displayed calculation:</b> ${esc(evidence.label)}</p>
@@ -2381,20 +2474,357 @@ Q = (T_hot − T_cold) / R_total
   };
 }
 
+function formatBytes(n) {
+  const num = Number(n);
+  if (!Number.isFinite(num) || num < 0) return "0 B";
+  if (num < 1024) return `${Math.round(num)} B`;
+  return `${(num / 1024).toFixed(1)} KiB`;
+}
+
+function formatTokWithCoverage(val, knownCalls, totalCalls) {
+  if (typeof val !== "number" || !Number.isFinite(val)) return "Unavailable";
+  const base = formatNumber(val, 6);
+  if (totalCalls > 0 && knownCalls < totalCalls) {
+    return `${base} reported (${knownCalls} of ${totalCalls} calls)`;
+  }
+  return base;
+}
+
+function buildInputContextHtml(ctx, { headingLabel, showPreviews = true } = {}) {
+  if (!ctx || !Array.isArray(ctx.categories) || !ctx.categories.length) return "";
+  const repTok = ctx.reported_prompt_tokens;
+  const tokHead =
+    typeof repTok === "number" && Number.isFinite(repTok)
+      ? `${formatNumber(repTok, 6)} reported input tokens`
+      : "sizes only (input tokens unavailable)";
+  const rows = ctx.categories
+    .map((cat) => {
+      const estStr =
+        typeof cat.estimated_tokens === "number" && Number.isFinite(cat.estimated_tokens)
+          ? formatNumber(cat.estimated_tokens, 6)
+          : "—";
+      const pctStr =
+        typeof cat.share_pct === "number" && Number.isFinite(cat.share_pct)
+          ? `${cat.share_pct.toFixed(1)}%`
+          : "0.0%";
+      let contentCell = "";
+      if (showPreviews) {
+        if (cat.preview_omitted) {
+          contentCell = `<td><span class="sub">Omitted — ${esc(cat.description || "internal")}</span></td>`;
+        } else if (cat.preview) {
+          contentCell = `<td><details class="act-prev-details"><summary>Preview (${esc(formatBytes(cat.bytes))})</summary><pre class="act-preview">${esc(cat.preview)}</pre></details></td>`;
+        } else {
+          contentCell = `<td><span class="sub">${esc(cat.description || "None")}</span></td>`;
+        }
+      }
+      return `<tr>
+        <td><b>${esc(cat.label)}</b></td>
+        <td class="num">${esc(estStr)}</td>
+        <td class="num">${esc(formatBytes(cat.bytes))}</td>
+        <td class="num">${esc(pctStr)}</td>
+        ${contentCell}
+      </tr>`;
+    })
+    .join("");
+  const noteText = ctx.method_note || ctx.note || "";
+  return `
+    <details class="act-ctx-details">
+      <summary>${esc(headingLabel || "Input context")} · ${esc(tokHead)} · ${esc(formatBytes(ctx.total_bytes))}</summary>
+      <div class="act-ctx-body">
+        ${noteText ? `<p class="sub">${esc(noteText)}</p>` : ""}
+        <table class="act-ctx-table">
+          <thead><tr><th>Category</th><th class="num">Est. tokens</th><th class="num">Bytes</th><th class="num">Share</th>${showPreviews ? "<th>Content</th>" : ""}</tr></thead>
+          <tbody>${rows}</tbody>
+        </table>
+      </div>
+    </details>
+  `;
+}
+
+function buildToolAttemptHtml(att) {
+  const status = String(att.status || (att.ok ? "ok" : "rejected"));
+  const statusCls =
+    status === "ok"
+      ? "pill-resolved"
+      : status === "skipped"
+        ? "pill-implicit"
+        : "pill-warn";
+  const statusLabel =
+    status === "ok" ? "ok" : status === "skipped" ? "skipped (limit)" : "rejected";
+  const calcBtn = att.calculation_id
+    ? `<button type="button" class="link" data-action="open-method" data-calc-id="${esc(att.calculation_id)}">Show calculation ↗</button>`
+    : "";
+  const recoveryHtml = att.recovery
+    ? `<div class="act-recovery ${esc(att.recovery.status || "unresolved")}">${esc(att.recovery.summary || "")}</div>`
+    : "";
+
+  const subArgs = att.submitted_args || {};
+  const subKeys = Object.keys(subArgs);
+  const argsList = subKeys.length
+    ? subKeys
+        .map((k) => `<span class="mono">${esc(k)}=${esc(JSON.stringify(subArgs[k]))}</span>`)
+        .join(" · ")
+    : '<span class="sub">None</span>';
+  const omitted = Array.isArray(att.omitted_args) && att.omitted_args.length
+    ? `<div class="act-detail-line"><span class="sub">Omitted defaults:</span> <span class="mono">${esc(att.omitted_args.join(", "))}</span></div>`
+    : "";
+  const unknown = Array.isArray(att.unknown_keys) && att.unknown_keys.length
+    ? `<div class="act-detail-line"><span class="sub">Unsupported keys:</span> <span class="mono">${esc(att.unknown_keys.join(", "))}</span></div>`
+    : "";
+  const argsNote = att.args_note
+    ? `<div class="act-detail-line"><span class="sub">Argument note:</span> ${esc(att.args_note)}</div>`
+    : "";
+  const resLines = Array.isArray(att.result_lines) && att.result_lines.length
+    ? `<ul class="act-res-list">${att.result_lines.map((l) => `<li>${esc(l)}</li>`).join("")}</ul>`
+    : "";
+  const jsonPreview = att.result_preview
+    ? `<details class="act-prev-details"><summary>Sanitized JSON result${att.result_truncated ? " (truncated)" : ""}</summary><pre class="act-preview">${esc(att.result_preview)}</pre></details>`
+    : "";
+
+  return `
+    <div class="act-attempt ${esc(status)}">
+      <div class="row wrap act-attempt-head">
+        <span class="mono"><b>#${Number(att.attempt_index || 0)}</b> ${esc(att.tool || "tool")}</span>
+        <span class="pill ${statusCls}">${esc(statusLabel)}</span>
+        <span class="sub">${esc(att.summary || "")}</span>
+        <span class="sub right">${esc(String(att.elapsed_ms ?? 0))} ms</span>
+        ${calcBtn}
+      </div>
+      ${recoveryHtml}
+      <details class="act-attempt-details">
+        <summary>Arguments &amp; result</summary>
+        <div class="act-attempt-body">
+          <div class="act-detail-line"><b>Submitted arguments:</b> ${argsList}</div>
+          ${omitted}
+          ${unknown}
+          ${argsNote}
+          ${resLines}
+          ${jsonPreview}
+        </div>
+      </details>
+    </div>
+  `;
+}
+
+function buildQuestionTraceGroupHtml(trace, idx, isOpen) {
+  const sum = trace.summary || {};
+  const counts = trace.counts || {};
+  const limits = trace.limits || {};
+  const nCalls = Number(counts.provider_calls || 0);
+  const maxCalls = Number(limits.max_provider_calls || 3);
+  const toolAtt = Number(counts.tool_attempts || 0);
+  const maxTools = Number(limits.max_tool_calls || 4);
+  const rejected = Number(counts.tool_rejected || 0);
+  const skipped = Number(counts.tool_skipped || 0);
+  const revTag = trace.source_revision != null ? `r${trace.source_revision}` : "baseline";
+  const status = String(trace.status || "unknown");
+  const statusCls =
+    status === "answer_ready"
+      ? "pill-resolved"
+      : status === "partial" || status === "stopped"
+        ? "pill-implicit"
+        : "pill-warn";
+  const qShort =
+    String(trace.question || "").length > 110
+      ? `${String(trace.question).slice(0, 109)}…`
+      : String(trace.question || "(question)");
+  const attachedBadge = trace.attached_object
+    ? `<span class="pill pill-demo">Attached: ${esc(trace.attached_object.name || trace.attached_object.id)}</span>`
+    : "";
+  const modelsText =
+    Array.isArray(trace.models_reported) && trace.models_reported.length
+      ? trace.models_reported.join(", ")
+      : "No model call completed";
+  const compactLine = formatCompactQuestionSummary(trace);
+
+  let costDisplay = "Unknown";
+  if (typeof sum.cost_usd === "number" && Number.isFinite(sum.cost_usd)) {
+    const prefix = sum.cost_approximate ? "≈ " : "";
+    costDisplay = `${prefix}${formatUsd(sum.cost_usd)}`;
+    if (!sum.cost_complete && nCalls > 0) {
+      costDisplay += ` (${sum.cost_known_calls || 0} of ${nCalls} calls reported)`;
+    }
+  }
+
+  const notices = [];
+  if (trace.incomplete) {
+    notices.push(
+      `<div class="act-banner warn"><b>Incomplete execution:</b> ${esc(trace.error || trace.termination || "This question ended before a full final answer.")}</div>`,
+    );
+  }
+  if (trace.limit_notice) {
+    notices.push(`<div class="act-banner">${esc(trace.limit_notice)}</div>`);
+  }
+
+  const fmtTok = (v) =>
+    typeof v === "number" && Number.isFinite(v) ? formatNumber(v, 6) : "Unavailable";
+
+  const invHtml = (trace.invocations || [])
+    .map((inv) => {
+      const fin = inv.finish_reason || "unknown";
+      const finCls =
+        fin === "length"
+          ? "pill-implicit"
+          : fin === "error" || fin === "content_filter" || fin === "refusal"
+            ? "pill-warn"
+            : "pill-unavail";
+      const invCost =
+        typeof inv.cost_usd === "number" && Number.isFinite(inv.cost_usd)
+          ? formatUsd(inv.cost_usd)
+          : "Unknown";
+      const maxOut =
+        typeof inv.max_output_tokens === "number" && Number.isFinite(inv.max_output_tokens)
+          ? formatNumber(inv.max_output_tokens, 6)
+          : "Unavailable";
+      const utilStr =
+        typeof inv.output_utilization_pct === "number" &&
+        Number.isFinite(inv.output_utilization_pct)
+          ? `${inv.output_utilization_pct.toFixed(1)}%`
+          : "Unavailable";
+      const hasReason =
+        typeof inv.reasoning_tokens === "number" && Number.isFinite(inv.reasoning_tokens);
+      const hasNonReason =
+        typeof inv.non_reasoning_completion_tokens === "number" &&
+        Number.isFinite(inv.non_reasoning_completion_tokens);
+      const reasonStr = hasReason ? fmtTok(inv.reasoning_tokens) : "Unavailable";
+      const nonReasonStr = hasNonReason ? fmtTok(inv.non_reasoning_completion_tokens) : "Unavailable";
+      const errRow = inv.error
+        ? `<div class="act-banner warn">${esc(inv.error)}</div>`
+        : "";
+      const ctxHtml = buildInputContextHtml(inv.input_context, {
+        headingLabel: "Input context",
+        showPreviews: true,
+      });
+      const attemptsHtml =
+        Array.isArray(inv.tool_attempts) && inv.tool_attempts.length
+          ? `<div class="act-attempts-list">${inv.tool_attempts.map(buildToolAttemptHtml).join("")}</div>`
+          : "";
+      return `
+        <div class="act-inv">
+          <div class="row wrap act-inv-head">
+            <b>Model call #${Number(inv.invocation_index || 0)}</b>
+            <span class="mono">${esc(inv.model || "unknown")}</span>
+            <span class="pill ${finCls}">${esc(fin)}</span>
+            <span class="sub right">${esc(formatDurationMs(inv.elapsed_ms))} · ${esc(invCost)}</span>
+          </div>
+          <div class="act-inv-meta">
+            <span>Input: <b>${esc(fmtTok(inv.prompt_tokens))}</b></span>
+            <span>Output: <b>${esc(fmtTok(inv.completion_tokens))}</b> / ${esc(maxOut)} (${esc(utilStr)})</span>
+            <span>Reasoning: <b>${esc(reasonStr)}</b></span>
+            <span title="Non-reasoning completion tokens may include tool arguments as well as reply text">Non-reasoning: <b>${esc(nonReasonStr)}</b></span>
+          </div>
+          ${errRow}
+          ${ctxHtml}
+          ${attemptsHtml}
+        </div>
+      `;
+    })
+    .join("");
+
+  const cumCtxHtml = buildInputContextHtml(trace.cumulative_input_context, {
+    headingLabel: `Cumulative input context (${nCalls} call${nCalls === 1 ? "" : "s"})`,
+    showPreviews: false,
+  });
+
+  return `
+    <details class="act-q-group" data-request-id="${esc(trace.request_id || "")}" ${isOpen ? "open" : ""}>
+      <summary class="act-q-summary">
+        <div class="row wrap" style="gap:6px">
+          <b>Q${idx + 1}:</b>
+          <span class="act-q-text">${esc(qShort)}</span>
+          ${attachedBadge}
+          <span class="pill ${statusCls} right">${esc(status)}</span>
+        </div>
+        <div class="act-q-sub">
+          <span>${esc(compactLine)}</span>
+          <span class="sub">${esc(trace.model_name || "Wall")} (${esc(revTag)}) · <span class="mono">${esc(modelsText)}</span></span>
+        </div>
+      </summary>
+      <div class="act-q-body">
+        ${notices.join("")}
+        <div class="act-totals-grid">
+          <div class="act-stat"><span>Model calls</span><b>${nCalls} / ${maxCalls}</b></div>
+          <div class="act-stat"><span>Tool attempts</span><b>${toolAtt} / ${maxTools}${rejected ? ` (${rejected} rejected)` : ""}${skipped ? ` · ${skipped} skipped` : ""}</b></div>
+          <div class="act-stat"><span>Input tokens</span><b>${esc(formatTokWithCoverage(sum.prompt_tokens, sum.prompt_tokens_calls || 0, nCalls))}</b></div>
+          <div class="act-stat"><span>Completion tokens</span><b>${esc(formatTokWithCoverage(sum.completion_tokens, sum.completion_tokens_calls || 0, nCalls))}</b></div>
+          <div class="act-stat"><span>Reasoning tokens</span><b>${esc(formatTokWithCoverage(sum.reasoning_tokens, sum.reasoning_tokens_calls || 0, nCalls))}</b></div>
+          <div class="act-stat" title="Non-reasoning completion tokens may include tool call arguments as well as reply text"><span>Non-reasoning</span><b>${esc(formatTokWithCoverage(sum.non_reasoning_completion_tokens, sum.non_reasoning_calls || 0, nCalls))}</b></div>
+          <div class="act-stat"><span>Reported cost</span><b>${esc(costDisplay)}</b></div>
+          <div class="act-stat"><span>Provider time</span><b>${esc(formatDurationMs(sum.provider_time_ms))}</b></div>
+          <div class="act-stat"><span>Tool time</span><b>${esc(formatDurationMs(sum.tool_time_ms))}</b></div>
+          <div class="act-stat"><span>Question elapsed</span><b>${esc(formatDurationMs(sum.question_elapsed_ms))}</b></div>
+        </div>
+        ${cumCtxHtml}
+        <div class="act-inv-list">${invHtml || '<p class="sub">No provider calls were dispatched for this question.</p>'}</div>
+      </div>
+    </details>
+  `;
+}
+
 export function buildActivityModalContent(
   demo,
   snapshot,
-  { assistantMode = "demo", liveSession = null, liveStatus = null } = {},
+  { assistantMode = "demo", liveSession = null, liveStatus = null, focusRequestId = null } = {},
 ) {
   if (assistantMode === "live" && isDemoEligible(snapshot)) {
     const revLabel = snapshot?.study?.revision != null ? `r${snapshot.study.revision}` : "baseline";
     const spending = liveStatus?.spending || {};
     const cfg = liveStatus?.config || {};
     const isFixture = Boolean(cfg.is_fixture || liveSession?.isFixture);
-    const items = liveSession?.activity || [];
+    const traces = Array.isArray(liveSession?.traces) ? liveSession.traces : [];
     const spendText = spending.unknown_charge
       ? "Unknown — reconcile required"
       : formatUsd(typeof spending.spent_usd === "number" ? spending.spent_usd : 0);
+    const totalReasonNote =
+      typeof spending.reasoning_tokens === "number" && Number.isFinite(spending.reasoning_tokens)
+        ? ` (${esc(formatNumber(spending.reasoning_tokens, 6))} reasoning)`
+        : "";
+
+    if (traces.length > 0) {
+      let convCalls = 0;
+      let convCostSum = 0;
+      let convCostKnown = 0;
+      for (const tr of traces) {
+        const c = Number(tr.counts?.provider_calls || 0);
+        convCalls += c;
+        if (typeof tr.summary?.cost_usd === "number" && Number.isFinite(tr.summary.cost_usd)) {
+          convCostSum += tr.summary.cost_usd;
+          convCostKnown += Number(tr.summary.cost_known_calls || 0);
+        }
+      }
+      const convCostText =
+        convCostKnown === 0
+          ? "Unknown"
+          : convCostKnown < convCalls
+            ? `≈ ${formatUsd(convCostSum)} (${convCostKnown}/${convCalls} calls)`
+            : `${convCostKnown > 1 ? "≈ " : ""}${formatUsd(convCostSum)}`;
+
+      const hasFocusMatch =
+        Boolean(focusRequestId) && traces.some((t) => t.request_id === focusRequestId);
+      const groupsHtml = traces
+        .map((tr, i) => {
+          const isOpen = hasFocusMatch
+            ? tr.request_id === focusRequestId
+            : i === traces.length - 1;
+          return buildQuestionTraceGroupHtml(tr, i, isOpen);
+        })
+        .join("");
+
+      return {
+        title: isFixture ? "Offline fixture activity" : "Live OpenRouter activity",
+        html: `
+          <p>Retrospective per-question execution log (source <b>${esc(revLabel)}</b> unchanged). Private reasoning content, hidden system prompts, and credentials are never recorded or displayed. Inspecting details never re-executes calls.</p>
+          <div class="act-scope-bar">
+            <div><b>Current conversation:</b> ${traces.length} question(s) · ${convCalls} model call(s) · Reported spend: <b>${esc(convCostText)}</b></div>
+            <div class="sub"><b>Cumulative server total</b> (across resets &amp; sample switches): ${Number(spending.provider_calls || 0)} model call(s) · ${esc(formatNumber(Number(spending.prompt_tokens || 0), 6))} input / ${esc(formatNumber(Number(spending.completion_tokens || 0), 6))} completion${totalReasonNote} tokens · Reported spend: <b>${esc(spendText)}</b></div>
+          </div>
+          <div class="act-groups">${groupsHtml}</div>
+        `,
+      };
+    }
+
+    // Legacy flat fallback when no structured traces are populated yet
+    const items = liveSession?.activity || [];
     const fmtTok = (v) =>
       typeof v === "number" && Number.isFinite(v) ? formatNumber(v, 6) : "Unavailable";
     const rows = items.length
@@ -2451,10 +2881,6 @@ export function buildActivityModalContent(
           })
           .join("")
       : '<tr><td colspan="5" class="sub">No provider or tool calls recorded in this live conversation yet.</td></tr>';
-    const totalReasonNote =
-      typeof spending.reasoning_tokens === "number" && Number.isFinite(spending.reasoning_tokens)
-        ? ` (${esc(formatNumber(spending.reasoning_tokens, 6))} reasoning)`
-        : "";
     return {
       title: isFixture ? "Offline fixture activity" : "Live OpenRouter activity",
       html: `

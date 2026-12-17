@@ -21,6 +21,8 @@ from thermalfea import api
 from thermalfea.study import open_study
 from thermalfea.study.openrouter_adapter import (
     DEFAULT_MAX_OUTPUT_TOKENS,
+    DEFAULT_MAX_PROVIDER_CALLS_PER_ASK,
+    DEFAULT_MAX_TOOL_CALLS_PER_ASK,
     OPENROUTER_API_BASE,
     OpenRouterConfig,
     OpenRouterError,
@@ -41,10 +43,16 @@ from thermalfea.study.workbench_analytical import (
     run_read_only_tool,
 )
 from thermalfea.study.workbench_live import (
+    WALL_SYSTEM_PROMPT,
     LiveWorkbenchController,
     SnapshotCache,
     make_offline_fixture_config,
     make_offline_fixture_transport,
+)
+from thermalfea.study.workbench_trace import (
+    allocate_largest_remainders,
+    estimate_input_context,
+    sanitize_preview,
 )
 
 FAKE_KEY = "sk-or-v1-disposable-offline-test-secret-0000"
@@ -1716,5 +1724,659 @@ def test_2b1_truncation_diagnostics_preserve_calculations_and_no_retry() -> None
     assert r2["truncation"]["reasoning_tokens"] is None
     assert "reasoning-token usage not reported" in r2["truncation_notice"]
     assert "512 of 512" in r2["truncation_notice"]
+
+
+# ---------------------------------------------------------------------------
+# 9. Increment 2B.2 — Limits, Execution Transparency, Basis, Metrics, Context
+# ---------------------------------------------------------------------------
+
+
+def test_2b2_b2_configurable_execution_limits_and_skipped_calls() -> None:
+    """B2: Default 3/4, experiment 6/8, invalid env rejection, and over-limit skipping."""
+    # 1. Defaults when unset
+    cfg_def = load_openrouter_config({
+        "THERMALFEA_OPENROUTER_API_KEY": FAKE_KEY,
+        "THERMALFEA_OPENROUTER_MODEL": FAKE_MODEL,
+        "THERMALFEA_OPENROUTER_MAX_USD": "5.0",
+    })
+    assert cfg_def.max_provider_calls_per_ask == DEFAULT_MAX_PROVIDER_CALLS_PER_ASK == 3
+    assert cfg_def.max_tool_calls_per_ask == DEFAULT_MAX_TOOL_CALLS_PER_ASK == 4
+    assert cfg_def.config_errors == ()
+
+    # 2. Explicit 6 / 8 experiment
+    cfg_exp = load_openrouter_config({
+        "THERMALFEA_OPENROUTER_API_KEY": FAKE_KEY,
+        "THERMALFEA_OPENROUTER_MODEL": FAKE_MODEL,
+        "THERMALFEA_OPENROUTER_MAX_USD": "5.0",
+        "THERMALFEA_OPENROUTER_MAX_PROVIDER_CALLS_PER_ASK": "6",
+        "THERMALFEA_OPENROUTER_MAX_TOOL_CALLS_PER_ASK": "8",
+    })
+    assert cfg_exp.max_provider_calls_per_ask == 6
+    assert cfg_exp.max_tool_calls_per_ask == 8
+    assert cfg_exp.config_errors == ()
+    pub = cfg_exp.public_summary()
+    assert pub["max_provider_calls_per_ask"] == 6
+    assert pub["max_tool_calls_per_ask"] == 8
+
+    # 3. Invalid env values fail cleanly at config / authorization
+    for env_key, bad_val in [
+        ("THERMALFEA_OPENROUTER_MAX_PROVIDER_CALLS_PER_ASK", "0"),
+        ("THERMALFEA_OPENROUTER_MAX_PROVIDER_CALLS_PER_ASK", "-1"),
+        ("THERMALFEA_OPENROUTER_MAX_PROVIDER_CALLS_PER_ASK", "1.5"),
+        ("THERMALFEA_OPENROUTER_MAX_PROVIDER_CALLS_PER_ASK", "13"),
+        ("THERMALFEA_OPENROUTER_MAX_PROVIDER_CALLS_PER_ASK", "abc"),
+        ("THERMALFEA_OPENROUTER_MAX_TOOL_CALLS_PER_ASK", "0"),
+        ("THERMALFEA_OPENROUTER_MAX_TOOL_CALLS_PER_ASK", "17"),
+        ("THERMALFEA_OPENROUTER_MAX_TOOL_CALLS_PER_ASK", "bad"),
+    ]:
+        cfg_bad = load_openrouter_config({
+            "THERMALFEA_OPENROUTER_API_KEY": FAKE_KEY,
+            "THERMALFEA_OPENROUTER_MODEL": FAKE_MODEL,
+            "THERMALFEA_OPENROUTER_MAX_USD": "5.0",
+            env_key: bad_val,
+        })
+        assert cfg_bad.config_errors and any(env_key in e for e in cfg_bad.config_errors)
+
+    # 4. Cap max_tool_calls_per_ask=3 on a 4-tool sequence -> 4th call skipped (not dispatched)
+    cache = SnapshotCache()
+    snap = export_sample_snapshot("wall")
+    handle = cache.put(snap)
+    wall_calls = {"n": 0}
+
+    def _four_tools_transport(method, url, headers, body, timeout_s):
+        if method == "GET":
+            return _good_key_resp()
+        wall_calls["n"] += 1
+        if wall_calls["n"] == 1:
+            return _json_resp({
+                "model": FAKE_MODEL,
+                "choices": [{
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": "t1",
+                                "type": "function",
+                                "function": {"name": "inspect_wall", "arguments": "{}"},
+                            },
+                            {
+                                "id": "t2",
+                                "type": "function",
+                                "function": {
+                                    "name": "compare_joint",
+                                    "arguments": '{"h_W_m2K": 2000}',
+                                },
+                            },
+                            {
+                                "id": "t3",
+                                "type": "function",
+                                "function": {
+                                    "name": "compare_joint",
+                                    "arguments": '{"h_W_m2K": 1500}',
+                                },
+                            },
+                            {
+                                "id": "t4",
+                                "type": "function",
+                                "function": {
+                                    "name": "compare_joint",
+                                    "arguments": '{"h_W_m2K": 500}',
+                                },
+                            },
+                        ],
+                    },
+                }],
+                "usage": {"prompt_tokens": 120, "completion_tokens": 60, "cost": 0.0002},
+            })
+        return _json_resp({
+            "model": FAKE_MODEL,
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {"role": "assistant", "content": "Completed within tool limit."},
+            }],
+            "usage": {"prompt_tokens": 220, "completion_tokens": 40, "cost": 0.0002},
+        })
+
+    ctrl_cap = LiveWorkbenchController(
+        OpenRouterConfig(
+            api_key=FAKE_KEY,
+            model=FAKE_MODEL,
+            max_usd=5.0,
+            max_provider_calls_per_ask=3,
+            max_tool_calls_per_ask=3,
+        ),
+        cache,
+        transport=_four_tools_transport,
+    )
+    _, auth = ctrl_cap.authorize(handle)
+    st, r = ctrl_cap.ask(
+        conversation_id=auth["conversation_id"],
+        snapshot_handle=handle,
+        request_id="req-tool-cap",
+        question="Run four tools",
+    )
+    assert st == 200
+    tr = r["trace"]
+    assert tr["counts"]["tool_attempts"] == 3
+    assert tr["counts"]["tool_skipped"] == 1
+    assert tr["counts"]["tool_succeeded"] == 3
+    assert len(r["calculations"]) == 2  # t2 (2000) and t3 (1500); t4 (500) was skipped!
+    attempts = tr["invocations"][0]["tool_attempts"]
+    assert attempts[3]["status"] == "skipped"
+    assert tr["limit_notice"] is not None
+
+    # 5. Cap max_provider_calls_per_ask=2 skips 3rd call and retains completed calculation
+    calls_p2 = {"n": 0}
+
+    def _p2_transport(method, url, headers, body, timeout_s):
+        if method == "GET":
+            return _good_key_resp()
+        calls_p2["n"] += 1
+        return _json_resp({
+            "model": FAKE_MODEL,
+            "choices": [{
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [{
+                        "id": f"p2_{calls_p2['n']}",
+                        "type": "function",
+                        "function": {"name": "compare_joint", "arguments": '{"h_W_m2K": 2000}'},
+                    }],
+                },
+            }],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 30, "cost": 0.0001},
+        })
+
+    ctrl_p2 = LiveWorkbenchController(
+        OpenRouterConfig(
+            api_key=FAKE_KEY,
+            model=FAKE_MODEL,
+            max_usd=5.0,
+            max_provider_calls_per_ask=2,
+            max_tool_calls_per_ask=4,
+        ),
+        cache,
+        transport=_p2_transport,
+    )
+    _, auth2 = ctrl_p2.authorize(handle)
+    st2, r2 = ctrl_p2.ask(
+        conversation_id=auth2["conversation_id"],
+        snapshot_handle=handle,
+        request_id="req-prov-cap",
+        question="Keep calling",
+    )
+    assert st2 == 200
+    assert calls_p2["n"] == 2
+    assert r2["status"] == "partial"
+    assert len(r2["calculations"]) == 2
+    assert r2["trace"]["counts"]["provider_calls"] == 2
+    assert r2["trace"]["limits"]["max_provider_calls"] == 2
+    assert "model-call limit" in (r2["limit_notice"] or "").lower()
+
+
+def test_2b2_section_c_doubled_hotslab_fixture_recovery_and_totals() -> None:
+    """B3-B6: Verify Section C deterministic 3-call / 4-attempt recovery fixture & exact totals."""
+    cache = SnapshotCache()
+    snap = export_sample_snapshot("wall")
+    handle = cache.put(snap)
+    wall = extract_wall_model(snap)
+    assert wall is not None
+    real_joint_id = wall["contact"]["id"]
+    rev_tag = f"r{snap['study']['revision']}"
+
+    ctrl = LiveWorkbenchController(
+        make_offline_fixture_config(),
+        cache,
+        transport=make_offline_fixture_transport(),
+    )
+    _, auth = ctrl.authorize(handle)
+
+    # Step 1: Baseline Markdown table question
+    st1, r1 = ctrl.ask(
+        conversation_id=auth["conversation_id"],
+        snapshot_handle=handle,
+        request_id="req-s1",
+        question="Explain the baseline heat transfer in a short table.",
+    )
+    assert st1 == 200 and r1["status"] == "answer_ready"
+    assert "| Component |" in r1["text"]
+    assert "333.33 W" in r1["text"]
+    assert len(r1["calculations"]) == 1
+    assert r1["calculations"][0]["executedCase"].startswith("ThermalFEA · Baseline only")
+    assert r1["calculations"][0]["assistantBasisNote"] is None
+
+    # Step 2: Doubled HotSlab (agent-derived 250 W / 25 K joint drop)
+    st2, r2 = ctrl.ask(
+        conversation_id=auth["conversation_id"],
+        snapshot_handle=handle,
+        request_id="req-s2",
+        question="What happens if I double HotSlab thickness from 10 mm to 20 mm?",
+    )
+    assert st2 == 200 and r2["status"] == "answer_ready"
+    assert "250.00 W" in r2["text"]
+    assert "25.00 K" in r2["text"]
+    assert "derived" in r2["text"].lower()
+
+    # Step 3: Independent verification (exact Section C recovery sequence)
+    st3, r3 = ctrl.ask(
+        conversation_id=auth["conversation_id"],
+        snapshot_handle=handle,
+        request_id="req-s3",
+        question=(
+            "Can you verify that 250 W result with ThermalFEA's tool, "
+            "even though the tool only changes joint conductance?"
+        ),
+    )
+    assert st3 == 200 and r3["status"] == "answer_ready"
+    tr = r3["trace"]
+    # Exact hitting of 3/3 and 4/4 cleanly is NOT limit exhaustion!
+    assert tr["incomplete"] is False
+    assert tr["limit_notice"] is None
+    assert tr["counts"] == {
+        "provider_calls": 3,
+        "tool_attempts": 4,
+        "tool_succeeded": 3,
+        "tool_rejected": 1,
+        "tool_skipped": 0,
+    }
+    # Section C exact totals
+    sm = tr["summary"]
+    assert sm["prompt_tokens"] == 7145
+    assert sm["completion_tokens"] == 1290
+    assert sm["reasoning_tokens"] == 487
+    assert sm["non_reasoning_completion_tokens"] == 803
+    assert sm["cost_usd"] == pytest.approx(0.0058, abs=1e-9)
+    assert sm["cost_complete"] is True
+    assert sm["cost_approximate"] is True
+
+    # Invocation 1 has inspect_wall (ok) + compare_joint(joint_id=rN) (rejected)
+    inv1_att = tr["invocations"][0]["tool_attempts"]
+    assert len(inv1_att) == 2
+    assert inv1_att[0]["tool"] == "inspect_wall" and inv1_att[0]["status"] == "ok"
+    assert inv1_att[1]["tool"] == "compare_joint" and inv1_att[1]["status"] == "rejected"
+    assert inv1_att[1]["submitted_args"]["joint_id"] == rev_tag
+    assert inv1_att[1]["recovery"]["status"] == "corrected"
+    assert inv1_att[1]["recovery"]["by_attempt_index"] == 3
+    assert real_joint_id in inv1_att[1]["recovery"]["summary"]
+
+    # Invocation 2 has attempt #3 (baseline ok) + attempt #4 (h=500 ok, distinct trial)
+    inv2_att = tr["invocations"][1]["tool_attempts"]
+    assert len(inv2_att) == 2
+    assert inv2_att[0]["attempt_index"] == 3 and inv2_att[0]["status"] == "ok"
+    assert inv2_att[1]["attempt_index"] == 4 and inv2_att[1]["status"] == "ok"
+    assert inv2_att[1]["submitted_args"]["h_W_m2K"] == 500
+    assert inv2_att[1]["calculation_id"] is not None
+
+    # B5: Literal executed case vs assistant-stated basis_note
+    trial_calc = r3["calculations"][-1]
+    assert trial_calc["primary"]["Q_W"] == pytest.approx(250.0)
+    assert trial_calc["primary"]["dT_joint_K"] == pytest.approx(50.0)
+    assert "Joint trial only" in trial_calc["executedCase"]
+    assert "500 W/(m²·K)" in trial_calc["executedCase"]
+    assert "Both slabs 10 mm" in trial_calc["executedCase"]
+    assert trial_calc["assistantBasisNote"] is not None
+    assert "25 K" in trial_calc["assistantBasisNote"]
+
+    # Input context grows monotonically from Call 1 -> Call 2 -> Call 3
+    ctx_in = [inv["input_context"]["reported_prompt_tokens"] for inv in tr["invocations"]]
+    assert ctx_in == [1488, 2305, 3352]
+    assert tr["cumulative_input_context"]["reported_prompt_tokens"] == 7145
+
+
+def test_2b2_b4_b5_b6_unresolved_cross_question_basis_note_and_missing_metadata() -> None:
+    """B4/B5/B6: Unresolved stays unresolved across questions; basis_note safety; mixed None."""
+    cache = SnapshotCache()
+    snap = export_sample_snapshot("wall")
+    handle = cache.put(snap)
+
+    # 1. Malformed basis_note falls back to None without failing valid compare_joint
+    wall = extract_wall_model(snap)
+    assert wall is not None
+    ok_t, res_t, calc_t, _ = run_read_only_tool(
+        snap,
+        wall,
+        "compare_joint",
+        {"h_W_m2K": 500, "basis_note": 12345},
+        calc_id_factory=lambda: "calc-bad-note",
+    )
+    assert ok_t is True and calc_t is not None
+    assert calc_t["primary"]["Q_W"] == pytest.approx(250.0)
+    assert calc_t["assistantBasisNote"] is None
+    assert res_t.get("assistant_basis_note") is None
+
+    # 2. Unresolved rejection in Q1 is NOT closed by valid call in Q2; mixed None reasoning/cost
+    call_idx = {"n": 0}
+
+    def _seq_transport(method, url, headers, body, timeout_s):
+        if method == "GET":
+            return _good_key_resp()
+        call_idx["n"] += 1
+        n = call_idx["n"]
+        if n == 1:
+            # Q1 call 1: invalid joint_id + unsupported arg, reasoning reported
+            return _json_resp({
+                "model": FAKE_MODEL,
+                "choices": [{
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [{
+                            "id": "bad_1",
+                            "type": "function",
+                            "function": {
+                                "name": "compare_joint",
+                                "arguments": '{"joint_id": "bad_id", "thickness_mm": 20}',
+                            },
+                        }],
+                    },
+                }],
+                "usage": {
+                    "prompt_tokens": 200,
+                    "completion_tokens": 120,
+                    "completion_tokens_details": {"reasoning_tokens": 90},
+                    "cost": 0.0004,
+                },
+            })
+        if n == 2:
+            # Q1 call 2: final answer without retrying compare_joint; reasoning & cost omitted!
+            return _json_resp({
+                "model": FAKE_MODEL,
+                "choices": [{
+                    "finish_reason": "stop",
+                    "message": {
+                        "role": "assistant",
+                        "content": "The tool rejected the unknown argument.",
+                    },
+                }],
+                "usage": {"prompt_tokens": 300, "completion_tokens": 40},
+            })
+        if n == 3:
+            # Q2 call 1: valid compare_joint (must NOT retroactively close Q1's unresolved!)
+            return _json_resp({
+                "model": FAKE_MODEL,
+                "choices": [{
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [{
+                            "id": "ok_2",
+                            "type": "function",
+                            "function": {
+                                "name": "compare_joint",
+                                "arguments": '{"h_W_m2K": 500}',
+                            },
+                        }],
+                    },
+                }],
+                "usage": {"prompt_tokens": 220, "completion_tokens": 30, "cost": 0.0},
+            })
+        return _json_resp({
+            "model": FAKE_MODEL,
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {"role": "assistant", "content": "Direct trial Q = 250 W."},
+            }],
+            "usage": {"prompt_tokens": 310, "completion_tokens": 25, "cost": 0.0},
+        })
+
+    ctrl = LiveWorkbenchController(
+        OpenRouterConfig(api_key=FAKE_KEY, model=FAKE_MODEL, max_usd=5.0),
+        cache,
+        transport=_seq_transport,
+    )
+    _, auth = ctrl.authorize(handle)
+    st1, r1 = ctrl.ask(
+        conversation_id=auth["conversation_id"],
+        snapshot_handle=handle,
+        request_id="req-q1-unres",
+        question="Try thickness",
+    )
+    assert st1 == 200
+    tr1 = r1["trace"]
+    att1 = tr1["invocations"][0]["tool_attempts"][0]
+    assert att1["status"] == "rejected"
+    assert att1["unknown_keys"] == ["thickness_mm"]
+    assert att1["recovery"]["status"] == "unresolved"
+    # B6 mixed coverage: reasoning reported on 1 of 2 calls; cost reported on 1 of 2 calls
+    assert tr1["summary"]["reasoning_tokens"] == 90
+    assert tr1["summary"]["reasoning_tokens_calls"] == 1
+    assert tr1["summary"]["cost_usd"] == pytest.approx(0.0004)
+    assert tr1["summary"]["cost_known_calls"] == 1
+    assert tr1["summary"]["cost_complete"] is False
+    assert r1["spending"]["unknown_charge"] is True
+
+    # Reconcile unknown charge, then run Q2
+    ctrl.reconcile_unknown_charge()
+    st2, r2 = ctrl.ask(
+        conversation_id=auth["conversation_id"],
+        snapshot_handle=handle,
+        request_id="req-q2-ok",
+        question="Direct h=500",
+    )
+    assert st2 == 200
+    # Zero charge (0.0) stays distinct from missing charge
+    assert r2["trace"]["summary"]["cost_usd"] == 0.0
+    assert r2["trace"]["summary"]["cost_complete"] is True
+    assert r2["spending"]["unknown_charge"] is False
+    # Q1 trace still has its original unresolved rejection
+    assert tr1["invocations"][0]["tool_attempts"][0]["recovery"]["status"] == "unresolved"
+    # Direct h=500 has no assistant basis_note
+    assert r2["calculations"][0]["assistantBasisNote"] is None
+
+
+def test_2b2_b7_input_context_math_utf8_and_data_boundary_sentinels() -> None:
+    """B7: Largest remainders, N=0/None, attachment vs selection, and zero sentinel leakage."""
+    # 1. Exact largest-remainder test case from spec
+    assert allocate_largest_remainders([1, 2, 3], 10) == [2, 3, 5]
+    assert allocate_largest_remainders([1, 2, 3], 0) == [0, 0, 0]
+    assert allocate_largest_remainders([0, 0, 0], 10) == [0, 0, 0]
+
+    # 2. Missing N (None) -> bytes and shares only, estimated_tokens all None
+    ctx_none = estimate_input_context(
+        system_prompt_text="SYS_SENTINEL_XYZ",
+        tool_schemas=TOOL_SCHEMAS,
+        engineering_header="Active sample: Reference wall (r6)",
+        attached_object=None,
+        attached_json="",
+        history_exchanges=[],
+        current_question="What is ΔT in W/(m²·K)?",
+        intermediate_assistant_messages=[],
+        intermediate_tool_messages=[],
+        reported_prompt_tokens=None,
+    )
+    cats_none = {c["key"]: c for c in ctx_none["categories"]}
+    assert all(c["estimated_tokens"] is None for c in ctx_none["categories"])
+    assert cats_none["attached_object"]["bytes"] == 0
+    assert cats_none["current_question"]["bytes"] == len(
+        "What is ΔT in W/(m²·K)?".encode()
+    )
+    assert cats_none["system_instructions"]["preview"] is None
+    assert cats_none["system_instructions"]["preview_omitted"] is True
+    assert "SYS_SENTINEL_XYZ" not in json.dumps(ctx_none)
+
+    # 3. Bounded preview > 2 KiB records original byte size and truncates safely
+    big_text = "A" * 3000 + f" {FAKE_KEY}"
+    prev = sanitize_preview(big_text, api_key=FAKE_KEY)
+    assert prev["truncated"] is True
+    assert prev["original_bytes"] > 2048
+    assert FAKE_KEY not in prev["text"]
+
+    # 4. End-to-end data-boundary sentinel check (no leak of key, prompt, reasoning, extra_content)
+    sentinel_reasoning = "PRIVATE_REASONING_SENTINEL_9911"
+    sentinel_sig = "OPAQUE_SIG_SENTINEL_8822"
+    sentinel_extra = "EXTRA_TOOL_CONTENT_SENTINEL_7733"
+    prompt_snippet = WALL_SYSTEM_PROMPT.splitlines()[0][:36]
+    outbound_reqs: list[dict[str, Any]] = []
+
+    def _sentinel_transport(method, url, headers, body, timeout_s):
+        if method == "GET":
+            return _good_key_resp()
+        req = json.loads((body or b"{}").decode("utf-8"))
+        outbound_reqs.append(req)
+        if len(outbound_reqs) == 1:
+            return _json_resp({
+                "model": FAKE_MODEL,
+                "choices": [{
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "reasoning": sentinel_reasoning,
+                        "reasoning_details": [
+                            {"type": "reasoning.encrypted", "data": sentinel_sig}
+                        ],
+                        "tool_calls": [{
+                            "id": "call_s1",
+                            "type": "function",
+                            "extra_content": {"google": {"thought_signature": sentinel_extra}},
+                            "function": {
+                                "name": "compare_joint",
+                                "arguments": '{"h_W_m2K": 2000}',
+                            },
+                        }],
+                    },
+                }],
+                "usage": {
+                    "prompt_tokens": 500,
+                    "completion_tokens": 100,
+                    "completion_tokens_details": {"reasoning_tokens": 60},
+                    "cost": 0.0005,
+                },
+            })
+        return _json_resp({
+            "model": FAKE_MODEL,
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {"role": "assistant", "content": "Heat rate is 400.00 W."},
+            }],
+            "usage": {"prompt_tokens": 900, "completion_tokens": 30, "cost": 0.0003},
+        })
+
+    cache = SnapshotCache()
+    snap = export_sample_snapshot("wall")
+    handle = cache.put(snap)
+    ctrl = LiveWorkbenchController(
+        OpenRouterConfig(api_key=FAKE_KEY, model=FAKE_MODEL, max_usd=5.0),
+        cache,
+        transport=_sentinel_transport,
+    )
+    _, auth = ctrl.authorize(handle)
+    # Without attachment (viewport selection alone is not sent)
+    st, r = ctrl.ask(
+        conversation_id=auth["conversation_id"],
+        snapshot_handle=handle,
+        request_id="req-sentinel",
+        question="Double h",
+        attached_object_id=None,
+    )
+    assert st == 200
+    dumped = json.dumps(r)
+    for secret in (FAKE_KEY, sentinel_reasoning, sentinel_sig, sentinel_extra, prompt_snippet):
+        assert secret not in dumped, f"Sentinel leaked into response/trace: {secret}"
+
+    # Verify active turn 2 DID echo reasoning_details & extra_content to provider
+    asst_turn2 = [m for m in outbound_reqs[1]["messages"] if m.get("role") == "assistant"][-1]
+    assert asst_turn2["reasoning_details"][0]["data"] == sentinel_sig
+    assert asst_turn2["tool_calls"][0]["extra_content"]["google"]["thought_signature"] == (
+        sentinel_extra
+    )
+
+    # Verify exact token sum == reported prompt_tokens on both invocations
+    for inv in r["trace"]["invocations"]:
+        ctx = inv["input_context"]
+        assert sum(c["estimated_tokens"] for c in ctx["categories"]) == (
+            ctx["reported_prompt_tokens"]
+        )
+    # Invocation 1 has 0 current_tool_results bytes; invocation 2 has > 0
+    inv1_cats = {c["key"]: c for c in r["trace"]["invocations"][0]["input_context"]["categories"]}
+    inv2_cats = {c["key"]: c for c in r["trace"]["invocations"][1]["input_context"]["categories"]}
+    assert inv1_cats["attached_object"]["bytes"] == 0
+    assert inv1_cats["current_tool_results"]["bytes"] == 0
+    assert inv2_cats["current_tool_results"]["bytes"] > 0
+    # Opaque reasoning fields counted only in aggregate under other_overhead
+    assert inv2_cats["other_overhead"]["bytes"] > inv1_cats["other_overhead"]["bytes"]
+    assert inv2_cats["other_overhead"]["preview_omitted"] is True
+
+
+def test_2b2_localhost_http_serves_assets_and_doubled_hotslab_trace() -> None:
+    """Verify real localhost HTTP server serves markdown.js and full 2B.2 trace end-to-end."""
+    server, base, _ = _start_server(
+        sample_key="wall",
+        live_config=make_offline_fixture_config(),
+        live_transport=make_offline_fixture_transport(),
+    )
+    try:
+        for asset in ("/markdown.js", "/panels.js", "/styles.css"):
+            st_a, _, raw_a = _http_req(base, asset)
+            assert st_a == 200 and len(raw_a) > 200
+
+        st_s, _, snap_raw = _http_req(base, "/api/snapshot?sample=wall")
+        assert st_s == 200
+        handle = json.loads(snap_raw.decode("utf-8"))["meta"]["snapshot_handle"]
+
+        st_st, _, status_raw = _http_req(base, "/api/live/status")
+        assert st_st == 200
+        status_doc = json.loads(status_raw.decode("utf-8"))
+        token = status_doc["csrf_token"]
+        assert status_doc["config"]["max_provider_calls_per_ask"] == 3
+        assert status_doc["config"]["max_tool_calls_per_ask"] == 4
+
+        hdrs = {
+            "Origin": base,
+            "Content-Type": "application/json",
+            "X-ThermalFEA-Token": token,
+        }
+        st_auth, _, auth_raw = _http_req(
+            base,
+            "/api/live/authorize",
+            method="POST",
+            headers=hdrs,
+            body=json.dumps({"snapshot_handle": handle}).encode("utf-8"),
+        )
+        assert st_auth == 200
+        conv_id = json.loads(auth_raw.decode("utf-8"))["conversation_id"]
+
+        st_ask, _, ask_raw = _http_req(
+            base,
+            "/api/live/ask",
+            method="POST",
+            headers=hdrs,
+            body=json.dumps({
+                "conversation_id": conv_id,
+                "snapshot_handle": handle,
+                "request_id": "http-2b2-verify",
+                "question": (
+                    "Can you verify that 250 W result with ThermalFEA's tool, "
+                    "even though the tool only changes joint conductance?"
+                ),
+            }).encode("utf-8"),
+        )
+        assert st_ask == 200
+        reply = json.loads(ask_raw.decode("utf-8"))
+        assert reply["status"] == "answer_ready"
+        assert reply["trace"]["counts"] == {
+            "provider_calls": 3,
+            "tool_attempts": 4,
+            "tool_succeeded": 3,
+            "tool_rejected": 1,
+            "tool_skipped": 0,
+        }
+        assert reply["trace"]["summary"]["prompt_tokens"] == 7145
+        assert reply["trace"]["summary"]["cost_usd"] == pytest.approx(0.0058, abs=1e-9)
+        assert reply["calculations"][-1]["executedCase"].startswith(
+            "ThermalFEA · Joint trial only"
+        )
+        assert reply["calculations"][-1]["assistantBasisNote"] is not None
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 
 

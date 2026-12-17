@@ -391,6 +391,14 @@ async function handleLiveSend(dom) {
       ...cur.liveSession.activity,
       ...(Array.isArray(data?.activity) ? data.activity : []),
     ];
+    const existingTraces = Array.isArray(cur.liveSession.traces) ? cur.liveSession.traces : [];
+    const nextTraces =
+      data?.trace && data.trace.request_id
+        ? [
+            ...existingTraces.filter((t) => t.request_id !== data.trace.request_id),
+            data.trace,
+          ]
+        : existingTraces;
     const nextActiveCalcId =
       data?.active_calculation_id && nextMap.has(data.active_calculation_id)
         ? data.active_calculation_id
@@ -404,6 +412,7 @@ async function handleLiveSend(dom) {
           status: "stopped",
           text: data.text || "Stopped before completing the request.",
           calculations: returnedCalcs,
+          trace: data.trace || null,
         },
       ];
       store.setState({
@@ -416,6 +425,7 @@ async function handleLiveSend(dom) {
           calculationsById: nextMap,
           activeCalcId: nextActiveCalcId,
           activity: nextActivity,
+          traces: nextTraces,
           error: null,
         },
         feedVersion: cur.feedVersion + 1,
@@ -437,6 +447,7 @@ async function handleLiveSend(dom) {
               text: data.text || "The provider declined or filtered this response.",
               calculations: returnedCalcs,
               hasNewCalculation: true,
+              trace: data.trace || null,
             },
           ]
         : cur.liveSession.messages;
@@ -450,6 +461,7 @@ async function handleLiveSend(dom) {
           calculationsById: nextMap,
           activeCalcId: nextActiveCalcId,
           activity: nextActivity,
+          traces: nextTraces,
           error: data?.error || "The provider declined or filtered this response.",
         },
         evidenceCollapsed: returnedCalcs.length > 0 ? false : cur.evidenceCollapsed,
@@ -471,6 +483,7 @@ async function handleLiveSend(dom) {
           calculationsById: nextMap,
           activeCalcId: nextActiveCalcId,
           activity: nextActivity,
+          traces: nextTraces,
           error: data?.error || "OpenRouter request could not be completed.",
         },
         feedVersion: cur.feedVersion + 1,
@@ -488,9 +501,11 @@ async function handleLiveSend(dom) {
         termination: data.termination || null,
         truncated: Boolean(data.truncated),
         truncationNotice: data.truncation_notice || null,
+        limitNotice: data.limit_notice || null,
         text: replyText,
         calculations: returnedCalcs,
         hasNewCalculation,
+        trace: data.trace || null,
       },
     ];
     store.setState({
@@ -503,6 +518,7 @@ async function handleLiveSend(dom) {
         calculationsById: nextMap,
         activeCalcId: nextActiveCalcId,
         activity: nextActivity,
+        traces: nextTraces,
         error: data.status === "partial" && data.error ? data.error : null,
       },
       evidenceCollapsed: hasNewCalculation ? false : cur.evidenceCollapsed,
@@ -1018,6 +1034,26 @@ function wireEvents(dom) {
     if (e.target === dom.modal) dom.modal.close();
   });
   dom.modalBody.addEventListener("click", (e) => {
+    const methodBtn = e.target.closest('[data-action="open-method"]');
+    if (methodBtn) {
+      const s = store.getState();
+      const calcId = methodBtn.getAttribute("data-calc-id");
+      const inLive = s.assistantMode === "live" && isDemoEligible(s.snapshot);
+      const evidence = calcId
+        ? inLive
+          ? resolveLiveCalculation(s.liveSession, calcId)
+          : resolveMessageCalculation(s.demo, calcId)
+        : null;
+      const info = buildMethodModalContent(
+        s.snapshot,
+        inLive ? null : s.demo,
+        s.tempUnit,
+        evidence,
+        { missingCalcId: calcId && !evidence ? calcId : null },
+      );
+      openModal(dom, info.title, info.html);
+      return;
+    }
     const fillBtn = e.target.closest("[data-fill-prompt]");
     if (!fillBtn) return;
     const text = fillBtn.getAttribute("data-fill-prompt") || "";
@@ -1254,6 +1290,26 @@ function wireEvents(dom) {
       if (dom.askInput && text) {
         dom.askInput.value = text;
         dom.askInput.focus();
+      }
+      return;
+    }
+
+    const qActBtn = e.target.closest('[data-action="open-question-activity"]');
+    if (qActBtn) {
+      const s = store.getState();
+      const reqId = qActBtn.getAttribute("data-request-id") || null;
+      const info = buildActivityModalContent(s.demo, s.snapshot, {
+        assistantMode: s.assistantMode,
+        liveSession: s.liveSession,
+        liveStatus: s.liveStatus,
+        focusRequestId: reqId,
+      });
+      openModal(dom, info.title, info.html);
+      if (reqId && dom.modalBody) {
+        const targetEl = [...dom.modalBody.querySelectorAll(".act-q-group")].find(
+          (el) => el.getAttribute("data-request-id") === reqId,
+        );
+        if (targetEl) targetEl.scrollIntoView({ block: "nearest" });
       }
       return;
     }

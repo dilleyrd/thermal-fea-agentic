@@ -13,6 +13,10 @@ Environment settings (read in Python only; never returned to the browser):
   - ``THERMALFEA_OPENROUTER_REASONING_EFFORT`` (optional): OpenRouter unified
     ``reasoning.effort`` level (``none``, ``minimal``, ``low``, ``medium``, ``high``,
     ``xhigh``); omitted from requests when unset.
+  - ``THERMALFEA_OPENROUTER_MAX_PROVIDER_CALLS_PER_ASK`` (optional): integer in [1, 12]
+    (default 3).
+  - ``THERMALFEA_OPENROUTER_MAX_TOOL_CALLS_PER_ASK`` (optional): integer in [1, 16]
+    (default 4).
 """
 
 from __future__ import annotations
@@ -36,6 +40,12 @@ DEFAULT_TIMEOUT_S = 45.0
 DEFAULT_MAX_OUTPUT_TOKENS = 4096
 MIN_MAX_OUTPUT_TOKENS = 256
 MAX_MAX_OUTPUT_TOKENS = 32768
+DEFAULT_MAX_PROVIDER_CALLS_PER_ASK = 3
+MIN_MAX_PROVIDER_CALLS_PER_ASK = 1
+MAX_MAX_PROVIDER_CALLS_PER_ASK = 12
+DEFAULT_MAX_TOOL_CALLS_PER_ASK = 4
+MIN_MAX_TOOL_CALLS_PER_ASK = 1
+MAX_MAX_TOOL_CALLS_PER_ASK = 16
 VALID_REASONING_EFFORTS: tuple[str, ...] = (
     "none",
     "minimal",
@@ -67,6 +77,29 @@ class OpenRouterError(Exception):
         self.uncertain_charge = uncertain_charge
 
 
+def _is_int_in_range(val: Any, lo: int, hi: int) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and lo <= val <= hi
+
+
+def _parse_bounded_int_env(
+    src: dict[str, str],
+    env_name: str,
+    default: int,
+    lo: int,
+    hi: int,
+    errors: list[str],
+) -> int:
+    raw = str(src.get(env_name) or "").strip()
+    if not raw:
+        return default
+    if re.fullmatch(r"\d+", raw):
+        parsed = int(raw)
+        if lo <= parsed <= hi:
+            return parsed
+    errors.append(f"{env_name} must be a positive integer between {lo} and {hi}")
+    return default
+
+
 @dataclass(frozen=True)
 class OpenRouterConfig:
     """Owner-supplied OpenRouter configuration loaded from environment variables."""
@@ -76,15 +109,25 @@ class OpenRouterConfig:
     max_usd: float | None
     max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS
     reasoning_effort: str | None = None
+    max_provider_calls_per_ask: int = DEFAULT_MAX_PROVIDER_CALLS_PER_ASK
+    max_tool_calls_per_ask: int = DEFAULT_MAX_TOOL_CALLS_PER_ASK
     config_errors: tuple[str, ...] = ()
     is_fixture: bool = False
 
     @property
     def configured(self) -> bool:
-        valid_tokens = (
-            isinstance(self.max_output_tokens, int)
-            and not isinstance(self.max_output_tokens, bool)
-            and MIN_MAX_OUTPUT_TOKENS <= self.max_output_tokens <= MAX_MAX_OUTPUT_TOKENS
+        valid_tokens = _is_int_in_range(
+            self.max_output_tokens, MIN_MAX_OUTPUT_TOKENS, MAX_MAX_OUTPUT_TOKENS
+        )
+        valid_prov = _is_int_in_range(
+            self.max_provider_calls_per_ask,
+            MIN_MAX_PROVIDER_CALLS_PER_ASK,
+            MAX_MAX_PROVIDER_CALLS_PER_ASK,
+        )
+        valid_tools = _is_int_in_range(
+            self.max_tool_calls_per_ask,
+            MIN_MAX_TOOL_CALLS_PER_ASK,
+            MAX_MAX_TOOL_CALLS_PER_ASK,
         )
         valid_effort = (
             self.reasoning_effort is None or self.reasoning_effort in VALID_REASONING_EFFORTS
@@ -96,6 +139,8 @@ class OpenRouterConfig:
             and math.isfinite(self.max_usd)
             and self.max_usd > 0.0
             and valid_tokens
+            and valid_prov
+            and valid_tools
             and valid_effort
             and not self.config_errors
         )
@@ -108,14 +153,30 @@ class OpenRouterConfig:
             reasons.append("THERMALFEA_OPENROUTER_MODEL is not set")
         if self.max_usd is None or not math.isfinite(self.max_usd) or self.max_usd <= 0.0:
             reasons.append("THERMALFEA_OPENROUTER_MAX_USD must be a positive USD amount")
-        if (
-            not isinstance(self.max_output_tokens, int)
-            or isinstance(self.max_output_tokens, bool)
-            or not (MIN_MAX_OUTPUT_TOKENS <= self.max_output_tokens <= MAX_MAX_OUTPUT_TOKENS)
+        if not _is_int_in_range(
+            self.max_output_tokens, MIN_MAX_OUTPUT_TOKENS, MAX_MAX_OUTPUT_TOKENS
         ):
             reasons.append(
                 f"THERMALFEA_OPENROUTER_MAX_OUTPUT_TOKENS must be an integer between "
                 f"{MIN_MAX_OUTPUT_TOKENS} and {MAX_MAX_OUTPUT_TOKENS}"
+            )
+        if not _is_int_in_range(
+            self.max_provider_calls_per_ask,
+            MIN_MAX_PROVIDER_CALLS_PER_ASK,
+            MAX_MAX_PROVIDER_CALLS_PER_ASK,
+        ):
+            reasons.append(
+                "THERMALFEA_OPENROUTER_MAX_PROVIDER_CALLS_PER_ASK must be a positive integer "
+                f"between {MIN_MAX_PROVIDER_CALLS_PER_ASK} and {MAX_MAX_PROVIDER_CALLS_PER_ASK}"
+            )
+        if not _is_int_in_range(
+            self.max_tool_calls_per_ask,
+            MIN_MAX_TOOL_CALLS_PER_ASK,
+            MAX_MAX_TOOL_CALLS_PER_ASK,
+        ):
+            reasons.append(
+                "THERMALFEA_OPENROUTER_MAX_TOOL_CALLS_PER_ASK must be a positive integer "
+                f"between {MIN_MAX_TOOL_CALLS_PER_ASK} and {MAX_MAX_TOOL_CALLS_PER_ASK}"
             )
         if (
             self.reasoning_effort is not None
@@ -137,6 +198,8 @@ class OpenRouterConfig:
             "max_usd": self.max_usd,
             "max_output_tokens": self.max_output_tokens,
             "reasoning_effort": self.reasoning_effort,
+            "max_provider_calls_per_ask": self.max_provider_calls_per_ask,
+            "max_tool_calls_per_ask": self.max_tool_calls_per_ask,
             "is_fixture": self.is_fixture,
             "missing_reasons": self.missing_reasons(),
         }
@@ -158,23 +221,30 @@ def load_openrouter_config(env: dict[str, str] | None = None) -> OpenRouterConfi
             max_usd = None
 
     errors: list[str] = []
-    max_output_tokens = DEFAULT_MAX_OUTPUT_TOKENS
-    raw_out_tokens = str(src.get("THERMALFEA_OPENROUTER_MAX_OUTPUT_TOKENS") or "").strip()
-    if raw_out_tokens:
-        if re.fullmatch(r"\d+", raw_out_tokens):
-            parsed_toks = int(raw_out_tokens)
-            if MIN_MAX_OUTPUT_TOKENS <= parsed_toks <= MAX_MAX_OUTPUT_TOKENS:
-                max_output_tokens = parsed_toks
-            else:
-                errors.append(
-                    f"THERMALFEA_OPENROUTER_MAX_OUTPUT_TOKENS must be an integer between "
-                    f"{MIN_MAX_OUTPUT_TOKENS} and {MAX_MAX_OUTPUT_TOKENS}"
-                )
-        else:
-            errors.append(
-                f"THERMALFEA_OPENROUTER_MAX_OUTPUT_TOKENS must be a positive integer between "
-                f"{MIN_MAX_OUTPUT_TOKENS} and {MAX_MAX_OUTPUT_TOKENS}"
-            )
+    max_output_tokens = _parse_bounded_int_env(
+        src,
+        "THERMALFEA_OPENROUTER_MAX_OUTPUT_TOKENS",
+        DEFAULT_MAX_OUTPUT_TOKENS,
+        MIN_MAX_OUTPUT_TOKENS,
+        MAX_MAX_OUTPUT_TOKENS,
+        errors,
+    )
+    max_provider_calls = _parse_bounded_int_env(
+        src,
+        "THERMALFEA_OPENROUTER_MAX_PROVIDER_CALLS_PER_ASK",
+        DEFAULT_MAX_PROVIDER_CALLS_PER_ASK,
+        MIN_MAX_PROVIDER_CALLS_PER_ASK,
+        MAX_MAX_PROVIDER_CALLS_PER_ASK,
+        errors,
+    )
+    max_tool_calls = _parse_bounded_int_env(
+        src,
+        "THERMALFEA_OPENROUTER_MAX_TOOL_CALLS_PER_ASK",
+        DEFAULT_MAX_TOOL_CALLS_PER_ASK,
+        MIN_MAX_TOOL_CALLS_PER_ASK,
+        MAX_MAX_TOOL_CALLS_PER_ASK,
+        errors,
+    )
 
     reasoning_effort: str | None = None
     raw_effort = str(src.get("THERMALFEA_OPENROUTER_REASONING_EFFORT") or "").strip().lower()
@@ -194,6 +264,8 @@ def load_openrouter_config(env: dict[str, str] | None = None) -> OpenRouterConfi
         max_usd=max_usd,
         max_output_tokens=max_output_tokens,
         reasoning_effort=reasoning_effort,
+        max_provider_calls_per_ask=max_provider_calls,
+        max_tool_calls_per_ask=max_tool_calls,
         config_errors=tuple(errors),
         is_fixture=False,
     )

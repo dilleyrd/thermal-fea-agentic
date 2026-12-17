@@ -66,6 +66,15 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                         "type": "string",
                         "description": "Optional exact object ID of the wall joint interface.",
                     },
+                    "basis_note": {
+                        "type": "string",
+                        "description": (
+                            "Optional short note (<=240 chars) stating how this joint trial "
+                            "relates to the engineer's question (for example, when using an "
+                            "equivalent resistance trial on unchanged wall geometry). Display "
+                            "metadata only; does not alter the numerical calculation."
+                        ),
+                    },
                 },
                 "additionalProperties": False,
             },
@@ -394,27 +403,50 @@ def _boundary_assumption_text(wall: dict[str, Any]) -> str:
     )
 
 
+MAX_BASIS_NOTE_CHARS = 240
+
+
+def _geometry_case_summary(wall: dict[str, Any]) -> str:
+    lw = wall["leftPart"]["width_m"] * 1000.0
+    rw = wall["rightPart"]["width_m"] * 1000.0
+    if abs(lw - rw) < 1e-6:
+        return f"Both slabs {_fmt_num(lw)} mm"
+    lname = wall["leftPart"]["name"]
+    rname = wall["rightPart"]["name"]
+    return f"{lname} {_fmt_num(lw)} mm + {rname} {_fmt_num(rw)} mm"
+
+
 def build_evidence_record(
     wall: dict[str, Any],
     *,
     calc_id: str,
     primary: dict[str, Any],
     baseline: dict[str, Any] | None = None,
+    assistant_basis_note: str | None = None,
 ) -> dict[str, Any]:
     """Build an immutable WB-09/WB-10 compatible SI calculation evidence dict."""
     rev = wall.get("source_revision")
     rev_tag = f"r{rev}" if rev is not None else "baseline"
     kind = "comparison" if baseline is not None else "baseline"
+    geom_desc = _geometry_case_summary(wall)
     if kind == "comparison" and baseline is not None:
         label = (
-            f"Hypothetical 1D steady estimate ({rev_tag}: "
-            f"h = {_fmt_num(baseline['h_W_m2K'])} → {_fmt_num(primary['h_W_m2K'])} W/(m²·K))"
+            f"ThermalFEA · Joint trial only · h = {_fmt_num(primary['h_W_m2K'])} W/(m²·K) · "
+            f"{geom_desc} ({rev_tag}: baseline {_fmt_num(baseline['h_W_m2K'])})"
+        )
+        executed_case = (
+            f"ThermalFEA · Joint trial only · h = {_fmt_num(primary['h_W_m2K'])} W/(m²·K) · "
+            f"{geom_desc}"
         )
         pct_q = ((primary["Q_W"] - baseline["Q_W"]) / baseline["Q_W"]) * 100.0
     else:
         label = (
-            f"Source baseline 1D steady estimate ({rev_tag}: "
-            f"h = {_fmt_num(primary['h_W_m2K'])} W/(m²·K))"
+            f"ThermalFEA · Baseline only · h = {_fmt_num(primary['h_W_m2K'])} W/(m²·K) · "
+            f"{geom_desc} ({rev_tag})"
+        )
+        executed_case = (
+            f"ThermalFEA · Baseline only · h = {_fmt_num(primary['h_W_m2K'])} W/(m²·K) · "
+            f"{geom_desc}"
         )
         pct_q = 0.0
 
@@ -423,6 +455,8 @@ def build_evidence_record(
         "id": calc_id,
         "kind": kind,
         "label": label,
+        "executedCase": executed_case,
+        "assistantBasisNote": assistant_basis_note,
         "sourceRevision": rev,
         "targetId": wall["contact"]["id"],
         "targetName": wall["contact"]["name"],
@@ -588,13 +622,29 @@ def _inspect_wall_tool(
     return True, payload, f"Inspected {wall['model_name']} summary"
 
 
+def _clean_basis_note(raw: Any) -> str | None:
+    """Extract optional bounded display metadata; fall back to None if malformed (B5)."""
+    if not isinstance(raw, str):
+        return None
+    cleaned = " ".join(raw.split()).strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > MAX_BASIS_NOTE_CHARS:
+        return cleaned[: MAX_BASIS_NOTE_CHARS - 1].rstrip() + "…"
+    return cleaned
+
+
 def _compare_joint_tool(
     wall: dict[str, Any],
     arguments: dict[str, Any],
     calc_id_factory: Callable[[], str],
 ) -> tuple[bool, dict[str, Any], dict[str, Any] | None, str]:
+    # Strip optional display-only basis_note before strict numerical dispatch (B5).
+    raw_basis_note = arguments.get("basis_note")
+    basis_note = _clean_basis_note(raw_basis_note)
+    numeric_args = {k: v for k, v in arguments.items() if k != "basis_note"}
     allowed_keys = {"h_W_m2K", "joint_id"}
-    extra = set(arguments) - allowed_keys
+    extra = set(numeric_args) - allowed_keys
     if extra:
         return (
             False,
@@ -603,7 +653,7 @@ def _compare_joint_tool(
             "rejected",
         )
 
-    joint_id = arguments.get("joint_id")
+    joint_id = numeric_args.get("joint_id")
     if joint_id is not None:
         if not isinstance(joint_id, str) or joint_id.strip() != wall["contact"]["id"]:
             return (
@@ -627,12 +677,19 @@ def _compare_joint_tool(
             "error",
         )
 
-    if "h_W_m2K" not in arguments:
+    if "h_W_m2K" not in numeric_args:
         calc_id = calc_id_factory()
-        ev = build_evidence_record(wall, calc_id=calc_id, primary=base_calc, baseline=None)
+        ev = build_evidence_record(
+            wall,
+            calc_id=calc_id,
+            primary=base_calc,
+            baseline=None,
+            assistant_basis_note=basis_note,
+        )
         result = {
             "calculation_id": calc_id,
             "mode": "baseline_only",
+            "executed_case": ev["executedCase"],
             "model_basis": "1D steady series conduction (no FEM solve; source model unchanged)",
             "units": "SI (m, K, W)",
             "source_revision": wall["source_revision"],
@@ -641,7 +698,7 @@ def _compare_joint_tool(
         }
         return True, result, ev, f"Baseline 1D estimate ({base_calc['Q_W']:.2f} W)"
 
-    raw_h = arguments["h_W_m2K"]
+    raw_h = numeric_args["h_W_m2K"]
     if raw_h is None or isinstance(raw_h, bool) or not _is_finite_num(raw_h):
         return (
             False,
@@ -680,11 +737,13 @@ def _compare_joint_tool(
         calc_id=calc_id,
         primary=trial_calc,
         baseline=None if is_same_as_base else base_calc,
+        assistant_basis_note=basis_note,
     )
     pct_q = ((trial_calc["Q_W"] - base_calc["Q_W"]) / base_calc["Q_W"]) * 100.0
     result = {
         "calculation_id": calc_id,
         "mode": "baseline_only" if is_same_as_base else "hypothetical_comparison",
+        "executed_case": ev["executedCase"],
         "model_basis": "1D steady series conduction (no FEM solve; source model unchanged)",
         "units": "SI (m, K, W)",
         "source_revision": wall["source_revision"],

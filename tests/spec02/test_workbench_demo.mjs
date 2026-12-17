@@ -26,6 +26,7 @@ import {
   updateDraftConductance,
   validateConductanceInput,
 } from "../../web/workbench/assistant_demo.js";
+import { renderSafeMarkdown } from "../../web/workbench/markdown.js";
 import {
   buildActivityModalContent,
   buildMethodModalContent,
@@ -977,3 +978,259 @@ test("2B.1: Live settings, Activity observability, and truncation diagnostics di
   assert.ok(actModal.html.includes("Unknown"));
   assert.ok(actModal.html.includes("Input: 200 · Output: 120 / 4,096 (2.9%)"));
 });
+
+test("2B.2 B1: safe Markdown renderer formats tables/lists/code and blocks HTML, links, images, and UI actions", () => {
+  const md = [
+    "### Baseline wall summary",
+    "",
+    "Heat rate is **333.33 W** using `Q = ΔT / R_total` (*1D steady*).",
+    "",
+    "| Case | Heat rate | Joint temperature drop |",
+    "| --- | ---: | ---: |",
+    "| Source wall | 333.33 W | 33.33 K |",
+    "| Double HotSlab (derived) | 250.00 W | 25.00 K |",
+    "| Equivalent h = 500 trial | 250.00 W | 50.00 K |",
+    "",
+    "- First item with **bold**",
+    "- Second item with `h = 500 W/(m²·K)`",
+    "",
+    "1. Ordered one",
+    "2. Ordered two",
+  ].join("\n");
+
+  const html = renderSafeMarkdown(md);
+  assert.ok(html.includes('<h5 class="md-h md-h3">Baseline wall summary</h5>'));
+  assert.ok(html.includes("<strong>333.33 W</strong>"));
+  assert.ok(html.includes("<code>Q = ΔT / R_total</code>"));
+  assert.ok(html.includes("<em>1D steady</em>"));
+  assert.ok(html.includes('<div class="md-table-wrap"><table class="md-table">'));
+  assert.ok(html.includes("<td>Double HotSlab (derived)</td>"));
+  assert.ok(html.includes('<ul class="md-list">'));
+  assert.ok(html.includes('<ol class="md-list">'));
+
+  // Hostile HTML / XSS / active link / image / UI button injection
+  const hostile = [
+    '<script>alert("xss")</script>',
+    '<img src="https://evil.example/x.png" onerror="alert(1)">',
+    '<a href="javascript:alert(1)">click</a>',
+    '[External link](https://evil.example/phish)',
+    '![Remote image](https://evil.example/pic.png)',
+    '<button data-action="open-method" data-calc-id="x">Spoofed</button>',
+  ].join("\n\n");
+  const safeHtml = renderSafeMarkdown(hostile);
+  assert.ok(!/<script\b/i.test(safeHtml), "must not emit <script>");
+  assert.ok(!/<img\b/i.test(safeHtml), "must not emit <img>");
+  assert.ok(!/<a\b/i.test(safeHtml), "must not emit active <a> links");
+  assert.ok(!/<button\b/i.test(safeHtml), "must not emit <button>");
+  assert.ok(!/<[^>]*\bonerror=/i.test(safeHtml), "must not emit event handler attributes");
+  assert.ok(!/<[^>]*\bdata-action=/i.test(safeHtml), "must not emit Workbench UI attributes");
+  assert.ok(safeHtml.includes("&lt;script&gt;"));
+  assert.ok(safeHtml.includes("External link"));
+  assert.ok(safeHtml.includes("[image omitted: Remote image]"));
+
+  // Truncated / unclosed Markdown degrades safely without throwing
+  const truncated = "### Partial\n\n| A | B |\n| --- | --- |\n| 1 | **unclosed `code\n```js\nconst x = 1;";
+  const truncHtml = renderSafeMarkdown(truncated);
+  assert.ok(truncHtml.includes("Partial"));
+  assert.ok(truncHtml.includes("const x = 1;"));
+});
+
+test("2B.2 B3-B7: grouped Activity modal, recovery badge, basis attribution, and Input context render accurately", () => {
+  const snap = makeWallSnapshot();
+  const mRef = extractAnalyticalModel(snap);
+  const c500 = compute1DConduction(mRef, 500);
+  const cBase = compute1DConduction(mRef, 1000);
+  const equivCalc = {
+    id: "live-calc-500",
+    kind: "comparison",
+    label: "Hypothetical 1D steady estimate (r6: h = 1,000 → 500 W/(m²·K))",
+    executedCase: "ThermalFEA · Joint trial only · h = 500 W/(m²·K) · Both slabs 10 mm",
+    assistantBasisNote:
+      "Used h = 500 W/(m²·K) to verify total wall R = 0.40 K/W and Q = 250 W for doubled HotSlab; joint drop is 25 K for the thicker slab vs. 50 K in this joint trial.",
+    sourceRevision: 6,
+    pctHeatRate: -25.0,
+    inputs: {
+      leftPart: mRef.leftPart,
+      rightPart: mRef.rightPart,
+      contactName: mRef.contact.name,
+      area_m2: mRef.area_m2,
+      height_m: mRef.height_m,
+      depth_m: mRef.depth_m,
+      T_left_K: mRef.T_left_K,
+      T_right_K: mRef.T_right_K,
+      T_hot_K: mRef.T_hot_K,
+      T_cold_K: mRef.T_cold_K,
+      uncoveredCount: 0,
+      uncoveredEdgeGroups: 0,
+    },
+    assumptions: { hasUnassignedEdge: false, boundaryBasis: "Explicit adiabatic." },
+    primary: c500,
+    baseline: cBase,
+  };
+
+  // B5: Method modal & literal executed case + Joint temperature drop + assistant attribution
+  const methodModal = buildMethodModalContent(snap, null, "K", equivCalc);
+  assert.ok(methodModal.html.includes("ThermalFEA · Joint trial only · h = 500 W/(m²·K) · Both slabs 10 mm"));
+  assert.ok(methodModal.html.includes("Assistant-stated applicability:"));
+  assert.ok(methodModal.html.includes("Joint temperature drop"));
+  assert.ok(methodModal.html.includes("50.00 K"));
+
+  const trace = {
+    request_id: "req-2b2-1",
+    question: "Can you verify that 250 W result with ThermalFEA's tool?",
+    attached_object: null,
+    sample_key: "wall",
+    model_name: "Reference wall",
+    source_revision: 6,
+    models_reported: ["offline-fixture/simulated-openrouter"],
+    status: "answer_ready",
+    termination: "stop",
+    error: null,
+    limit_notice: null,
+    incomplete: false,
+    limits: { max_provider_calls: 3, max_tool_calls: 4 },
+    counts: {
+      provider_calls: 3,
+      tool_attempts: 4,
+      tool_succeeded: 3,
+      tool_rejected: 1,
+      tool_skipped: 0,
+    },
+    summary: {
+      provider_time_ms: 22280.0,
+      tool_time_ms: 4.5,
+      question_elapsed_ms: 22290.0,
+      prompt_tokens: 7145,
+      prompt_tokens_calls: 3,
+      completion_tokens: 1290,
+      completion_tokens_calls: 3,
+      reasoning_tokens: 112,
+      reasoning_tokens_calls: 1,
+      non_reasoning_completion_tokens: 42,
+      non_reasoning_calls: 1,
+      cost_usd: 0.0058,
+      cost_known_calls: 3,
+      cost_complete: true,
+      cost_approximate: true,
+    },
+    cumulative_input_context: {
+      total_bytes: 12000,
+      reported_prompt_tokens: 7145,
+      note: "Cumulative input processed across 3 provider call(s). Repeated context counts on each call where sent; this is not context-window occupancy.",
+      categories: [
+        { key: "system_instructions", label: "System instructions", bytes: 3000, share_pct: 25.0, estimated_tokens: 1786 },
+        { key: "current_tool_results", label: "Current tool results", bytes: 4500, share_pct: 37.5, estimated_tokens: 2679 },
+      ],
+    },
+    invocations: [
+      {
+        invocation_index: 1,
+        model: "offline-fixture/simulated-openrouter",
+        finish_reason: "tool_calls",
+        elapsed_ms: 4100.0,
+        prompt_tokens: 1488,
+        completion_tokens: 154,
+        reasoning_tokens: 112,
+        non_reasoning_completion_tokens: 42,
+        max_output_tokens: 4096,
+        output_utilization_pct: 3.8,
+        cost_usd: 0.0009,
+        input_context: {
+          reported_prompt_tokens: 1488,
+          total_bytes: 4000,
+          method_note: "Estimated share by serialized UTF-8 byte size.",
+          categories: [
+            {
+              key: "system_instructions",
+              label: "System instructions",
+              bytes: 1000,
+              share_pct: 25.0,
+              estimated_tokens: 372,
+              description: "Hidden prompt omitted.",
+              preview: null,
+              preview_omitted: true,
+            },
+            {
+              key: "current_question",
+              label: "Current question",
+              bytes: 200,
+              share_pct: 5.0,
+              estimated_tokens: 74,
+              description: "Engineer question",
+              preview: "Can you verify that 250 W result?",
+              preview_omitted: false,
+            },
+          ],
+        },
+        tool_attempts: [
+          {
+            attempt_index: 2,
+            invocation_index: 1,
+            tool: "compare_joint",
+            status: "rejected",
+            ok: false,
+            elapsed_ms: 0.5,
+            summary: "Unknown joint_id",
+            submitted_args: { joint_id: "r6" },
+            omitted_args: ["h_W_m2K", "basis_note"],
+            unknown_keys: [],
+            result_lines: ["Validation error: Unknown joint_id 'r6'."],
+            result_preview: '{"ok": false}',
+            calculation_id: null,
+            recovery: {
+              status: "corrected",
+              by_attempt_index: 3,
+              summary: "Followed by valid call #3 (joint_id: 'r6' → 'c_joint').",
+            },
+          },
+          {
+            attempt_index: 4,
+            invocation_index: 1,
+            tool: "compare_joint",
+            status: "ok",
+            ok: true,
+            elapsed_ms: 1.2,
+            summary: "Joint trial h = 500",
+            submitted_args: { joint_id: "c_joint", h_W_m2K: 500 },
+            omitted_args: [],
+            unknown_keys: [],
+            result_lines: ["Heat rate: 250.00 W", "Joint temperature drop: 50.00 K"],
+            result_preview: '{"ok": true}',
+            calculation_id: "live-calc-500",
+            recovery: null,
+          },
+        ],
+      },
+    ],
+  };
+
+  const actModal = buildActivityModalContent(null, snap, {
+    assistantMode: "live",
+    focusRequestId: "req-2b2-1",
+    liveStatus: {
+      config: { is_fixture: true, max_provider_calls_per_ask: 3, max_tool_calls_per_ask: 4 },
+      spending: { spent_usd: 0.01, provider_calls: 5, prompt_tokens: 9000, completion_tokens: 1500 },
+    },
+    liveSession: {
+      isFixture: true,
+      traces: [trace],
+      activity: [],
+    },
+  });
+
+  // B3/B4/B6/B7 checks on grouped Activity modal HTML
+  assert.ok(actModal.html.includes("Current conversation:"));
+  assert.ok(actModal.html.includes("Cumulative server total"));
+  assert.ok(actModal.html.includes("3/3 model calls"));
+  assert.ok(actModal.html.includes("4/4 tool attempts"));
+  assert.ok(actModal.html.includes("1 rejected"));
+  assert.ok(actModal.html.includes("22.28 s provider time"));
+  assert.ok(actModal.html.includes("≈ $0.0058"));
+  assert.ok(actModal.html.includes("112 reported (1 of 3 calls)"));
+  assert.ok(actModal.html.includes("Followed by valid call #3"));
+  assert.ok(actModal.html.includes("Omitted defaults:"));
+  assert.ok(actModal.html.includes('data-calc-id="live-calc-500"'));
+  assert.ok(actModal.html.includes("Omitted — Hidden prompt omitted."));
+  assert.ok(actModal.html.includes("not context-window occupancy"));
+});
+

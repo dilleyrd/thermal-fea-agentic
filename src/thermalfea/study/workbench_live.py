@@ -38,6 +38,11 @@ from .workbench_analytical import (
     run_read_only_tool,
     summarize_attached_object,
 )
+from .workbench_trace import (
+    build_sanitized_tool_attempt,
+    estimate_input_context,
+    summarize_question_trace,
+)
 
 MAX_PROVIDER_CALLS_PER_ASK = 3
 MAX_TOOL_CALLS_PER_ASK = 4
@@ -67,6 +72,12 @@ clearly that no boundary condition was assigned there and that the 1D steady est
 zero flux, distinct from explicitly assigned insulation.
 6. Keep explanations brief and clear. ThermalFEA displays the authoritative numeric table from \
 tool outputs; focus on explaining the physical mechanism and assumptions in plain language.
+7. When the engineer asks about a change that compare_joint cannot model directly, distinguish \
+(a) the requested change, (b) what ThermalFEA actually calculated, (c) which quantities transfer \
+and which do not (for example, total resistance vs. joint temperature drop), (d) assumptions, \
+and (e) any independently derived values. If you run an equivalent joint trial, optionally pass \
+a short basis_note describing how it relates to the question. Use simple Markdown tables when \
+comparing cases.
 """
 
 
@@ -207,6 +218,8 @@ class LiveWorkbenchController:
         transport: HttpTransport = stdlib_https_transport,
         timeout_s: float = DEFAULT_TIMEOUT_S,
         max_output_tokens: int | None = None,
+        max_provider_calls: int | None = None,
+        max_tool_calls: int | None = None,
     ) -> None:
         self._config = config
         self._cache = snapshot_cache
@@ -216,6 +229,16 @@ class LiveWorkbenchController:
             int(max_output_tokens)
             if max_output_tokens is not None
             else int(config.max_output_tokens)
+        )
+        self._max_provider_calls = (
+            int(max_provider_calls)
+            if max_provider_calls is not None
+            else int(config.max_provider_calls_per_ask)
+        )
+        self._max_tool_calls = (
+            int(max_tool_calls)
+            if max_tool_calls is not None
+            else int(config.max_tool_calls_per_ask)
         )
         self._lock = threading.Lock()
         self._conv: _Conversation | None = None
@@ -428,22 +451,23 @@ class LiveWorkbenchController:
         snapshot: dict[str, Any],
         question: str,
         attached_object_id: str | None,
-    ) -> tuple[str, dict[str, Any] | None]:
+    ) -> tuple[str, str, dict[str, Any] | None, str]:
         rev = wall.get("source_revision")
         rev_tag = f"r{rev}" if rev is not None else "baseline"
-        header = (
+        eng_header = (
             f"Active wall: {wall['model_name']} "
             f"(sample={wall['sample_key']}, source={rev_tag})."
         )
         attached_info: dict[str, Any] | None = None
+        attached_json = ""
+        header = eng_header
         if attached_object_id:
             attached_info = summarize_attached_object(snapshot, attached_object_id)
             if attached_info is not None:
-                header += (
-                    "\nUser explicitly attached this object: "
-                    + json.dumps(attached_info, allow_nan=False)
-                )
-        return f"{header}\n\nEngineer question: {question}", attached_info
+                attached_json = json.dumps(attached_info, allow_nan=False)
+                header += "\nUser explicitly attached this object: " + attached_json
+        prompt = f"{header}\n\nEngineer question: {question}"
+        return prompt, eng_header, attached_info, attached_json
 
     def ask(
         self,
@@ -539,7 +563,8 @@ class LiveWorkbenchController:
             model_id = conv.model
             api_key = self._config.api_key or ""
 
-        user_prompt, attached_info = self._build_user_prompt(
+        t_ask0 = time.monotonic()
+        user_prompt, eng_header, attached_info, attached_json = self._build_user_prompt(
             entry.wall, entry.snapshot, q_clean, attached_object_id
         )
         turn_messages: list[dict[str, Any]] = [{"role": "system", "content": WALL_SYSTEM_PROMPT}]
@@ -550,6 +575,10 @@ class LiveWorkbenchController:
         turn_messages.append(user_msg)
 
         activity: list[dict[str, Any]] = []
+        invocations: list[dict[str, Any]] = []
+        attempts: list[dict[str, Any]] = []
+        inter_asst_msgs: list[dict[str, Any]] = []
+        inter_tool_msgs: list[dict[str, Any]] = []
         calculations: list[dict[str, Any]] = []
         turn_prompt_tokens = 0
         turn_completion_tokens = 0
@@ -571,59 +600,115 @@ class LiveWorkbenchController:
         def _last_calc_id() -> str | None:
             return calculations[-1]["id"] if calculations else None
 
+        def _build_trace(
+            *,
+            status_val: str,
+            termination_val: str | None = None,
+            err_msg: str | None = None,
+            incomplete_val: bool = False,
+            limit_note: str | None = None,
+        ) -> dict[str, Any]:
+            return summarize_question_trace(
+                request_id=request_id,
+                question=q_clean,
+                attached_object=attached_info,
+                wall=entry.wall,
+                status=status_val,
+                termination=termination_val,
+                error_message=err_msg,
+                incomplete=incomplete_val,
+                question_elapsed_ms=(time.monotonic() - t_ask0) * 1000.0,
+                max_provider_calls=self._max_provider_calls,
+                max_tool_calls=self._max_tool_calls,
+                invocations=invocations,
+                attempts=attempts,
+                limit_notice=limit_note,
+            )
+
         try:
-            while provider_calls_used < MAX_PROVIDER_CALLS_PER_ASK:
+            while provider_calls_used < self._max_provider_calls:
                 if cancel_ev.is_set():
                     with self._lock:
-                        return 200, {
-                            "ok": False,
-                            "status": "stopped",
-                            "request_id": request_id,
-                            "conversation_id": conversation_id,
-                            "text": "Stopped before completing the request.",
-                            "calculations": calculations,
-                            "active_calculation_id": _last_calc_id(),
-                            "activity": activity,
-                            "model": actual_model,
-                            "spending": self._spending_dict_locked(),
-                        }
+                        spending = self._spending_dict_locked()
+                    return 200, {
+                        "ok": False,
+                        "status": "stopped",
+                        "request_id": request_id,
+                        "conversation_id": conversation_id,
+                        "text": "Stopped before completing the request.",
+                        "calculations": calculations,
+                        "active_calculation_id": _last_calc_id(),
+                        "activity": activity,
+                        "trace": _build_trace(
+                            status_val="stopped",
+                            termination_val="stopped",
+                            incomplete_val=True,
+                        ),
+                        "model": actual_model,
+                        "spending": spending,
+                    }
 
                 # Re-check spending allowance before EACH provider call (B6)
                 with self._lock:
                     if self._unknown_charge:
+                        spending = self._spending_dict_locked()
+                        err_text = "Stopped: an earlier provider call returned an unknown charge."
                         return 402, {
                             "error_code": "unknown_charge",
-                            "error": (
-                                "Stopped: an earlier provider call returned an unknown charge."
-                            ),
+                            "error": err_text,
                             "calculations": calculations,
                             "active_calculation_id": _last_calc_id(),
                             "activity": activity,
-                            "spending": self._spending_dict_locked(),
+                            "trace": _build_trace(
+                                status_val="error",
+                                termination_val="unknown_charge",
+                                err_msg=err_text,
+                                incomplete_val=True,
+                            ),
+                            "spending": spending,
                         }
                     if self._config.max_usd is not None and self._spent_usd >= self._config.max_usd:
+                        spending = self._spending_dict_locked()
+                        err_text = f"Server spending limit (${self._config.max_usd:.2f}) reached."
                         return 402, {
                             "error_code": "budget_exhausted",
-                            "error": (
-                                f"Server spending limit (${self._config.max_usd:.2f}) reached."
-                            ),
+                            "error": err_text,
                             "calculations": calculations,
                             "active_calculation_id": _last_calc_id(),
                             "activity": activity,
-                            "spending": self._spending_dict_locked(),
+                            "trace": _build_trace(
+                                status_val="error",
+                                termination_val="budget_exhausted",
+                                err_msg=err_text,
+                                incomplete_val=True,
+                            ),
+                            "spending": spending,
                         }
                     if self._key_remaining_usd is not None and self._key_remaining_usd <= 0.0:
+                        spending = self._spending_dict_locked()
+                        err_text = "OpenRouter key spending limit reached."
                         return 402, {
                             "error_code": "key_exhausted",
-                            "error": "OpenRouter key spending limit reached.",
+                            "error": err_text,
                             "calculations": calculations,
                             "active_calculation_id": _last_calc_id(),
                             "activity": activity,
-                            "spending": self._spending_dict_locked(),
+                            "trace": _build_trace(
+                                status_val="error",
+                                termination_val="key_exhausted",
+                                err_msg=err_text,
+                                incomplete_val=True,
+                            ),
+                            "spending": spending,
                         }
                     self._in_provider_call = True
 
                 provider_calls_used += 1
+                inv_idx = provider_calls_used
+                # Snapshot exact intermediate messages sent on THIS invocation (never later ones!)
+                sent_inter_asst = list(inter_asst_msgs)
+                sent_inter_tool = list(inter_tool_msgs)
+                t_call0 = time.monotonic()
                 try:
                     turn = chat_completion(
                         api_key,
@@ -636,6 +721,36 @@ class LiveWorkbenchController:
                         transport=self._transport,
                     )
                 except OpenRouterError as exc:
+                    err_ms = round((time.monotonic() - t_call0) * 1000.0, 1)
+                    err_ctx = estimate_input_context(
+                        system_prompt_text=WALL_SYSTEM_PROMPT,
+                        tool_schemas=TOOL_SCHEMAS,
+                        engineering_header=eng_header,
+                        attached_object=attached_info,
+                        attached_json=attached_json,
+                        history_exchanges=history_copy,
+                        current_question=q_clean,
+                        intermediate_assistant_messages=sent_inter_asst,
+                        intermediate_tool_messages=sent_inter_tool,
+                        reported_prompt_tokens=None,
+                        api_key=api_key,
+                    )
+                    invocations.append({
+                        "invocation_index": inv_idx,
+                        "model": actual_model,
+                        "description": f"Provider call failed ({exc.code})",
+                        "finish_reason": exc.code,
+                        "outcome": exc.code,
+                        "elapsed_ms": err_ms,
+                        "prompt_tokens": None,
+                        "completion_tokens": None,
+                        "reasoning_tokens": None,
+                        "non_reasoning_completion_tokens": None,
+                        "max_output_tokens": self._max_output_tokens,
+                        "output_utilization_pct": None,
+                        "cost_usd": None,
+                        "input_context": err_ctx,
+                    })
                     with self._lock:
                         self._in_provider_call = False
                         self._provider_calls_total += 1
@@ -652,8 +767,14 @@ class LiveWorkbenchController:
                         "error": str(exc),
                         "request_id": request_id,
                         "calculations": calculations,
-                        "active_calculation_id": calculations[-1]["id"] if calculations else None,
+                        "active_calculation_id": _last_calc_id(),
                         "activity": activity,
+                        "trace": _build_trace(
+                            status_val="error",
+                            termination_val=exc.code,
+                            err_msg=str(exc),
+                            incomplete_val=True,
+                        ),
                         "spending": spending,
                     }
                 finally:
@@ -701,8 +822,22 @@ class LiveWorkbenchController:
                             turn_cost_usd += turn.cost_usd
 
                 finish_reason = (turn.finish_reason or "").strip().lower()
-                activity.append({
+                call_input_ctx = estimate_input_context(
+                    system_prompt_text=WALL_SYSTEM_PROMPT,
+                    tool_schemas=TOOL_SCHEMAS,
+                    engineering_header=eng_header,
+                    attached_object=attached_info,
+                    attached_json=attached_json,
+                    history_exchanges=history_copy,
+                    current_question=q_clean,
+                    intermediate_assistant_messages=sent_inter_asst,
+                    intermediate_tool_messages=sent_inter_tool,
+                    reported_prompt_tokens=pt,
+                    api_key=api_key,
+                )
+                inv_entry = {
                     "kind": "provider",
+                    "invocation_index": inv_idx,
                     "model": actual_model,
                     "description": (
                         f"Requested {len(turn.tool_calls)} tool call(s)"
@@ -719,29 +854,38 @@ class LiveWorkbenchController:
                     "max_output_tokens": self._max_output_tokens,
                     "output_utilization_pct": util_pct,
                     "cost_usd": turn.cost_usd,
-                })
+                    "input_context": call_input_ctx,
+                }
+                invocations.append(inv_entry)
+                activity.append({k: v for k, v in inv_entry.items() if k != "input_context"})
 
                 # Check cancellation right after provider call returns
                 if cancel_ev.is_set():
                     with self._lock:
-                        return 200, {
-                            "ok": False,
-                            "status": "stopped",
-                            "request_id": request_id,
-                            "conversation_id": conversation_id,
-                            "text": "Stopped; late provider reply was discarded.",
-                            "calculations": calculations,
-                            "active_calculation_id": _last_calc_id(),
-                            "activity": activity,
-                            "model": actual_model,
-                            "usage": {
-                                "prompt_tokens": turn_prompt_tokens,
-                                "completion_tokens": turn_completion_tokens,
-                                "cost_usd": turn_cost_usd,
-                                "elapsed_ms": round(turn_elapsed_s * 1000.0, 1),
-                            },
-                            "spending": self._spending_dict_locked(),
-                        }
+                        spending = self._spending_dict_locked()
+                    return 200, {
+                        "ok": False,
+                        "status": "stopped",
+                        "request_id": request_id,
+                        "conversation_id": conversation_id,
+                        "text": "Stopped; late provider reply was discarded.",
+                        "calculations": calculations,
+                        "active_calculation_id": _last_calc_id(),
+                        "activity": activity,
+                        "trace": _build_trace(
+                            status_val="stopped",
+                            termination_val="stopped",
+                            incomplete_val=True,
+                        ),
+                        "model": actual_model,
+                        "usage": {
+                            "prompt_tokens": turn_prompt_tokens,
+                            "completion_tokens": turn_completion_tokens,
+                            "cost_usd": turn_cost_usd,
+                            "elapsed_ms": round(turn_elapsed_s * 1000.0, 1),
+                        },
+                        "spending": spending,
+                    }
 
                 usage_summary = {
                     "prompt_tokens": turn_prompt_tokens,
@@ -757,42 +901,51 @@ class LiveWorkbenchController:
                 # WB-11: Explicitly distinguish refusal, provider error, truncation, and success.
                 if finish_reason in ("content_filter", "refusal"):
                     with self._lock:
-                        return 200, {
-                            "ok": False,
-                            "status": "refusal",
-                            "termination": finish_reason,
-                            "error_code": "provider_refusal",
-                            "error": "The provider declined or filtered this response.",
-                            "text": (
-                                "Partial result: ThermalFEA completed the analytical calculation "
-                                "before the provider declined to continue."
-                                if calculations
-                                else ""
-                            ),
-                            "request_id": request_id,
-                            "conversation_id": conversation_id,
-                            "calculations": calculations,
-                            "has_new_calculation": bool(calculations),
-                            "active_calculation_id": _last_calc_id(),
-                            "activity": activity,
-                            "model": actual_model,
-                            "usage": usage_summary,
-                            "spending": self._spending_dict_locked(),
-                        }
+                        spending = self._spending_dict_locked()
+                    err_text = "The provider declined or filtered this response."
+                    return 200, {
+                        "ok": False,
+                        "status": "refusal",
+                        "termination": finish_reason,
+                        "error_code": "provider_refusal",
+                        "error": err_text,
+                        "text": (
+                            "Partial result: ThermalFEA completed the analytical calculation "
+                            "before the provider declined to continue."
+                            if calculations
+                            else ""
+                        ),
+                        "request_id": request_id,
+                        "conversation_id": conversation_id,
+                        "calculations": calculations,
+                        "has_new_calculation": bool(calculations),
+                        "active_calculation_id": _last_calc_id(),
+                        "activity": activity,
+                        "trace": _build_trace(
+                            status_val="refusal",
+                            termination_val=finish_reason,
+                            err_msg=err_text,
+                            incomplete_val=True,
+                        ),
+                        "model": actual_model,
+                        "usage": usage_summary,
+                        "spending": spending,
+                    }
 
                 if finish_reason == "error" or turn.choice_error:
                     with self._lock:
                         spending = self._spending_dict_locked()
                     if calculations:
+                        err_text = (
+                            "OpenRouter terminated generation with a provider error; "
+                            "preserving ThermalFEA's completed calculation."
+                        )
                         return 200, {
                             "ok": True,
                             "status": "partial",
                             "termination": "error",
                             "error_code": "provider_finish_error",
-                            "error": (
-                                "OpenRouter terminated generation with a provider error; "
-                                "preserving ThermalFEA's completed calculation."
-                            ),
+                            "error": err_text,
                             "text": (
                                 "Partial result: ThermalFEA completed the analytical calculation, "
                                 "but OpenRouter terminated generation with a provider error."
@@ -804,22 +957,35 @@ class LiveWorkbenchController:
                             "has_new_calculation": True,
                             "active_calculation_id": _last_calc_id(),
                             "activity": activity,
+                            "trace": _build_trace(
+                                status_val="partial",
+                                termination_val="error",
+                                err_msg=err_text,
+                                incomplete_val=True,
+                            ),
                             "model": actual_model,
                             "usage": usage_summary,
                             "spending": spending,
                         }
+                    err_text = "OpenRouter terminated generation with a provider error."
                     return 502, {
                         "ok": False,
                         "status": "error",
                         "termination": "error",
                         "error_code": "provider_finish_error",
-                        "error": "OpenRouter terminated generation with a provider error.",
+                        "error": err_text,
                         "request_id": request_id,
                         "conversation_id": conversation_id,
                         "calculations": [],
                         "has_new_calculation": False,
                         "active_calculation_id": None,
                         "activity": activity,
+                        "trace": _build_trace(
+                            status_val="error",
+                            termination_val="error",
+                            err_msg=err_text,
+                            incomplete_val=True,
+                        ),
                         "model": actual_model,
                         "usage": usage_summary,
                         "spending": spending,
@@ -869,6 +1035,12 @@ class LiveWorkbenchController:
                         "has_new_calculation": bool(calculations),
                         "active_calculation_id": _last_calc_id(),
                         "activity": activity,
+                        "trace": _build_trace(
+                            status_val="partial",
+                            termination_val="length",
+                            incomplete_val=True,
+                            limit_note=trunc_notice,
+                        ),
                         "model": actual_model,
                         "usage": usage_summary,
                         "spending": spending,
@@ -898,20 +1070,32 @@ class LiveWorkbenchController:
                                 "has_new_calculation": bool(calculations),
                                 "active_calculation_id": _last_calc_id(),
                                 "activity": activity,
+                                "trace": _build_trace(
+                                    status_val="partial",
+                                    termination_val=finish_reason,
+                                    incomplete_val=True,
+                                ),
                                 "model": actual_model,
                                 "usage": usage_summary,
                                 "spending": spending,
                             }
+                        err_text = (
+                            f"OpenRouter stopped unexpectedly (finish_reason={finish_reason})."
+                        )
                         return 502, {
                             "ok": False,
                             "status": "error",
                             "termination": finish_reason,
                             "error_code": "unexpected_termination",
-                            "error": (
-                                f"OpenRouter stopped unexpectedly (finish_reason={finish_reason})."
-                            ),
+                            "error": err_text,
                             "request_id": request_id,
                             "activity": activity,
+                            "trace": _build_trace(
+                                status_val="error",
+                                termination_val=finish_reason,
+                                err_msg=err_text,
+                                incomplete_val=True,
+                            ),
                             "spending": spending,
                         }
 
@@ -924,18 +1108,24 @@ class LiveWorkbenchController:
                         status_word = "partial"
                     elif not final_text:
                         with self._lock:
-                            return 502, {
-                                "ok": False,
-                                "status": "error",
-                                "termination": finish_reason or "stop",
-                                "error_code": "empty_response",
-                                "error": (
-                                    "OpenRouter returned an empty response with no tool results."
-                                ),
-                                "request_id": request_id,
-                                "activity": activity,
-                                "spending": self._spending_dict_locked(),
-                            }
+                            spending = self._spending_dict_locked()
+                        err_text = "OpenRouter returned an empty response with no tool results."
+                        return 502, {
+                            "ok": False,
+                            "status": "error",
+                            "termination": finish_reason or "stop",
+                            "error_code": "empty_response",
+                            "error": err_text,
+                            "request_id": request_id,
+                            "activity": activity,
+                            "trace": _build_trace(
+                                status_val="error",
+                                termination_val=finish_reason or "stop",
+                                err_msg=err_text,
+                                incomplete_val=True,
+                            ),
+                            "spending": spending,
+                        }
                     else:
                         is_clarify = (not calculations) and ("?" in final_text)
                         status_word = "clarification_needed" if is_clarify else "answer_ready"
@@ -975,44 +1165,87 @@ class LiveWorkbenchController:
                         "has_new_calculation": bool(calculations),
                         "active_calculation_id": _last_calc_id(),
                         "activity": activity,
+                        "trace": _build_trace(
+                            status_val=status_word,
+                            termination_val=finish_reason or "stop",
+                            incomplete_val=(status_word == "partial"),
+                        ),
                         "model": actual_model,
                         "usage": usage_summary,
                         "spending": spending,
                     }
 
-                # Execute model-requested tool calls sequentially (B4)
+                # Execute model-requested tool calls sequentially (B2, B3, B4)
                 turn_messages.append(turn.assistant_message)
-                for tc in turn.tool_calls:
+                inter_asst_msgs.append(turn.assistant_message)
+                for tc_idx, tc in enumerate(turn.tool_calls):
                     if cancel_ev.is_set():
                         break
-                    if tool_calls_used >= MAX_TOOL_CALLS_PER_ASK:
+                    if tool_calls_used >= self._max_tool_calls:
+                        # Record skipped over-limit calls distinctly from executed attempts (B2)
+                        for sk_tc in turn.tool_calls[tc_idx:]:
+                            attempts.append(
+                                build_sanitized_tool_attempt(
+                                    attempt_index=len(attempts) + 1,
+                                    invocation_index=inv_idx,
+                                    call_id=sk_tc.call_id,
+                                    tool_name=sk_tc.name,
+                                    raw_arguments=sk_tc.arguments,
+                                    parse_error=sk_tc.parse_error,
+                                    status="skipped",
+                                    ok=False,
+                                    elapsed_ms=0.0,
+                                    target_desc=sk_tc.name,
+                                    summary=(
+                                        f"Skipped: per-question tool limit "
+                                        f"({self._max_tool_calls}) reached"
+                                    ),
+                                    tool_result={
+                                        "error": (
+                                            "Skipped without dispatch because the "
+                                            f"{self._max_tool_calls}-tool-attempt limit "
+                                            "was reached."
+                                        )
+                                    },
+                                    calculation_id=None,
+                                    api_key=api_key,
+                                )
+                            )
                         with self._lock:
                             spending = self._spending_dict_locked()
+                        limit_note = (
+                            f"Stopped at the per-question tool limit "
+                            f"({tool_calls_used} of {self._max_tool_calls} tool attempts used). "
+                            "Completed calculations were preserved. Ask a narrower follow-up or "
+                            "increase THERMALFEA_OPENROUTER_MAX_TOOL_CALLS_PER_ASK and restart."
+                        )
                         return 200, {
                             "ok": bool(calculations),
                             "status": "partial" if calculations else "error",
+                            "termination": "tool_limit_reached",
                             "error_code": "tool_limit_reached",
-                            "error": (
-                                f"Stopped after reaching the {MAX_TOOL_CALLS_PER_ASK}-tool-call "
-                                "limit for one question."
-                            ),
+                            "error": limit_note,
+                            "limit_notice": limit_note,
                             "text": (
-                                "Partial result: reached the per-question tool-call limit."
+                                f"Partial result: {limit_note}"
                                 if calculations
                                 else ""
                             ),
                             "request_id": request_id,
                             "conversation_id": conversation_id,
                             "calculations": calculations,
+                            "has_new_calculation": bool(calculations),
                             "active_calculation_id": _last_calc_id(),
                             "activity": activity,
+                            "trace": _build_trace(
+                                status_val="partial" if calculations else "error",
+                                termination_val="tool_limit_reached",
+                                err_msg=limit_note,
+                                incomplete_val=True,
+                                limit_note=limit_note,
+                            ),
                             "model": actual_model,
-                            "usage": {
-                                "prompt_tokens": turn_prompt_tokens,
-                                "completion_tokens": turn_completion_tokens,
-                                "cost_usd": turn_cost_usd,
-                                "elapsed_ms": round(turn_elapsed_s * 1000.0, 1),
-                            },
+                            "usage": usage_summary,
                             "spending": spending,
                         }
 
@@ -1034,7 +1267,26 @@ class LiveWorkbenchController:
                             tc.arguments,
                             calc_id_factory=_next_calc_id,
                         )
-                        if tc.name == "inspect_wall":
+                        if not ok:
+                            if tc.name == "inspect_wall":
+                                attempted_id = tc.arguments.get("object_id")
+                                target_desc = (
+                                    f"object_id={attempted_id!r}"
+                                    if attempted_id is not None
+                                    else entry.wall["model_name"]
+                                )
+                            elif tc.name == "compare_joint":
+                                attempted_jid = tc.arguments.get("joint_id")
+                                attempted_h = tc.arguments.get("h_W_m2K")
+                                parts_t: list[str] = []
+                                if attempted_jid is not None:
+                                    parts_t.append(f"joint_id={attempted_jid!r}")
+                                if attempted_h is not None:
+                                    parts_t.append(f"h={attempted_h!r}")
+                                target_desc = ", ".join(parts_t) or tc.name
+                            else:
+                                target_desc = tc.name
+                        elif tc.name == "inspect_wall":
                             target_desc = str(
                                 tc.arguments.get("object_id") or entry.wall["model_name"]
                             )
@@ -1046,41 +1298,76 @@ class LiveWorkbenchController:
                                 else "Joint (baseline)"
                             )
                     t_tool_ms = round((time.perf_counter() - t_tool0) * 1000.0, 2)
+                    calc_id = ev["id"] if (ok and ev is not None) else None
 
+                    att_record = build_sanitized_tool_attempt(
+                        attempt_index=tool_calls_used,
+                        invocation_index=inv_idx,
+                        call_id=tc.call_id,
+                        tool_name=tc.name,
+                        raw_arguments=tc.arguments,
+                        parse_error=tc.parse_error,
+                        status="ok" if ok else "rejected",
+                        ok=ok,
+                        elapsed_ms=t_tool_ms,
+                        target_desc=target_desc,
+                        summary=summary,
+                        tool_result=tool_result,
+                        calculation_id=calc_id,
+                        api_key=api_key,
+                    )
+                    attempts.append(att_record)
                     activity.append({
                         "kind": "tool",
+                        "invocation_index": inv_idx,
+                        "attempt_index": tool_calls_used,
                         "tool": tc.name,
                         "description": summary,
                         "target": target_desc,
                         "ok": ok,
                         "outcome": "ok" if ok else "rejected",
                         "elapsed_ms": t_tool_ms,
+                        "calculation_id": calc_id,
                     })
                     if ok and ev is not None:
                         calculations.append(ev)
 
-                    turn_messages.append({
+                    tool_wire_msg = {
                         "role": "tool",
                         "tool_call_id": tc.call_id,
                         "content": json.dumps(tool_result, allow_nan=False),
-                    })
+                    }
+                    turn_messages.append(tool_wire_msg)
+                    inter_tool_msgs.append(tool_wire_msg)
 
-            # Exhausted MAX_PROVIDER_CALLS_PER_ASK without final text
+            # Exhausted self._max_provider_calls without final text (B2)
             with self._lock:
                 spending = self._spending_dict_locked()
+            limit_note = (
+                f"Stopped at the per-question model-call limit "
+                f"({provider_calls_used} of {self._max_provider_calls} model calls used). "
+                "Completed calculations were preserved. Ask a follow-up or increase "
+                "THERMALFEA_OPENROUTER_MAX_PROVIDER_CALLS_PER_ASK and restart."
+            )
             if calculations:
                 return 200, {
                     "ok": True,
                     "status": "partial",
+                    "termination": "max_turns_reached",
+                    "limit_notice": limit_note,
                     "request_id": request_id,
                     "conversation_id": conversation_id,
-                    "text": (
-                        f"Partial result: reached the {MAX_PROVIDER_CALLS_PER_ASK}-turn "
-                        "provider limit after completing ThermalFEA's analytical calculation."
-                    ),
+                    "text": f"Partial result: {limit_note}",
                     "calculations": calculations,
+                    "has_new_calculation": True,
                     "active_calculation_id": calculations[-1]["id"],
                     "activity": activity,
+                    "trace": _build_trace(
+                        status_val="partial",
+                        termination_val="max_turns_reached",
+                        incomplete_val=True,
+                        limit_note=limit_note,
+                    ),
                     "model": actual_model,
                     "usage": {
                         "prompt_tokens": turn_prompt_tokens,
@@ -1093,13 +1380,19 @@ class LiveWorkbenchController:
             return 200, {
                 "ok": False,
                 "status": "error",
+                "termination": "max_turns_reached",
                 "error_code": "max_turns_reached",
-                "error": (
-                    f"Stopped after {MAX_PROVIDER_CALLS_PER_ASK} provider calls "
-                    "without a final answer."
-                ),
+                "error": limit_note,
+                "limit_notice": limit_note,
                 "request_id": request_id,
                 "activity": activity,
+                "trace": _build_trace(
+                    status_val="error",
+                    termination_val="max_turns_reached",
+                    err_msg=limit_note,
+                    incomplete_val=True,
+                    limit_note=limit_note,
+                ),
                 "spending": spending,
             }
         finally:
@@ -1181,6 +1474,9 @@ def make_offline_fixture_transport(*, delay_s: float = 0.0) -> HttpTransport:
         attached_id_match = re.search(r'"id":\s*"([^"]+)"', user_content)
         attached_id = attached_id_match.group(1) if attached_id_match else None
 
+        rev_match = re.search(r"source=(r\d+|baseline)", user_content)
+        source_rev_tag = rev_match.group(1) if rev_match else "r6"
+
         tool_results: list[dict[str, Any]] = []
         for m in messages[last_user_idx + 1:]:
             if m.get("role") == "tool":
@@ -1196,7 +1492,10 @@ def make_offline_fixture_transport(*, delay_s: float = 0.0) -> HttpTransport:
             "cost": 0.0004,
         }
 
-        def _reply_text(text: str) -> tuple[int, dict[str, str], bytes]:
+        def _reply_text(
+            text: str,
+            custom_usage: dict[str, Any] | None = None,
+        ) -> tuple[int, dict[str, str], bytes]:
             return _json_resp({
                 "id": f"gen-fixture-{cid}",
                 "model": model,
@@ -1205,11 +1504,12 @@ def make_offline_fixture_transport(*, delay_s: float = 0.0) -> HttpTransport:
                     "finish_reason": "stop",
                     "message": {"role": "assistant", "content": text},
                 }],
-                "usage": usage,
+                "usage": custom_usage or usage,
             })
 
         def _reply_tools(
             calls: list[tuple[str, dict[str, Any]]],
+            custom_usage: dict[str, Any] | None = None,
         ) -> tuple[int, dict[str, str], bytes]:
             wire = [
                 {
@@ -1227,8 +1527,166 @@ def make_offline_fixture_transport(*, delay_s: float = 0.0) -> HttpTransport:
                     "finish_reason": "tool_calls",
                     "message": {"role": "assistant", "content": None, "tool_calls": wire},
                 }],
-                "usage": usage,
+                "usage": custom_usage or usage,
             })
+
+        # 0A. 2B.2 Step 3: Independent verification of 250 W estimate (Section C recovery trace)
+        if "independently verify" in q_lower or (
+            "verify" in q_lower and "250" in q_lower and "tool" in q_lower
+        ):
+            # Call 1 (1,488 in / 154 out / 112 reasoning / $0.0009): inspect_wall + bad joint_id
+            if not tool_results:
+                return _reply_tools(
+                    [
+                        ("inspect_wall", {}),
+                        ("compare_joint", {"joint_id": source_rev_tag}),
+                    ],
+                    custom_usage={
+                        "prompt_tokens": 1488,
+                        "completion_tokens": 154,
+                        "total_tokens": 1642,
+                        "completion_tokens_details": {"reasoning_tokens": 112},
+                        "cost": 0.0009,
+                    },
+                )
+            wall_res = next((r for r in tool_results if r.get("scope") == "wall_summary"), None)
+            trial_res = next(
+                (r for r in tool_results if r.get("mode") == "hypothetical_comparison"),
+                None,
+            )
+            # Call 2 (2,305 in / 246 out / 145 reasoning / $0.0014): valid baseline + h=500 trial
+            if trial_res is None:
+                real_joint_id = str(((wall_res or {}).get("joint") or {}).get("id") or "")
+                return _reply_tools(
+                    [
+                        ("compare_joint", {"joint_id": real_joint_id}),
+                        (
+                            "compare_joint",
+                            {
+                                "joint_id": real_joint_id,
+                                "h_W_m2K": 500,
+                                "basis_note": (
+                                    "Equivalent total-resistance check: h = 500 W/(m²·K) on "
+                                    "unchanged 10 mm slabs reproduces R_total = 0.40 K/W and "
+                                    "Q = 250 W for a 20 mm HotSlab, but gives a 50 K joint "
+                                    "temperature drop instead of the 25 K drop for the thicker "
+                                    "slab."
+                                ),
+                            },
+                        ),
+                    ],
+                    custom_usage={
+                        "prompt_tokens": 2305,
+                        "completion_tokens": 246,
+                        "total_tokens": 2551,
+                        "completion_tokens_details": {"reasoning_tokens": 145},
+                        "cost": 0.0014,
+                    },
+                )
+            # Call 3 (3,352 in / 890 out / 230 reasoning / $0.0035): Markdown comparison
+            base = trial_res.get("baseline") or {}
+            hyp = trial_res.get("hypothetical") or {}
+            q_base = base.get("Q_W", 333.33)
+            q_hyp = hyp.get("Q_W", 250.0)
+            dt_base = base.get("dT_joint_K", 33.33)
+            dt_hyp = hyp.get("dT_joint_K", 50.0)
+            r_base = base.get("R_total_K_W", 0.30)
+            r_hyp = hyp.get("R_total_K_W", 0.40)
+            return _reply_text(
+                "### Equivalent total-resistance verification\n\n"
+                "ThermalFEA's read-only `compare_joint` tool cannot change slab thickness "
+                "directly, so I ran an **equivalent joint conductance trial** at "
+                "`h = 500 W/(m²·K)` on the unchanged **10 mm + 10 mm** wall. Adding "
+                "`0.10 K/W` at the joint reproduces the same total series resistance "
+                "(`R_total = 0.40 K/W`) as doubling `HotSlab` from `10 mm` to `20 mm`.\n\n"
+                "| Quantity | Source wall (tool baseline) | Double HotSlab 20 mm (derived) "
+                "| Equivalent joint trial h = 500 (tool) |\n"
+                "| --- | --- | --- | --- |\n"
+                "| HotSlab thickness | 10 mm | 20 mm (hypothetical) | 10 mm (unchanged) |\n"
+                "| Joint conductance `h` | 1,000 W/(m²·K) | 1,000 W/(m²·K) | 500 W/(m²·K) |\n"
+                f"| Total resistance `R` | {r_base:.2f} K/W | 0.40 K/W | {r_hyp:.2f} K/W |\n"
+                f"| Heat rate `Q` | {q_base:.2f} W | 250.00 W (-25.0%) | {q_hyp:.2f} W (-25.0%) |\n"
+                f"| Joint temperature drop | {dt_base:.2f} K | 25.00 K (derived) "
+                f"| {dt_hyp:.2f} K (tool) |\n"
+                "| Joint temperatures | 366.67 K → 333.33 K | 350.00 K → 325.00 K (derived) "
+                "| 375.00 K → 325.00 K (tool) |\n\n"
+                "**What transfers vs. what does not:**\n"
+                "- **Transfers:** Total wall resistance (`0.40 K/W`) and steady heat rate "
+                "(`Q = ΔT/R = 250.00 W`, `-25.0%`) match under 1D series conduction.\n"
+                "- **Does not transfer:** The **joint temperature drop** is **50.00 K** in the "
+                "`h = 500` tool trial (`R_joint = 0.20 K/W`), whereas the hypothetical **20 mm "
+                "HotSlab** keeps `R_joint = 0.10 K/W` and has a derived **25.00 K** drop.\n"
+                "- **Limitation:** This cross-check uses the same 1D series-resistance model "
+                "and is **not** an independent finite-element (FEM) verification or a geometry "
+                "edit; the source wall remains unchanged.",
+                custom_usage={
+                    "prompt_tokens": 3352,
+                    "completion_tokens": 890,
+                    "total_tokens": 4242,
+                    "completion_tokens_details": {"reasoning_tokens": 230},
+                    "cost": 0.0035,
+                },
+            )
+
+        # 0B. 2B.2 Step 2: Hypothetical doubled HotSlab (baseline tool + agent derivation)
+        if ("twice as thick" in q_lower or "double" in q_lower) and "hotslab" in q_lower:
+            comp_res = next((r for r in tool_results if "calculation_id" in r), None)
+            wall_res = next((r for r in tool_results if r.get("scope") == "wall_summary"), None)
+            if comp_res is None or wall_res is None:
+                return _reply_tools([("inspect_wall", {}), ("compare_joint", {})])
+            base = comp_res.get("baseline") or {}
+            q_base = base.get("Q_W", 333.33)
+            dt_base = base.get("dT_joint_K", 33.33)
+            r_base = base.get("R_total_K_W", 0.30)
+            return _reply_text(
+                "### Hypothetical doubled HotSlab thickness (10 mm → 20 mm)\n\n"
+                "ThermalFEA's read-only tools cannot change slab geometry, so the linked "
+                "calculation below covers only the **unchanged 10 mm + 10 mm source baseline** "
+                f"(`Q = {q_base:.2f} W`, `R_total = {r_base:.2f} K/W`, joint temperature drop "
+                f"`{dt_base:.2f} K`).\n\n"
+                "**Agent-derived 1D estimate for a 20 mm HotSlab** (holding `k = 10 W/(m·K)`, "
+                "`A = 0.010 m²`, `h = 1,000 W/(m²·K)`, and `400 K / 300 K` faces):\n"
+                "- `HotSlab` resistance doubles from `0.10 K/W` to `0.20 K/W`, raising total "
+                "resistance `R_total` from `0.30 K/W` to `0.40 K/W`.\n"
+                "- Steady heat rate drops by **25.0%**, from `333.33 W` to **250.00 W** "
+                "(`Q = 100 K / 0.40 K/W`).\n"
+                "- Joint temperature drop falls from `33.33 K` to **25.00 K** "
+                "(`350.00 K → 325.00 K`, since `R_joint` stays `0.10 K/W`).\n\n"
+                "Note: These 20 mm values are **agent-derived** from the inspected baseline "
+                "parameters; the source model in Model Explorer remains `10 mm`."
+            )
+
+        # 0C. 2B.2 Step 1: Baseline wall summary formatted as a clean Markdown table
+        if "table" in q_lower and "baseline" in q_lower:
+            comp_res = next((r for r in tool_results if "calculation_id" in r), None)
+            wall_res = next((r for r in tool_results if r.get("scope") == "wall_summary"), None)
+            if comp_res is None or wall_res is None:
+                return _reply_tools([("inspect_wall", {}), ("compare_joint", {})])
+            base = comp_res.get("baseline") or {}
+            parts_list = wall_res.get("parts") or []
+            p0 = parts_list[0] if len(parts_list) > 0 else {}
+            p1 = parts_list[1] if len(parts_list) > 1 else {}
+            joint = wall_res.get("joint") or {}
+            k0 = p0.get("k_W_mK", 10)
+            k1 = p1.get("k_W_mK", 10)
+            hj = joint.get("conductance_W_m2K", 1000)
+            aj = joint.get("area_m2", 0.01)
+            return _reply_text(
+                f"### Baseline {wall_res.get('model_name', 'Wall')} summary\n\n"
+                "Steady 1D series conduction (`Q = ΔT/R`) across the unchanged source wall:\n\n"
+                "| Component | Dimensions / parameter | Resistance `R` |\n"
+                "| --- | --- | --- |\n"
+                f"| {p0.get('name', 'HotSlab')} | {p0.get('width_m', 0.01) * 1000:g} mm · "
+                f"`k = {k0:g} W/(m·K)` | {base.get('R_left_K_W', 0.1):.3f} K/W |\n"
+                f"| {joint.get('name', 'Joint')} | `h = {hj:,.0f} W/(m²·K)` · "
+                f"`A = {aj:.3f} m²` | {base.get('R_joint_K_W', 0.1):.3f} K/W |\n"
+                f"| {p1.get('name', 'ColdSlab')} | {p1.get('width_m', 0.01) * 1000:g} mm · "
+                f"`k = {k1:g} W/(m·K)` | {base.get('R_right_K_W', 0.1):.3f} K/W |\n"
+                f"| **Total wall** | **400 K → 300 K** (ΔT = 100 K) | "
+                f"**{base.get('R_total_K_W', 0.3):.3f} K/W** |\n\n"
+                f"- **Heat rate:** `{base.get('Q_W', 333.33):.2f} W`\n"
+                f"- **Joint temperature drop:** `{base.get('dT_joint_K', 33.33):.2f} K`"
+            )
 
         # 1. Read-only / write / solve request -> direct explanation, zero tool calls
         if re.search(r"\b(apply|modify the model|run the solver|solve|fem|mesh|save)\b", q_lower):

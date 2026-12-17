@@ -54,6 +54,7 @@ export function createEmptyLiveSession() {
     calculationsById: new Map(),
     activeCalcId: null,
     activity: [],
+    traces: [],
     error: null,
   };
 }

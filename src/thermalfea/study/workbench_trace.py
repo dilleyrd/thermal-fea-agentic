@@ -1,0 +1,724 @@
+"""Pure diagnostic, sanitization, recovery-linking, and input-context helpers (2B.2).
+
+All helpers operate strictly on in-memory data captured during one ``ask()`` turn.
+They perform zero network calls, zero model invocations, and never retain credentials,
+hidden system instructions, or private reasoning text/signatures in diagnostic outputs.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+from typing import Any
+
+MAX_PREVIEW_BYTES = 2048
+MAX_FIELD_CHARS = 260
+
+_SECRET_PATTERNS = (
+    re.compile(r"sk-or-[A-Za-z0-9_\-]{6,}"),
+    re.compile(r"(?i)bearer\s+[A-Za-z0-9._\-]{8,}"),
+)
+
+_ALLOWLIST_ARGS: dict[str, tuple[str, ...]] = {
+    "inspect_wall": ("object_id",),
+    "compare_joint": ("joint_id", "h_W_m2K", "basis_note"),
+}
+
+
+def redact_text(text: str, api_key: str | None = None) -> str:
+    """Remove any configured API key or bearer/OpenRouter key pattern from text."""
+    out = str(text or "")
+    if api_key and api_key in out:
+        out = out.replace(api_key, "[REDACTED]")
+    for pat in _SECRET_PATTERNS:
+        out = pat.sub("[REDACTED]", out)
+    return out
+
+
+def sanitize_preview(
+    text: str,
+    *,
+    api_key: str | None = None,
+    max_bytes: int = MAX_PREVIEW_BYTES,
+) -> dict[str, Any]:
+    """Redact and bound a diagnostic preview while preserving pre-truncation byte length."""
+    cleaned = redact_text(text, api_key=api_key)
+    raw_bytes = cleaned.encode("utf-8")
+    orig_len = len(raw_bytes)
+    if orig_len <= max_bytes:
+        return {"text": cleaned, "original_bytes": orig_len, "truncated": False}
+    clipped = raw_bytes[:max_bytes].decode("utf-8", errors="ignore").rstrip()
+    return {
+        "text": f"{clipped}… [truncated; {orig_len:,} bytes total]",
+        "original_bytes": orig_len,
+        "truncated": True,
+    }
+
+
+def _sanitize_scalar(val: Any, *, api_key: str | None = None) -> Any:
+    if val is None or isinstance(val, (bool, int)):
+        return val
+    if isinstance(val, float):
+        return val if math.isfinite(val) else str(val)
+    if isinstance(val, str):
+        s = redact_text(val, api_key=api_key)
+        if len(s) > MAX_FIELD_CHARS:
+            return s[: MAX_FIELD_CHARS - 1].rstrip() + "…"
+        return s
+    return redact_text(str(val), api_key=api_key)[:MAX_FIELD_CHARS]
+
+
+def _sanitize_json_bounded(
+    obj: Any,
+    *,
+    api_key: str | None = None,
+    max_bytes: int = MAX_PREVIEW_BYTES,
+) -> tuple[Any, bool]:
+    """Return a JSON-safe redacted copy and whether it had to be bounded."""
+    try:
+        raw = json.dumps(obj, indent=2, ensure_ascii=False, allow_nan=False)
+    except Exception:  # noqa: BLE001
+        raw = str(obj)
+    prev = sanitize_preview(raw, api_key=api_key, max_bytes=max_bytes)
+    return prev["text"], prev["truncated"]
+
+
+def allocate_largest_remainders(weights: list[int], total_tokens: int) -> list[int]:
+    """Allocate ``total_tokens`` proportionally to ``weights`` so integers sum exactly."""
+    n = len(weights)
+    if n == 0:
+        return []
+    safe_weights = [max(0, int(w)) for w in weights]
+    total_w = sum(safe_weights)
+    if total_tokens <= 0 or total_w <= 0:
+        return [0] * n
+
+    quotas = [(total_tokens * w) / total_w for w in safe_weights]
+    floors = [math.floor(q) for q in quotas]
+    remaining = int(total_tokens) - sum(floors)
+    if remaining > 0:
+        order = sorted(
+            range(n),
+            key=lambda i: (-(quotas[i] - floors[i]), i),
+        )
+        for idx in order[:remaining]:
+            floors[idx] += 1
+    return floors
+
+
+def _utf8_len(text: str) -> int:
+    return len(text.encode("utf-8"))
+
+
+def _json_utf8_len(obj: Any) -> int:
+    return len(json.dumps(obj, ensure_ascii=False, allow_nan=False).encode("utf-8"))
+
+
+def _summarize_tool_schemas_preview(tool_schemas: list[dict[str, Any]]) -> str:
+    lines: list[str] = []
+    for item in tool_schemas:
+        fn = item.get("function") if isinstance(item, dict) else None
+        if not isinstance(fn, dict):
+            continue
+        name = str(fn.get("name") or "")
+        desc = str(fn.get("description") or "")
+        props = (fn.get("parameters") or {}).get("properties") or {}
+        arg_names = ", ".join(sorted(props.keys())) if isinstance(props, dict) else ""
+        lines.append(f"{name}({arg_names}): {desc}")
+    return "\n".join(lines)
+
+
+def estimate_input_context(
+    *,
+    system_prompt_text: str,
+    tool_schemas: list[dict[str, Any]],
+    engineering_header: str,
+    attached_object: dict[str, Any] | None,
+    attached_json: str,
+    history_exchanges: list[tuple[dict[str, Any], dict[str, Any]]],
+    current_question: str,
+    intermediate_assistant_messages: list[dict[str, Any]],
+    intermediate_tool_messages: list[dict[str, Any]],
+    reported_prompt_tokens: int | None,
+    api_key: str | None = None,
+) -> dict[str, Any]:
+    """Compute B7 category byte weights, largest-remainder token estimates, and safe previews.
+
+    Never exposes hidden system instructions or private reasoning/signature payloads.
+    Opaque provider continuation fields are counted only in aggregate under Other / overhead.
+    """
+    sys_bytes = _utf8_len(system_prompt_text)
+    tools_bytes = _json_utf8_len(tool_schemas)
+    eng_bytes = _utf8_len(engineering_header)
+    att_bytes = _utf8_len(attached_json) if attached_object and attached_json else 0
+
+    hist_bytes = 0
+    hist_lines: list[str] = []
+    for u_msg, a_msg in history_exchanges:
+        u_txt = str(u_msg.get("content") or "")
+        a_txt = str(a_msg.get("content") or "")
+        hist_bytes += _utf8_len(u_txt) + _utf8_len(a_txt)
+        q_match = re.search(r"Engineer question:\s*(.+)$", u_txt, flags=re.S)
+        q_short = (q_match.group(1) if q_match else u_txt).strip().replace("\n", " ")
+        a_short = a_txt.strip().replace("\n", " ")
+        hist_lines.append(f"User: {q_short[:140]}\nAssistant: {a_short[:180]}")
+
+    q_bytes = _utf8_len(current_question)
+
+    # Intermediate assistant & tool-call descriptions (visible text + public tool_calls only).
+    # Opaque reasoning fields (reasoning_details, reasoning, reasoning_content, extra_content)
+    # are counted ONLY as aggregate byte size under Other / overhead and never serialized here.
+    asst_bytes = 0
+    opaque_bytes = 0
+    asst_preview_lines: list[str] = []
+    for am in intermediate_assistant_messages:
+        c = am.get("content")
+        if isinstance(c, str) and c:
+            asst_bytes += _utf8_len(c)
+            asst_preview_lines.append(f"Assistant note: {c[:160]}")
+        elif isinstance(c, list):
+            for block in c:
+                if isinstance(block, dict) and block.get("type") == "text":
+                    t = str(block.get("text") or "")
+                    asst_bytes += _utf8_len(t)
+                else:
+                    opaque_bytes += _json_utf8_len(block)
+        for rkey in ("reasoning_details", "reasoning", "reasoning_content"):
+            if rkey in am and am[rkey] is not None:
+                opaque_bytes += _json_utf8_len(am[rkey])
+        for tc in am.get("tool_calls") or []:
+            if not isinstance(tc, dict):
+                continue
+            fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+            pub_tc = {
+                "id": str(tc.get("id") or ""),
+                "type": str(tc.get("type") or "function"),
+                "function": {
+                    "name": str(fn.get("name") or ""),
+                    "arguments": str(fn.get("arguments") or ""),
+                },
+            }
+            asst_bytes += _json_utf8_len(pub_tc)
+            for k_extra, v_extra in tc.items():
+                if k_extra not in ("id", "type", "function") and v_extra is not None:
+                    opaque_bytes += _json_utf8_len({k_extra: v_extra})
+            asst_preview_lines.append(
+                f"{pub_tc['function']['name']}({pub_tc['function']['arguments'][:180]})"
+            )
+
+    tool_res_bytes = 0
+    tool_res_lines: list[str] = []
+    for tm in intermediate_tool_messages:
+        tcontent = str(tm.get("content") or "")
+        tool_res_bytes += _utf8_len(tcontent)
+        tid = str(tm.get("tool_call_id") or "")
+        tool_res_lines.append(f"[{tid}] {tcontent[:260]}")
+
+    # Visible JSON message framing (roles, keys, delimiters) + aggregate opaque continuation bytes
+    msg_count = (
+        1  # system
+        + 2 * len(history_exchanges)
+        + 1  # current user
+        + len(intermediate_assistant_messages)
+        + len(intermediate_tool_messages)
+    )
+    framing_bytes = msg_count * 34 + (20 if attached_object else 0) + 24
+    overhead_bytes = framing_bytes + opaque_bytes
+
+    raw_categories: list[tuple[str, str, int, str, str | None, bool]] = [
+        (
+            "system_instructions",
+            "System instructions",
+            sys_bytes,
+            "Read-only wall assistant rules and scope guidance (hidden prompt text omitted).",
+            None,
+            True,
+        ),
+        (
+            "tool_definitions",
+            "Tool definitions",
+            tools_bytes,
+            "Names, descriptions, and schemas for inspect_wall and compare_joint.",
+            _summarize_tool_schemas_preview(tool_schemas),
+            False,
+        ),
+        (
+            "engineering_context",
+            "Engineering context",
+            eng_bytes,
+            "Active sample wall header and source revision supplied with this question.",
+            engineering_header,
+            False,
+        ),
+        (
+            "attached_object",
+            "Attached object",
+            att_bytes,
+            (
+                f"Explicitly attached properties for {attached_object.get('name', 'object')}."
+                if attached_object
+                else "No object attached for this question (viewport selection alone is not sent)."
+            ),
+            attached_json if attached_object else None,
+            False,
+        ),
+        (
+            "conversation_history",
+            "Conversation history",
+            hist_bytes,
+            (
+                f"{len(history_exchanges)} prior complete exchange(s) sent with this request."
+                if history_exchanges
+                else "No prior conversation history sent."
+            ),
+            "\n---\n".join(hist_lines) if hist_lines else None,
+            False,
+        ),
+        (
+            "current_question",
+            "Current question",
+            q_bytes,
+            "Engineer's current message text (excluding header and attachment).",
+            current_question,
+            False,
+        ),
+        (
+            "current_assistant_calls",
+            "Current assistant and tool calls",
+            asst_bytes,
+            (
+                "Intermediate assistant tool requests in this question."
+                if intermediate_assistant_messages
+                else "None yet on this invocation."
+            ),
+            "\n".join(asst_preview_lines) if asst_preview_lines else None,
+            False,
+        ),
+        (
+            "current_tool_results",
+            "Current tool results",
+            tool_res_bytes,
+            (
+                "Tool outputs and validation feedback returned to the model in this question."
+                if intermediate_tool_messages
+                else "No tool results sent on this invocation."
+            ),
+            "\n".join(tool_res_lines) if tool_res_lines else None,
+            False,
+        ),
+        (
+            "other_overhead",
+            "Other / overhead",
+            overhead_bytes,
+            (
+                "Message framing and aggregate opaque continuation metadata "
+                "(values omitted; true provider-internal overhead is unknown)."
+            ),
+            None,
+            True,
+        ),
+    ]
+
+    weights = [c[2] for c in raw_categories]
+    total_bytes = sum(weights)
+    if isinstance(reported_prompt_tokens, int) and reported_prompt_tokens >= 0:
+        est_tokens: list[int | None] = [
+            int(v) for v in allocate_largest_remainders(weights, reported_prompt_tokens)
+        ]
+    else:
+        est_tokens = [None] * len(raw_categories)
+
+    categories_out: list[dict[str, Any]] = []
+    for (key, label, w, desc, raw_prev, omitted), tok in zip(
+        raw_categories, est_tokens, strict=True
+    ):
+        share_pct = round((100.0 * w) / total_bytes, 1) if total_bytes > 0 else 0.0
+        prev_text: str | None = None
+        prev_trunc = False
+        if raw_prev is not None and not omitted:
+            san = sanitize_preview(raw_prev, api_key=api_key)
+            prev_text = san["text"]
+            prev_trunc = san["truncated"]
+        categories_out.append({
+            "key": key,
+            "label": label,
+            "bytes": w,
+            "share_pct": share_pct,
+            "estimated_tokens": tok,
+            "description": desc,
+            "preview": prev_text,
+            "preview_truncated": prev_trunc,
+            "preview_omitted": omitted,
+        })
+
+    return {
+        "reported_prompt_tokens": reported_prompt_tokens,
+        "total_bytes": total_bytes,
+        "method_note": (
+            "Estimated share by serialized UTF-8 byte size of outbound input components "
+            "(largest-remainder allocation of reported input tokens; not independent "
+            "tokenization or measured vendor overhead)."
+        ),
+        "categories": categories_out,
+    }
+
+
+def build_sanitized_tool_attempt(
+    *,
+    attempt_index: int,
+    invocation_index: int,
+    call_id: str,
+    tool_name: str,
+    raw_arguments: Any,
+    parse_error: str | None,
+    status: str,
+    ok: bool,
+    elapsed_ms: float,
+    target_desc: str,
+    summary: str,
+    tool_result: dict[str, Any],
+    calculation_id: str | None,
+    api_key: str | None = None,
+) -> dict[str, Any]:
+    """Build a bounded, sanitized B3 tool-attempt record at execution time."""
+    allowed_keys = _ALLOWLIST_ARGS.get(tool_name, ())
+    submitted: dict[str, Any] = {}
+    omitted_args: list[str] = []
+    unknown_keys: list[str] = []
+    args_note: str | None = None
+
+    if parse_error:
+        args_note = redact_text(parse_error, api_key=api_key)
+    elif isinstance(raw_arguments, dict):
+        for k in allowed_keys:
+            if k in raw_arguments:
+                submitted[k] = _sanitize_scalar(raw_arguments[k], api_key=api_key)
+            else:
+                omitted_args.append(k)
+        for k in sorted(raw_arguments.keys()):
+            if k not in allowed_keys:
+                unknown_keys.append(str(k)[:60])
+    else:
+        args_note = "Arguments were not a JSON object."
+
+    # Human-readable result summary lines (SI units or exact validator message)
+    result_lines: list[str] = []
+    if not ok:
+        err_msg = redact_text(str(tool_result.get("error") or summary), api_key=api_key)
+        result_lines.append(f"Validation error: {err_msg}")
+    elif tool_name == "inspect_wall":
+        if tool_result.get("scope") == "object":
+            obj = tool_result.get("object") or {}
+            props = obj.get("properties_SI") or {}
+            result_lines.append(f"Inspected {obj.get('name', 'object')} ({obj.get('kind', '')})")
+            for pk, pv in list(props.items())[:8]:
+                if pv is not None:
+                    result_lines.append(f"{pk}: {_sanitize_scalar(pv, api_key=api_key)}")
+        else:
+            joint = tool_result.get("joint") or {}
+            result_lines.append(
+                f"Wall: {tool_result.get('model_name', 'Wall')} "
+                f"(area = {tool_result.get('flow_area_m2', 0):.3f} m²)"
+            )
+            result_lines.append(
+                f"Joint: {joint.get('name', 'Joint')} · "
+                f"h = {joint.get('conductance_W_m2K', 0):g} W/(m²·K) · "
+                f"R = {joint.get('resistance_K_W', 0):.3f} K/W"
+            )
+            uncov = tool_result.get("uncovered_exteriors") or {}
+            result_lines.append(
+                f"Uncovered exterior segments: {int(uncov.get('segment_count') or 0)}"
+            )
+    elif tool_name == "compare_joint":
+        base = tool_result.get("baseline") or {}
+        hyp = tool_result.get("hypothetical")
+        mode = tool_result.get("mode")
+        if mode == "hypothetical_comparison" and isinstance(hyp, dict):
+            pct = float(tool_result.get("heat_rate_change_pct") or 0.0)
+            result_lines.append(str(tool_result.get("executed_case") or summary))
+            result_lines.append(
+                f"Heat rate: {hyp.get('Q_W', 0):.2f} W (baseline {base.get('Q_W', 0):.2f} W, "
+                f"{pct:+.1f}%)"
+            )
+            result_lines.append(
+                f"Joint temperature drop: {hyp.get('dT_joint_K', 0):.2f} K "
+                f"(baseline {base.get('dT_joint_K', 0):.2f} K)"
+            )
+            result_lines.append(
+                f"Total resistance: {hyp.get('R_total_K_W', 0):.3f} K/W "
+                f"(joint R = {hyp.get('R_joint_K_W', 0):.3f} K/W)"
+            )
+        else:
+            result_lines.append(str(tool_result.get("executed_case") or summary))
+            result_lines.append(
+                f"Baseline heat rate: {base.get('Q_W', 0):.2f} W · "
+                f"Joint temperature drop: {base.get('dT_joint_K', 0):.2f} K · "
+                f"Total R: {base.get('R_total_K_W', 0):.3f} K/W"
+            )
+
+    result_json_preview, result_truncated = _sanitize_json_bounded(
+        tool_result, api_key=api_key, max_bytes=MAX_PREVIEW_BYTES
+    )
+
+    return {
+        "attempt_index": attempt_index,
+        "invocation_index": invocation_index,
+        "call_id": str(call_id)[:64],
+        "tool": tool_name,
+        "status": status,  # "ok" | "rejected" | "skipped"
+        "ok": ok,
+        "elapsed_ms": elapsed_ms,
+        "target": redact_text(target_desc, api_key=api_key),
+        "summary": redact_text(summary, api_key=api_key),
+        "submitted_args": submitted,
+        "omitted_args": omitted_args,
+        "unknown_keys": unknown_keys,
+        "args_note": args_note,
+        "result_lines": result_lines,
+        "result_preview": result_json_preview,
+        "result_truncated": result_truncated,
+        "calculation_id": calculation_id,
+        "recovery": None,
+    }
+
+
+def link_rejections_and_recoveries(attempts: list[dict[str, Any]]) -> None:
+    """Annotate rejected attempts with same-question recovery status (no intent claims, B4)."""
+    claimed_recoveries: set[int] = set()
+    for att in attempts:
+        if att.get("status") != "rejected":
+            continue
+        idx = int(att["attempt_index"])
+        tool = att["tool"]
+        later_ok = [
+            b
+            for b in attempts
+            if int(b["attempt_index"]) > idx
+            and b.get("status") == "ok"
+            and b.get("tool") == tool
+        ]
+        if not later_ok:
+            att["recovery"] = {
+                "status": "unresolved",
+                "by_attempt_index": None,
+                "summary": "Unresolved: no later successful call to this tool in this question.",
+            }
+            continue
+
+        # Link to the first later successful attempt for the same tool (not a second distinct trial)
+        cand = next(
+            (b for b in later_ok if int(b["attempt_index"]) not in claimed_recoveries),
+            later_ok[0],
+        )
+        cand_idx = int(cand["attempt_index"])
+        claimed_recoveries.add(cand_idx)
+
+        a_args = att.get("submitted_args") or {}
+        b_args = cand.get("submitted_args") or {}
+        changes: list[str] = []
+        if (
+            "joint_id" in a_args
+            and "joint_id" in b_args
+            and a_args["joint_id"] != b_args["joint_id"]
+        ):
+            changes.append(f"joint_id: {a_args['joint_id']!r} → {b_args['joint_id']!r}")
+        if (
+            "object_id" in a_args
+            and "object_id" in b_args
+            and a_args["object_id"] != b_args["object_id"]
+        ):
+            changes.append(f"object_id: {a_args['object_id']!r} → {b_args['object_id']!r}")
+        if (
+            "h_W_m2K" in a_args
+            and "h_W_m2K" in b_args
+            and a_args["h_W_m2K"] != b_args["h_W_m2K"]
+        ):
+            changes.append(f"h_W_m2K: {a_args['h_W_m2K']!r} → {b_args['h_W_m2K']!r}")
+        if att.get("unknown_keys") and not cand.get("unknown_keys"):
+            changes.append(f"removed unsupported argument(s): {', '.join(att['unknown_keys'])}")
+
+        if changes:
+            att["recovery"] = {
+                "status": "corrected",
+                "by_attempt_index": cand_idx,
+                "summary": f"Followed by valid call #{cand_idx} ({'; '.join(changes)}).",
+            }
+        else:
+            att["recovery"] = {
+                "status": "later_succeeded",
+                "by_attempt_index": cand_idx,
+                "summary": f"A later call to {tool} succeeded (attempt #{cand_idx}).",
+            }
+
+
+def summarize_question_trace(
+    *,
+    request_id: str,
+    question: str,
+    attached_object: dict[str, Any] | None,
+    wall: dict[str, Any],
+    status: str,
+    termination: str | None,
+    error_message: str | None,
+    incomplete: bool,
+    question_elapsed_ms: float,
+    max_provider_calls: int,
+    max_tool_calls: int,
+    invocations: list[dict[str, Any]],
+    attempts: list[dict[str, Any]],
+    limit_notice: str | None = None,
+) -> dict[str, Any]:
+    """Assemble the complete B3/B4/B6/B7 per-question execution trace and summary."""
+    link_rejections_and_recoveries(attempts)
+
+    # Group attempts by invocation_index (without assuming alternating rows)
+    by_inv: dict[int, list[dict[str, Any]]] = {}
+    for att in attempts:
+        by_inv.setdefault(int(att["invocation_index"]), []).append(att)
+
+    inv_out: list[dict[str, Any]] = []
+    for inv in invocations:
+        idx = int(inv["invocation_index"])
+        inv_copy = dict(inv)
+        inv_copy["tool_attempts"] = by_inv.get(idx, [])
+        inv_out.append(inv_copy)
+
+    n_calls = len(inv_out)
+    models_reported: list[str] = []
+    for inv in inv_out:
+        m = str(inv.get("model") or "").strip()
+        if m and m not in models_reported:
+            models_reported.append(m)
+
+    # Full-precision sums with exact coverage counts (NEVER coerce None -> 0!)
+    pt_vals = [inv["prompt_tokens"] for inv in inv_out if isinstance(inv.get("prompt_tokens"), int)]
+    ct_vals = [
+        inv["completion_tokens"] for inv in inv_out if isinstance(inv.get("completion_tokens"), int)
+    ]
+    rt_vals = [
+        inv["reasoning_tokens"] for inv in inv_out if isinstance(inv.get("reasoning_tokens"), int)
+    ]
+    nrt_vals = [
+        inv["non_reasoning_completion_tokens"]
+        for inv in inv_out
+        if isinstance(inv.get("non_reasoning_completion_tokens"), int)
+    ]
+    cost_vals = [
+        float(inv["cost_usd"])
+        for inv in inv_out
+        if isinstance(inv.get("cost_usd"), (int, float))
+        and not isinstance(inv.get("cost_usd"), bool)
+        and math.isfinite(float(inv["cost_usd"]))
+    ]
+
+    provider_time_ms = round(
+        sum(float(inv.get("elapsed_ms") or 0.0) for inv in inv_out), 1
+    )
+    attempted = [a for a in attempts if a.get("status") != "skipped"]
+    skipped = [a for a in attempts if a.get("status") == "skipped"]
+    succeeded = [a for a in attempted if a.get("status") == "ok"]
+    rejected = [a for a in attempted if a.get("status") == "rejected"]
+    tool_time_ms = round(sum(float(a.get("elapsed_ms") or 0.0) for a in attempted), 2)
+
+    # Cumulative input context across invocations (repeated context counts each call sent)
+    cum_cats: dict[str, dict[str, Any]] = {}
+    cum_order: list[str] = []
+    cum_total_bytes = 0
+    for inv in inv_out:
+        ctx = inv.get("input_context")
+        if not isinstance(ctx, dict):
+            continue
+        cum_total_bytes += int(ctx.get("total_bytes") or 0)
+        for cat in ctx.get("categories") or []:
+            k = str(cat["key"])
+            if k not in cum_cats:
+                cum_order.append(k)
+                cum_cats[k] = {
+                    "key": k,
+                    "label": cat["label"],
+                    "bytes": 0,
+                    "estimated_tokens": 0,
+                    "tokens_complete": True,
+                }
+            cum_cats[k]["bytes"] += int(cat.get("bytes") or 0)
+            if isinstance(cat.get("estimated_tokens"), int):
+                cum_cats[k]["estimated_tokens"] += int(cat["estimated_tokens"])
+            else:
+                cum_cats[k]["tokens_complete"] = False
+
+    cum_list: list[dict[str, Any]] = []
+    for k in cum_order:
+        row = cum_cats[k]
+        b = row["bytes"]
+        cum_list.append({
+            "key": k,
+            "label": row["label"],
+            "bytes": b,
+            "share_pct": round((100.0 * b) / cum_total_bytes, 1) if cum_total_bytes > 0 else 0.0,
+            "estimated_tokens": row["estimated_tokens"] if row["tokens_complete"] else None,
+        })
+
+    return {
+        "request_id": request_id,
+        "question": question[:400],
+        "attached_object": (
+            {
+                "id": attached_object.get("id"),
+                "name": attached_object.get("name"),
+                "kind": attached_object.get("kind"),
+            }
+            if attached_object
+            else None
+        ),
+        "sample_key": wall.get("sample_key") or "",
+        "model_name": wall.get("model_name") or "Wall",
+        "source_revision": wall.get("source_revision"),
+        "models_reported": models_reported,
+        "status": status,
+        "termination": termination,
+        "error": error_message,
+        "limit_notice": limit_notice,
+        "incomplete": incomplete,
+        "limits": {
+            "max_provider_calls": max_provider_calls,
+            "max_tool_calls": max_tool_calls,
+        },
+        "counts": {
+            "provider_calls": n_calls,
+            "tool_attempts": len(attempted),
+            "tool_succeeded": len(succeeded),
+            "tool_rejected": len(rejected),
+            "tool_skipped": len(skipped),
+        },
+        "summary": {
+            "provider_time_ms": provider_time_ms,
+            "tool_time_ms": tool_time_ms,
+            "question_elapsed_ms": round(question_elapsed_ms, 1),
+            "prompt_tokens": sum(pt_vals) if pt_vals else None,
+            "prompt_tokens_calls": len(pt_vals),
+            "completion_tokens": sum(ct_vals) if ct_vals else None,
+            "completion_tokens_calls": len(ct_vals),
+            "reasoning_tokens": sum(rt_vals) if rt_vals else None,
+            "reasoning_tokens_calls": len(rt_vals),
+            "non_reasoning_completion_tokens": sum(nrt_vals) if nrt_vals else None,
+            "non_reasoning_calls": len(nrt_vals),
+            "cost_usd": sum(cost_vals) if cost_vals else None,
+            "cost_known_calls": len(cost_vals),
+            "cost_complete": len(cost_vals) == n_calls and n_calls > 0,
+            "cost_approximate": len(cost_vals) > 1,
+        },
+        "cumulative_input_context": {
+            "total_bytes": cum_total_bytes,
+            "reported_prompt_tokens": (
+                sum(pt_vals) if len(pt_vals) == n_calls and n_calls > 0 else None
+            ),
+            "note": (
+                f"Cumulative input processed across {n_calls} provider call(s). "
+                "Repeated context counts on each call where sent; this is not "
+                "context-window occupancy, billable cost, or unique tokens."
+            ),
+            "categories": cum_list,
+        },
+        "invocations": inv_out,
+    }
