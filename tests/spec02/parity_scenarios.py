@@ -36,6 +36,7 @@ _VOLATILE_KEYS = {
     "export_id", "versions", "environment", "generated_at_utc",
 }
 _PATTERNS = [
+    (re.compile(r"\b[0-9a-f]{40}\b"), "<git-sha>"),
     (re.compile(r"conv-[A-Za-z0-9_-]{16}"), "conv-*"),
     (re.compile(r"exp-[0-9a-f]{8}"), "exp-*"),
     (re.compile(r"study-[0-9a-f]{8}"), "study-*"),
