@@ -1891,7 +1891,7 @@ function renderLiveStudyPane(dom, state) {
                   : "Live · OpenRouter (read-only)"
               }</span>`
         }
-        <span class="sub right">Source ${esc(revLabel)} unchanged</span>
+        <span class="sub right">${imported && study.revision == null ? "Source file unchanged" : `Source ${esc(revLabel)} unchanged`}</span>
         ${imported && share?.state === "shared" ? '<button type="button" class="link" data-live-action="revoke">Revoke sharing</button>' : ""}
       </div>
       ${objectiveText ? `<div class="context-objective"><b>Sample objective:</b> ${esc(objectiveText)}</div>` : ""}
