@@ -37,6 +37,13 @@ from pathlib import Path
 from typing import Any
 
 from .record import _atomic_write_text, digest, new_id
+from .workbench_agents import (
+    AgentListStore,
+    CatalogFetcher,
+    ModelInputError,
+    default_agent_list_path,
+    parse_model_input,
+)
 from .workbench_analytical import ELIGIBLE_SAMPLE_KEYS, build_tool_catalog_snapshot
 from .workbench_events import validate_references
 from .workbench_export import (
@@ -50,8 +57,13 @@ from .workbench_live import (
     SnapshotCache,
 )
 from .workbench_profiles import (
+    CorruptProfileStoreError,
+    ProfileConflictError,
     ProfileStore,
+    ProfileValidationError,
+    _check_safe_text,
     build_profile_snapshot,
+    settings_fingerprint,
     unsupported_settings,
     utc_now_iso,
     validate_profile_settings,
@@ -264,6 +276,8 @@ class RunnerService:
         snapshot_ttl_s: float = RUN_SNAPSHOT_TTL_S,
         file_writer: Callable[[Path, str], None] = _write_text,
         retention: int = RUN_RETENTION,
+        agent_list: AgentListStore | None = None,
+        catalog_fetcher: CatalogFetcher | None = None,
     ) -> None:
         root = Path(output_root).resolve()
         if static_root is not None and root.is_relative_to(Path(static_root).resolve()):
@@ -279,6 +293,8 @@ class RunnerService:
         self._snapshot_ttl_s = snapshot_ttl_s
         self._write = file_writer
         self._retention = max(1, int(retention))
+        self._agents = agent_list or AgentListStore(default_agent_list_path(profile_store.path))
+        self._catalog_fetcher = catalog_fetcher
         self._lock = threading.Lock()
         self._plans: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._plan_snapshots: dict[str, dict[str, Any]] = {}
@@ -324,6 +340,237 @@ class RunnerService:
         except SuiteConflictError as exc:
             return 409, {"error_code": "suite_conflict", "error": str(exc)}
         return 200, {"ok": True, "suite": suite}
+
+    # ----------------------------------------------------------------- agents (2C.0.4)
+    def _profiles_or_error(self) -> tuple[list[dict[str, Any]] | None, dict[str, Any] | None]:
+        state = self._profiles.list_state()
+        if not state.get("ok", True):
+            return None, {"error_code": "corrupt_profile_store", "error": state.get("error")}
+        return state["profiles"], None
+
+    def _list_ids(self, profiles: list[dict[str, Any]]) -> list[str]:
+        ids = self._agents.get()
+        return [p["profile_id"] for p in profiles] if ids is None else ids
+
+    def agents_list(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """Saved profiles shown in the Investigations list (and those hidden from it)."""
+        profiles, err = self._profiles_or_error()
+        if err:
+            return 500, err
+        assert profiles is not None
+        by_id = {p["profile_id"]: p for p in profiles}
+        ids = [i for i in self._list_ids(profiles) if i in by_id]
+        return 200, {
+            "ok": True,
+            "initialized": self._agents.get() is not None,
+            "entries": [by_id[i] for i in ids],
+            "hidden": [p for p in profiles if p["profile_id"] not in set(ids)],
+        }
+
+    def _agent_preview(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Resolve what Add/Edit would save; raises ModelInputError/ProfileValidationError."""
+        model = parse_model_input(body.get("model_input"))
+        pid = body.get("profile_id") or None
+        current = self._profiles.get_profile(str(pid)) if pid else None
+        if pid and current is None:
+            raise ProfileValidationError("That profile no longer exists. Refresh the list.")
+        typed = str(body.get("display_name") or "").strip()
+        name = _check_safe_text("Display name", typed or (current["name"] if current else model),
+                                max_len=80)
+        if current is not None:
+            settings = validate_profile_settings({**current["settings"], "model": model})
+            source = (f"Copied from {current['name']} v{current['revision']}, with the model "
+                      "changed" if model != current["settings"]["model"]
+                      else f"Unchanged from {current['name']} v{current['revision']}")
+        else:
+            settings = validate_profile_settings({"model": model})
+            source = "New profile with ThermalFEA default settings"
+        fp = settings_fingerprint(settings)
+        profiles = self._profiles.list_state().get("profiles", [])
+        others = [p for p in profiles if p["profile_id"] != pid]
+        identical = next((p for p in others if p.get("settings_fingerprint") == fp), None)
+        taken = {p["name"].lower() for p in others}
+        suggestion = name
+        n = 2
+        while suggestion.lower() in taken:
+            suggestion = f"{name} ({n})"
+            n += 1
+        changes = []
+        if current is not None:
+            if current["name"] != name:
+                changes.append({"field": "Display name", "from": current["name"], "to": name})
+            if current["settings"]["model"] != model:
+                changes.append({"field": "Model ID", "from": current["settings"]["model"],
+                                "to": model})
+        return {
+            "ok": True,
+            "model": model,
+            "name": name,
+            "settings": settings,
+            "settings_fingerprint": fp,
+            "settings_source": source,
+            "unsupported": unsupported_settings(settings),
+            "identical": ({"profile_id": identical["profile_id"], "name": identical["name"]}
+                          if identical else None),
+            "name_conflict": name.lower() in taken,
+            "suggested_name": suggestion,
+            "changes": changes,
+        }
+
+    def agents_preview(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        try:
+            return 200, self._agent_preview(body)
+        except (ModelInputError, ProfileValidationError) as exc:
+            return 400, {"error_code": "invalid_model", "error": str(exc)}
+        except CorruptProfileStoreError as exc:
+            return 500, {"error_code": "corrupt_profile_store", "error": str(exc)}
+
+    def _add_to_list(self, profile_id: str, *, after: str | None = None) -> None:
+        profiles = self._profiles.list_state().get("profiles", [])
+        ids = [i for i in self._list_ids(profiles) if i != profile_id]
+        pos = ids.index(after) + 1 if after in ids else len(ids)
+        ids.insert(pos, profile_id)
+        self._agents.set(ids)
+
+    def agents_add(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """Create a named profile (existing validation and persistence) and list it."""
+        st, pv = self.agents_preview(body)
+        if st != 200:
+            return st, pv
+        if pv["unsupported"]:
+            return 400, {"error_code": "unsupported_setting",
+                         "error": pv["unsupported"][0]["message"]}
+        if pv["name_conflict"]:
+            return 409, {"error_code": "name_conflict", "suggested_name": pv["suggested_name"],
+                         "error": f"A profile named {pv['name']!r} already exists. "
+                                  f"Try {pv['suggested_name']!r}."}
+        if pv["identical"] and body.get("allow_identical") is not True:
+            return 409, {"error_code": "identical_profile", "identical": pv["identical"],
+                         "error": f"{pv['identical']['name']!r} already has these settings. "
+                                  "Use it, or confirm creating another profile."}
+        try:
+            prof = self._profiles.create_profile(name=pv["name"], settings=pv["settings"])
+        except ProfileValidationError as exc:
+            return 400, {"error_code": "invalid_profile", "error": str(exc)}
+        self._add_to_list(prof["profile_id"])
+        return 200, {"ok": True, "profile": prof}
+
+    def agents_edit(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """Version-checked revision of a profile, or an explicit save-as-copy."""
+        pid = str(body.get("profile_id") or "")
+        st, pv = self.agents_preview(body)
+        if st != 200:
+            return st, pv
+        if pv["unsupported"]:
+            return 400, {"error_code": "unsupported_setting",
+                         "error": pv["unsupported"][0]["message"]}
+        try:
+            if body.get("save_as_copy") is True:
+                name = self._unique_name(pv["name"], suffix=" (copy)")
+                prof = self._profiles.create_profile(name=name, settings=pv["settings"])
+                self._add_to_list(prof["profile_id"], after=pid)
+                return 200, {"ok": True, "profile": prof, "copied_from": pid}
+            if pv["name_conflict"]:
+                return 409, {"error_code": "name_conflict", "suggested_name": pv["suggested_name"],
+                             "error": f"A profile named {pv['name']!r} already exists."}
+            exp = body.get("expected_revision")
+            if isinstance(exp, bool) or not isinstance(exp, int):
+                return 400, {"error_code": "invalid_request",
+                             "error": "expected_revision is required to edit a profile."}
+            prof = self._profiles.update_profile(profile_id=pid, expected_revision=exp,
+                                                 name=pv["name"], settings=pv["settings"])
+        except ProfileConflictError as exc:
+            return 409, {"error_code": "profile_conflict", "error": str(exc)}
+        except ProfileValidationError as exc:
+            return 400, {"error_code": "invalid_profile", "error": str(exc)}
+        return 200, {"ok": True, "profile": prof}
+
+    def _unique_name(self, name: str, *, suffix: str) -> str:
+        taken = {p["name"].lower() for p in self._profiles.list_state().get("profiles", [])}
+        if name.lower() not in taken:
+            return name
+        cand, n = f"{name}{suffix}", 2
+        while cand.lower() in taken:
+            cand, n = f"{name}{suffix} {n}", n + 1
+        return cand
+
+    def agents_remove(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """Hide a profile from the list. The profile and all prior records are kept."""
+        pid = str(body.get("profile_id") or "")
+        profiles = self._profiles.list_state().get("profiles", [])
+        ids = [i for i in self._list_ids(profiles) if i != pid]
+        self._agents.set(ids)
+        return self.agents_list({})
+
+    def agents_restore(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        pid = str(body.get("profile_id") or "")
+        if self._profiles.get_profile(pid) is None:
+            return 404, {"error_code": "profile_not_found", "error": "That profile was not found."}
+        self._add_to_list(pid)
+        return self.agents_list({})
+
+    def catalog(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """Explicit, bounded lookup of the public OpenRouter model list (no key or data)."""
+        if self._catalog_fetcher is None:
+            return 503, {"error_code": "catalog_unavailable",
+                         "error": "The model catalog is not available here (offline simulation). "
+                                  "Paste a model ID or model page URL instead."}
+        try:
+            models = self._catalog_fetcher()
+        except TimeoutError:
+            return 504, {"error_code": "catalog_timeout",
+                         "error": "OpenRouter did not respond in time. Retry, or paste an ID."}
+        except Exception as exc:  # noqa: BLE001
+            log.info("catalog lookup failed: %s", type(exc).__name__)
+            return 502, {"error_code": "catalog_unavailable",
+                         "error": "The catalog could not be loaded. Retry, or paste an ID."}
+        return 200, {"ok": True, "models": models}
+
+    # ----------------------------------------------------------------- results (2C.0.4)
+    def _totals(self, run: Run) -> dict[str, Any]:
+        tot: dict[str, Any] = {"provider_calls": 0, "tool_attempts": 0, "tool_rejected": 0,
+                               "prompt_tokens": 0, "completion_tokens": 0, "reported_usd": 0.0,
+                               "questions_missing_cost": 0, "provider_ms": 0.0}
+        for per_q in self._conversation_usage(run).values():
+            for u in per_q.values():
+                for k in ("provider_calls", "tool_attempts", "tool_rejected", "prompt_tokens",
+                          "completion_tokens"):
+                    tot[k] += u.get(k) or 0
+                if isinstance(u.get("reported_usd"), int | float):
+                    tot["reported_usd"] += float(u["reported_usd"])
+                if (u.get("cost_known_calls") or 0) < (u.get("provider_calls") or 0):
+                    tot["questions_missing_cost"] += 1
+                tot["provider_ms"] += float(u.get("provider_time_ms") or 0.0)
+        tot["reported_usd"] = round(tot["reported_usd"], 6)
+        return tot
+
+    def record(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """Read-only record of one slot of one run (server-issued IDs only)."""
+        run = self._get_run(body.get("run_id"))
+        slot_no = body.get("slot")
+        if run is None or not isinstance(body.get("run_id"), str):
+            return 404, {"error_code": "run_not_found", "error": "Run not found."}
+        if isinstance(slot_no, bool) or not isinstance(slot_no, int) or not (
+            1 <= slot_no <= len(run.slots)
+        ):
+            return 404, {"error_code": "slot_not_found", "error": "No such question in this run."}
+        with run.lock:
+            slot = run.slots[slot_no - 1].to_dict()
+        q = self._final_question(run, run.slots[slot_no - 1])
+        if q is None:
+            return 404, {"error_code": "record_unavailable", "slot": slot,
+                         "error": "No record exists for this question (not attempted, or its "
+                                  "checkpoint could not be written)."}
+        exp = run.conversations.get(slot["conversation_key"], {}).get("last_export") or {}
+        ids = set(q.get("evidence_ids") or [])
+        evidence = [copy.deepcopy(e) for e in exp.get("evidence", [])
+                    if e.get("calculation_id") in ids]
+        reported = next((i.get("actual_model") for i in reversed(q.get("invocations") or [])
+                         if i.get("actual_model")), None)
+        return 200, {"ok": True, "slot": slot, "record": {
+            "question": copy.deepcopy(q), "evidence": evidence,
+            "provider_reported_model": reported, "export_id":
+            (exp.get("export") or {}).get("export_id")}}
 
     # ----------------------------------------------------------------- plans
     def _resolve_profile(self, sel: Any, idx: int) -> dict[str, Any]:
@@ -671,6 +918,8 @@ class RunnerService:
                 "mode": run.plan["mode"],
                 "repetitions": run.plan["repetitions"],
                 "suite": run.plan["suite"],
+                "source": run.plan["source"],
+                "prompts": [{"id": p["id"], "text": p["text"]} for p in run.plan["prompts"]],
                 "profiles": [{k: p[k] for k in ("index", "name", "revision", "ad_hoc")}
                              | {"model": p["settings"]["model"]} for p in run.plan["profiles"]],
                 "state": run.state,
@@ -706,6 +955,9 @@ class RunnerService:
                 }
         usage = run.worker.usage_summary()
         view["usage"] = usage
+        if view["state"] != "running":
+            view["results"] = {"totals": self._totals(run),
+                               "intent": self._diagnostics(run)["overall"]}
         token_view = {k: v for k, v in view.items() if k != "wall_ms"}
         token = hashlib.sha256(
             json.dumps(token_view, sort_keys=True, default=str).encode("utf-8")

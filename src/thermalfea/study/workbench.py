@@ -59,6 +59,7 @@ from .openrouter_adapter import (
 from .record import SCHEMA as STUDY_SCHEMA
 from .record import now, physical_digest
 from .samples import SAMPLES, build_sample
+from .workbench_agents import fetch_openrouter_catalog
 from .workbench_live import (
     LiveWorkbenchController,
     SnapshotCache,
@@ -1742,11 +1743,14 @@ def create_workbench_server(
     profile_store_path: Path | None = None,
     runner_output_root: Path | None = None,
     suite_store_path: Path | None = None,
+    catalog_fetcher: Callable[[], list[dict[str, str]]] | None | str = "default",
 ) -> _ReusableTCPServer:
     """Create a localhost-only stdlib HTTP server for ``web/workbench`` and Workbench APIs.
 
     ``runner_output_root`` (default: the user config folder) holds Investigation Runner
-    folders; it must lie outside the static web directory.
+    folders; it must lie outside the static web directory. ``catalog_fetcher`` defaults to
+    the real OpenRouter catalog lookup for live configurations and to none (offline) for the
+    simulated fixture; pass a callable or None to override.
     """
     static_root = (web_dir or _repo_web_dir()).resolve()
     samples_payload = available_samples or []
@@ -1765,16 +1769,31 @@ def create_workbench_server(
         profile_store_path=profile_store_path,
     )
 
-    def _runner_snapshot(sample_key: str) -> dict[str, Any]:
-        """Reuse a cached built sample snapshot, else build one under the shared build lock."""
-        entry = snapshot_cache.latest_for_sample(sample_key)
-        if entry is not None:
-            return entry.snapshot
+    # Built-in samples are immutable: build each once per server process and reuse it, so
+    # object IDs (which suite references bind to) stay stable across page reloads, and no
+    # concurrent geometry rebuilds happen (2C.0.4). Imported files are always re-read.
+    sample_memo: dict[str, dict[str, Any]] = {}
+
+    def _load_snapshot(sample_q: str | None) -> dict[str, Any]:
         with build_lock:
-            entry = snapshot_cache.latest_for_sample(sample_key)
-            if entry is not None:
-                return entry.snapshot
+            memo = sample_memo.get(sample_q or "")
+            if memo is not None:
+                return memo
+            snap = snapshot_loader(sample_q)
+            src = (snap.get("meta") or {}).get("source") or {}
+            if src.get("kind") == "sample":
+                sample_memo[sample_q or ""] = snap
+                sample_memo.setdefault(str(src.get("sample_key") or ""), snap)
+            return snap
+
+    def _runner_snapshot(sample_key: str) -> dict[str, Any]:
+        """The process-wide built snapshot of a built-in sample (built once, reused)."""
+        with build_lock:
+            memo = sample_memo.get(sample_key)
+            if memo is not None:
+                return memo
             snap = export_sample_snapshot(sample_key)
+            sample_memo[sample_key] = snap
         snapshot_cache.put(snap)
         return snap
 
@@ -1787,6 +1806,11 @@ def create_workbench_server(
         transport=live_controller.transport,
         timeout_s=live_controller.timeout_s,
         static_root=static_root,
+        catalog_fetcher=(
+            (None if live_controller.config.is_fixture else fetch_openrouter_catalog)
+            if catalog_fetcher == "default"
+            else catalog_fetcher
+        ),
     )
     runner_routes: dict[str, Callable[[dict[str, Any]], tuple[int, dict[str, Any]]]] = {
         "/api/live/runner/suites": lambda b: runner.list_suites(),
@@ -1797,6 +1821,14 @@ def create_workbench_server(
         "/api/live/runner/status": runner.status,
         "/api/live/runner/stop": runner.stop,
         "/api/live/runner/events": runner.run_events,
+        "/api/live/runner/record": runner.record,
+        "/api/live/runner/agents": runner.agents_list,
+        "/api/live/runner/agents/preview": runner.agents_preview,
+        "/api/live/runner/agents/add": runner.agents_add,
+        "/api/live/runner/agents/edit": runner.agents_edit,
+        "/api/live/runner/agents/remove": runner.agents_remove,
+        "/api/live/runner/agents/restore": runner.agents_restore,
+        "/api/live/runner/catalog": runner.catalog,
     }
 
     class Handler(http.server.BaseHTTPRequestHandler):
@@ -1894,8 +1926,7 @@ def create_workbench_server(
                 qs = urllib.parse.parse_qs(parsed.query)
                 sample_q = qs.get("sample", [None])[0]
                 try:
-                    with build_lock:
-                        snap = snapshot_loader(sample_q)
+                    snap = _load_snapshot(sample_q)
                     handle = snapshot_cache.put(snap)
                     out_snap = dict(snap)
                     out_meta = dict(snap.get("meta") or {})
