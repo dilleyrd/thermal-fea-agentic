@@ -100,6 +100,34 @@ export function draftProblems(draft) {
 }
 
 /** Plain-language outcome label for a slot (never a quality judgment). */
+/** WB-37: disjoint reply categories (answers + clarifications + incomplete = processed). */
+export function resultCategories(counts) {
+  const c = counts || {};
+  const n = (v) => (typeof v === "number" ? v : 0);
+  const clarifications = n(c.clarifications);
+  const incomplete = c.incomplete ?? n(c.returned_incomplete) + n(c.failed) + n(c.interrupted);
+  const answers = c.answers ?? n(c.completed) - clarifications;
+  return {
+    planned: n(c.planned),
+    processed: c.processed ?? answers + clarifications + incomplete,
+    answers,
+    clarifications,
+    incomplete,
+    unattempted: n(c.unattempted),
+  };
+}
+
+/** WB-35: an async record reply may update the view only if nothing has moved on since. */
+export function isRecordReplyCurrent(ticket, current) {
+  return Boolean(
+    ticket &&
+      current &&
+      ticket.gen === current.gen &&
+      ticket.runId === current.runId &&
+      ticket.slot === current.slot,
+  );
+}
+
 export function outcomeLabel(slot) {
   const o = typeof slot === "string" ? slot : slot?.outcome;
   if (o === "completed") {
@@ -551,7 +579,8 @@ export function initRunner({ button, dialog, body, pop, getState, api }) {
   }
 
   function runStats(r) {
-    return `${kv("Answered", r.counts.completed)}${kv("Returned incomplete", r.counts.returned_incomplete)}${kv("Failed", r.counts.failed)}${kv("Not yet started", r.counts.unattempted)}${kv("Elapsed", fmtDuration(r.wall_ms))}`;
+    const k = resultCategories(r.counts);
+    return `${kv("Answers", k.answers)}${kv("Clarifications", k.clarifications)}${kv("Incomplete, failed or interrupted", k.incomplete)}${kv("Not yet started", k.unattempted)}${kv("Elapsed", fmtDuration(r.wall_ms))}`;
   }
 
   function runStage() {
@@ -600,7 +629,7 @@ export function initRunner({ button, dialog, body, pop, getState, api }) {
   function results() {
     const r = S.run;
     const sim = r.execution_mode === "simulated";
-    const clar = r.slots.filter((s) => s.status === "clarification_needed").length;
+    const k = resultCategories(r.counts);
     const title =
       r.state === "completed"
         ? "Investigation complete"
@@ -622,10 +651,11 @@ export function initRunner({ button, dialog, body, pop, getState, api }) {
       .join("");
     const intent = sum.intent || null;
     const metrics = [
-      [`${r.counts.completed} / ${r.counts.planned}`, "Answered"],
-      [clar, clar === 1 ? "Clarification" : "Clarifications"],
-      [r.counts.returned_incomplete + r.counts.failed + r.counts.interrupted, "Incomplete or failed"],
-      [r.counts.unattempted, "Not attempted"],
+      [`${k.processed} / ${k.planned}`, "Processed"],
+      [k.answers, k.answers === 1 ? "Answer" : "Answers"],
+      [k.clarifications, k.clarifications === 1 ? "Clarification" : "Clarifications"],
+      [k.incomplete, "Incomplete, failed or interrupted"],
+      [k.unattempted, "Not attempted"],
     ];
     const cost =
       tot.reported_usd != null
@@ -664,6 +694,8 @@ export function initRunner({ button, dialog, body, pop, getState, api }) {
   }
 
   // --------------------------------------------------------------- pop dialog
+  let recordGen = 0; // WB-35 view generation for asynchronous record replies
+  let recordWant = null;
   function openPop(title, html, view = null) {
     if (!pop.open) popReturn = document.activeElement;
     popView = view;
@@ -672,11 +704,15 @@ export function initRunner({ button, dialog, body, pop, getState, api }) {
     if (!pop.open) pop.showModal();
   }
   pop.addEventListener("close", () => {
+    recordGen += 1; // WB-35
     popView = null;
     if (popReturn && popReturn.isConnected) popReturn.focus({ preventScroll: true });
     popReturn = null;
   });
   pop.querySelector("[data-pop-close]").addEventListener("click", () => pop.close());
+  dialog.addEventListener("close", () => {
+    recordGen += 1; // WB-35: closing the Investigations window invalidates pending records
+  });
 
   function renderPopInspector() {
     const box = popBody.querySelector("[data-trace]");
@@ -833,8 +869,14 @@ export function initRunner({ button, dialog, body, pop, getState, api }) {
     const rows = resultRows();
     const pos = rows.findIndex((s) => s.index === index);
     const slot = rows[pos];
-    if (!slot) return;
-    const { ok, data } = await api("/api/live/runner/record", { run_id: S.run.run_id, slot: index });
+    if (!slot || !S.run) return;
+    recordGen += 1;
+    const ticket = { gen: recordGen, runId: S.run.run_id, slot: index };
+    recordWant = ticket;
+    const { ok, data } = await api("/api/live/runner/record", { run_id: ticket.runId, slot: index });
+    // WB-35: drop a reply that arrives after navigation, close, filter or a new investigation.
+    if (!isRecordReplyCurrent(ticket, { gen: recordGen, runId: S.run?.run_id, slot: recordWant?.slot })) return;
+    if (ok && (data?.run_id !== ticket.runId || data?.slot?.index !== index)) return;
     const prof = S.run.profiles[slot.profile_index - 1];
     const promptText = (S.run.prompts || [])[slot.prompt_index - 1]?.text || "";
     const rec = ok ? data.record : null;
@@ -861,7 +903,11 @@ export function initRunner({ button, dialog, body, pop, getState, api }) {
     const refs = q && (q.attached_object_ids || []).length
       ? `<small>Attached · ${esc((q.sent_summaries || []).map((r) => r.name || r.id).join(", "))}</small>`
       : "";
-    const html = `<div class="inv-line">${tag(outcomeLabel(slot), warn)}<small>${esc(prof?.name || "")} · <span class="inv-mono">${esc(modelLabel(rec?.provider_reported_model || prof?.model || ""))}</span> · Repeat ${slot.repetition}</small></div>
+    const exe = rec?.execution || null;
+    const simNote = exe?.simulated
+      ? `<p class="inv-note" role="note"><b>Simulated invocation</b> Selected profile ${esc(exe.selected_profile?.name || "")} (<span class="inv-mono">${esc(exe.selected_profile?.model || "")}</span>). Executed by the offline fixture; usage is synthetic. Not live model evidence.</p>`
+      : "";
+    const html = `<div class="inv-line">${tag(outcomeLabel(slot), warn)}<small>${esc(prof?.name || "")} · <span class="inv-mono">${esc(modelLabel(rec?.provider_reported_model || prof?.model || ""))}</span> · Repeat ${slot.repetition}</small></div>${simNote}
       <h2 class="inv-hero inv-text">${esc(promptText)}</h2>${refs}${reply}${evidenceHtml}
       ${q ? fold(`insp-${index}`, "Agent Inspector · execution", '<div data-trace class="inv-trace"></div>') : ""}
       ${q ? fold(`raw-${index}`, "Structured record", jsonBlock(q)) : ""}
@@ -1149,6 +1195,7 @@ export function initRunner({ button, dialog, body, pop, getState, api }) {
         await downloadZip();
         break;
       case "new":
+        recordGen += 1; // WB-35
         statusPoll.stop();
         eventsPoll.stop();
         S.run = null;
@@ -1196,6 +1243,7 @@ export function initRunner({ button, dialog, body, pop, getState, api }) {
       S.mode = e.target.value;
       invalidatePlan();
     } else if (act === "filter") {
+      recordGen += 1; // WB-35
       S.filter = e.target.value;
     } else if (act === "import") {
       const file = e.target.files?.[0];

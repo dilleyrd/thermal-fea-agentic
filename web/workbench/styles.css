@@ -3194,7 +3194,8 @@ body.insp-wide .agent-inspector {
   align-self: center;
 }
 
-.inv button,
+/* WB-41: generic dialog controls never restyle the embedded Inspector (.inv-trace). */
+.inv button:where(:not(.inv-trace button)),
 .inv select,
 .inv input:not([type="checkbox"]):not([type="radio"]),
 .inv textarea {
@@ -3219,13 +3220,13 @@ body.insp-wide .agent-inspector {
   resize: vertical;
 }
 
-.inv button {
+.inv button:where(:not(.inv-trace button)) {
   font-size: 14px;
   font-weight: 600;
   cursor: pointer;
 }
 
-.inv button:hover:not(:disabled) {
+.inv button:where(:not(.inv-trace button)):hover:not(:disabled) {
   border-color: #08847f;
   background: #f0faf8;
 }
@@ -3250,8 +3251,14 @@ body.insp-wide .agent-inspector {
   color: #fff;
 }
 
-.inv .inv-primary:hover:not(:disabled) {
+/* WB-40: foreground and background change together; the global button:hover color
+   (#07575c) must never reach a primary button. */
+.inv .inv-primary:hover:not(:disabled),
+.inv .inv-primary:focus-visible,
+.inv .inv-primary:active:not(:disabled) {
+  border-color: #004a48;
   background: #005a58;
+  color: #fff;
 }
 
 .inv .inv-link,
@@ -3557,6 +3564,11 @@ body.insp-wide .agent-inspector {
 .inv-trace {
   max-height: 60vh;
   overflow: auto;
+}
+
+/* WB-41: rows keep their natural two-line height inside the scrolling list. */
+.inv-trace .insp-ev-btn {
+  flex: none;
 }
 
 .inv-pop {

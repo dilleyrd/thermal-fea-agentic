@@ -13,6 +13,7 @@ import hashlib
 import importlib.metadata
 import math
 import platform
+import re
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -58,28 +59,36 @@ def _pkg_version(name: str) -> str | None:
         return None
 
 
-def _git_metadata() -> tuple[str | None, bool | None]:
-    """Return ``(git_sha, git_dirty)`` if available, else ``(None, None)``."""
-    repo_root = Path(__file__).resolve().parents[3]
-    if not (repo_root / ".git").exists():
+_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+
+
+def _git_metadata(repo_root: Path | None = None) -> tuple[str | None, bool | None]:
+    """Return ``(git_sha, git_dirty)`` for the checkout this module was loaded from.
+
+    WB-39: the revision comes from the actual source checkout (located from this file, not
+    the launch directory). It is reported only when Git is available, the checkout's
+    top level is that same folder and the SHA is well formed; otherwise ``(None, None)``
+    (explicitly unknown, never fabricated). No path is returned or logged.
+    """
+    root = repo_root if repo_root is not None else Path(__file__).resolve().parents[3]
+    if not (root / ".git").exists():
         return None, None
+
+    def _git(*args: str) -> str:
+        return subprocess.check_output(
+            ["git", *args], cwd=str(root), stderr=subprocess.DEVNULL, timeout=2.0, text=True
+        ).strip()
+
     try:
-        sha = subprocess.check_output(
-            ["git", "rev-parse", "HEAD"],
-            cwd=str(repo_root),
-            stderr=subprocess.DEVNULL,
-            timeout=2.0,
-            text=True,
-        ).strip()
-        porcelain = subprocess.check_output(
-            ["git", "status", "--porcelain"],
-            cwd=str(repo_root),
-            stderr=subprocess.DEVNULL,
-            timeout=2.0,
-            text=True,
-        ).strip()
-        return (sha or None), bool(porcelain)
-    except Exception:  # noqa: BLE001
+        top = _git("rev-parse", "--show-toplevel")
+        if not top or Path(top).resolve() != root.resolve():
+            return None, None
+        sha = _git("rev-parse", "HEAD").lower()
+        if not _SHA_RE.match(sha):
+            return None, None
+        porcelain = _git("status", "--porcelain")
+        return sha, bool(porcelain)
+    except Exception:  # noqa: BLE001 (git missing, timeout, not a repository)
         return None, None
 
 

@@ -7,8 +7,8 @@ Start with [PROJECT_DIRECTION.md](../PROJECT_DIRECTION.md), [2C architectural de
 ## 1. Current baseline (`workbench-web`)
 
 - **Active branch:** `workbench-web`
-- **Pushed baseline:** `9989decbf540e1ddac040a6456199726146baab6` (**2C.0.3**: `7057c7d` WB-27, `386e673` WB-28/29/30, `1c0a0fd` runner and WB-31, `9989dec` docs) on `origin/workbench-web`; before it `e3b7287` (2C.0.2), `389dc80` (2C.0.1), `c381263` (2C.0).
-- **Local commits after the pushed baseline (not pushed):** `7aba420` WB-32/33/34 (2C.0.3 reliability closeout), then the 2C.0.4 commits (Investigation Runner design and editable AI agents). List them with `git log --oneline 9989dec..HEAD`.
+- **Pushed baseline:** `a6683ab6c5db5495711c3a22b3d172478ba8c67f` (**2C.0.4**: `7aba420` WB-32/33/34, `d152a9a` server, `a6683ab` UI and docs) on `origin/workbench-web`; before it `9989dec` (2C.0.3), `e3b7287` (2C.0.2), `389dc80` (2C.0.1), `c381263` (2C.0).
+- **Local commits after the pushed baseline (not pushed):** the 2C.0.4 closeout (WB-35 to WB-41) and the 2C.1 commits. List them with `git log --oneline a6683ab..HEAD`.
 - **Completed Workbench increments:**
   - **1 / 1.1 / WB-05:** Read-only browser Workbench (`workbench-snapshot/1`), 3-pane UI, SVG viewport, Explorer/Inspector, honest `checks.overall_recommendation()` verdicts.
   - **2A / WB-06..WB-10:** Conversational Guided demo (now frozen per AD-15), immutable per-message calculation evidence, asymmetric top-edge implicit zero-flux distinction.
@@ -36,7 +36,7 @@ Start with [PROJECT_DIRECTION.md](../PROJECT_DIRECTION.md), [2C architectural de
     - **WB-32:** checkpoints are immutable generations (`.gen/NNNN`) published by one atomic `.committed` pointer. A failed publication keeps the prior pair, and the ZIP reads committed generations only.
     - **WB-33:** the runner publishes a per-slot cancel event that `ask(cancel_event=...)` checks at registration and, under one lock, before admitting each provider call. A Stop before admission prevents the call.
     - **WB-34:** trimming only detects blank input; the authored text reaches transport, history, `prompts.json` and both exports unchanged.
-  - **2C.0.4 (local):** Investigation Runner design (approved prototype) and editable AI agents.
+  - **2C.0.4 (pushed, `a6683ab`):** Investigation Runner design (approved prototype) and editable AI agents.
     - **UI:** [runner.js](../web/workbench/runner.js) implements Configure → Review → Run → Results in an expanded dialog, plus a secondary pop-up for preview, editor, model manager, Inspector and record views.
       - Styles are scoped under `.inv` in `styles.css`.
       - The Run stage patches regions in place, and its actions sit above content that changes height, so a click never lands on a replaced or moved button.

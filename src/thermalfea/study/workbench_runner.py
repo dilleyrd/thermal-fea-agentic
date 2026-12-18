@@ -84,6 +84,7 @@ RUN_RETENTION = 20
 _MAX_PLANS = 16
 _MAX_RUNS = 16
 _RUN_DIR_RE = re.compile(r"^\d{8}T\d{6}Z-run-[A-Za-z0-9_-]+$")
+_RUN_ID_RE = re.compile(r"^run-[0-9a-f]{8}$")
 _MEMBER_RE = re.compile(
     r"^(manifest\.json|prompts\.json|execution-summary\.md|"
     r"runs/p\d{3}/r\d{3}(/q\d{3})?/investigation\.(json|md))$"
@@ -190,6 +191,54 @@ def build_slots(plan: dict[str, Any]) -> list[Slot]:
                     conversation_key=_conversation_key(mode, pi, r, qi),
                 ))
     return slots
+
+
+def _slot_counts(slots: list[Slot]) -> dict[str, int]:
+    """Operational outcome counts plus WB-37 reply categories, without double counting.
+
+    ``completed`` keeps its meaning (a reply was recorded: answer or clarification). The
+    disjoint display categories are ``answers`` + ``clarifications`` + ``incomplete``
+    (returned incomplete, failed, interrupted) = ``processed``; ``unattempted`` and
+    ``running`` are not processed.
+    """
+    counts = {o: sum(1 for s in slots if s.outcome == o) for o in OUTCOMES}
+    clar = sum(
+        1 for s in slots if s.outcome == "completed" and s.status == "clarification_needed"
+    )
+    incomplete = counts["returned_incomplete"] + counts["failed"] + counts["interrupted"]
+    return counts | {
+        "running": sum(1 for s in slots if s.outcome == "running"),
+        "planned": len(slots),
+        "answers": counts["completed"] - clar,
+        "clarifications": clar,
+        "incomplete": incomplete,
+        "processed": counts["completed"] + incomplete,
+    }
+
+
+def _record_execution(run: Run, slot: dict[str, Any], q: dict[str, Any]) -> dict[str, Any]:
+    """WB-38: who executed a recorded question, separate from the profile that was selected.
+
+    Invocation-level ``execution_mode`` wins when present; legacy records without it fall
+    back to the run's plan mode and say so.
+    """
+    modes = {i.get("execution_mode") for i in (q.get("invocations") or [])} - {None}
+    plan_sim = run.plan.get("execution_mode") == "simulated"
+    if modes:
+        sim = "simulated" in modes
+        basis = "invocation_records"
+    else:
+        sim = plan_sim
+        basis = "run_plan (legacy record without invocation execution fields)"
+    prof = run.plan["profiles"][int(slot["profile_index"]) - 1]
+    return {
+        "simulated": sim,
+        "executor": "offline_fixture" if sim else "openrouter",
+        "usage_basis": "synthetic" if sim else "provider_reported",
+        "selected_profile": {"name": prof["name"], "revision": prof["revision"],
+                             "model": prof["settings"]["model"]},
+        "basis": basis,
+    }
 
 
 def classify_outcome(status: str | None) -> str:
@@ -546,9 +595,9 @@ class RunnerService:
 
     def record(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         """Read-only record of one slot of one run (server-issued IDs only)."""
-        run = self._get_run(body.get("run_id"))
+        run = self._get_run_exact(body.get("run_id"))
         slot_no = body.get("slot")
-        if run is None or not isinstance(body.get("run_id"), str):
+        if run is None:
             return 404, {"error_code": "run_not_found", "error": "Run not found."}
         if isinstance(slot_no, bool) or not isinstance(slot_no, int) or not (
             1 <= slot_no <= len(run.slots)
@@ -567,10 +616,11 @@ class RunnerService:
                     if e.get("calculation_id") in ids]
         reported = next((i.get("actual_model") for i in reversed(q.get("invocations") or [])
                          if i.get("actual_model")), None)
-        return 200, {"ok": True, "slot": slot, "record": {
+        return 200, {"ok": True, "run_id": run.run_id, "slot": slot, "record": {
             "question": copy.deepcopy(q), "evidence": evidence,
-            "provider_reported_model": reported, "export_id":
-            (exp.get("export") or {}).get("export_id")}}
+            "provider_reported_model": reported,
+            "execution": _record_execution(run, slot, q),
+            "export_id": (exp.get("export") or {}).get("export_id")}}
 
     # ----------------------------------------------------------------- plans
     def _resolve_profile(self, sel: Any, idx: int) -> dict[str, Any]:
@@ -881,7 +931,7 @@ class RunnerService:
 
     # ----------------------------------------------------------------- stop / status
     def stop(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        run = self._get_run(body.get("run_id"))
+        run = self._get_run_exact(body.get("run_id"))
         if run is None:
             return 404, {"error_code": "run_not_found", "error": "Run not found."}
         with run.lock:
@@ -898,10 +948,21 @@ class RunnerService:
         return st, {**payload, "stop_already_requested": already}
 
     def _get_run(self, run_id: Any) -> Run | None:
+        """Status-only lookup: a missing ID intentionally recovers the latest run (reattach)."""
         with self._lock:
             if isinstance(run_id, str) and run_id:
                 return self._runs.get(run_id)
             return next(reversed(self._runs.values()), None) if self._runs else None
+
+    def _get_run_exact(self, run_id: Any) -> Run | None:
+        """WB-36: Stop, record, events and download act only on an explicit server-issued ID.
+
+        Missing, empty, malformed and unknown IDs resolve to nothing, never to the latest run.
+        """
+        if not isinstance(run_id, str) or not _RUN_ID_RE.match(run_id):
+            return None
+        with self._lock:
+            return self._runs.get(run_id)
 
     def status(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         run = self._get_run(body.get("run_id"))
@@ -930,9 +991,7 @@ class RunnerService:
                 "finished_at_utc": run.finished_at_utc,
                 "wall_ms": run.wall_ms if run.wall_ms is not None
                 else round((time.monotonic() - run.started_mono) * 1000.0),
-                "counts": {o: sum(1 for s in run.slots if s.outcome == o) for o in OUTCOMES}
-                | {"running": sum(1 for s in run.slots if s.outcome == "running"),
-                   "planned": len(run.slots)},
+                "counts": _slot_counts(run.slots),
                 "current": None,
                 "slots": slots,
                 "package": copy.deepcopy(run.package),
@@ -970,7 +1029,7 @@ class RunnerService:
 
     def run_events(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         """Current execution trace of a run question (same contract as /api/live/events)."""
-        run = self._get_run(body.get("run_id"))
+        run = self._get_run_exact(body.get("run_id"))
         if run is None:
             return 404, {"error_code": "run_not_found", "error": "Run not found."}
         rid = body.get("request_id")
@@ -1359,8 +1418,8 @@ class RunnerService:
 
     def download(self, body: dict[str, Any]) -> tuple[int, Any, str]:
         """ZIP of the run folder's batch files (server-issued run IDs only)."""
-        run = self._get_run(body.get("run_id"))
-        if run is None or not isinstance(body.get("run_id"), str):
+        run = self._get_run_exact(body.get("run_id"))
+        if run is None:
             return 404, {"error_code": "run_not_found", "error": "Run not found."}, ""
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:

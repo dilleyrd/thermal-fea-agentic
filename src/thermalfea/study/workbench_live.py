@@ -496,6 +496,19 @@ class LiveWorkbenchController:
         with self._lock:
             return copy.deepcopy(self._active_profile)
 
+    def _executor_fields(self) -> dict[str, Any]:
+        """WB-38: per-invocation execution identity, so a detached record stays unambiguous.
+
+        The selected profile names a model; in fixture mode the call was executed by the
+        offline stand-in transport and its usage numbers are synthetic.
+        """
+        sim = bool(self._config.is_fixture)
+        return {
+            "execution_mode": "simulated" if sim else "live",
+            "executor": "offline_fixture" if sim else "openrouter",
+            "usage_basis": "synthetic" if sim else "provider_reported",
+        }
+
     def _active_ledger_locked(self) -> UsageLedger:
         return self._simulated_usage if self._config.is_fixture else self._real_usage
 
@@ -1878,6 +1891,7 @@ class LiveWorkbenchController:
                         inv_fail = {
                             "kind": "provider",
                             "invocation_index": inv_idx,
+                            **self._executor_fields(),
                             "gateway": "openrouter",
                             "requested_model": model_id,
                             "provider_reported_model": None,
@@ -2045,6 +2059,7 @@ class LiveWorkbenchController:
                 inv_entry = {
                     "kind": "provider",
                     "invocation_index": inv_idx,
+                    **self._executor_fields(),
                     "gateway": "openrouter",
                     "requested_model": model_id,
                     "provider_reported_model": actual_model,

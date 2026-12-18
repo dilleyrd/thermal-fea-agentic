@@ -201,6 +201,8 @@ import {
   planCounts,
   portableSuite,
   suiteFromLines,
+  resultCategories,
+  isRecordReplyCurrent,
 } from "../../web/workbench/runner.js";
 
 test("Runner: pasted lines become literal prompts (blank lines skipped, text exact)", () => {
@@ -241,4 +243,23 @@ test("Runner: reorder, ids, counts and draft checks", () => {
     prompts: [{ id: "P1", text: "t", references: ["r1"] }] });
   assert.deepEqual(Object.keys(port).sort(), ["name", "prompts", "revision", "schema", "source",
     "suite_id"]);
+});
+
+test("WB-37: answers + clarifications + incomplete = processed, no double counting", () => {
+  const k = resultCategories({ completed: 28, clarifications: 4, answers: 24, processed: 28, incomplete: 0, planned: 28, unattempted: 0 });
+  assert.deepEqual([k.processed, k.answers, k.clarifications], [28, 24, 4]);
+  // Older status payloads without the new fields derive the same disjoint categories.
+  const legacy = resultCategories({ completed: 28, clarifications: 4, returned_incomplete: 1, failed: 1, interrupted: 1, planned: 32, unattempted: 1 });
+  assert.deepEqual([legacy.answers, legacy.incomplete, legacy.processed], [24, 3, 31]);
+});
+
+test("WB-35: a record reply is applied only to the view that asked for it", () => {
+  const t1 = { gen: 1, runId: "run-aaaaaaaa", slot: 1 };
+  assert.equal(isRecordReplyCurrent(t1, { gen: 1, runId: "run-aaaaaaaa", slot: 1 }), true);
+  // Q1 returns after Q2 was requested (navigation advanced the generation).
+  assert.equal(isRecordReplyCurrent(t1, { gen: 2, runId: "run-aaaaaaaa", slot: 2 }), false);
+  // After a reset (new investigation) or a different run.
+  assert.equal(isRecordReplyCurrent(t1, { gen: 3, runId: undefined, slot: undefined }), false);
+  assert.equal(isRecordReplyCurrent(t1, { gen: 1, runId: "run-bbbbbbbb", slot: 1 }), false);
+  assert.equal(isRecordReplyCurrent(null, { gen: 1, runId: "run-aaaaaaaa", slot: 1 }), false);
 });
