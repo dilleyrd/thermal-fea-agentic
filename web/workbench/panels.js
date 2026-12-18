@@ -25,6 +25,15 @@ import {
   shortBuildId,
 } from "./state.js";
 import { connectionsHtml, connectionsKey } from "./connections.js";
+import {
+  buildImportStartCardHtml,
+  buildInspectionCardsHtml,
+  importExamples,
+  isImportSource,
+  isLiveSource,
+  sharingPillHtml,
+  sharingState,
+} from "./sharing.js";
 import { esc } from "./viewport.js";
 
 const LIVE_EXAMPLES_REF = [
@@ -205,11 +214,22 @@ export function renderHeader(dom, state) {
   }
 
   const sampleEligible = isDemoEligible(snapshot);
-  const inLive = sampleEligible && assistantMode === "live";
+  const imported = isImportSource(snapshot);
+  const inLive = (sampleEligible || imported) && assistantMode === "live";
   const inDemo = sampleEligible && !inLive && Boolean(demo);
   const isFixture = Boolean(liveStatus?.config?.is_fixture || liveSession?.isFixture);
 
-  if (dom.demoBadge) {
+  if (dom.demoBadge && imported) {
+    // 2C.1: compact source/sharing indicator, visible even with the Inspector closed.
+    const st = sharingState(liveStatus, liveSession);
+    dom.demoBadge.hidden = false;
+    dom.demoBadge.classList.toggle("live-badge", st.state === "shared" && !isFixture);
+    dom.demoBadge.classList.toggle("fixture-badge", st.state === "shared" && isFixture);
+    dom.demoBadge.classList.toggle("local-badge", st.state !== "shared");
+    dom.demoBadge.textContent = st.label;
+    dom.demoBadge.title = `${st.detail} Imported source; local inspection never sends anything.`;
+  } else if (dom.demoBadge) {
+    dom.demoBadge.classList.remove("local-badge");
     dom.demoBadge.hidden = !sampleEligible;
     dom.demoBadge.classList.toggle("live-badge", inLive && !isFixture);
     dom.demoBadge.classList.toggle("fixture-badge", inLive && isFixture);
@@ -240,17 +260,22 @@ export function renderHeader(dom, state) {
   }
 
   if (dom.modeSwitch) {
-    dom.modeSwitch.hidden = !sampleEligible;
+    dom.modeSwitch.hidden = !(sampleEligible || imported);
     const demoBtn = dom.modeSwitch.querySelector('[data-assistant-mode="demo"]');
     const liveBtn = dom.modeSwitch.querySelector('[data-assistant-mode="live"]');
     if (demoBtn) {
       demoBtn.classList.toggle("sel", !inLive);
       demoBtn.setAttribute("aria-selected", String(!inLive));
+      demoBtn.textContent = imported ? "Local review" : "Guided demo";
     }
     if (liveBtn) {
       liveBtn.classList.toggle("sel", inLive);
       liveBtn.setAttribute("aria-selected", String(inLive));
-      liveBtn.textContent = isFixture ? "Live · Fixture" : "Live · OpenRouter";
+      liveBtn.textContent = imported
+        ? "Assistant"
+        : isFixture
+          ? "Live · Fixture"
+          : "Live · OpenRouter";
     }
   }
 
@@ -580,7 +605,7 @@ export function renderInspector(dom, state) {
 
   const techFieldsHtml = techFields.map((f) => renderFieldRow(f, tempUnit)).join("");
   const primaryFieldsHtml = primaryFields.map((f) => renderFieldRow(f, tempUnit)).join("");
-  const canAsk = Boolean(demo) || (state.assistantMode === "live" && isDemoEligible(state.snapshot));
+  const canAsk = Boolean(demo) || (state.assistantMode === "live" && isLiveSource(state.snapshot));
   const askButton = canAsk
     ? '<button type="button" class="p" data-action="ask-about">Ask about this</button>'
     : "";
@@ -1829,8 +1854,10 @@ function renderLiveStudyPane(dom, state) {
   const cfg = liveStatus?.config || {};
   const spending = liveStatus?.spending || {};
   const isFixture = Boolean(cfg.is_fixture || liveSession?.isFixture);
-  const revLabel = study.revision != null ? `r${study.revision}` : "baseline";
-  const objectiveText = extractObjectiveText(study);
+  const imported = isImportSource(snapshot);
+  const share = imported ? sharingState(liveStatus, liveSession) : null;
+  const revLabel = study.revision != null ? `r${study.revision}` : imported ? "no revision" : "baseline";
+  const objectiveText = imported ? "" : extractObjectiveText(study);
   const currentQuestion = liveSession?.currentQuestion
     ? String(liveSession.currentQuestion).trim()
     : "";
@@ -1855,12 +1882,17 @@ function renderLiveStudyPane(dom, state) {
   dom.action.innerHTML = `
     <div class="assistant-context-bar">
       <div class="row wrap">
-        <span class="pill ${isFixture ? "pill-fixture" : "pill-live"}">${
-          isFixture
-            ? "Offline test fixture · simulated OpenRouter"
-            : "Live · OpenRouter (read-only)"
-        }</span>
+        ${
+          imported
+            ? `${sharingPillHtml(share)}${isFixture ? '<span class="pill pill-fixture">Offline fixture</span>' : ""}`
+            : `<span class="pill ${isFixture ? "pill-fixture" : "pill-live"}">${
+                isFixture
+                  ? "Offline test fixture · simulated OpenRouter"
+                  : "Live · OpenRouter (read-only)"
+              }</span>`
+        }
         <span class="sub right">Source ${esc(revLabel)} unchanged</span>
+        ${imported && share?.state === "shared" ? '<button type="button" class="link" data-live-action="revoke">Revoke sharing</button>' : ""}
       </div>
       ${objectiveText ? `<div class="context-objective"><b>Sample objective:</b> ${esc(objectiveText)}</div>` : ""}
       ${currentQuestion ? `<div class="context-question"><b>Current question:</b> ${esc(currentQuestion)}</div>` : ""}
@@ -1885,9 +1917,18 @@ function renderLiveStudyPane(dom, state) {
     snapshot.geometry?.build_id || "",
   ].join("|");
 
-  if (feedKey !== _lastFeedRenderKey) {
-    _lastFeedRenderKey = feedKey;
-    if (!liveSession?.authorized) {
+  const feedKeyFull = `${feedKey}|${share ? share.state : ""}|${liveSession?.notice || ""}|${liveSession?.errorCode || ""}`;
+  if (feedKeyFull !== _lastFeedRenderKey) {
+    _lastFeedRenderKey = feedKeyFull;
+    if (imported && !liveSession?.authorized && !(liveSession?.messages || []).length) {
+      dom.chatFeed.innerHTML = `${buildImportStartCardHtml({
+        label: snapshot.meta?.source?.label,
+        revision: study.revision,
+        model: liveStatus?.active_profile?.settings?.model || cfg.model,
+        state: share,
+        error: liveSession?.error || liveSession?.notice || "",
+      })}`;
+    } else if (!liveSession?.authorized && !imported) {
       const sampleLabel =
         snapshot.meta?.source?.label || snapshot.meta?.model_name || "sample wall";
       const missingList =
@@ -1987,7 +2028,9 @@ function renderLiveStudyPane(dom, state) {
               '<div style="margin-bottom:4px"><span class="pill pill-unavail">Stopped</span></div>';
           }
           const calcs = Array.isArray(m.calculations) ? m.calculations : [];
-          const calcHtml = calcs.map(buildLiveCalcCardHtml).join("");
+          const insps = Array.isArray(m.inspections) ? m.inspections : [];
+          const calcHtml = calcs.map(buildLiveCalcCardHtml).join("") +
+            buildInspectionCardsHtml(insps, (id) => state.index?.objectsById.get(id)?.name || "");
           const basisDisclaimer = calcs.length
             ? '<div class="calc-basis-note">Linked ThermalFEA calculations establish only the literal cases shown above; separate derived estimates or advice remain assistant interpretation.</div>'
             : "";
@@ -1999,8 +2042,10 @@ function renderLiveStudyPane(dom, state) {
               ? `<div class="truncation-note" role="status">${esc(m.limitNotice)}</div>`
               : "";
           const noCalcHtml =
-            calcs.length === 0 && m.status !== "stopped" && m.status !== "refusal"
-              ? '<div class="no-calc-note">No new ThermalFEA calculation ran for this reply · Model text only (unverified)</div>'
+            calcs.length === 0 && insps.length === 0 && m.status !== "stopped" && m.status !== "refusal"
+              ? imported
+                ? '<div class="no-calc-note">No inspection record or calculation supports this reply · Model text only (unverified)</div>'
+                : '<div class="no-calc-note">No new ThermalFEA calculation ran for this reply · Model text only (unverified)</div>'
               : "";
           const traceSummary = m.trace ? formatCompactQuestionSummary(m.trace) : "";
           const traceBarHtml =
@@ -2034,11 +2079,11 @@ function renderLiveStudyPane(dom, state) {
         })
         .join("");
 
-      const samplePrompts = liveExamplesForSnapshot(snapshot);
+      const samplePrompts = imported ? importExamples(snapshot) : liveExamplesForSnapshot(snapshot);
       const emptyStarters =
         (liveSession.messages || []).length === 0
           ? `<div class="starter-choices">
-              <div class="starter-label">Suggested wall questions (fills composer)</div>
+              <div class="starter-label">${imported ? "Suggested questions" : "Suggested wall questions"} (fills composer)</div>
               ${samplePrompts
                 .slice(0, 3)
                 .map(
@@ -2049,9 +2094,15 @@ function renderLiveStudyPane(dom, state) {
             </div>`
           : "";
 
+      const renewNeeded = imported && /^sharing_(model_changed|not_approved|source_changed|snapshot_expired)/.test(liveSession.errorCode || "");
+      const revokedNote =
+        imported && !liveSession.authorized
+          ? `<div class="chat-notice">${esc(liveSession.notice || "Sharing revoked. Nothing more is sent.")} <button type="button" class="link" data-live-action="authorize">Review sharing to start a new conversation…</button></div>`
+          : "";
       const errBanner = liveSession.error
         ? `<div class="form-error" role="alert">
             <div>${esc(liveSession.error)}</div>
+            ${renewNeeded ? '<div class="buttons" style="margin-top:6px"><button type="button" class="p" data-live-action="renew">Review sharing for this model…</button></div>' : ""}
             ${
               spending.unknown_charge
                 ? '<div class="buttons" style="margin-top:6px"><button type="button" class="p" data-live-action="reconcile">Acknowledge &amp; reconcile</button></div>'
@@ -2060,7 +2111,7 @@ function renderLiveStudyPane(dom, state) {
           </div>`
         : "";
 
-      dom.chatFeed.innerHTML = `${msgHtml}${emptyStarters}${errBanner}`;
+      dom.chatFeed.innerHTML = `${msgHtml}${liveSession.authorized ? emptyStarters : ""}${revokedNote}${errBanner}`;
     }
 
     if (state.feedVersion !== _lastScrolledFeedVersion) {
@@ -2104,8 +2155,7 @@ export function renderStudyPane(dom, state) {
     return;
   }
 
-  const sampleEligible = isDemoEligible(snapshot);
-  if (sampleEligible && assistantMode === "live") {
+  if (isLiveSource(snapshot) && assistantMode === "live") {
     renderLiveStudyPane(dom, state);
     return;
   }
@@ -2147,8 +2197,8 @@ export function renderStudyPane(dom, state) {
     const fileNote = `
       <div class="study-section">
         <div class="info-banner">
-          <b>Read-only file inspection</b>
-          <span>Both guided demo and Live · OpenRouter conversation are limited to the two built-in wall samples (<span class="mono">--sample wall</span> or <span class="mono">--sample wall_asymmetric</span>). Imported <span class="mono">.tfea</span> and <span class="mono">.tfstudy</span> files remain strictly read-only.</span>
+          <b>Read-only file inspection · local only</b>
+          <span>Select an object to see its Connections. Nothing is sent. To ask the assistant about this model, switch to <b>Assistant</b> in the header and review what may be shared first. The guided demo and the wall calculation tools remain limited to the two built-in wall samples.</span>
         </div>
       </div>
     `;
@@ -2265,8 +2315,7 @@ export function renderStudyPane(dom, state) {
  * WITHOUT replacing `#ask-input` or disturbing typed drafts, height, or focus.
  */
 export function renderComposerDock(dom, state) {
-  const sampleEligible = isDemoEligible(state.snapshot);
-  const inLive = sampleEligible && state.assistantMode === "live";
+  const inLive = isLiveSource(state.snapshot) && state.assistantMode === "live";
   if (!dom.assistantDock || (!state.demo && !inLive)) return;
 
   if (inLive) {
@@ -2277,7 +2326,9 @@ export function renderComposerDock(dom, state) {
     let text;
     let wait = false;
     if (!ls.authorized) {
-      text = "Authorize live session above before sending a question";
+      text = isImportSource(state.snapshot)
+        ? "Local only · review sharing above before sending a question"
+        : "Authorize live session above before sending a question";
       wait = true;
     } else if (ls.busy) {
       text = isFixture ? "Waiting for offline fixture…" : "Waiting for OpenRouter…";
@@ -2312,7 +2363,9 @@ export function renderComposerDock(dom, state) {
     }
     if (dom.askInput) {
       dom.askInput.placeholder = ls.authorized
-        ? "Ask about the wall (e.g. “What connects these parts?”)…"
+        ? isImportSource(state.snapshot)
+          ? "Ask about this model (e.g. “Which boundaries have no explicit condition?”)…"
+          : "Ask about the wall (e.g. “What connects these parts?”)…"
         : "Authorize live session above to ask a question…";
       dom.askInput.disabled = !ls.authorized;
     }
@@ -2378,10 +2431,19 @@ export function renderComposerDock(dom, state) {
       if (pinned.length) {
         dom.refChips.hidden = false;
         dom.refChips.innerHTML = pinned
-          .map(
-            (r) =>
-              `<span class="ref-chip"><span>${esc(r.name)}</span><button type="button" class="ref-chip-x" data-remove-ref="${esc(r.id)}" aria-label="Remove reference ${esc(r.name)}">×</button></span>`,
-          )
+          .map((r) => {
+            // 2C.1: a reference whose ID is not in the loaded snapshot is never rebound
+            // silently; it stays visible as unresolved with an explicit rebind action.
+            if (state.index && !state.index.objectsById.has(r.id)) {
+              const canRebind = selectedObj && selectedObj.kind === r.kind;
+              return `<span class="ref-chip stale" title="This ID does not exist in the loaded snapshot. It is not rebound automatically; sending is blocked until you rebind or remove it."><span>Unresolved reference: ${esc(r.name)}</span>${
+                canRebind
+                  ? `<button type="button" class="link" data-rebind-ref="${esc(r.id)}">Rebind to selected ${esc(selectedObj.name)}</button>`
+                  : ""
+              }<button type="button" class="ref-chip-x" data-remove-ref="${esc(r.id)}" aria-label="Remove reference ${esc(r.name)}">×</button></span>`;
+            }
+            return `<span class="ref-chip"><span>${esc(r.name)}</span><button type="button" class="ref-chip-x" data-remove-ref="${esc(r.id)}" aria-label="Remove reference ${esc(r.name)}">×</button></span>`;
+          })
           .join("");
       } else {
         dom.refChips.hidden = true;
@@ -2452,7 +2514,7 @@ export function renderFooter(dom, state) {
   }
   const meta = snapshot.meta || {};
   const buildShort = shortBuildId(snapshot.geometry?.build_id);
-  const inLive = isDemoEligible(snapshot) && assistantMode === "live";
+  const inLive = isLiveSource(snapshot) && assistantMode === "live";
   const isFixture = Boolean(liveStatus?.config?.is_fixture || liveSession?.isFixture);
   dom.status.textContent = inLive
     ? isFixture
@@ -2917,7 +2979,7 @@ export function buildActivityModalContent(
   snapshot,
   { assistantMode = "demo", liveSession = null, liveStatus = null, focusRequestId = null } = {},
 ) {
-  if (assistantMode === "live" && isDemoEligible(snapshot)) {
+  if (assistantMode === "live" && isLiveSource(snapshot)) {
     const revLabel = snapshot?.study?.revision != null ? `r${snapshot.study.revision}` : "baseline";
     const spending = liveStatus?.spending || {};
     const cfg = liveStatus?.config || {};
@@ -3171,7 +3233,7 @@ export function buildStageModalContent(
   };
 
   const demoNote =
-    assistantMode === "live" && isDemoEligible(snapshot)
+    assistantMode === "live" && isLiveSource(snapshot)
       ? `<p><b>Live mode status:</b> ${liveSession?.authorized ? "Read-only conversation authorized" : "Not yet authorized"} (hypothetical 1D estimates only; never modifies the source model or marks FEM Solve/Evaluate complete).</p>`
       : demo
         ? `<p><b>Guided demo status:</b> Phase is <span class="mono">${esc(demo.phase)}</span> (simulated comparison only; does not mark FEM Solve, verification, or analyst acceptance complete).</p>`

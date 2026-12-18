@@ -154,6 +154,8 @@ class QuestionRecord:
     calculations: list[dict[str, Any]] = field(default_factory=list)
     #: Immutable read-only inspection records (2C.1 general tools), separate from calculations.
     inspections: list[dict[str, Any]] = field(default_factory=list)
+    #: Data categories actually transmitted for this question (imported sources, 2C.1).
+    shared_categories: list[dict[str, Any]] = field(default_factory=list)
     activity: list[dict[str, Any]] = field(default_factory=list)
     context_records: list[dict[str, Any]] = field(default_factory=list)
     history_projection: dict[str, Any] | None = None
@@ -232,9 +234,12 @@ class ConversationState:
     interventions: list[dict[str, Any]] = field(default_factory=list)
     next_question_order: int = 1
     next_calc_seq: int = 1
+    next_inspection_seq: int = 1
     next_conv_event_seq: int = 1
     #: Frozen :class:`~thermalfea.study.workbench_source.SourceContext` (2C.1).
     source_context: Any = None
+    #: Session-only sharing grant for an imported source (2C.1); None for samples.
+    grant: Any = None
 
     def record_used_profile(self, profile_snapshot: dict[str, Any]) -> None:
         key = (

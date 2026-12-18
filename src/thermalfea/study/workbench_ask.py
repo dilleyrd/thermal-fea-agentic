@@ -127,6 +127,7 @@ class AskRun:
         self,
         ctrl: LiveWorkbenchController,
         *,
+        conv: Any = None,
         source: SourceContext,
         conversation_id: str,
         req_id: str,
@@ -144,6 +145,7 @@ class AskRun:
         api_key: str,
     ) -> None:
         self.ctrl = ctrl
+        self.conv = conv
         self.source = source
         self.conversation_id = conversation_id
         self.req_id = req_id
@@ -189,6 +191,37 @@ class AskRun:
         self.last_identity_status = "unreported"
         self.last_failure_sig: str | None = None
         self.consecutive_same_failures = 0
+        # Imported sources (2C.1): data categories queued for the next admitted send.
+        self._pending_share: dict[str, int] = {}
+        self._pending_ids: set[str] = set()
+        if source.kind == "import":
+            self._queue_share("question_text")
+            self._queue_share("identity_line")
+            for ref in refs_list:
+                self._queue_share(f"reference:{ref.get('kind') or 'object'}")
+                self._pending_ids.add(str(ref.get("id")))
+            if history_copy:
+                self._queue_share("history_exchange", len(history_copy))
+
+    def _queue_share(self, category: str, n: int = 1) -> None:
+        self._pending_share[category] = self._pending_share.get(category, 0) + n
+
+    def _commit_share_locked(self, inv_idx: int) -> None:
+        """Record what this admitted call actually transmits (caller holds the lock)."""
+        if self.source.kind != "import" or self.conv is None or self.conv.grant is None:
+            return
+        grant = self.conv.grant
+        for cat, n in self._pending_share.items():
+            grant.sent_categories[cat] = grant.sent_categories.get(cat, 0) + n
+        grant.sent_object_ids.update(self._pending_ids)
+        rec = {"invocation_index": inv_idx, "categories": dict(sorted(self._pending_share.items())),
+               "object_ids": sorted(self._pending_ids)}
+        self.qrec.shared_categories.append(rec)
+        self.qrec.emit("data_shared", elapsed_ms=self._ms(), invocation_index=inv_idx,
+                       payload={"grant_id": grant.grant_id, "destination": grant.destination,
+                                "model": grant.model, **rec})
+        self._pending_share = {}
+        self._pending_ids = set()
 
     # ------------------------------------------------------------------ helpers
     @property
@@ -206,6 +239,15 @@ class AskRun:
             cid = f"live-calc-{c.next_calc_seq}"
             c.next_calc_seq += 1
             return cid
+
+    def _next_inspection_id(self) -> str:
+        with self._lock:
+            c = self.ctrl._conv
+            if c is None:
+                return f"inspection-{secrets.token_hex(4)}"
+            iid = f"inspection-{c.next_inspection_seq}"
+            c.next_inspection_seq += 1
+            return iid
 
     def _last_calc_id(self) -> str | None:
         return self.qrec.calculations[-1]["id"] if self.qrec.calculations else None
@@ -287,10 +329,20 @@ class AskRun:
         inv_started_utc = utc_now_iso()
         # WB-33: admission and cancellation are decided under one lock, so a Stop
         # acknowledged before this point prevents the call; an admitted call settles.
+        blocked: tuple[str, str] | None = None
         with self._lock:
             admitted = not self.cancel_ev.is_set()
+            if admitted and self.source.kind == "import":
+                # 2C.1: the grant is re-checked before every outbound call, including
+                # continuations after tool results.
+                blocked = ctrl._sharing_problem_locked(self.conv, self.source, self.model_id)
+                admitted = blocked is None
             if admitted:
                 ctrl._in_provider_call = True
+                self._commit_share_locked(inv_idx)
+        if blocked is not None:
+            self.provider_calls_used -= 1
+            return self._finalize_blocked(blocked, inv_idx)
         if not admitted:
             self.provider_calls_used -= 1
             return None
@@ -441,6 +493,23 @@ class AskRun:
                 "error": err_msg,
                 **self._calc_fields(),
             },
+        )
+
+    def _finalize_blocked(self, blocked: tuple[str, str], inv_idx: int) -> Result:
+        code, msg = blocked
+        with self._lock:
+            self.qrec.emit("sharing_blocked", elapsed_ms=self._ms(), invocation_index=inv_idx,
+                           payload={"error_code": code, "note": "No provider call was made."})
+        status_val = "partial" if self.qrec.calculations else "error"
+        return self.finalize(
+            403,
+            status_val=status_val,
+            termination_val=code,
+            terminal_event_type="question_failed",
+            err_msg=msg,
+            incomplete_val=True,
+            payload_body={"ok": False, "status": status_val, "termination": code,
+                          "error_code": code, "error": msg, **self._calc_fields()},
         )
 
     # ------------------------------------------------------------------ step 2: record
@@ -939,6 +1008,10 @@ class AskRun:
             res = spec.execute(self.source, tc.arguments, self._next_calc_id)
             ok, tool_result, summary = res.ok, res.payload, res.summary
             evidence, inspection = res.evidence, res.inspection
+            if inspection is not None and ok:
+                iid = self._next_inspection_id()
+                inspection = {"inspection_id": iid, **inspection}
+                tool_result = {**tool_result, "inspection_id": iid}
         t_tool_ms = round((time.perf_counter() - t_tool0) * 1000.0, 2)
 
         target_desc = ""
@@ -1009,6 +1082,10 @@ class AskRun:
                 )
 
         self._send_tool_message(tc.call_id, tool_result)
+        if self.source.kind == "import":
+            self._queue_share(f"tool_result:{tc.name}")
+            if inspection is not None and ok:
+                self._pending_ids.update(str(i) for i in inspection.get("matched_ids", []))
         return self._repeated_failure_guard(tc, ok, att_record, tool_result)
 
     def _record_success(
@@ -1314,6 +1391,9 @@ class AskRun:
             out["provider_reported_model"] = self.actual_model
             out["model_identity_status"] = self.last_identity_status
             out["activity"] = copy.deepcopy(qrec.activity)
+            if self.source.kind == "import":
+                out["inspections"] = copy.deepcopy(qrec.inspections)
+                out["source_kind"] = "import"
             out["trace"] = trace
             out["usage_totals"] = ctrl._usage_summary_locked()
             out["spending"] = ctrl._spending_dict_locked()

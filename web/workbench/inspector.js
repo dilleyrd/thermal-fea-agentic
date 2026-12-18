@@ -124,6 +124,22 @@ function renderOverviewTab(state, trace) {
   const rev = snap.study?.revision != null ? `r${snap.study.revision}` : "baseline";
   const isFixture = Boolean(cfg.is_fixture || ls.isFixture);
   const pinnedRefs = Array.isArray(state.attachedObjects) ? state.attachedObjects : [];
+  // 2C.1: imported sources show their own catalog, sharing scope and what was actually sent.
+  const imported = Boolean(snap.inspection) && ["tfea", "tfstudy"].includes(snap.meta?.source?.kind);
+  const sharing = liveStatus.sharing && liveStatus.sharing.conversation_id === ls.conversationId ? liveStatus.sharing : null;
+  const toolNames = imported
+    ? "inspect_model, list_objects, inspect_object, trace_connections"
+    : (liveStatus.tool_catalog?.allowed_tools || ["inspect_wall", "compare_joint"]).join(", ");
+  const sentCats = sharing ? Object.entries(sharing.sent_categories || {}) : [];
+  const sharingRows = imported
+    ? `<div class="insp-kv"><span>Sharing scope</span><b>${
+        sharing
+          ? `${esc(sharing.scope_id)} v${Number(sharing.scope_version)} · ${esc(sharing.destination)} · <span class="mono">${esc(sharing.model)}</span>${sharing.revoked ? " · revoked" : ""}`
+          : "Local only (no approval; zero outbound traffic)"
+      }</b></div>
+      ${sharing ? `<div class="insp-kv"><span>Snapshot · projection</span><b class="mono">${esc(sharing.snapshot_id)} · ${esc(String(sharing.projection_digest || "").slice(0, 12))}…</b></div>` : ""}
+      <div class="insp-kv"><span>Actually sent</span><b>${sentCats.length ? esc(sentCats.map(([k, v]) => `${k} ×${v}`).join(", ")) : "Nothing yet"}</b></div>`
+    : "";
 
   const activeCard = activeProf
     ? `
@@ -193,6 +209,15 @@ function renderOverviewTab(state, trace) {
         })
         .join("")
     : '<p class="sub">No ThermalFEA analytical calculations linked to this question.</p>';
+  const inspIds = [];
+  for (const inv of trace?.invocations || []) {
+    for (const att of inv.tool_attempts || []) {
+      if (att.inspection_id) inspIds.push(`${att.inspection_id} · ${att.tool}${att.resolution?.resolved_by ? ` · ${att.resolution.resolved_by}` : ""}`);
+    }
+  }
+  const inspHtml = inspIds.length
+    ? `<div class="insp-caps" style="margin-top:8px">Inspection evidence (model facts, not calculations)</div>${inspIds.map((x) => `<div class="sub mono">${esc(x)}</div>`).join("")}`
+    : "";
 
   return `
     <div class="insp-grid">
@@ -201,8 +226,9 @@ function renderOverviewTab(state, trace) {
         ${activeCard}
         <div class="insp-line"></div>
         <div class="insp-kv"><span>Mode &amp; sharing</span><b>${isFixture ? "Offline test fixture (no network)" : ls.authorized ? "Live OpenRouter · Authorized (read-only)" : "Not authorized (zero outbound traffic)"}</b></div>
-        <div class="insp-kv"><span>Active source</span><b>${esc(snap.meta?.model_name || "Wall")} · ${esc(rev)} (unchanged)</b></div>
-        <div class="insp-kv"><span>Allowed tools</span><b class="mono">inspect_wall, compare_joint (read-only)</b></div>
+        <div class="insp-kv"><span>Active source</span><b>${imported ? `${esc(snap.meta?.source?.label || "Imported source")} (local name, never sent)` : esc(snap.meta?.model_name || "Wall")} · ${esc(rev)} (unchanged)</b></div>
+        ${sharingRows}
+        <div class="insp-kv"><span>Allowed tools</span><b class="mono">${esc(toolNames)} (read-only)</b></div>
         <div class="insp-kv"><span>Staged references</span><b>${pinnedRefs.length ? esc(pinnedRefs.map((r) => r.name).join(", ")) : "None"}</b></div>
         <div class="row wrap" style="margin-top:10px;gap:6px">
           <button type="button" data-insp-tab="Profiles">Manage profiles &amp; settings</button>
@@ -217,6 +243,7 @@ function renderOverviewTab(state, trace) {
         <div class="insp-card">
           <div class="insp-caps">Linked ThermalFEA tool evidence</div>
           ${evHtml}
+          ${inspHtml}
         </div>
       </div>
     </div>

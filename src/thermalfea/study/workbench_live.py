@@ -54,7 +54,12 @@ from .workbench_fixture import (
     make_offline_fixture_config,
     make_offline_fixture_transport,
 )
-from .workbench_inspection import InspectionIndex, make_import_source, run_local_tool
+from .workbench_inspection import (
+    INSPECTION_INSTRUCTION_VERSION,
+    InspectionIndex,
+    make_import_source,
+    run_local_tool,
+)
 from .workbench_intent import (
     INTENT_MARKER_RULE,
 )
@@ -71,6 +76,12 @@ from .workbench_profiles import (
     build_profile_snapshot,
     unsupported_settings,
     validate_profile_settings,
+)
+from .workbench_sharing import (
+    REVIEW_TTL_S,
+    SharingGrant,
+    build_share_preview,
+    grant_problem,
 )
 from .workbench_source import SourceContext
 from .workbench_trace import (
@@ -330,6 +341,31 @@ def _poll_state_token(trace: dict[str, Any], usage: dict[str, Any]) -> str:
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:32]
 
 
+def _carry_grant(
+    old: ConversationState, new: ConversationState, transition: dict[str, Any] | None
+) -> None:
+    """Keep an import's grant across Clear / Apply (2C.1); a new model needs renewal.
+
+    The grant stays bound to its approved model: after a model switch every send is blocked
+    until the engineer reviews sharing for the new model (history follows only then).
+    """
+    grant = old.grant
+    if grant is None:
+        return
+    if new is not old:
+        grant = copy.copy(grant)
+        grant.conversation_id = new.conversation_id
+        grant.sent_categories = dict(old.grant.sent_categories)
+        grant.sent_object_ids = set(old.grant.sent_object_ids)
+        new.grant = grant
+    if transition is not None and transition.get("new_model") != grant.model:
+        transition["sharing_scope_outcome"] = "sharing_renewal_required"
+        new.emit_conversation_event("sharing_renewal_required", payload={
+            "grant_id": grant.grant_id, "approved_model": grant.model,
+            "active_model": transition.get("new_model"),
+        })
+
+
 class LiveWorkbenchController:
     """Server-owned Live OpenRouter state, profiles, event stream, usage, and ask loop."""
 
@@ -419,6 +455,8 @@ class LiveWorkbenchController:
         self._cancel_event: threading.Event | None = None
         self._in_provider_call: bool = False
         self._active_qrec: QuestionRecord | None = None
+        # Pending sharing reviews (review_id -> bound scope), short-lived (2C.1)
+        self._share_reviews: dict[str, dict[str, Any]] = {}
 
     # Unknown-charge advisory lives in the shared state so every view reports it.
     @property
@@ -615,6 +653,16 @@ class LiveWorkbenchController:
                 "profiles_state": prof_state,
                 "env_seed_defaults": self._env_seed_defaults(),
                 "transitions": copy.deepcopy(conv.transitions) if conv else [],
+                "sharing": (
+                    conv.grant.view()
+                    if conv is not None and conv.grant is not None
+                    else None
+                ),
+                "source_kind": (
+                    conv.source_context.kind
+                    if conv is not None and conv.source_context is not None
+                    else None
+                ),
                 "tool_catalog": (
                     conv.source_context.catalog.public_snapshot()
                     if conv is not None and conv.source_context is not None
@@ -935,6 +983,7 @@ class LiveWorkbenchController:
                     fresh.emit_conversation_event(
                         "settings_transition", payload=copy.deepcopy(transition_rec)
                     )
+                    _carry_grant(conv, fresh, transition_rec)
                     self._conv = fresh
                 else:
                     # Default: continue same conversation with explicit transition record (C03)
@@ -967,6 +1016,7 @@ class LiveWorkbenchController:
                     conv.emit_conversation_event(
                         "settings_transition", payload=copy.deepcopy(transition_rec)
                     )
+                    _carry_grant(conv, conv, transition_rec)
 
             return 200, {
                 "ok": True,
@@ -1020,6 +1070,7 @@ class LiveWorkbenchController:
                 source_context=conv.source_context,
             )
             fresh.record_used_profile(active_prof)
+            _carry_grant(conv, fresh, None)
             self._conv = fresh
             return 200, {
                 "ok": True,
@@ -1087,6 +1138,14 @@ class LiveWorkbenchController:
                 "error": "Snapshot handle is missing or expired. Click Refresh and try again.",
             }
         source = self._source_for(entry)
+        if source is not None and source.kind == "import":
+            return 403, {
+                "error_code": "sharing_review_required",
+                "error": (
+                    "Imported models and studies are never authorized like the built-in "
+                    "samples. Review sharing for this source to start a conversation."
+                ),
+            }
         if source is None:
             return 403, {
                 "error_code": "source_not_eligible",
@@ -1127,8 +1186,219 @@ class LiveWorkbenchController:
                 "spending": self._spending_dict_locked(),
             }
 
+    # ------------------------------------------------------------------
+    # Sharing review and grants for imported sources (2C.1, AD-06)
+    # ------------------------------------------------------------------
+
+    def _prune_reviews_locked(self, now_ts: float) -> None:
+        for rid in [k for k, v in self._share_reviews.items() if v["expires"] < now_ts]:
+            del self._share_reviews[rid]
+
+    def share_preview(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """Structured preview of what may be released; issues a short-lived review ID."""
+        entry = self._cache.get(str(body.get("snapshot_handle") or ""))
+        if entry is None:
+            return 400, {"error_code": "stale_snapshot",
+                         "error": "Snapshot handle is missing or expired. Reload the source."}
+        source = entry.inspection
+        if source is None or source.kind != "import" or entry.eligible:
+            return 403, {"error_code": "not_an_import",
+                         "error": "Sharing review applies to imported models and studies."}
+        preview = build_share_preview(
+            source, local_label=str(((entry.snapshot.get("meta") or {}).get("source") or {})
+                                    .get("label") or "") or None,
+        )
+        renew_conv = body.get("conversation_id")
+        now_ts = self._cache._clock()
+        with self._lock:
+            prof = copy.deepcopy(self._active_profile)
+            model = prof["settings"]["model"] if prof else None
+            conv = self._conv
+            renewal = None
+            if renew_conv is not None:
+                if conv is None or conv.conversation_id != renew_conv or conv.grant is None or (
+                    conv.snapshot_handle != entry.handle
+                ):
+                    return 409, {"error_code": "stale_conversation",
+                                 "error": "That conversation is not active for this source."}
+                hist, proj = project_history(list(conv.questions), prof["settings"]) if prof \
+                    else ([], None)
+                renewal = {
+                    "conversation_id": conv.conversation_id,
+                    "previous_model": conv.grant.model,
+                    "history_that_would_follow": proj,
+                    "already_sent": conv.grant.view()["sent_categories"],
+                }
+            self._prune_reviews_locked(now_ts)
+            review_id = f"rev-{secrets.token_urlsafe(12)}"
+            self._share_reviews[review_id] = {
+                "handle": entry.handle,
+                "snapshot_id": entry.snapshot_id,
+                "projection_digest": source.index.projection_digest,
+                "model": model,
+                "conversation_id": renew_conv,
+                "expires": now_ts + REVIEW_TTL_S,
+            }
+        return 200, {
+            "ok": True,
+            "review_id": review_id,
+            "expires_in_s": REVIEW_TTL_S,
+            "destination": {"gateway": "openrouter", "model": model,
+                            "model_selected": model is not None},
+            "credentials_ready": bool(self._config.credentials_ready and self._config.api_key),
+            "renewal": renewal,
+            **preview,
+        }
+
+    def share_decline(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """Discard a review. Nothing is sent; local inspection continues."""
+        with self._lock:
+            self._share_reviews.pop(str(body.get("review_id") or ""), None)
+        return 200, {"ok": True, "declined": True, "local_only": True}
+
+    def share_approve(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """Approve one reviewed scope for one snapshot, destination and exact model."""
+        if not self._config.credentials_ready or not self._config.api_key:
+            return 400, {"error_code": "not_configured",
+                         "error": "Live OpenRouter credentials are not configured: "
+                         + "; ".join(self._config.missing_reasons()) + "."}
+        rid = str(body.get("review_id") or "")
+        now_ts = self._cache._clock()
+        with self._lock:
+            self._prune_reviews_locked(now_ts)
+            review = self._share_reviews.pop(rid, None)
+            prof = copy.deepcopy(self._active_profile)
+        if review is None:
+            return 409, {"error_code": "review_expired",
+                         "error": "This sharing review expired or was already used. Review "
+                                  "sharing again."}
+        model = prof["settings"]["model"] if prof else None
+        if model is None or review["model"] != model or body.get("model") != model:
+            return 409, {"error_code": "review_model_changed",
+                         "error": "The selected model changed since the review. Review again."}
+        entry = self._cache.get(review["handle"])
+        if entry is None or entry.snapshot_id != review["snapshot_id"] or (
+            entry.inspection is None
+            or entry.inspection.index.projection_digest != review["projection_digest"]
+            or body.get("projection_digest") != review["projection_digest"]
+        ):
+            return 409, {"error_code": "review_source_changed",
+                         "error": "The source or its sharing scope changed. Review again."}
+        source = entry.inspection
+        approved_utc = utc_now_iso()
+        with self._lock:
+            conv = self._conv
+            if review["conversation_id"] is not None:
+                if self._busy_request_id is not None:
+                    return 409, {"error_code": "busy_in_flight",
+                                 "error": "Wait for the current question or stop it first."}
+                if conv is None or conv.conversation_id != review["conversation_id"] or (
+                    conv.grant is None or conv.snapshot_handle != entry.handle
+                ):
+                    return 409, {"error_code": "stale_conversation",
+                                 "error": "That conversation is no longer active."}
+                old = conv.grant
+                conv.grant = SharingGrant(
+                    grant_id=f"grant-{secrets.token_hex(6)}",
+                    conversation_id=conv.conversation_id, snapshot_handle=entry.handle,
+                    snapshot_id=entry.snapshot_id,
+                    projection_digest=source.index.projection_digest,
+                    revision=source.revision, model=model, approved_at_utc=approved_utc,
+                    renewals=[*old.renewals, {"previous_grant_id": old.grant_id,
+                                              "previous_model": old.model,
+                                              "renewed_at_utc": approved_utc}],
+                    sent_categories=dict(old.sent_categories),
+                    sent_object_ids=set(old.sent_object_ids),
+                )
+                conv.model = model
+                conv.emit_conversation_event("sharing_renewed", payload=conv.grant.view())
+                return 200, {"approved": True, "renewed": True,
+                             "conversation_id": conv.conversation_id,
+                             "snapshot_handle": entry.handle, "sharing": conv.grant.view(),
+                             "active_profile": copy.deepcopy(prof),
+                             "usage": self._usage_summary_locked(),
+                             "spending": self._spending_dict_locked()}
+            if self._busy_request_id is not None:
+                return 409, {"error_code": "busy_in_flight",
+                             "error": "Wait for the current question or stop it first."}
+            conv_id = f"conv-{secrets.token_urlsafe(12)}"
+            conv = ConversationState(
+                conversation_id=conv_id,
+                snapshot_handle=entry.handle,
+                sample_key="",
+                model=model,
+                created_at=time.monotonic(),
+                consent_at_utc=approved_utc,
+                source_snapshot=copy.deepcopy(entry.snapshot),
+                active_profile=copy.deepcopy(prof),
+                source_context=source,
+            )
+            conv.grant = SharingGrant(
+                grant_id=f"grant-{secrets.token_hex(6)}", conversation_id=conv_id,
+                snapshot_handle=entry.handle, snapshot_id=entry.snapshot_id,
+                projection_digest=source.index.projection_digest, revision=source.revision,
+                model=model, approved_at_utc=approved_utc,
+            )
+            conv.record_used_profile(prof)
+            conv.emit_conversation_event("sharing_approved", payload=conv.grant.view())
+            self._conv = conv
+            return 200, {
+                "approved": True,
+                "authorized": True,
+                "conversation_id": conv_id,
+                "snapshot_handle": entry.handle,
+                "model": model,
+                "consent_at_utc": approved_utc,
+                "sharing": conv.grant.view(),
+                "active_profile": copy.deepcopy(prof),
+                "is_fixture": self._config.is_fixture,
+                "usage": self._usage_summary_locked(),
+                "spending": self._spending_dict_locked(),
+            }
+
     def revoke(self, conversation_id: str | None = None) -> tuple[int, dict[str, Any]]:
-        """Withdraw consent and clear active conversation (retains process-wide usage)."""
+        """Withdraw consent and clear active conversation (retains process-wide usage).
+
+        For an imported source (2C.1) the grant is revoked and the conversation record is
+        kept readable: an in-flight call is stopped and accounted like Stop, no further call
+        is made, and the response says that data already sent cannot be recalled.
+        """
+        with self._lock:
+            conv = self._conv
+            grant_conv = (
+                conv is not None
+                and conv.grant is not None
+                and (conversation_id is None or conv.conversation_id == conversation_id)
+            )
+            busy = self._busy_request_id
+        if grant_conv:
+            in_flight = False
+            if busy is not None:
+                _st, stopped = self.stop(busy)
+                in_flight = bool(stopped.get("in_flight_provider_call"))
+            with self._lock:
+                if self._conv is conv and conv is not None and not conv.grant.revoked:
+                    conv.grant.revoked = True
+                    conv.grant.revoked_at_utc = utc_now_iso()
+                    conv.emit_conversation_event("sharing_revoked", payload={
+                        "grant_id": conv.grant.grant_id,
+                        "in_flight_provider_call": in_flight,
+                    })
+                return 200, {
+                    "authorized": False,
+                    "sharing_revoked": True,
+                    "conversation_id": conv.conversation_id if conv else None,
+                    "in_flight_provider_call": in_flight,
+                    "note": (
+                        "Sharing revoked. No further requests will be sent. "
+                        + ("A request already in flight may still be processed and billed "
+                           "upstream. " if in_flight else "")
+                        + "Data already sent cannot be recalled. Local inspection continues."
+                    ),
+                    "sharing": conv.grant.view() if conv and conv.grant else None,
+                    "usage": self._usage_summary_locked(),
+                    "spending": self._spending_dict_locked(),
+                }
         with self._lock:
             if self._cancel_event is not None:
                 self._cancel_event.set()
@@ -1451,8 +1721,30 @@ class LiveWorkbenchController:
             self._shared.gate.release(self._dispatch_label)
 
     def _source_for(self, entry: CachedSnapshot) -> SourceContext | None:
-        """The frozen source context a live conversation may use for ``entry`` (or None)."""
-        return entry.source if entry.eligible else None
+        """The frozen source context a live conversation may use for ``entry`` (or None).
+
+        Built-in walls use their sample context. Imported sources use their inspection
+        context, but every send additionally requires a valid sharing grant (2C.1).
+        """
+        if entry.eligible:
+            return entry.source
+        if entry.inspection is not None and entry.inspection.kind == "import":
+            return entry.inspection
+        return None
+
+    def _sharing_problem_locked(
+        self, conv: ConversationState | None, source: SourceContext, model_id: str
+    ) -> tuple[str, str] | None:
+        """Grant check before every outbound call for an imported source (caller holds lock)."""
+        if source.kind != "import":
+            return None
+        if conv is None or self._conv is not conv:
+            return ("sharing_not_approved",
+                    "This conversation is no longer active. Review sharing to start again.")
+        return grant_problem(
+            conv.grant, source=source, model_id=model_id,
+            snapshot_alive=lambda h: self._cache.get(h) is not None,
+        )
 
     def _admit_question(
         self,
@@ -1537,6 +1829,13 @@ class LiveWorkbenchController:
 
             prof_snap = copy.deepcopy(self._active_profile or conv.active_profile)
             settings = prof_snap["settings"]
+            blocked = self._sharing_problem_locked(conv, source, str(settings["model"]))
+            if blocked is not None:
+                return 403, {
+                    "error_code": blocked[0],
+                    "error": blocked[1] + " No provider call was made.",
+                    "sharing": conv.grant.view() if conv.grant is not None else None,
+                }
             prior_qs = list(conv.questions)
             history_copy, history_projection = project_history(prior_qs, settings)
 
@@ -1654,6 +1953,7 @@ class LiveWorkbenchController:
 
         return AskRun(
             self,
+            conv=conv,
             source=source,
             conversation_id=conversation_id,
             req_id=req_id,
@@ -1705,6 +2005,7 @@ class LiveWorkbenchController:
                 }
 
             src_ctx = conv.source_context
+            grant_view = conv.grant.view() if conv.grant is not None else None
             used_profiles = list(copy.deepcopy(conv.used_profiles).values())
             transitions = copy.deepcopy(conv.transitions)
             source_snap = copy.deepcopy(conv.source_snapshot)
@@ -1715,6 +2016,7 @@ class LiveWorkbenchController:
 
             questions_out: list[dict[str, Any]] = []
             evidence_out: list[dict[str, Any]] = []
+            inspections_out: list[dict[str, Any]] = []
             per_inv_usage: list[dict[str, Any]] = []
             per_q_usage: list[dict[str, Any]] = []
 
@@ -1906,7 +2208,17 @@ class LiveWorkbenchController:
                     "attempts": attempts_copy,
                     "events": copy.deepcopy(q.events),
                     "accounting_adjustments": copy.deepcopy(q.accounting_adjustments),
+                    **(
+                        {
+                            "inspection_ids": [i["inspection_id"] for i in q.inspections],
+                            "shared_categories": copy.deepcopy(q.shared_categories),
+                        }
+                        if src_ctx.kind == "import"
+                        else {}
+                    ),
                 })
+                for ins in q.inspections:
+                    inspections_out.append(copy.deepcopy(ins))
 
             usage_data = {
                 "per_invocation": per_inv_usage,
@@ -1939,12 +2251,25 @@ class LiveWorkbenchController:
             authority_data = {
                 "powers": ["read_only"],
                 "tool_allowlist": sorted(src_ctx.catalog.names),
-                "consent_scope": {
-                    "sample_key": conv.sample_key,
-                    "gateway": "openrouter",
-                    "model": conv.model,
-                    "read_only": True,
-                },
+                "consent_scope": (
+                    {
+                        "sample_key": conv.sample_key,
+                        "gateway": "openrouter",
+                        "model": conv.model,
+                        "read_only": True,
+                    }
+                    if conv.grant is None
+                    else {
+                        "sharing_scope": conv.grant.scope_id,
+                        "sharing_scope_version": conv.grant.scope_version,
+                        "snapshot_id": conv.grant.snapshot_id,
+                        "projection_digest": conv.grant.projection_digest,
+                        "gateway": conv.grant.destination,
+                        "model": conv.grant.model,
+                        "revoked": conv.grant.revoked,
+                        "read_only": True,
+                    }
+                ),
                 "consent_timestamp_utc": consent_utc,
                 "validation_decisions": [
                     {
@@ -1966,6 +2291,47 @@ class LiveWorkbenchController:
                 "interventions": interventions,
             }
 
+        import_export: dict[str, Any] = {}
+        if src_ctx.kind == "import":
+            ident = src_ctx.index.identity()
+            import_export = {
+                "tool_catalog": src_ctx.catalog.public_snapshot(),
+                "instruction_template_id": (
+                    "thermalfea.study.workbench_inspection.INSPECTION_SYSTEM_PROMPT"
+                ),
+                "instruction_version": INSPECTION_INSTRUCTION_VERSION,
+                "source_override": {
+                    "source_kind": ident["source_kind"],
+                    "sample_key": None,
+                    "source_identity": f"import:{ident['snapshot_id']}",
+                    "snapshot_id": ident["snapshot_id"],
+                    "revision": ident["revision"],
+                    "revision_note": ident["revision_note"],
+                    "physical_digest": ident["physical_digest"],
+                    "physical_digest_algorithm": "sha256-canonical-physical-view/1",
+                    "projection_digest": src_ctx.index.projection_digest,
+                    "projection_schema": src_ctx.index.projection["schema"],
+                    "id_scopes": ident["id_scopes"],
+                    "withheld": [
+                        "file name and local path", "model name", "study title, objectives "
+                        "and notes", "proposals and history", "runs, meshes and fields",
+                    ],
+                    "reconstruction_instructions": (
+                        "Load the same file or study read-only and compare physical_digest; "
+                        "inspection evidence is reproducible from that snapshot."
+                    ),
+                },
+                "extra_sections": {
+                    "sharing": grant_view,
+                    "inspections": inspections_out,
+                },
+                "extra_limitations": [
+                    "Inspection evidence reports recorded model facts and relationships; it "
+                    "is not a calculation or a finite-element result.",
+                    "Even this sanitized export contains engineering names and values from "
+                    "the imported model. Review it before sharing.",
+                ],
+            }
         doc = build_investigation_export(
             export_id=new_id("exp"),
             conversation_id=conv_id,
@@ -1981,6 +2347,7 @@ class LiveWorkbenchController:
             system_prompt_text=src_ctx.system_prompt,
             display_temp_unit=unit_clean,
             api_key=self._config.api_key,
+            **import_export,
         )
         if fmt_clean == "json":
             return 200, {"ok": True, "format": "json", "export": doc}

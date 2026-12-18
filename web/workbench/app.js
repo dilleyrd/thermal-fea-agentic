@@ -21,6 +21,7 @@ import {
   wireExecutionNavigation,
 } from "./inspector.js";
 import { connectionsKey } from "./connections.js";
+import { buildShareReviewHtml, isImportSource, isLiveSource } from "./sharing.js";
 import { createPollManager, liveTraceUsagePatch } from "./live_poll.js";
 import { loadLocalMathRenderer } from "./math.js";
 import { initRunner } from "./runner.js";
@@ -335,10 +336,119 @@ function invalidateLiveSession(dom, { nextMode = null, restoreDemo = false } = {
   });
 }
 
+// 2C.1: imported sources start with a sharing review instead of sample authorization.
+let _shareReview = null;
+async function handleShareReview(dom, { renew = false } = {}) {
+  const s = store.getState();
+  const handle = s.snapshot?.meta?.snapshot_handle || "";
+  if (!handle || s.liveSession?.busy) return;
+  await fetchLiveStatus();
+  const body = { snapshot_handle: handle };
+  if (renew && s.liveSession?.conversationId) body.conversation_id = s.liveSession.conversationId;
+  const { ok, data } = await postLiveApi("/api/live/share/preview", body);
+  if (!ok) {
+    store.setState((cur) => ({
+      liveSession: { ...cur.liveSession, error: data?.error || "Sharing review is unavailable." },
+      feedVersion: cur.feedVersion + 1,
+    }));
+    return;
+  }
+  _shareReview = { handle, data, renew };
+  openModal(dom, renew ? "Review sharing for the new model" : "Review sharing", buildShareReviewHtml(data));
+}
+
+async function handleShareDecision(dom, act) {
+  const review = _shareReview;
+  _shareReview = null;
+  if (!review) return;
+  if (act === "decline") {
+    await postLiveApi("/api/live/share/decline", { review_id: review.data.review_id });
+    dom.modal.close();
+    store.setState((cur) => ({
+      liveSession: { ...cur.liveSession, error: null, notice: "Sharing declined. Nothing was sent; local inspection continues." },
+      feedVersion: cur.feedVersion + 1,
+    }));
+    return;
+  }
+  const { ok, data } = await postLiveApi("/api/live/share/approve", {
+    review_id: review.data.review_id,
+    model: review.data.destination?.model,
+    projection_digest: review.data.scope?.projection_digest,
+  });
+  dom.modal.close();
+  if (!ok || !data?.approved) {
+    store.setState((cur) => ({
+      liveSession: { ...cur.liveSession, error: data?.error || "Sharing was not approved." },
+      feedVersion: cur.feedVersion + 1,
+    }));
+    return;
+  }
+  if (data.renewed) {
+    store.setState((cur) => ({
+      liveSession: { ...cur.liveSession, model: data.sharing?.model || cur.liveSession.model, error: null, errorCode: null },
+      feedVersion: cur.feedVersion + 1,
+    }));
+    await fetchLiveStatus();
+    return;
+  }
+  startFreshLiveSession(dom, data);
+  await fetchLiveStatus();
+}
+
+function startFreshLiveSession(dom, data) {
+  const fresh = createEmptyLiveSession();
+  fresh.authorized = true;
+  fresh.conversationId = data.conversation_id;
+  fresh.snapshotHandle = data.snapshot_handle;
+  fresh.sampleKey = data.sample_key || "";
+  fresh.model = data.model || "";
+  fresh.isFixture = Boolean(data.is_fixture);
+  fresh.status = "ready";
+  resetExecutionViewState();
+  store.setState((cur) => ({
+    liveSession: fresh,
+    inspector: {
+      ...cur.inspector,
+      selectedRequestId: null,
+      selectedEventSeq: null,
+      liveEvents: [],
+      liveEventSeq: 0,
+      contextPreview: null,
+      exportPreview: null,
+    },
+    attachedId: null,
+    attachedName: null,
+    attachedObjects: [],
+    feedVersion: cur.feedVersion + 1,
+    conversationEpoch: Number(cur.conversationEpoch || 0) + 1,
+  }));
+  if (dom.askInput) dom.askInput.focus();
+}
+
+async function handleImportRevoke() {
+  const s = store.getState();
+  const { data } = await postLiveApi("/api/live/revoke", { conversation_id: s.liveSession?.conversationId });
+  await fetchLiveStatus();
+  // Records stay readable (the server keeps the conversation); nothing more is sent.
+  store.setState((cur) => ({
+    liveSession: {
+      ...cur.liveSession,
+      authorized: false,
+      sharingRevoked: true,
+      notice: data?.note || "Sharing revoked. Nothing more is sent.",
+    },
+    feedVersion: cur.feedVersion + 1,
+  }));
+}
+
 async function handleLiveAuthorize(dom) {
   const s = store.getState();
   const handle = s.snapshot?.meta?.snapshot_handle || "";
   if (!handle || s.liveSession?.busy) return;
+  if (isImportSource(s.snapshot)) {
+    await handleShareReview(dom);
+    return;
+  }
   const epoch = ++_liveEpoch;
 
   store.setState({
@@ -961,6 +1071,7 @@ async function handleLiveSend(dom) {
           activity: nextActivity,
           traces: nextTraces,
           error: data?.error || "OpenRouter request could not be completed.",
+          errorCode: data?.error_code || null,
         },
         feedVersion: cur.feedVersion + 1,
       });
@@ -980,6 +1091,7 @@ async function handleLiveSend(dom) {
         limitNotice: data.limit_notice || null,
         text: replyText,
         calculations: returnedCalcs,
+        inspections: Array.isArray(data.inspections) ? data.inspections : [],
         hasNewCalculation,
         intent: data.intent || null,
         intentBasis: data.intent_basis || null,
@@ -1083,7 +1195,7 @@ async function handleLiveReconcile() {
 
 async function switchAssistantMode(dom, targetMode) {
   const s = store.getState();
-  if (!s.snapshot || !isDemoEligible(s.snapshot)) return;
+  if (!s.snapshot || !isLiveSource(s.snapshot)) return;
   if (s.assistantMode === targetMode) return;
   if (targetMode === "live") {
     invalidateLiveSession(dom, { nextMode: "live", restoreDemo: false });
@@ -1320,7 +1432,7 @@ function toggleFocusMode() {
 function handleSendMessage(dom, explicitText = null) {
   const state = store.getState();
   if (!state.snapshot) return;
-  if (state.assistantMode === "live" && isDemoEligible(state.snapshot)) {
+  if (state.assistantMode === "live" && isLiveSource(state.snapshot)) {
     handleLiveSend(dom);
     return;
   }
@@ -1523,7 +1635,7 @@ function wireEvents(dom) {
   if (dom.activityBtn) {
     dom.activityBtn.addEventListener("click", () => {
       const s = store.getState();
-      if (s.assistantMode === "live" && isDemoEligible(s.snapshot)) {
+      if (s.assistantMode === "live" && isLiveSource(s.snapshot)) {
         openInspector(dom, { tab: "Execution", openerId: "activity-btn" });
         return;
       }
@@ -1537,10 +1649,24 @@ function wireEvents(dom) {
   }
 
   dom.modalClose.addEventListener("click", () => dom.modal.close());
+  dom.modal.addEventListener("close", () => {
+    // Closing the review without a choice declines it (nothing is sent).
+    if (_shareReview) {
+      const r = _shareReview;
+      _shareReview = null;
+      postLiveApi("/api/live/share/decline", { review_id: r.data.review_id }).catch(() => {});
+    }
+  });
   dom.modal.addEventListener("click", (e) => {
     if (e.target === dom.modal) dom.modal.close();
   });
   dom.modalBody.addEventListener("click", async (e) => {
+    const shareBtn = e.target.closest("[data-share-act]");
+    if (shareBtn) {
+      shareBtn.disabled = true;
+      await handleShareDecision(dom, shareBtn.getAttribute("data-share-act"));
+      return;
+    }
     const mAct = e.target.closest("[data-modal-action]")?.getAttribute("data-modal-action");
     if (mAct === "cancel-modal") {
       dom.modal.close();
@@ -1657,7 +1783,7 @@ function wireEvents(dom) {
     if (methodBtn) {
       const s = store.getState();
       const calcId = methodBtn.getAttribute("data-calc-id");
-      const inLive = s.assistantMode === "live" && isDemoEligible(s.snapshot);
+      const inLive = s.assistantMode === "live" && isLiveSource(s.snapshot);
       const evidence = calcId
         ? inLive
           ? resolveLiveCalculation(s.liveSession, calcId)
@@ -2011,7 +2137,7 @@ function wireEvents(dom) {
     } else if (
       action === "ask-about" &&
       state.selectedId &&
-      (state.demo || (state.assistantMode === "live" && isDemoEligible(state.snapshot)))
+      (state.demo || (state.assistantMode === "live" && isLiveSource(state.snapshot)))
     ) {
       const obj = state.index?.objectsById.get(state.selectedId);
       if (!obj) return;
@@ -2185,6 +2311,10 @@ function wireEvents(dom) {
       const act = liveActionBtn.getAttribute("data-live-action");
       if (act === "authorize") {
         handleLiveAuthorize(dom);
+      } else if (act === "renew") {
+        handleShareReview(dom, { renew: true });
+      } else if (act === "revoke" && isImportSource(store.getState().snapshot)) {
+        handleImportRevoke();
       } else if (act === "revoke") {
         invalidateLiveSession(dom, { nextMode: "live", restoreDemo: false });
       } else if (act === "reconcile") {
@@ -2213,7 +2343,7 @@ function wireEvents(dom) {
     if (qActBtn) {
       const s = store.getState();
       const reqId = qActBtn.getAttribute("data-request-id") || null;
-      if (s.assistantMode === "live" && isDemoEligible(s.snapshot)) {
+      if (s.assistantMode === "live" && isLiveSource(s.snapshot)) {
         openInspector(dom, { tab: "Execution", requestId: reqId, openerId: "inspector-btn" });
         return;
       }
@@ -2231,7 +2361,7 @@ function wireEvents(dom) {
     if (methodBtn) {
       const s = store.getState();
       const calcId = methodBtn.getAttribute("data-calc-id");
-      const inLive = s.assistantMode === "live" && isDemoEligible(s.snapshot);
+      const inLive = s.assistantMode === "live" && isLiveSource(s.snapshot);
       let evidence = null;
       if (calcId) {
         evidence = inLive
@@ -2377,6 +2507,18 @@ function wireEvents(dom) {
   }
   if (dom.refChips) {
     dom.refChips.addEventListener("click", (e) => {
+      const rebind = e.target.closest("[data-rebind-ref]");
+      if (rebind) {
+        const s = store.getState();
+        const obj = s.selectedId ? s.index?.objectsById.get(s.selectedId) : null;
+        const oldId = rebind.getAttribute("data-rebind-ref");
+        if (!obj) return;
+        const refs = (s.attachedObjects || [])
+          .filter((r) => r.id !== obj.id || r.id === oldId)
+          .map((r) => (r.id === oldId ? { id: obj.id, name: obj.name, kind: obj.kind } : r));
+        store.setState({ attachedObjects: refs, attachedId: refs[0]?.id || null, attachedName: refs[0]?.name || null });
+        return;
+      }
       const remBtn = e.target.closest("[data-remove-ref]");
       if (!remBtn) return;
       const rid = remBtn.getAttribute("data-remove-ref");
@@ -2392,7 +2534,7 @@ function wireEvents(dom) {
   if (dom.attachChip) {
     dom.attachChip.addEventListener("click", () => {
       const s = store.getState();
-      if (s.assistantMode === "live" && isDemoEligible(s.snapshot)) {
+      if (s.assistantMode === "live" && isLiveSource(s.snapshot)) {
         if (s.selectedId && s.index?.objectsById.has(s.selectedId)) {
           const obj = s.index.objectsById.get(s.selectedId);
           const curRefs = Array.isArray(s.attachedObjects) ? s.attachedObjects : [];

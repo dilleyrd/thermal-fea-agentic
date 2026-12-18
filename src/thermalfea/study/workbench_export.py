@@ -125,13 +125,26 @@ def build_investigation_export(
     system_prompt_text: str,
     display_temp_unit: str = "K",
     api_key: str | None = None,
+    tool_catalog: dict[str, Any] | None = None,
+    instruction_template_id: str | None = None,
+    instruction_version: str | None = None,
+    source_override: dict[str, Any] | None = None,
+    extra_sections: dict[str, Any] | None = None,
+    extra_limitations: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Assemble a complete, sanitized ``thermalfea-investigation/1`` JSON document."""
+    """Assemble a complete, sanitized ``thermalfea-investigation/1`` JSON document.
+
+    2C.1 additive options for imported sources: the conversation's own ``tool_catalog``
+    and instruction identity, a projection-only ``source_override`` (no file name or path),
+    and ``extra_sections`` such as ``sharing`` and ``inspections``.
+    """
     exported_at = utc_now_iso()
     app_version = _pkg_version("thermalfea") or "0.1.0"
     git_sha, git_dirty = _git_metadata()
     prompt_sha256 = hashlib.sha256(system_prompt_text.encode("utf-8")).hexdigest()
-    catalog = build_tool_catalog_snapshot()
+    catalog = tool_catalog if tool_catalog is not None else build_tool_catalog_snapshot()
+    template_id = instruction_template_id or INSTRUCTION_TEMPLATE_ID
+    instr_version = instruction_version or INSTRUCTION_VERSION
 
     meta = source_snapshot.get("meta") or {}
     src = meta.get("source") or {}
@@ -155,7 +168,7 @@ def build_investigation_export(
             "path": "source.physical_digest",
             "reason": "Snapshot did not include a precomputed physical digest.",
         })
-    if meta.get("study_id") is None:
+    if meta.get("study_id") is None and source_override is None:
         availability.append({
             "path": "source.study_id",
             "reason": "Source was loaded without a persistent study identifier.",
@@ -323,12 +336,12 @@ def build_investigation_export(
         "instructions": [
             {
                 "instruction_id": f"inst-{prompt_sha256[:12]}",
-                "version": INSTRUCTION_VERSION,
+                "version": instr_version,
                 "sha256": prompt_sha256,
-                "template_id": INSTRUCTION_TEMPLATE_ID,
+                "template_id": template_id,
                 "repository_revision": git_sha,
                 "reconstruction_reference": (
-                    f"{INSTRUCTION_TEMPLATE_ID} @ {git_sha or 'local-checkout'}"
+                    f"{template_id} @ {git_sha or 'local-checkout'}"
                 ),
                 "body_omitted": True,
             }
@@ -362,6 +375,11 @@ def build_investigation_export(
             f"Unexpected provider model mismatch occurred on {len(changed_providers)} call(s); "
             "see questions[].invocations[] for requested vs. actual model IDs."
         )
+    if source_override is not None:
+        doc["source"] = copy.deepcopy(source_override)
+    for key, val in (extra_sections or {}).items():
+        doc[key] = copy.deepcopy(val)
+    doc["limitations"].extend(extra_limitations or [])
 
     return _sanitize_export_obj(doc, api_key)
 
@@ -655,6 +673,39 @@ def validate_investigation_export(doc: Any) -> list[str]:
             errors.append(f"Duplicate calculation_id {cid!r} in evidence[].")
             continue
         ev_by_id[cid] = ev_rec
+
+    # 6b. Inspection evidence (2C.1, optional and additive)
+    ins_by_id: dict[str, dict[str, Any]] = {}
+    raw_ins = doc.get("inspections")
+    if raw_ins is not None:
+        if not isinstance(raw_ins, list):
+            errors.append("Section 'inspections' must be a list when present.")
+            raw_ins = []
+        for i, ins in enumerate(raw_ins):
+            iid = str((ins or {}).get("inspection_id") or "").strip() if isinstance(
+                ins, dict) else ""
+            if not iid:
+                errors.append(f"inspections[{i}] is missing inspection_id.")
+            elif iid in ins_by_id:
+                errors.append(f"Duplicate inspection_id {iid!r} in inspections[].")
+            else:
+                ins_by_id[iid] = ins
+    for q in questions if isinstance(questions, list) else []:
+        if not isinstance(q, dict) or "inspection_ids" not in q:
+            continue
+        qid = str(q.get("question_id") or "")
+        for iid in q.get("inspection_ids") or []:
+            ins = ins_by_id.get(str(iid))
+            if ins is None:
+                errors.append(f"Question {qid}: inspection_ids references missing {iid!r}.")
+            elif ins.get("source_question_id") != qid:
+                errors.append(f"Question {qid}: inspection {iid!r} belongs to another question.")
+            elif not any(
+                a.get("attempt_index") == ins.get("source_attempt_index")
+                and a.get("status") == "ok" and a.get("tool") == ins.get("tool")
+                for a in q.get("attempts") or [] if isinstance(a, dict)
+            ):
+                errors.append(f"Question {qid}: inspection {iid!r} has no matching ok attempt.")
 
     # 7. Per-question validation & cross-record tracking
     seen_qids: set[str] = set()
@@ -1211,7 +1262,8 @@ def render_investigation_markdown(doc: dict[str, Any]) -> str:
     lines.append("## 1. Experiment Setup & Prerequisites")
     lines.append("")
     lines.append(
-        f"- **Source:** `{src.get('source_identity')}` ({src.get('model_name')}, "
+        f"- **Source:** `{src.get('source_identity')}` "
+        f"({src.get('model_name') or 'name withheld'}, "
         f"revision `r{src.get('revision')}`)"
     )
     lines.append(
@@ -1380,6 +1432,48 @@ def render_investigation_markdown(doc: dict[str, Any]) -> str:
     else:
         lines.append("_No ThermalFEA tool calculations recorded in this conversation._")
     lines.append("")
+    ins_list = doc.get("inspections") or []
+    if doc.get("sharing") is not None or ins_list:
+        lines.append("### Inspection evidence (recorded model facts, not calculations)")
+        lines.append("")
+        if ins_list:
+            lines.append(
+                "| Inspection ID | Question | Attempt | Tool | Matched objects | Complete |"
+            )
+            lines.append("| --- | --- | ---: | --- | --- | --- |")
+            for ins in ins_list:
+                matched = ", ".join(str(m) for m in (ins.get("matched_ids") or [])[:6])
+                more = len(ins.get("matched_ids") or []) - 6
+                lines.append(
+                    f"| `{_md_escape_cell(ins.get('inspection_id'))}` "
+                    f"| `{_md_escape_cell(ins.get('source_question_id'))}` "
+                    f"| {ins.get('source_attempt_index')} "
+                    f"| `{_md_escape_cell(ins.get('tool'))}` "
+                    f"| {_md_escape_cell(matched)}{f' (+{more})' if more > 0 else ''} "
+                    f"| {'yes' if ins.get('complete') else 'partial'} |"
+                )
+        else:
+            lines.append("_No inspection evidence recorded._")
+        lines.append("")
+    sharing = doc.get("sharing")
+    if sharing is not None:
+        lines.append("### Sharing scope (imported source)")
+        lines.append("")
+        lines.append(
+            f"- **Grant:** `{sharing.get('grant_id')}` · scope `{sharing.get('scope_id')}` "
+            f"v{sharing.get('scope_version')} · destination {sharing.get('destination')} · "
+            f"model `{sharing.get('model')}` · revoked: {sharing.get('revoked')}"
+        )
+        lines.append(
+            f"- **Snapshot:** `{sharing.get('snapshot_id')}` · projection digest "
+            f"`{str(sharing.get('projection_digest') or '')[:16]}…`"
+        )
+        cats = sharing.get("sent_categories") or {}
+        lines.append(
+            "- **Actually sent:** "
+            + (", ".join(f"{k} ×{v}" for k, v in cats.items()) if cats else "nothing")
+        )
+        lines.append("")
 
     lines.append("## 6. Usage & Coverage Summary")
     lines.append("")
@@ -1435,6 +1529,10 @@ def render_investigation_markdown(doc: dict[str, Any]) -> str:
     for ev in ev_list:
         lines.append(
             f"| Evidence | `{_md_escape_cell(ev.get('calculation_id'))}` | `evidence[]` |"
+        )
+    for ins in doc.get("inspections") or []:
+        lines.append(
+            f"| Inspection | `{_md_escape_cell(ins.get('inspection_id'))}` | `inspections[]` |"
         )
     lines.append("")
     return "\n".join(lines)

@@ -419,7 +419,8 @@ def test_imported_file_blocks_live_mode(tmp_path: Path) -> None:
             body=json.dumps({"snapshot_handle": handle}).encode("utf-8"),
         )
         assert st == 403
-        assert json.loads(araw.decode("utf-8"))["error_code"] == "source_not_eligible"
+        # 2C.1: imports are never authorized like samples; they need a sharing review.
+        assert json.loads(araw.decode("utf-8"))["error_code"] == "sharing_review_required"
         assert calls == []
     finally:
         server.shutdown()

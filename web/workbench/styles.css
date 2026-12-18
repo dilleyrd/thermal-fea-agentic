@@ -3697,3 +3697,93 @@ body.insp-wide .agent-inspector {
   color: #5c6b75;
   font-size: 11px;
 }
+
+/* 2C.1 sharing indicator, review dialog and inspection evidence cards */
+.pill-local {
+  background: #eef3f6;
+  border: 1px solid #b9c8d3;
+  color: #2f4653;
+}
+
+.local-badge {
+  background: #eef3f6 !important;
+  color: #2f4653 !important;
+  border-color: #b9c8d3 !important;
+}
+
+.share-review {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-width: 720px;
+}
+
+.share-block {
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #fbfdfe;
+}
+
+.share-block.warn {
+  border-color: #d59a3a;
+  background: #fff8ec;
+}
+
+.share-block h4 {
+  margin: 0 0 6px;
+  font-size: 13px;
+}
+
+.share-block ul {
+  margin: 4px 0 0 18px;
+  padding: 0;
+}
+
+.share-cat {
+  margin: 6px 0;
+}
+
+.share-cat summary {
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+.share-example {
+  margin: 6px 0 0;
+  padding: 6px 8px;
+  border-left: 3px solid #b9c8d3;
+}
+
+.share-note {
+  margin: 0;
+  color: #7c4200;
+  font-weight: 600;
+}
+
+.share-actions {
+  position: sticky;
+  bottom: 0;
+  padding: 8px 0 2px;
+  background: #fff;
+}
+
+.insp-card {
+  margin: 6px 0;
+  padding: 7px 9px;
+  border: 1px solid #c9d7df;
+  border-radius: 7px;
+  background: #f7fafc;
+  overflow-wrap: anywhere;
+}
+
+.insp-card .row {
+  gap: 6px;
+  align-items: center;
+}
+
+.ref-chip.stale {
+  border-color: #d59a3a;
+  background: #fff4e0;
+  color: #7c4200;
+}
