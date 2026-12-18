@@ -1,78 +1,100 @@
-# Workbench Investigations — Automated Investigation Runner (2C.0.3)
+# Workbench Investigations (2C.0.3 runner, 2C.0.4 design)
 
-The **Investigations** button in the Workbench header sends a reviewed list of prompts, one at a time, to one or more Agent Profiles. It then gives you a single ZIP of the records for your own review, or for review with an assistant such as ChatGPT.
+The **Investigations** button in the Workbench header runs a list of questions, one at a time, against one or more AI agents. You then review the replies in the panel and download a ZIP of the records, for your own review or for review with an assistant such as ChatGPT.
 
-It automates sending and collection only. It does not grade, score, rank or compare answers, and it never adds its own questions. Each status describes what happened (completed, failed, stopped), never how good a reply was.
+It automates sending and collection only. It does not grade, score, rank or compare answers, and it never adds its own questions. Each status describes what happened (answered, clarification requested, failed, stopped), never how good a reply was.
 
-## What happens, step by step
+The panel follows four steps: **Configure → Review → Run → Results**. Closing the panel never stops a running investigation.
 
-1. **Suite.** Pick a prompt suite. Two built-in suites are included:
-   - **Historical comparison v1:** the seven literal prompts from the earlier four-model comparison.
-   - **Standard screening v1:** ten prompts, including the read-only boundary question E09 and the geometry question E10.
+## 1. Configure
 
-   Built-ins are read-only. **Duplicate as editable copy** to change one. In a copy you can edit text (line breaks are kept), add, remove, reorder and duplicate prompts, attach references, and **Save** a new revision. **Import JSON** and **Export JSON** use the `thermalfea-prompt-suite/1` format. You can also create a suite by pasting one prompt per line. A suite contains only prompts and optional references; it never holds settings, scripts, file paths or expected answers.
-2. **Wall.** Each suite names its designated wall (Reference or Asymmetric). Using the other wall is allowed, but you must tick a confirmation, and the change is recorded in the plan.
-3. **Profiles.** Tick one or more saved profiles, and/or **Current active settings (snapshot)**. Use ↑ ↓ to set the order. Each row shows the exact model ID, reasoning effort, token limit, history policy and per-question guards. The run never picks, switches or substitutes a model.
-4. **Mode.**
-   - **Continuous:** one fresh conversation per profile and repetition. The prompts are sent in order, and each profile's own history policy applies (full, recent or current question only).
-   - **Independent:** a fresh conversation for every prompt; nothing carries over.
+- **Question set.** Two built-in sets are included:
+  - **Historical comparison v1:** the seven literal questions from the earlier four-model comparison.
+  - **Standard screening v1:** ten questions, including the read-only boundary question E09 and the geometry question E10.
 
-   Repetitions (1–20) repeat the whole suite in new conversations. History never crosses profiles or repetitions.
-5. **Review plan…** shows the exact experiment:
-   - a **SIMULATED** or **LIVE** banner;
-   - the suite revision and fingerprint, the wall and its physical digest, the ordered profile table, mode and counts;
-   - provider-call and tool-call **ceilings** (upper bounds, not estimates), any warnings, and every prompt exactly as it will be sent.
+  Use **Preview questions** to read the exact numbered text. Built-in sets never change; **Edit a copy** creates an editable local set. In the editor you can change text, reorder, add and remove questions, and attach references. Text is kept exactly as typed, including indentation and trailing spaces. **Create from lines**, **Import JSON** and **Export JSON** (`thermalfea-prompt-suite/1`) are also available.
+- **Engineering model.** Choose the **Reference wall** or the **Asymmetric wall**. Each set records the wall it was written for; choosing the other one is allowed and recorded in the plan. References are object IDs of one wall. If a reference does not exist on the chosen wall, the panel says so and the editor marks it **Unresolved reference · rebind**. Review refuses unresolved references.
+- **AI agents.** Each card is a saved Agent Profile: a model ID plus named settings (reasoning effort, output tokens, history, per-question limits). **Current agent settings** uses a snapshot of the settings active in the Study assistant. Tick the agents to include; **Agent order and settings** sets the run order. Two cards may use the same model with different settings. Nothing is preselected, and the run never picks, switches or substitutes a model.
+- **Conversation structure.** **Shared conversation** gives one conversation per agent per repeat, and each agent's own history setting still applies. If an agent's history is off, each question starts empty even in a shared conversation, and the panel says so. **Separate conversations** starts every question fresh. **Repeat investigation** (1–20) repeats the whole set in new conversations.
+- **Summary.** Total questions = agents × repeats × questions. Conversations = agents × repeats (shared) or one per question (separate). **Execution limits** sums each agent's own per-question limits; these are upper bounds, not estimates.
 
-   **Start run** authorizes this plan once. Changing anything afterwards, or editing the suite or a saved profile, makes the review stale; start is then refused, and you review again.
-6. **Progress** shows each question's state, the current model, repetition and prompt, process-wide usage, and the latest execution events. **■ Stop run** is idempotent. It stops the current question and prevents the next one; a call already in flight may still finish and be billed upstream. If you refresh the page while the server keeps running, reopen Investigations and it reattaches to the run.
-7. **Download ZIP** works after a run completes, stops or halts.
+## Managing the AI agent list
 
-While a run is active, manual questions in the Study assistant are paused, with an explanation. Your own conversation, draft, references and active profile are not changed.
+**＋ Add model** accepts an OpenRouter model ID (`provider/model`) or an `https://openrouter.ai/<provider>/<model>` page address, plus an optional display name.
 
-## What is sent (data flow)
+- ThermalFEA reads the ID locally; it never opens the address you paste.
+- **Check** shows exactly what will be saved: the model ID, the display name and the settings (new profiles start from ThermalFEA defaults).
+- If an identical profile already exists, you can use it or create another. A clashing name gets a suggested alternative.
+- A syntax check cannot confirm that a model is available; that is only known when it is first used.
 
-For each question, ThermalFEA sends the following to the selected model through the configured gateway, exactly as for a manual question:
-- the literal prompt;
-- the built-in wall's model summary;
-- any references listed for that prompt;
-- whatever earlier exchanges the profile's history policy allows.
+**Search the OpenRouter catalog** loads the public model list only when you click **Load catalog**. That request carries no key, prompts, profiles or engineering data. In offline simulation the catalog is unavailable; paste an ID instead.
 
-Nothing else is added: no suite labels, notes, expected answers or follow-ups. When the model asks for clarification, the next prompt is still the next suite prompt, unchanged. In **SIMULATED** mode (`--live-fixture`) the offline fixture answers locally and nothing leaves the computer. These records are not live model evidence.
+**Manage list** lets you edit and remove entries, and restore them:
+
+- **Edit** creates the next revision of the profile and shows what changes; **Save as a copy** keeps the original.
+- **Remove** only hides an entry from this list. The saved profile, your OpenRouter account and all past records are kept; **Add existing profile** brings it back.
+
+## 2. Review
+
+Review shows the server's actual plan:
+- agent order with each agent's effective settings, repetitions and structure;
+- counts and limits, with the exact questions and references under **Questions and references**;
+- what is sent and to whom, under **What information is used?**;
+- plan ID, fingerprints and source digest under **Technical details**.
+
+**Start simulation** (offline) or **Start investigation** (live) authorizes this plan once. If anything changes after review (for example a profile is edited), Start is refused and you review again.
+
+## 3. Run
+
+You see the question number, the agent and model, the repeat, the current question and its real events.
+
+- **Open Agent Inspector** shows the full read-only execution record of that question. Selecting an earlier event keeps it in place while new events arrive. If a newer question starts, the Inspector says so instead of switching.
+- **Stop investigation** stops the current question and prevents the next one. A call already in flight may still finish and be billed upstream.
+- If you refresh the page while the server keeps running, reopen Investigations and it reattaches to the run.
+- While a run is active, manual questions in the Study assistant are paused with an explanation. Your conversation, draft, references and active profile are not changed.
+
+## 4. Results
+
+Results show counts for answered questions, clarifications, incomplete or failed questions and those not attempted, plus the stop or halt reason. Filter by agent and open any question to see:
+- the question, references and reply (with equations typeset), and the **Original text (as received)**;
+- ThermalFEA's own calculation evidence, shown separately from the model's interpretation;
+- the **Agent Inspector · execution** record and the **Structured record**.
+
+**Previous / Next** step through the questions in plan order. **Execution details** gives the investigation's own totals; unknown costs are never counted as zero. **Download ZIP** returns the validated package. A partial package lists its limitations in `manifest.json`. **New investigation** keeps your choices and needs a fresh review.
 
 ## What happens on problems
 
 | Situation | Effect |
 |---|---|
-| Answer or clarification | Recorded; continues with the next prompt |
-| Refusal or truncated answer | Recorded as **returned incomplete** (with any evidence); continues |
-| Provider error, model-identity mismatch, guard exhausted, empty reply, expired snapshot, export write failure | Run **halts** with a visible reason; remaining prompts are **not attempted** |
-| Stop | Current question **interrupted** (or none if between questions); the rest **not attempted** |
+| Answer or clarification | Recorded; continues with the next question |
+| Refusal or truncated answer | Recorded as **returned incomplete**; continues |
+| Provider error, model mismatch, limit exhausted, empty reply, expired snapshot, checkpoint write failure | Investigation **halts** with a reason; the rest are **not attempted** |
+| Stop | The current question is **interrupted** (or none if between questions); the rest are **not attempted** |
 
-There are no automatic retries, fallback models or skipped prompts. To try again, review and start a new plan.
+There are no automatic retries, fallback models or skipped questions.
 
 ## What is in the ZIP
 
-- `manifest.json`: plan and fingerprints, the simulated/live label, source digest, profile snapshots, mode, consent scope, every planned slot with its outcome and IDs, file checksums, intent-signal counts and the package status. Any limitation (for example a missing checkpoint) is listed in `package.validation_errors`.
-- `prompts.json`: the frozen prompts exactly as reviewed.
-- `runs/p001/r001/investigation.json` and `.md`: the standard investigation export for each conversation. Independent mode adds a `q001` level. The JSON and Markdown come from one export and match.
-- `execution-summary.md`: coverage, per-question outcomes, provider calls, tool attempts, tokens, known spend (unknown costs shown as unavailable, not zero), times and interruption notes.
-  - It also gives **intent-signal counts** per profile and overall: how many normally completed replies carried a valid, absent, malformed or conflicting intent marker, and how intent was established. These are factual counts, not a quality measure.
+The ZIP contains:
+- `manifest.json`: the plan, its fingerprints, the simulated/live label, each slot's outcome, file checksums, intent-signal counts and the package status;
+- `prompts.json`: the frozen questions;
+- `runs/p001/r001/investigation.json` and `.md`: one matching export pair per conversation (separate conversations add a `q001` level);
+- `execution-summary.md`: factual coverage, timing, usage and counts.
 
-No API key, launch token, private reasoning or manual chat appears in the ZIP.
+Each conversation's checkpoint is written as a complete new generation and then published with one atomic pointer, so a failed write never splits a pair. No API key, launch token, private reasoning or manual chat appears in the ZIP.
 
 ## Storage and deletion
 
-Run folders are written to `%APPDATA%\ThermalFEA\investigation-runs\` (Windows) or `$XDG_CONFIG_HOME/thermalfea/investigation-runs/`. Use `--runner-output-root PATH` at launch to choose another folder.
+Run folders are written to `%APPDATA%\ThermalFEA\investigation-runs\` (or `$XDG_CONFIG_HOME/thermalfea/investigation-runs/`), or to the folder given by `--runner-output-root`. The newest 20 run folders are kept. Each conversation's files are inside `.gen/NNNN` under a `.committed` pointer; the ZIP presents them under the public paths.
 
-The newest 20 run folders are kept; older ones are deleted automatically when a new run starts. Suites are saved in `workbench-suites.json` next to your profiles. Delete either at any time to remove them.
+Saved question sets are in `workbench-suites.json`, and the agent list preference is in `workbench-agent-list.json`, both next to your profiles. Delete any of them to reset.
 
 ## Known limits
 
-- **Leading and trailing spaces:** each question's outer whitespace is trimmed when sent, as for manual questions. `prompts.json` keeps the exact text.
-- **Server restart:** plans and run progress live in the server process. After a restart the run folders remain on disk, but the panel cannot reattach to or download an old run; open its folder directly.
-- **References:** these are picked from the wall currently loaded in the page. Object IDs change when the wall is rebuilt (for example after a server restart). A stale reference then fails at review and shows **Unresolved ID · rebind**; remove it and pick the object again.
-- **Stop timing:** a Stop pressed at the very instant a question is being dispatched may let that question finish; nothing further is sent.
-- **Scope:** only the two built-in walls can be used, and runs are strictly sequential.
+- **Server restart:** plans and progress live in the server process. Run folders remain on disk after a restart, but the panel cannot reattach to them.
+- **References after a restart:** built-in walls are built once per server process, so reference IDs stay valid across page reloads. After a server restart, part references must be rebound. Contacts such as Joint keep their IDs.
+- **Simulation:** the offline fixture answers for every agent. Model IDs are shown as "simulated by the offline fixture", and the replies are not live model evidence.
+- **Scope:** only the two built-in walls are available, and investigations are strictly sequential.
 
 ## Offline exercise (about 5 minutes)
 
@@ -82,13 +104,12 @@ The newest 20 run folders are kept; older ones are deleted automatically when a 
    .\.venv\Scripts\python.exe -m thermalfea.study.workbench --sample wall --serve --live-fixture
    ```
 
-   Then click **Investigations**.
-   *Expect:* a yellow **SIMULATED** banner.
-2. Choose **Historical comparison v1**, tick **Current active settings (snapshot)**, keep **Continuous** and 1 repetition, and click **Review plan…**.
-   *Expect:* 7 questions in 1 conversation, and ceilings shown as upper bounds.
-3. Click **Start run**, then watch progress.
-   *Expect:* slots 1–7 complete in order, with the current prompt and its events shown.
-4. Click **Download ZIP** and open it.
-   *Expect:* `manifest.json`, `prompts.json`, `execution-summary.md` and `runs/p001/r001/investigation.json` + `.md`. The summary says **SIMULATED — not live model evidence**.
-5. Question about the agent: in `runs/p001/r001/investigation.md`, which questions show new ThermalFEA evidence, and what basis does each intent carry?
-6. Question about the physics: for H02, check the equivalent conductivity yourself with k_eq = L / (R_total · A) = 0.020 / (0.300 × 0.010) ≈ 6.67 W/(m·K). Does the simulated reply say anything about it? (The offline fixture is not a real model, so it may not.)
+   Open **Investigations**. *Expect:* the **Offline simulation** notice and step 1 **Configure**.
+2. **Preview questions** for Historical comparison v1. *Expect:* seven numbered questions.
+3. Tick **Current agent settings**. Watch the summary while you switch between shared and separate conversations. *Expect:* 7 questions in 1 or 7 conversations.
+4. Click **Review investigation →**. Expand **What information is used?**. *Expect:* "nothing is sent to OpenRouter", and the model marked "simulated by the offline fixture".
+5. Click **Start simulation →**. *Expect:* questions 1–7 run in order with real events. Open the Agent Inspector, select an earlier event and see that it stays put.
+6. In **Results**, open a question with a calculation. *Expect:* the reply, a separate ThermalFEA calculation card (for example 333.33 W) and Previous / Next.
+7. Click **Download ZIP**. *Expect:* `manifest.json`, `prompts.json`, `execution-summary.md` and one investigation pair.
+
+Use the committed offline tests for timing-sensitive stops and for several distinct live-looking profiles; the fixture has a single identity.

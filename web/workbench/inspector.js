@@ -489,10 +489,10 @@ function restoreFocus(container, desc) {
   if (el && !el.disabled && typeof el.focus === "function") el.focus({ preventScroll: true });
 }
 
-function captureExecutionDom(container) {
+function captureExecutionDom(container, trackBody = true) {
   if (container.hidden || typeof container.querySelector !== "function") return;
   const body = container.querySelector(".insp-body");
-  if (body && _lastRenderedTab) _bodyScrollByTab.set(_lastRenderedTab, body.scrollTop);
+  if (trackBody && body && _lastRenderedTab) _bodyScrollByTab.set(_lastRenderedTab, body.scrollTop);
   const list = container.querySelector(".insp-ev-list[data-exec-key]");
   if (!list || list.offsetParent === null) return;
   const view = _execViews.get(list.getAttribute("data-exec-key"));
@@ -512,11 +512,11 @@ function updateAnchor(list, view) {
   }
 }
 
-function restoreExecutionDom(container, tab) {
-  _lastRenderedTab = tab;
+function restoreExecutionDom(container, tab, trackBody = true) {
+  if (trackBody) _lastRenderedTab = tab;
   if (typeof container.querySelector !== "function") return; // non-DOM render targets
   const body = container.querySelector(".insp-body");
-  if (body && _bodyScrollByTab.has(tab)) {
+  if (trackBody && body && _bodyScrollByTab.has(tab)) {
     body.scrollTop = _bodyScrollByTab.get(tab);
   }
   const list = container.querySelector(".insp-ev-list[data-exec-key]");
@@ -1254,6 +1254,28 @@ function renderExportTab(state) {
 /**
  * Render the entire Agent Inspector panel into ``container`` strictly from typed state.
  */
+/**
+ * Read-only Execution view of one trace in any container (2C.0.4 Investigations).
+ *
+ * Reuses the Agent Inspector's event list, details, stable selection (keyed by
+ * conversation|request), Previous/Next, arrow keys and Follow latest. It never reads or
+ * changes the manual conversation, Inspector tab or selection.
+ */
+export function renderTraceExecution(container, { trace, conversationId }) {
+  const state = {
+    liveSession: { traces: trace ? [trace] : [], conversationId, busy: false },
+    liveStatus: {},
+    inspector: { tab: "Execution", selectedRequestId: trace ? trace.request_id : null },
+  };
+  container._execState = state;
+  wireExecutionNavigation(container, () => container._execState);
+  const focusDesc = describeFocus(container);
+  captureExecutionDom(container, false);
+  container.innerHTML = `<div class="insp-body">${renderExecutionTab(state, trace)}</div>`;
+  restoreExecutionDom(container, "Execution", false);
+  restoreFocus(container, focusDesc);
+}
+
 export function renderAgentInspector(container, state) {
   if (!container) return;
   const insp = state.inspector || { mode: "closed", tab: "Execution" };

@@ -250,31 +250,34 @@ test("Workbench browser smoke (navigation, follow, math, runner progress)", asyn
       return 1; })()`);
     p = await center("#runner-btn");
     await b.click(p.x, p.y);
-    await sleep(600);
-    await b.evaluate(`(() => { const sel = document.querySelector('#run-suite'); sel.value = 'smoke';
+    await sleep(800);
+    await b.evaluate(`(() => { const sel = document.querySelector('#inv-suite'); sel.value = 'smoke';
       sel.dispatchEvent(new Event('change', { bubbles: true })); return 1; })()`);
     await sleep(200);
-    await b.evaluate(`(() => { const cb = document.querySelector('[data-run-act="prof"][value="active"]');
-      cb.click(); return 1; })()`);
-    await sleep(150);
-    p = await center('[data-run-act="review"]');
+    await b.evaluate(`(() => { document.querySelector('[data-act="agent"][value="active"]').click();
+      return 1; })()`);
+    await sleep(200);
+    p = await center('[data-act="review"]');
     await b.click(p.x, p.y);
-    await sleep(600);
-    assert.match(await b.evaluate("document.querySelector('#runner-body').innerText"), /SIMULATED/);
-    p = await center('[data-run-act="start"]');
+    await sleep(700);
+    const reviewText = await b.evaluate("document.querySelector('#runner-body').innerText");
+    assert.match(reviewText, /Offline simulation/);
+    assert.match(reviewText, /simulated by the offline fixture/);
+    p = await center('[data-act="start"]');
     await b.click(p.x, p.y);
     const seen = new Set();
     let final = null;
-    for (let i = 0; i < 120; i += 1) {
+    for (let i = 0; i < 150; i += 1) {
       const v = await b.evaluate(`(() => { const t = document.querySelector('#runner-body').innerText;
-        const m = /slot (\\d+) ·/.exec(t); return { slot: m ? +m[1] : null,
-        done: /· completed/.test(t), dl: !document.querySelector('[data-run-act="download"]')?.disabled }; })()`);
-      if (v.slot) seen.add(v.slot);
+        const m = /Question (\\d+) of 3/.exec(t); return { q: m ? +m[1] : null,
+        done: /Investigation complete/.test(t),
+        dl: !document.querySelector('[data-act="download"]')?.disabled }; })()`);
+      if (v.q) seen.add(v.q);
       if (v.done && v.dl) {
         final = v;
         break;
       }
-      await sleep(100);
+      await sleep(80);
     }
     assert.ok(final, "runner did not complete");
     assert.ok(seen.size >= 2, `expected progress across questions, saw ${[...seen]}`);

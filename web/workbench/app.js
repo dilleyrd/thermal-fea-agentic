@@ -2470,6 +2470,7 @@ async function init() {
       button: runnerBtn,
       dialog: runnerDialog,
       body: document.getElementById("runner-body"),
+      pop: document.getElementById("inv-pop"),
       getState: () => store.getState(),
       api: postLiveApi,
     });

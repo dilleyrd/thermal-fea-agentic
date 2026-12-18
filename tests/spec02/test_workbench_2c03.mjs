@@ -192,7 +192,9 @@ test("WB-30: liveTraceUsagePatch coalesces and skips unchanged state", () => {
 // 2C.0.3 Investigations panel helpers
 // ---------------------------------------------------------------------------
 import {
+  ceilings,
   draftProblems,
+  fmtDuration,
   moveItem,
   nextPromptId,
   outcomeLabel,
@@ -221,8 +223,19 @@ test("Runner: reorder, ids, counts and draft checks", () => {
   assert.deepEqual(planCounts({ profiles: 2, prompts: 2, repetitions: 2, mode: "independent" }),
     { questions: 8, conversations: 8 });
   assert.deepEqual(draftProblems({ prompts: [{ id: "A", text: " " }, { id: "A", text: "x" }] }),
-    ["Prompt 1 is empty.", "Duplicate prompt id A."]);
+    ["Question 1 is empty.", "Duplicate question id A."]);
   assert.equal(outcomeLabel("returned_incomplete"), "Returned incomplete");
+  assert.equal(outcomeLabel({ outcome: "completed", status: "clarification_needed" }),
+    "Clarification requested");
+  assert.equal(outcomeLabel({ outcome: "completed", status: "answer_ready" }), "Answer received");
+  assert.deepEqual(ceilings([{ max_provider_calls_per_ask: 20, max_tool_calls_per_ask: 50 },
+    { max_provider_calls_per_ask: 3, max_tool_calls_per_ask: 4 }], 7, 2),
+  { calls: 322, tools: 756 });
+  assert.equal(planCounts({ profiles: 2, prompts: 7, repetitions: 2, mode: "continuous" })
+    .questions, 28);
+  assert.equal(fmtDuration(850), "0.8 s");
+  assert.equal(fmtDuration(185000), "3 min 05 s");
+  assert.equal(fmtDuration(undefined), "—");
   const port = portableSuite({ suite_id: "x", revision: 3, name: "X", builtin: true,
     fingerprint: "f", source: { kind: "sample", sample_key: "wall" },
     prompts: [{ id: "P1", text: "t", references: ["r1"] }] });

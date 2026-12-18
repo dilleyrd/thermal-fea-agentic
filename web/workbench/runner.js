@@ -1,20 +1,27 @@
 /**
- * Investigations panel: Automated Investigation Runner UI (2C.0.3).
+ * Investigations (2C.0.4): Configure -> Review -> Run -> Results, plus the editable AI agent
+ * list. Presentation follows the approved prototype; behavior is the server's:
+ * plans, consent, execution, records and the ZIP are all server-owned (RunnerService).
  *
- * Setup (suite, sample, profiles, mode) -> one explicit review -> start -> progress -> ZIP.
- * Server owns plans, progress and artifacts; this module only renders and sends explicit
- * owner actions. Polling uses the request-scoped poll manager (WB-28/WB-30) and repaints
- * only this panel. Nothing here grades, ranks or interprets model replies.
+ * Nothing here grades, ranks or interprets replies. Simulated runs are labeled as such.
+ * Polling uses the request-scoped poll manager (WB-28/30) and repaints only this panel.
  */
 
+import { renderTraceExecution } from "./inspector.js";
 import { createPollManager } from "./live_poll.js";
+import { renderSafeMarkdown } from "./markdown.js";
 import { esc } from "./viewport.js";
 
 const SUITE_SCHEMA = "thermalfea-prompt-suite/1";
-const SAMPLES = [
-  { key: "wall", label: "Reference wall" },
-  { key: "wall_asymmetric", label: "Asymmetric wall" },
-];
+const STAGES = ["Configure", "Review", "Run", "Results"];
+const WALLS = {
+  wall: { label: "Reference wall", desc: "Two equal 10 mm slabs · 400 → 300 K", split: 28 },
+  wall_asymmetric: {
+    label: "Asymmetric wall",
+    desc: "15 mm + 25 mm slabs · 450 → 290 K · top edge unassigned",
+    split: 20,
+  },
+};
 
 // ---------------------------------------------------------------------------
 // Pure helpers (unit-tested in Node)
@@ -59,39 +66,53 @@ export function nextPromptId(prompts) {
   return `P${Date.now()}`;
 }
 
-/** Planned question and conversation counts shown before review. */
+/** Questions = agents x repeats x questions; shared = agents x repeats; separate = total. */
 export function planCounts({ profiles, prompts, repetitions, mode }) {
   const questions = profiles * prompts * repetitions;
   const conversations = profiles * repetitions * (mode === "independent" ? prompts : 1);
   return { questions, conversations };
 }
 
+/** Sum of per-profile upper bounds (provider calls and tool calls). */
+export function ceilings(settingsList, prompts, repetitions) {
+  let calls = 0;
+  let tools = 0;
+  for (const st of settingsList) {
+    calls += prompts * repetitions * Number(st.max_provider_calls_per_ask || 0);
+    tools += prompts * repetitions * Number(st.max_tool_calls_per_ask || 0);
+  }
+  return { calls, tools };
+}
+
 /** Client-side checks mirrored by the server (server remains authoritative). */
 export function draftProblems(draft) {
   const out = [];
   if (!draft || !Array.isArray(draft.prompts) || !draft.prompts.length) {
-    return ["Add at least one prompt."];
+    return ["Add at least one question."];
   }
   const seen = new Set();
   draft.prompts.forEach((p, i) => {
-    if (!String(p.text || "").trim()) out.push(`Prompt ${i + 1} is empty.`);
-    if (seen.has(p.id)) out.push(`Duplicate prompt id ${p.id}.`);
+    if (!String(p.text || "").trim()) out.push(`Question ${i + 1} is empty.`);
+    if (seen.has(p.id)) out.push(`Duplicate question id ${p.id}.`);
     seen.add(p.id);
   });
   return out;
 }
 
-/** Human label for an operational slot outcome (never a quality judgment). */
-export function outcomeLabel(outcome) {
+/** Plain-language outcome label for a slot (never a quality judgment). */
+export function outcomeLabel(slot) {
+  const o = typeof slot === "string" ? slot : slot?.outcome;
+  if (o === "completed") {
+    return slot?.status === "clarification_needed" ? "Clarification requested" : "Answer received";
+  }
   return (
     {
-      completed: "Completed",
       returned_incomplete: "Returned incomplete",
       failed: "Failed",
       interrupted: "Interrupted",
       unattempted: "Not attempted",
-      running: "Running…",
-    }[outcome] || outcome
+      running: "Running",
+    }[o] || String(o || "")
   );
 }
 
@@ -111,32 +132,116 @@ export function portableSuite(s) {
   };
 }
 
+/** Readable duration: "0.8 s", "42 s", "3 min 05 s". */
+export function fmtDuration(ms) {
+  if (typeof ms !== "number" || !Number.isFinite(ms)) return "—";
+  if (ms < 10000) return `${(ms / 1000).toFixed(1)} s`;
+  const s = Math.round(ms / 1000);
+  if (s < 60) return `${s} s`;
+  return `${Math.floor(s / 60)} min ${String(s % 60).padStart(2, "0")} s`;
+}
+
+const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+const num2 = (n) => String(n).padStart(2, "0");
+
 // ---------------------------------------------------------------------------
 // Panel
 // ---------------------------------------------------------------------------
 
-export function initRunner({ button, dialog, body, getState, api }) {
+export function initRunner({ button, dialog, body, pop, getState, api }) {
   const S = {
-    view: "setup",
+    stage: 0,
     suites: [],
     suiteId: "historical",
-    draft: null,
-    dirty: false,
-    newSuiteName: "",
-    pasteText: "",
     sampleKey: null,
-    confirmOverride: false,
-    selected: [], // ordered selection keys: "active" or saved profile_id
+    agents: { initialized: false, entries: [], hidden: [] },
+    selected: [],
     mode: "continuous",
     reps: 1,
     plan: null,
     run: null,
     events: [],
+    trace: null,
+    filter: "all",
+    open: new Set(),
     msg: "",
     err: false,
     busy: false,
+    catalog: null,
+    catalogMsg: "",
+    loaded: false,
   };
+  const popBody = pop.querySelector("[data-pop-body]");
+  const popTitle = pop.querySelector("[data-pop-title]");
+  let popReturn = null;
+  let popView = null; // { kind, slot? } for live refresh
 
+  // --------------------------------------------------------------- server data
+  const say = (m, err = false) => {
+    S.msg = m;
+    S.err = err;
+  };
+  const suite = () => S.suites.find((s) => s.suite_id === S.suiteId) || null;
+  const activeProfile = () => getState().liveStatus?.active_profile || null;
+  const isFixture = () => Boolean(getState().liveStatus?.config?.is_fixture);
+  const pageSnapshot = () => getState().snapshot || null;
+  const pageSample = () => pageSnapshot()?.meta?.source?.sample_key || null;
+  const simulated = () =>
+    S.run
+      ? S.run.execution_mode === "simulated"
+      : S.plan
+        ? S.plan.execution_mode === "simulated"
+        : isFixture();
+
+  /** Honest model attribution: fixture replies are never shown as a live model's. */
+  function modelLabel(model, sim = simulated()) {
+    return sim ? `${model} · simulated by the offline fixture` : model;
+  }
+
+  function agentCards() {
+    const act = activeProfile();
+    const cards = [];
+    if (act) {
+      cards.push({ key: "active", name: "Current agent settings", sub: act.name, settings: act.settings, ok: true });
+    }
+    for (const p of S.agents.entries) {
+      cards.push({
+        key: p.profile_id,
+        name: p.name,
+        sub: `Saved profile v${p.revision}`,
+        settings: p.settings,
+        ok: p.support ? p.support.activatable !== false : true,
+        profile: p,
+      });
+    }
+    return cards;
+  }
+  const cardFor = (key) => agentCards().find((c) => c.key === key) || null;
+
+  async function loadSuites(selectId = null) {
+    const { ok, data } = await api("/api/live/runner/suites", {});
+    if (!ok) return say(data?.error || "Could not load question sets.", true);
+    S.suites = data.suites || [];
+    if (selectId) S.suiteId = selectId;
+    if (!suite() && S.suites.length) S.suiteId = S.suites[0].suite_id;
+    if (!S.sampleKey && suite()) S.sampleKey = suite().source.sample_key;
+    return null;
+  }
+
+  async function loadAgents() {
+    const { ok, data } = await api("/api/live/runner/agents", {});
+    if (!ok) return say(data?.error || "Could not load the agent list.", true);
+    S.agents = data;
+    const valid = new Set(agentCards().map((c) => c.key));
+    S.selected = S.selected.filter((k) => valid.has(k)); // removal also clears selection
+    return null;
+  }
+
+  function invalidatePlan() {
+    S.plan = null;
+  }
+
+  // --------------------------------------------------------------- polling
   const statusPoll = createPollManager({
     request: (owner) =>
       api("/api/live/runner/status", {
@@ -147,20 +252,18 @@ export function initRunner({ button, dialog, body, getState, api }) {
       if (!data.run) return;
       S.run = data.run;
       const cur = data.run.current;
-      const evOwner = eventsPoll.active();
-      if (cur && cur.request_id && (!evOwner || evOwner.requestId !== cur.request_id)) {
+      const ev = eventsPoll.active();
+      if (cur && cur.request_id && (!ev || ev.requestId !== cur.request_id)) {
         S.events = [];
-        eventsPoll.start({
-          scope: "runner-events",
-          batchId: owner.batchId,
-          slot: cur.slot,
-          requestId: cur.request_id,
-        });
+        S.trace = null;
+        eventsPoll.start({ scope: "runner-events", batchId: owner.batchId, slot: cur.slot, requestId: cur.request_id });
       }
-      render();
+      if (data.run.state !== "running" && S.stage === 2) S.stage = 3;
+      if (!patchRun()) render();
     },
     onTerminal: () => {
       eventsPoll.stop();
+      if (S.stage === 2) S.stage = 3;
       render();
     },
     intervalMs: 400,
@@ -175,70 +278,59 @@ export function initRunner({ button, dialog, body, getState, api }) {
         after_seq: owner.cursor,
         ...(owner.token ? { since_token: owner.token } : {}),
       }),
-    onUpdate: (_owner, data) => {
-      if (data.trace && Array.isArray(data.trace.events)) {
-        S.events = data.trace.events.slice(-14);
-        renderEvents();
+    onUpdate: (owner, data) => {
+      if (!data.trace) return;
+      S.trace = { ...data.trace, request_id: owner.requestId };
+      S.events = Array.isArray(data.trace.events) ? data.trace.events : [];
+      renderLiveEvents();
+      if (pop.open && popView?.kind === "inspector") {
+        // The Inspector stays on the question it was opened for; a newer question is only
+        // announced, never swapped in under the reader.
+        if (popView.requestId === owner.requestId) {
+          popView.trace = S.trace;
+          renderPopInspector();
+        } else {
+          // Space is reserved, so announcing it never moves the trace being read.
+          const note = popBody.querySelector("[data-newer]");
+          if (note) note.style.visibility = "visible";
+        }
       }
     },
     intervalMs: 400,
     firstDelayMs: 0,
   });
 
-  const say = (msg, err = false) => {
-    S.msg = msg;
-    S.err = err;
-  };
+  // --------------------------------------------------------------- rendering helpers
+  const btn = (label, act, cls = "", extra = "") =>
+    `<button type="button" class="${cls}" data-act="${act}" ${extra}>${label}</button>`;
+  const tag = (t, warn = false) => `<span class="inv-tag ${warn ? "warn" : ""}">${esc(t)}</span>`;
+  const kv = (k, v) => `<div class="inv-kv"><span>${esc(k)}</span><b>${esc(v)}</b></div>`;
+  const fold = (id, title, inner) =>
+    `<details data-fold="${id}" ${S.open.has(id) ? "open" : ""}><summary>${title}</summary>${inner}</details>`;
+  const jsonBlock = (o) => `<pre class="inv-raw">${esc(JSON.stringify(o, null, 2))}</pre>`;
+  const histLabel = (st) =>
+    st.history_mode === "recent" ? `last ${st.recent_exchanges}` : st.history_mode === "current_only" ? "off" : "full";
+  const settingsLine = (st) =>
+    st
+      ? `${esc(st.reasoning_effort || "default")} effort · ${Number(st.max_output_tokens).toLocaleString()} output tokens · history ${esc(histLabel(st))}`
+      : "";
 
-  const current = () => S.suites.find((s) => s.suite_id === S.suiteId) || null;
-  const savedProfiles = () => getState().liveStatus?.profiles_state?.profiles || [];
-  const activeProfile = () => getState().liveStatus?.active_profile || null;
-  const isFixture = () => Boolean(getState().liveStatus?.config?.is_fixture);
-  const pageSnapshot = () => getState().snapshot || null;
-  const pageSample = () => pageSnapshot()?.meta?.source?.sample_key || null;
-
-  function invalidatePlan() {
-    S.plan = null;
+  function wallDiagram(key) {
+    const x = WALLS[key]?.split || 28;
+    return `<svg class="inv-diagram" viewBox="0 0 56 46" aria-hidden="true"><rect x="2" y="3" width="${x - 2}" height="40" fill="#ffdbce" stroke="#bd5632"/><rect x="${x}" y="3" width="${54 - x}" height="40" fill="#beddf4" stroke="#23648d"/><path d="M${x} 3v40" stroke="#ad7c24" stroke-width="3"/><path d="M1 3h54M1 43h54" stroke="#315f70" stroke-dasharray="3 2"/></svg>`;
   }
 
-  async function loadSuites(selectId = null) {
-    const { ok, data } = await api("/api/live/runner/suites", {});
-    if (!ok) {
-      say(data?.error || "Could not load suites.", true);
-      return;
-    }
-    S.suites = data.suites || [];
-    if (selectId) S.suiteId = selectId;
-    if (!current() && S.suites.length) S.suiteId = S.suites[0].suite_id;
-    selectSuite(S.suiteId);
+  function stepper() {
+    return `<nav class="inv-steps" aria-label="Investigation steps">${STAGES.map((t, i) => {
+      const cls = i === S.stage ? "on" : i < S.stage ? "done" : "";
+      return `<span class="${cls}" ${i === S.stage ? 'aria-current="step"' : ""}><i aria-hidden="true">${i < S.stage ? "✓" : i + 1}</i>${t}${i < S.stage ? '<span class="sr-only"> (done)</span>' : ""}</span>`;
+    }).join("")}</nav>`;
   }
 
-  function selectSuite(id) {
-    S.suiteId = id;
-    const s = current();
-    S.draft = s ? JSON.parse(JSON.stringify(s)) : null;
-    S.dirty = false;
-    S.sampleKey = s ? s.source.sample_key : null;
-    S.confirmOverride = false;
-    invalidatePlan();
-  }
-
-  async function recover() {
-    const { ok, data } = await api("/api/live/runner/status", {});
-    if (ok && data?.run) {
-      S.run = data.run;
-      S.view = "progress";
-      if (data.run.state === "running") statusPoll.start({ scope: "runner", batchId: data.run.run_id });
-    }
-  }
-
-  // ------------------------------------------------------------------ render
-  function modeBanner() {
-    const sim = S.plan ? S.plan.execution_mode === "simulated" : S.run
-      ? S.run.execution_mode === "simulated" : isFixture();
-    return sim
-      ? '<div class="run-mode sim" role="status"><b>SIMULATED</b> · offline fixture answers locally. Nothing is sent to a model provider. Not live model evidence.</div>'
-      : '<div class="run-mode live" role="status"><b>LIVE</b> · questions are sent to the selected OpenRouter models and billed to your account.</div>';
+  function notice() {
+    return simulated()
+      ? '<div class="inv-note" role="status"><b>Offline simulation</b> The offline fixture answers locally. No questions are sent to a provider and no API charges apply. Replies are not live model evidence.</div>'
+      : '<div class="inv-note live" role="status"><b>Live investigation</b> Questions are sent to the selected OpenRouter models and billed to your OpenRouter account.</div>';
   }
 
   function refName(id) {
@@ -246,258 +338,602 @@ export function initRunner({ button, dialog, body, getState, api }) {
     return o ? o.name : null;
   }
 
-  function renderPrompt(p, i, editable, canPick) {
-    const objs = canPick ? pageSnapshot()?.objects || [] : [];
-    const refs = (p.references || [])
-      .map((r, ri) => {
-        const nm = refName(r);
-        return `<span class="run-chip ${nm ? "" : "stale"}" title="${esc(r)}">${esc(nm || "Unresolved ID · rebind")}${
-          editable ? ` <button type="button" class="plain" data-run-act="ref-del" data-i="${i}" data-r="${ri}" aria-label="Remove reference ${esc(nm || r)}">✕</button>` : ""
-        }</span>`;
+  function questionList(prompts, resolved = null) {
+    return prompts
+      .map((q, i) => {
+        const refs = resolved
+          ? (resolved[i] || []).map((r) => r.name)
+          : (q.references || []).map((r) => refName(r) || "Unresolved reference");
+        return `<div class="inv-q"><span>${num2(i + 1)}</span><div><div class="inv-text">${esc(q.text)}</div>${refs.length ? `<small>Attached · ${esc(refs.join(", "))}</small>` : ""}</div></div>`;
       })
       .join("");
-    const picker =
-      editable && canPick
-        ? `<select data-run-act="ref-add" data-i="${i}" aria-label="Add reference to prompt ${i + 1}"><option value="">+ Reference…</option>${objs
-            .filter((o) => !(p.references || []).includes(o.id))
-            .map((o) => `<option value="${esc(o.id)}">${esc(o.name)} (${esc(o.kind || "")})</option>`)
-            .join("")}</select>`
-        : "";
-    const tools = editable
-      ? `<div class="row" style="gap:4px">
-          <button type="button" data-run-act="p-up" data-i="${i}" aria-label="Move prompt ${i + 1} up">↑</button>
-          <button type="button" data-run-act="p-down" data-i="${i}" aria-label="Move prompt ${i + 1} down">↓</button>
-          <button type="button" data-run-act="p-dup" data-i="${i}" aria-label="Duplicate prompt ${i + 1}">Duplicate</button>
-          <button type="button" data-run-act="p-del" data-i="${i}" aria-label="Remove prompt ${i + 1}">Remove</button>
-        </div>`
-      : "";
-    return `<li class="run-prompt">
-      <div class="row wrap" style="gap:6px"><b class="mono">${i + 1}. ${esc(p.id)}</b>${tools}</div>
-      <textarea rows="2" data-run-field="text" data-i="${i}" aria-label="Prompt ${i + 1} text" ${editable ? "" : "readonly"}>${esc(p.text)}</textarea>
-      <div class="row wrap" style="gap:4px">${refs || '<span class="sub">No references</span>'}${picker}</div>
-    </li>`;
   }
 
-  function renderSetup() {
-    const s = current();
-    const d = S.draft;
-    const editable = Boolean(d && s && !s.builtin);
-    const canPick = Boolean(d && pageSample() === d.source.sample_key);
-    const sel = S.selected;
-    const saved = savedProfiles();
-    const act = activeProfile();
-    const profRows = [
-      act
-        ? { key: "active", label: `Current active settings (snapshot) · ${act.name}`, settings: act.settings, ok: true }
-        : null,
-      ...saved.map((p) => ({
-        key: p.profile_id,
-        label: `${p.name} v${p.revision}`,
-        settings: p.settings,
-        ok: p.support ? p.support.activatable !== false : true,
-      })),
-    ].filter(Boolean);
-    const describe = (st) =>
-      `${esc(st.model)} · effort ${esc(st.reasoning_effort || "default")} · ${esc(String(st.max_output_tokens))} tok · history ${esc(st.history_mode)}${st.history_mode === "recent" ? ` ${st.recent_exchanges}` : ""} · ≤${st.max_provider_calls_per_ask} calls/≤${st.max_tool_calls_per_ask} tools`;
-    const counts = planCounts({
-      profiles: sel.length,
-      prompts: d ? d.prompts.length : 0,
-      repetitions: S.reps,
-      mode: S.mode,
+  function unresolvedRefs() {
+    const s = suite();
+    if (!s) return 0;
+    if (pageSample() !== S.sampleKey) return null; // cannot check against an unloaded wall
+    return s.prompts.reduce((n, p) => n + (p.references || []).filter((r) => !refName(r)).length, 0);
+  }
+
+  // --------------------------------------------------------------- Configure
+  function configure() {
+    const s = suite();
+    const cards = agentCards();
+    const unresolved = unresolvedRefs();
+    const refCount = s ? s.prompts.reduce((n, p) => n + (p.references || []).length, 0) : 0;
+    const histNotes = S.selected
+      .map((k) => cardFor(k))
+      .filter((c) => c && c.settings && c.settings.history_mode !== "full" && S.mode === "continuous")
+      .map(
+        (c) =>
+          `${esc(c.name)}: ${c.settings.history_mode === "current_only" ? "history is off, so each question starts empty even in a shared conversation" : `only the last ${c.settings.recent_exchanges} exchanges are sent`}.`,
+      );
+    const sameModel = {};
+    S.selected.forEach((k) => {
+      const c = cardFor(k);
+      if (c?.settings) (sameModel[c.settings.model] ||= []).push(c);
     });
-    const override = d && S.sampleKey && S.sampleKey !== d.source.sample_key;
-    const problems = draftProblems(d);
-    return `
-      <section class="run-sec" aria-labelledby="run-h-suite">
-        <h3 id="run-h-suite">1 · Prompt suite</h3>
-        <div class="row wrap" style="gap:6px">
-          <label class="sr-only" for="run-suite">Suite</label>
-          <select id="run-suite" data-run-act="suite">${S.suites
-            .map((x) => `<option value="${esc(x.suite_id)}" ${x.suite_id === S.suiteId ? "selected" : ""}>${esc(x.name)} · r${x.revision}${x.builtin ? " · built-in" : ""}</option>`)
-            .join("")}</select>
-          <button type="button" data-run-act="export-suite">Export JSON</button>
-          <label class="file-btn">Import JSON<input type="file" accept="application/json,.json" data-run-act="import" class="sr-only"></label>
-          ${editable ? `<button type="button" class="p" data-run-act="save" ${S.dirty && !problems.length ? "" : "disabled"}>Save as r${(s?.revision || 0) + 1}</button>` : ""}
-        </div>
-        <div class="row wrap" style="gap:6px;margin-top:6px">
-          <label class="sr-only" for="run-copy-name">Name for an editable copy</label>
-          <input id="run-copy-name" data-run-field="copy-name" placeholder="Name for an editable copy" value="${esc(S.newSuiteName)}">
-          <button type="button" data-run-act="duplicate">Duplicate as editable copy</button>
-        </div>
-        ${s?.builtin ? '<p class="sub">Built-in suites are read-only. Duplicate one to edit it.</p>' : ""}
-        ${s ? `<p class="sub mono">Fingerprint ${esc((s.fingerprint || "").slice(0, 12))} · designed for ${esc(s.source.sample_key)}</p>` : ""}
-        ${!canPick && d ? `<p class="sub">References are chosen from the wall loaded in the page. Load ${esc(d.source.sample_key)} in the header to add or rebind references.</p>` : ""}
-        <ol class="run-prompts">${d ? d.prompts.map((p, i) => renderPrompt(p, i, editable, canPick)).join("") : ""}</ol>
-        ${editable ? '<button type="button" data-run-act="p-add">+ Add prompt</button>' : ""}
-        ${problems.length && editable ? `<p class="run-err">${esc(problems.join(" "))}</p>` : ""}
-        <details class="run-paste"><summary>New suite from pasted text (one prompt per line)</summary>
-          <textarea rows="4" data-run-field="paste" aria-label="Prompts, one per line">${esc(S.pasteText)}</textarea>
-          <button type="button" data-run-act="from-paste">Create suite from lines</button>
-        </details>
+    const dupNotes = Object.values(sameModel)
+      .filter((cs) => cs.length > 1)
+      .map((cs) => {
+        const fps = new Set(cs.map((c) => JSON.stringify(c.settings)));
+        return fps.size < cs.length
+          ? `${cs.map((c) => esc(c.name)).join(" and ")} have identical settings for ${esc(cs[0].settings.model)}; their results repeat the same configuration.`
+          : `${cs.map((c) => esc(c.name)).join(" and ")} use the same model with different settings.`;
+      });
+    return `<div class="inv-grid"><div class="inv-main">
+      <section><div class="inv-line"><h2>Question set</h2>${s ? tag(s.builtin ? "Built-in" : `Saved copy · r${s.revision}`) : ""}</div>
+        <div class="inv-row inv-block"><label class="sr-only" for="inv-suite">Question set</label>
+          <select id="inv-suite" data-act="suite">${S.suites.map((x) => `<option value="${esc(x.suite_id)}" ${x.suite_id === S.suiteId ? "selected" : ""}>${esc(x.name)} · ${plural(x.prompts.length, "question")}</option>`).join("")}</select>
+          ${btn("Preview questions", "preview")}</div>
+        <div class="inv-row">${btn(s?.builtin ? "Edit a copy" : "Edit", "edit", "inv-link")}${btn("Create from lines", "lines", "inv-link")}<label class="inv-link inv-file">Import JSON<input type="file" accept="application/json,.json" data-act="import" class="sr-only"></label>${btn("Export JSON", "export", "inv-link")}</div>
+        ${refCount && unresolved === null ? `<p class="inv-warn">${plural(refCount, "attached reference")} cannot be checked until the ${esc(WALLS[S.sampleKey]?.label || S.sampleKey)} is loaded in the Workbench. Review refuses references that do not resolve.</p>` : ""}
+        ${unresolved ? `<p class="inv-warn">${unresolved === 1 ? "1 reference no longer resolves" : `${unresolved} references no longer resolve`} on this wall. Open ${s?.builtin ? "a copy" : "Edit"} to rebind ${unresolved === 1 ? "it" : "them"}.</p>` : ""}
       </section>
-      <section class="run-sec" aria-labelledby="run-h-src">
-        <h3 id="run-h-src">2 · Wall</h3>
-        <div class="row wrap" style="gap:8px">${SAMPLES.map(
-          (x) => `<label><input type="radio" name="run-sample" value="${x.key}" data-run-act="sample" ${S.sampleKey === x.key ? "checked" : ""}> ${esc(x.label)}${d && d.source.sample_key === x.key ? " (suite default)" : ""}</label>`,
-        ).join("")}</div>
-        ${override ? `<label class="run-warn"><input type="checkbox" data-run-act="confirm-override" ${S.confirmOverride ? "checked" : ""}> Use ${esc(S.sampleKey)} instead of the suite's designated ${esc(d.source.sample_key)} (recorded in the plan)</label>` : ""}
+      <section><h2>Engineering model</h2><div class="inv-pair inv-block">${Object.entries(WALLS)
+        .map(
+          ([key, w]) =>
+            `<label class="inv-choice"><input type="radio" name="inv-wall" value="${key}" data-act="wall" ${S.sampleKey === key ? "checked" : ""}><div><b>${esc(w.label)}</b><small>${esc(w.desc)}</small>${s && s.source.sample_key === key ? "<small>Designed for this question set</small>" : ""}</div>${wallDiagram(key)}</label>`,
+        )
+        .join("")}</div>
+        ${s && S.sampleKey !== s.source.sample_key ? `<p class="inv-warn">This question set was written for the ${esc(WALLS[s.source.sample_key]?.label)}. Your choice is recorded in the plan.</p>` : ""}
       </section>
-      <section class="run-sec" aria-labelledby="run-h-prof">
-        <h3 id="run-h-prof">3 · Profiles (run in the order listed)</h3>
-        <ul class="run-profiles">${profRows
-          .map((r) => {
-            const pos = sel.indexOf(r.key);
-            return `<li><label><input type="checkbox" data-run-act="prof" value="${esc(r.key)}" ${pos >= 0 ? "checked" : ""} ${r.ok ? "" : "disabled"}> ${esc(r.label)}</label>
-              <span class="sub mono">${describe(r.settings)}</span>${r.ok ? "" : ' <span class="run-err">needs correction before use</span>'}</li>`;
-          })
-          .join("") || '<li class="sub">No profiles. Apply or save one in Agent Inspector → Profiles & settings.</li>'}</ul>
-        ${sel.length ? `<ol class="run-order">${sel
-          .map((k, i) => {
-            const r = profRows.find((x) => x.key === k);
-            return `<li>${esc(r ? r.label : k)} <button type="button" data-run-act="o-up" data-i="${i}" aria-label="Move profile ${i + 1} earlier">↑</button><button type="button" data-run-act="o-down" data-i="${i}" aria-label="Move profile ${i + 1} later">↓</button></li>`;
-          })
-          .join("")}</ol>` : ""}
+      <section><div class="inv-line"><h2>AI agents</h2><span class="inv-row">${btn("＋ Add model", "add-model", "inv-link")}${btn("Manage list", "manage")}</span></div>
+        <div class="inv-pair inv-block">${
+          cards
+            .map((c) => {
+              const pos = S.selected.indexOf(c.key);
+              return `<label class="inv-choice ${c.ok ? "" : "disabled"}"><input type="checkbox" value="${esc(c.key)}" data-act="agent" ${pos >= 0 ? "checked" : ""} ${c.ok ? "" : "disabled"}><div><b>${esc(c.name)}</b><small class="inv-mono">${esc(c.settings?.model || "")}</small><small>${esc(c.sub)}${pos >= 0 ? ` · Run order ${pos + 1}` : ""}</small>${c.ok ? "" : '<small class="inv-danger">Needs correction before use</small>'}</div></label>`;
+            })
+            .join("") || "<p>No agents in the list. Use ＋ Add model or Manage list.</p>"
+        }</div>
+        ${dupNotes.map((n) => `<p class="inv-warn">${n}</p>`).join("")}
+        ${fold("order", "Agent order and settings", agentOrder(true))}
       </section>
-      <section class="run-sec" aria-labelledby="run-h-mode">
-        <h3 id="run-h-mode">4 · Mode</h3>
-        <div class="row wrap" style="gap:10px">
-          <label><input type="radio" name="run-mode" value="continuous" data-run-act="mode" ${S.mode === "continuous" ? "checked" : ""}> Continuous (one conversation per profile and repetition)</label>
-          <label><input type="radio" name="run-mode" value="independent" data-run-act="mode" ${S.mode === "independent" ? "checked" : ""}> Independent (fresh conversation per prompt)</label>
-          <label>Repetitions <input type="number" min="1" max="20" value="${S.reps}" data-run-field="reps" style="width:64px"></label>
-        </div>
-        <p class="sub">${counts.questions} planned question(s) in ${counts.conversations} fresh conversation(s).</p>
-      </section>
-      <div class="row wrap" style="gap:8px">
-        <button type="button" class="p" data-run-act="review" ${sel.length && d && !S.dirty && !problems.length && (!override || S.confirmOverride) ? "" : "disabled"}>Review plan…</button>
-        ${S.dirty ? '<span class="sub">Save the suite before reviewing.</span>' : ""}
-      </div>`;
+      <section id="inv-structure"><h2>Conversation structure</h2><div class="inv-pair inv-block">
+        <label class="inv-choice"><input type="radio" name="inv-mode" value="continuous" data-act="mode" ${S.mode === "continuous" ? "checked" : ""}><div><b>Shared conversation</b><small>One conversation per agent per repeat. Each agent sees earlier exchanges allowed by its history setting.</small></div></label>
+        <label class="inv-choice"><input type="radio" name="inv-mode" value="independent" data-act="mode" ${S.mode === "independent" ? "checked" : ""}><div><b>Separate conversations</b><small>Every question starts with an empty history.</small></div></label></div>
+        ${histNotes.map((n) => `<p class="inv-warn">${n}</p>`).join("")}
+        <div class="inv-row inv-block"><b id="inv-rep-l">Repeat investigation</b>${btn("−", "rep-down", "inv-thin", `aria-label="Fewer repeats" ${S.reps <= 1 ? "disabled" : ""}`)}<span aria-labelledby="inv-rep-l" aria-live="polite">${S.reps}</span>${btn("+", "rep-up", "inv-thin", `aria-label="More repeats" ${S.reps >= 20 ? "disabled" : ""}`)}<small>Each repeat starts fresh (1–20).</small></div>
+      </section></div>${summaryAside()}</div>`;
   }
 
-  function renderReview() {
+  function agentOrder(editable) {
+    if (!S.selected.length) return "<p>Select at least one agent.</p>";
+    return S.selected
+      .map((k, i) => {
+        const c = cardFor(k);
+        if (!c) return "";
+        const tools = editable
+          ? btn("↑", `order-up:${i}`, "inv-thin", `aria-label="Move ${esc(c.name)} earlier" ${i ? "" : "disabled"}`) +
+            btn("↓", `order-down:${i}`, "inv-thin", `aria-label="Move ${esc(c.name)} later" ${i < S.selected.length - 1 ? "" : "disabled"}`)
+          : "";
+        return `<div class="inv-line inv-q"><div><b>${i + 1} · ${esc(c.name)}</b><small class="inv-mono">${esc(c.settings?.model || "")}</small><small>${settingsLine(c.settings)}</small></div><span>${tools}</span></div>`;
+      })
+      .join("");
+  }
+
+  function summaryAside() {
+    const s = suite();
+    const n = s ? s.prompts.length : 0;
+    const counts = planCounts({ profiles: S.selected.length, prompts: n, repetitions: S.reps, mode: S.mode });
+    const settings = S.selected.map((k) => cardFor(k)?.settings).filter(Boolean);
+    const lim = ceilings(settings, n, S.reps);
+    const reason = !S.selected.length ? "Select at least one agent." : !s ? "Choose a question set." : "";
+    const tech = {
+      suite_id: s?.suite_id,
+      suite_revision: s?.revision,
+      suite_fingerprint: s?.fingerprint,
+      source: S.sampleKey,
+      mode: S.mode,
+      repetitions: S.reps,
+      requested_agents: S.selected.map((k) => ({ key: k, settings: cardFor(k)?.settings })),
+      note: "Requested settings. Review shows the effective settings the server will use.",
+    };
+    return `<aside class="inv-aside"><div class="inv-label">Investigation summary</div><h2 class="inv-block">${esc(s?.name || "—")}</h2>
+      <div class="inv-metrics"><div><b>${counts.questions}</b><small>Total questions</small></div><div><b>${counts.conversations}</b><small>${counts.conversations === 1 ? "Conversation" : "Conversations"}</small></div></div>
+      ${kv("Model", WALLS[S.sampleKey]?.label || "—")}${kv("Questions per set", n)}${kv("AI agents", S.selected.length)}${kv("Repeats", S.reps)}${kv("History", S.mode === "independent" ? "Fresh start" : "Shared")}
+      ${btn("Change history or repeats ↓", "to-structure", "inv-link")}
+      ${fold("limits", "Execution limits", `${kv("Model requests", `${lim.calls.toLocaleString()} maximum`)}${kv("Tool calls", `${lim.tools.toLocaleString()} maximum`)}<small>Upper bounds from each agent's own per-question limits, summed. Actual use is usually far lower.</small>`)}
+      ${fold("tech-config", "Technical details", jsonBlock(tech))}
+      ${reason ? `<p class="inv-block">${esc(reason)}</p>` : btn("Review investigation →", "review", "inv-primary inv-full inv-block", S.busy ? "disabled" : "")}
+    </aside>`;
+  }
+
+  // --------------------------------------------------------------- Review
+  function review() {
     const p = S.plan;
-    const st = (x) => x.settings;
-    return `
-      <section class="run-sec">
-        <h3>Review this exact experiment</h3>
-        <p>${esc(p.disclosure)}</p>
-        <ul class="run-facts">
-          <li><b>Suite:</b> ${esc(p.suite.name)} (${esc(p.suite.suite_id)}) r${p.suite.revision} · <span class="mono">${esc(p.suite.fingerprint.slice(0, 12))}</span></li>
-          <li><b>Wall:</b> ${esc(p.source.model_name || p.source.sample_key)} (${esc(p.source.sample_key)}) · digest <span class="mono">${esc(String(p.source.physical_digest || "").slice(0, 12))}</span>${p.source.sample_override ? ` · <b>override</b> of designated ${esc(p.source.suite_designated_sample)}` : ""}</li>
-          <li><b>Mode:</b> ${esc(p.mode)} · repetitions ${p.repetitions}</li>
-          <li><b>Planned:</b> ${p.counts.questions} questions in ${p.counts.conversations} conversations · ceilings ≤${p.counts.provider_call_ceiling} provider calls, ≤${p.counts.tool_call_ceiling} tool calls (upper bounds, not estimates)</li>
-        </ul>
-        <table class="run-table"><thead><tr><th>#</th><th>Profile</th><th>Model</th><th>Effort</th><th>Max tokens</th><th>History</th><th>Guards</th></tr></thead><tbody>${p.profiles
-          .map((x) => `<tr><td>${x.index}</td><td>${esc(x.name)}${x.ad_hoc ? " (snapshot)" : ` v${x.revision}`}</td><td class="mono">${esc(st(x).model)}</td><td>${esc(st(x).reasoning_effort || "default")}</td><td>${st(x).max_output_tokens}</td><td>${esc(st(x).history_mode)}${st(x).history_mode === "recent" ? ` ${st(x).recent_exchanges}` : ""}</td><td>≤${st(x).max_provider_calls_per_ask} calls · ≤${st(x).max_tool_calls_per_ask} tools · guard ${st(x).repeated_failure_guard}</td></tr>`)
-          .join("")}</tbody></table>
-        ${p.warnings.length ? `<ul class="run-warn">${p.warnings.map((w) => `<li>${esc(w)}</li>`).join("")}</ul>` : ""}
-        <details><summary>Prompts exactly as they will be sent (${p.prompts.length})</summary><ol class="run-preview">${p.prompts
-          .map((q, i) => `<li><b class="mono">${esc(q.id)}</b><pre>${esc(q.text)}</pre>${(p.prompt_references[i] || []).length ? `<div class="sub">References: ${p.prompt_references[i].map((r) => esc(r.name)).join(", ")}</div>` : ""}</li>`)
-          .join("")}</ol></details>
-        <p class="sub mono">Plan ${esc(p.plan_id)} · fingerprint ${esc(p.plan_fingerprint.slice(0, 16))}</p>
-        <div class="row wrap" style="gap:8px">
-          <button type="button" data-run-act="back">Back</button>
-          <button type="button" class="p" data-run-act="start" ${S.busy ? "disabled" : ""}>Start run</button>
-        </div>
-      </section>`;
+    const sim = p.execution_mode === "simulated";
+    const order = p.profiles
+      .map(
+        (x) =>
+          `<div class="inv-line inv-q"><div><b>${x.index} · ${esc(x.name)}${x.ad_hoc ? " (current settings snapshot)" : ` · v${x.revision}`}</b><small class="inv-mono">${esc(modelLabel(x.settings.model, sim))}</small><small>${settingsLine(x.settings)} · up to ${x.settings.max_provider_calls_per_ask} model requests and ${x.settings.max_tool_calls_per_ask} tool calls per question</small></div></div>`,
+      )
+      .join("");
+    const tech = {
+      plan_id: p.plan_id,
+      plan_fingerprint: p.plan_fingerprint,
+      suite: p.suite,
+      source: p.source,
+      mode: p.mode,
+      repetitions: p.repetitions,
+      counts: p.counts,
+      instructions: p.instructions,
+      tool_catalog_sha256: p.tool_catalog_sha256,
+      profiles: p.profiles.map((x) => ({ index: x.index, profile_id: x.profile_id, revision: x.revision, settings_fingerprint: x.settings_fingerprint, settings: x.settings })),
+    };
+    return `<div class="inv-grid"><div class="inv-main"><section><h2>Review investigation</h2>
+      <p class="inv-block">Each agent will work through ${plural(p.prompts.length, "question")} ${p.mode === "independent" ? "in separate conversations" : "in a single conversation per repeat"}. The sequence will run ${p.repetitions === 1 ? "once" : `${p.repetitions} times`} for each agent, in the order below.</p>
+      <h3 class="inv-block">Agent order</h3>${order}
+      ${p.warnings.map((w) => `<p class="inv-warn">${esc(w)}</p>`).join("")}
+      ${fold("rv-questions", `Questions and references (${p.prompts.length})`, questionList(p.prompts, p.prompt_references))}
+      ${fold("rv-data", "What information is used?", `<p>${esc(p.disclosure)}</p><p>${sim ? "This is a local simulation: the offline fixture answers on this computer and nothing is sent to OpenRouter." : "Each question goes to OpenRouter for the model shown, under your OpenRouter account. Starting authorizes this plan only; a new investigation needs a new review."}</p>`)}
+      ${fold("rv-tech", "Technical details", jsonBlock(tech))}
+      </section><section><h2>What to expect</h2><p class="inv-block">You can open the Agent Inspector for the current question or stop early. Closing this window does not stop the investigation. Completed answers stay available after a stop, and every result can be downloaded as a ZIP.</p></section></div>
+      <aside class="inv-aside"><div class="inv-label">Investigation summary</div><h2 class="inv-block">${esc(p.suite.name)}</h2>
+        <div class="inv-metrics"><div><b>${p.counts.questions}</b><small>Total questions</small></div><div><b>${p.counts.conversations}</b><small>${p.counts.conversations === 1 ? "Conversation" : "Conversations"}</small></div></div>
+        ${kv("Model", WALLS[p.source.sample_key]?.label || p.source.sample_key)}${kv("Questions per set", p.prompts.length)}${kv("AI agents", p.profiles.length)}${kv("Repeats", p.repetitions)}${kv("History", p.mode === "independent" ? "Fresh start" : "Shared")}
+        ${fold("rv-limits", "Execution limits", `${kv("Model requests", `${p.counts.provider_call_ceiling.toLocaleString()} maximum`)}${kv("Tool calls", `${p.counts.tool_call_ceiling.toLocaleString()} maximum`)}<small>Upper bounds, not estimates.</small>`)}
+        ${btn(sim ? "Start simulation →" : "Start investigation →", "start", "inv-primary inv-full inv-block", S.busy ? "disabled" : "")}
+        ${btn("← Back to setup", "back", "inv-link inv-full")}
+      </aside></div>`;
   }
 
-  function renderProgress() {
-    const r = S.run;
-    if (!r) return '<p class="sub">No run.</p>';
+  // --------------------------------------------------------------- Run
+  const EVENT_LABELS = {
+    question_accepted: "Question accepted",
+    context_assembled: "Context assembled",
+    provider_started: "Model request sent",
+    provider_completed: "Model reply received",
+    tool_requested: "Tool requested",
+    tool_started: "Tool running",
+    tool_validated: "Tool inputs checked",
+    tool_completed: "Tool finished",
+    tool_rejected: "Tool call rejected",
+    evidence_recorded: "Calculation recorded",
+    stop_requested: "Stop requested",
+    question_completed: "Question completed",
+    question_partial: "Question ended incomplete",
+    question_failed: "Question failed",
+    question_stopped: "Question stopped",
+    question_refused: "Reply refused",
+  };
+
+  function liveEventsHtml() {
+    const evs = S.events.slice(-8);
+    if (!evs.length) return '<p class="inv-muted">Waiting for the first event…</p>';
+    return evs
+      .map(
+        (e, i) =>
+          `<div class="inv-event ${i === evs.length - 1 ? "active" : ""}"><i aria-hidden="true">${i === evs.length - 1 ? "•" : "✓"}</i>${esc(EVENT_LABELS[e.type] || e.type)}<small>${fmtDuration(e.elapsed_ms)}</small></div>`,
+      )
+      .join("");
+  }
+
+  function renderLiveEvents() {
+    const el = body.querySelector("#inv-live-events");
+    if (el) el.innerHTML = liveEventsHtml();
+  }
+
+  function runStatus(r) {
     const c = r.current;
-    const done = r.state !== "running";
+    const finished = r.counts.planned - r.counts.unattempted - (r.counts.running || 0);
+    const stopping = r.stop_requested && r.state === "running";
+    return `${tag(stopping ? "Stopping" : "Running", stopping)}<b>${c ? `Question ${c.slot} of ${r.counts.planned}` : `${finished} of ${r.counts.planned} finished`}</b>`;
+  }
+
+  function runHead(r) {
+    const c = r.current;
+    const finished = r.counts.planned - r.counts.unattempted - (r.counts.running || 0);
+    return `<progress max="${r.counts.planned}" value="${finished}" aria-label="Questions finished">${finished}</progress>
+      ${c ? `<div class="inv-label">${esc(c.profile_name)} · <span class="inv-mono">${esc(modelLabel(c.model))}</span> · Repeat ${c.repetition}</div><h2 class="inv-hero inv-text">${esc(c.prompt_text)}</h2>` : ""}`;
+  }
+
+  function runStats(r) {
+    return `${kv("Answered", r.counts.completed)}${kv("Returned incomplete", r.counts.returned_incomplete)}${kv("Failed", r.counts.failed)}${kv("Not yet started", r.counts.unattempted)}${kv("Elapsed", fmtDuration(r.wall_ms))}`;
+  }
+
+  function runStage() {
+    const r = S.run;
+    if (!r) return "<p>Starting…</p>";
+    const stopping = r.stop_requested && r.state === "running";
+    const tech = { run_id: r.run_id, plan_id: r.plan_id, state: r.state, usage_scope: "process-wide", usage: r.usage?.active };
+    return `<div class="inv-grid"><div class="inv-main"><section>
+      <div class="inv-line" id="inv-run-status">${runStatus(r)}</div>
+      <div class="inv-row inv-block">${btn("Open Agent Inspector ↗", "inspector", "inv-link", r.current ? "" : "disabled")}${btn(stopping ? "Stopping…" : "Stop investigation", "stop", "inv-danger inv-end", stopping ? "disabled" : "")}</div>
+      <div id="inv-run-head">${runHead(r)}</div>
+      <div id="inv-live-events" aria-live="polite">${liveEventsHtml()}</div>
+      </section></div>
+      <aside class="inv-aside"><h2>Progress</h2><div id="inv-run-stats">${runStats(r)}</div>
+        <p class="inv-block">Closing this window does not stop the investigation. Reopen Investigations to return here.</p>
+        ${fold("run-tech", "Technical details", jsonBlock(tech))}
+      </aside></div>`;
+  }
+
+  /** Update the Run stage in place so buttons are never replaced under the pointer. */
+  function patchRun() {
+    const r = S.run;
+    const head = body.querySelector("#inv-run-head");
+    const stats = body.querySelector("#inv-run-stats");
+    if (!r || !head || !stats || S.stage !== 2) return false;
+    head.innerHTML = runHead(r);
+    stats.innerHTML = runStats(r);
+    const status = body.querySelector("#inv-run-status");
+    if (status) status.innerHTML = runStatus(r);
+    const stopping = r.stop_requested && r.state === "running";
+    const stop = body.querySelector('[data-act="stop"]');
+    if (stop) {
+      stop.disabled = stopping;
+      stop.textContent = stopping ? "Stopping…" : "Stop investigation";
+    }
+    const insp = body.querySelector('[data-act="inspector"]');
+    if (insp) insp.disabled = !r.current;
+    return true;
+  }
+
+  // --------------------------------------------------------------- Results
+  function resultRows() {
+    return S.run.slots.filter((s) => S.filter === "all" || String(s.profile_index) === S.filter);
+  }
+
+  function results() {
+    const r = S.run;
+    const sim = r.execution_mode === "simulated";
+    const clar = r.slots.filter((s) => s.status === "clarification_needed").length;
+    const title =
+      r.state === "completed"
+        ? "Investigation complete"
+        : r.state === "stopped"
+          ? "Investigation stopped"
+          : r.state === "halted"
+            ? "Investigation halted"
+            : "Investigation";
     const pkg = r.package || {};
-    const usage = r.usage?.active || {};
-    const rows = r.slots
+    const sum = r.results || {};
+    const tot = sum.totals || {};
+    const rows = resultRows()
       .map((s) => {
         const prof = r.profiles[s.profile_index - 1];
-        return `<tr class="${s.outcome}"><td>${s.index}</td><td>P${s.profile_index} ${esc(prof?.name || "")}</td><td>${s.repetition}</td><td>${esc(s.prompt_id)}</td><td>${esc(outcomeLabel(s.outcome))}</td><td>${esc(s.status || "—")}</td></tr>`;
+        const q = (r.prompts || [])[s.prompt_index - 1];
+        const warn = s.outcome !== "completed" || s.status === "clarification_needed";
+        return `<button type="button" class="inv-result" data-act="inspect:${s.index}"><span>${num2(s.index)}</span><div><div class="inv-text">${esc(q?.text || s.prompt_id)}</div><small>${esc(prof?.name || "")} · Repeat ${s.repetition}</small></div>${tag(outcomeLabel(s), warn)}<strong aria-hidden="true">›</strong></button>`;
       })
       .join("");
-    return `
-      <section class="run-sec" aria-live="polite">
-        <h3>Run ${esc(r.run_id)} · ${esc(r.state)}${r.reason ? ` (${esc(r.reason)})` : ""}</h3>
-        ${r.message ? `<p>${esc(r.message)}</p>` : ""}
-        <p class="sub">${r.counts.completed} completed · ${r.counts.returned_incomplete} returned incomplete · ${r.counts.failed} failed · ${r.counts.interrupted} interrupted · ${r.counts.unattempted} not attempted · of ${r.counts.planned} · ${Math.round((r.wall_ms || 0) / 1000)} s elapsed</p>
-        <p class="sub">Reported usage (process-wide): ${usage.provider_calls ?? 0} provider calls · ${usage.prompt_tokens ?? "—"} prompt / ${usage.completion_tokens ?? "—"} completion tokens</p>
-        ${c ? `<div class="run-current"><b>Now:</b> slot ${c.slot} · P${c.profile_index} ${esc(c.profile_name)} · <span class="mono">${esc(c.model)}</span> · repetition ${c.repetition} · prompt ${c.prompt_index} ${esc(c.prompt_id)}<pre>${esc(c.prompt_text)}</pre><div class="sub">Execution trace (latest events)</div><ol class="run-events" id="run-events"></ol></div>` : ""}
-        <div class="row wrap" style="gap:8px">
-          ${done ? "" : `<button type="button" class="stop-btn" data-run-act="stop" ${r.stop_requested ? "disabled" : ""}>${r.stop_requested ? "Stop requested…" : "■ Stop run"}</button>`}
-          <button type="button" class="p" data-run-act="download" ${done && pkg.status !== "pending" ? "" : "disabled"}>Download ZIP</button>
-          ${done ? '<button type="button" data-run-act="new">New plan</button>' : ""}
-          ${done ? `<span class="sub">Package: ${esc(pkg.status)}${(pkg.validation_errors || []).length ? ` · ${pkg.validation_errors.length} limitation(s) listed in manifest.json` : ""}</span>` : ""}
-        </div>
-        <table class="run-table"><thead><tr><th>Slot</th><th>Profile</th><th>Rep</th><th>Prompt</th><th>Outcome</th><th>Status</th></tr></thead><tbody>${rows}</tbody></table>
-      </section>`;
+    const intent = sum.intent || null;
+    const metrics = [
+      [`${r.counts.completed} / ${r.counts.planned}`, "Answered"],
+      [clar, clar === 1 ? "Clarification" : "Clarifications"],
+      [r.counts.returned_incomplete + r.counts.failed + r.counts.interrupted, "Incomplete or failed"],
+      [r.counts.unattempted, "Not attempted"],
+    ];
+    const cost =
+      tot.reported_usd != null
+        ? `$${tot.reported_usd.toFixed(4)}${tot.questions_missing_cost ? " + unknown" : ""}`
+        : "Unknown";
+    const stats = `${kv("Model requests", tot.provider_calls ?? "—")}${kv("Tool calls", tot.tool_attempts ?? "—")}${kv("Prompt / completion tokens", tot.prompt_tokens != null ? `${tot.prompt_tokens.toLocaleString()} / ${tot.completion_tokens.toLocaleString()}` : "—")}${kv(sim ? "Simulated cost" : "Reported cost", cost)}${kv("Provider time", fmtDuration(tot.provider_ms))}${kv("Total time", fmtDuration(r.wall_ms))}<small>Investigation totals from its own records.${sim ? " Simulated usage, not money spent." : " Unknown costs are not counted as zero."}</small>`;
+    return `<div class="inv-grid"><div class="inv-main"><section>
+      <h2>${title}</h2><p>${esc(r.suite?.name || "")} · ${esc(WALLS[r.source?.sample_key]?.label || r.source?.sample_key || "")}${sim ? " · Offline simulation" : ""}</p>
+      <div class="inv-metrics">${metrics.map(([n, t]) => `<div><b>${n}</b><small>${t}</small></div>`).join("")}</div>
+      ${r.reason && r.state !== "completed" ? `<p>${esc(r.message || r.reason)}</p>` : ""}
+      <div class="inv-line inv-block"><h2>Questions and responses</h2>${
+        r.profiles.length > 1
+          ? `<label class="sr-only" for="inv-filter">Filter by agent</label><select id="inv-filter" data-act="filter" class="inv-filter"><option value="all">All agents</option>${r.profiles.map((p) => `<option value="${p.index}" ${S.filter === String(p.index) ? "selected" : ""}>${esc(p.name)}</option>`).join("")}</select>`
+          : ""
+      }</div>${rows}</section></div>
+      <aside class="inv-aside"><h2>Investigation records</h2><p class="inv-block">Download the questions, replies, events and calculation records for review.</p>
+        ${pkg.status === "partial" ? `<p class="inv-warn">Partial package: ${plural((pkg.validation_errors || []).length, "limitation")} listed in manifest.json.</p>` : ""}
+        ${btn("Download ZIP ↓", "download", "inv-primary inv-full inv-block", pkg.status === "pending" ? "disabled" : "")}
+        ${btn("New investigation", "new", "inv-full inv-block")}
+        ${fold("res-export", "Export contents", `<small>${(pkg.files || []).map((f) => esc(f)).join("<br>") || "Preparing…"}</small>`)}
+        ${fold("res-stats", "Execution details", stats)}
+        ${intent ? fold("res-intent", "Intent-signal counts", `${kv("Eligible replies", intent.eligible_completed)}${kv("Valid marker", `${intent.signal_valid.count} of ${intent.signal_valid.of}`)}${kv("Marker absent", `${intent.signal_absent.count} of ${intent.signal_absent.of}`)}${kv("Basis inferred", `${intent.basis_inferred.count} of ${intent.basis_inferred.of}`)}<small>Factual counts, not a quality measure.</small>`) : ""}
+      </aside></div>`;
   }
 
-  function renderEvents() {
-    const el = body.querySelector("#run-events");
-    if (!el) return;
-    el.innerHTML = S.events
-      .map((e) => `<li><span class="mono">#${String(e.seq).padStart(2, "0")}</span> ${esc(e.type)}</li>`)
-      .join("");
-  }
-
+  // --------------------------------------------------------------- main render
   function render() {
     if (!dialog.open) return;
-    const msg = S.msg ? `<p class="${S.err ? "run-err" : "run-ok"}" role="status">${esc(S.msg)}</p>` : "";
-    const viewHtml = S.view === "review" && S.plan ? renderReview() : S.view === "progress" ? renderProgress() : renderSetup();
-    body.innerHTML = `${modeBanner()}${msg}${viewHtml}`;
-    renderEvents();
+    const scroll = body.scrollTop;
+    const ae = document.activeElement;
+    const focusKey = ae && body.contains(ae) ? ae.getAttribute("data-act") : null;
+    const views = [configure, () => (S.plan ? review() : configure()), runStage, () => (S.run ? results() : configure())];
+    body.innerHTML = `<div class="inv-title"><h1 id="runner-title">Investigations</h1>${stepper()}</div>${notice()}${S.msg ? `<p class="${S.err ? "inv-danger" : "inv-ok"}" role="status">${esc(S.msg)}</p>` : ""}${views[S.stage]()}`;
+    body.scrollTop = scroll;
+    if (focusKey) body.querySelector(`[data-act="${CSS.escape(focusKey)}"]`)?.focus({ preventScroll: true });
   }
 
-  // ------------------------------------------------------------------ actions
+  // --------------------------------------------------------------- pop dialog
+  function openPop(title, html, view = null) {
+    if (!pop.open) popReturn = document.activeElement;
+    popView = view;
+    popTitle.textContent = title;
+    popBody.innerHTML = html;
+    if (!pop.open) pop.showModal();
+  }
+  pop.addEventListener("close", () => {
+    popView = null;
+    if (popReturn && popReturn.isConnected) popReturn.focus({ preventScroll: true });
+    popReturn = null;
+  });
+  pop.querySelector("[data-pop-close]").addEventListener("click", () => pop.close());
+
+  function renderPopInspector() {
+    const box = popBody.querySelector("[data-trace]");
+    const trace = popView?.trace || S.trace;
+    if (box && trace) renderTraceExecution(box, { trace, conversationId: `run:${S.run?.run_id}` });
+  }
+
+  function openRunInspector() {
+    const cur = S.run?.current;
+    const title = cur ? `Agent Inspector · question ${cur.slot}` : "Agent Inspector";
+    openPop(
+      title,
+      `<p class="inv-muted">Read-only execution record. Selecting an event does not affect the investigation.</p><p class="inv-warn" data-newer style="visibility:hidden">A newer question has started. ${btn("Show current question", "inspector")}</p><div data-trace class="inv-trace"></div>`,
+      { kind: "inspector", requestId: S.trace?.request_id || cur?.request_id || null, trace: S.trace },
+    );
+    renderPopInspector();
+  }
+
+  // Suite editor (copy of a built-in, or a saved copy edited in place)
+  let edit = null;
+  function editorHtml() {
+    const canPick = pageSample() === edit.source.sample_key;
+    const objs = canPick ? pageSnapshot()?.objects || [] : [];
+    const items = edit.prompts
+      .map((q, i) => {
+        const chips = (q.references || [])
+          .map((r, ri) => `<span class="inv-chip ${refName(r) ? "" : "stale"}">${esc(refName(r) || "Unresolved reference · rebind")} ${btn("✕", `ref-del:${i}:${ri}`, "inv-link", `aria-label="Remove reference ${esc(refName(r) || r)}"`)}</span>`)
+          .join("");
+        const picker = canPick
+          ? `<select data-edit="ref:${i}" aria-label="Attach a reference to question ${i + 1}"><option value="">＋ Attach…</option>${objs.filter((o) => !(q.references || []).includes(o.id)).map((o) => `<option value="${esc(o.id)}">${esc(o.name)}</option>`).join("")}</select>`
+          : "";
+        return `<div class="inv-block inv-edit-q"><div class="inv-line"><b>Question ${i + 1}</b><span>${btn("↑", `q-up:${i}`, "inv-thin", `aria-label="Move question ${i + 1} up" ${i ? "" : "disabled"}`)}${btn("↓", `q-down:${i}`, "inv-thin", `aria-label="Move question ${i + 1} down" ${i < edit.prompts.length - 1 ? "" : "disabled"}`)}${btn("Remove", `q-del:${i}`, "inv-link inv-danger")}</span></div>
+          <textarea rows="3" data-edit="text:${i}" aria-label="Question ${i + 1} text">${esc(q.text)}</textarea><div class="inv-row">${chips}${picker}</div></div>`;
+      })
+      .join("");
+    return `<label>Question set name<input class="inv-full inv-block" data-edit="name" value="${esc(edit.name)}"></label>
+      <small class="inv-block">${edit.isNew ? "Saved as a new local question set." : `Saving creates revision ${edit.revision + 1}.`} Built-in sets never change. Text is kept exactly as typed.</small>
+      ${canPick ? "" : `<p class="inv-warn">References are picked from the wall loaded in the Workbench. Load the ${esc(WALLS[edit.source.sample_key]?.label)} to add or rebind references.</p>`}
+      ${items}<p class="inv-danger" role="alert">${esc(edit.error || "")}</p>
+      <div class="inv-line inv-block">${btn("＋ Add question", "q-add")}${btn("Save", "save-set", "inv-primary")}</div>`;
+  }
+  function openEditor() {
+    const s = suite();
+    if (!s) return;
+    edit = JSON.parse(JSON.stringify(portableSuite(s)));
+    edit.isNew = Boolean(s.builtin);
+    if (edit.isNew) {
+      edit.name = `${s.name} · copy`;
+      edit.suite_id = `local-${Date.now().toString(36)}`;
+      edit.revision = 1;
+      edit.source.sample_key = S.sampleKey || s.source.sample_key;
+    }
+    openPop(edit.isNew ? "Edit a copy" : "Edit question set", editorHtml(), { kind: "editor" });
+  }
+  const refreshPop = (html) => openPop(popTitle.textContent, html, popView);
+
+  // Agent list manager and add/edit form
+  function manageHtml() {
+    const hidden = S.agents.hidden || [];
+    const list = S.agents.entries
+      .map((p) => `<div class="inv-line inv-q"><div><b>${esc(p.name)}</b><small class="inv-mono">${esc(p.settings.model)}</small><small>${settingsLine(p.settings)} · v${p.revision}</small></div><span>${btn("Edit", `edit-model:${p.profile_id}`, "inv-link")}${btn("Remove", `remove-model:${p.profile_id}`, "inv-link inv-danger")}</span></div>`)
+      .join("");
+    const restore = hidden.length
+      ? `<div class="inv-row inv-block"><label for="inv-restore">Add existing profile</label><select id="inv-restore">${hidden.map((p) => `<option value="${esc(p.profile_id)}">${esc(p.name)} · ${esc(p.settings.model)}</option>`).join("")}</select>${btn("Add to list", "restore-model")}</div>`
+      : "";
+    return `<p>Add models to your list, then select the ones to include in an investigation. Removing an entry only hides it here; the saved profile and past records stay.</p>
+      <div class="inv-row inv-block">${btn("＋ Add model", "add-model", "inv-primary")}<a href="https://openrouter.ai/models" target="_blank" rel="noopener noreferrer">Browse OpenRouter ↗</a></div>
+      <div class="inv-block">${list || (S.agents.initialized ? "<p>The list is empty.</p>" : "<p>No saved profiles yet.</p>")}</div>
+      ${restore}${btn("Done", "pop-close", "inv-full inv-block")}`;
+  }
+
+  let form = null; // { profileId?, revision?, mid, mn, preview?, error?, search? }
+  function modelFormHtml() {
+    const pv = form.preview;
+    const editing = Boolean(form.profileId);
+    let previewHtml = "";
+    if (pv) {
+      let actions;
+      if (editing) {
+        actions =
+          btn(`Update profile (v${form.revision} → v${form.revision + 1})`, "model-save", "inv-primary", pv.name_conflict ? "disabled" : "") +
+          btn("Save as a copy", "model-copy");
+      } else if (pv.identical) {
+        actions = btn(`Use "${esc(pv.identical.name)}"`, "model-reuse", "inv-primary") + btn("Create another profile", "model-save");
+      } else {
+        actions = btn("Add to list", "model-save", "inv-primary", pv.name_conflict ? "disabled" : "");
+      }
+      previewHtml = `<div class="inv-preview inv-block"><div class="inv-label">Will be saved as</div>${kv("Model ID", pv.model)}${kv("Display name", pv.name)}${kv("Settings", pv.settings_source)}<small>${settingsLine(pv.settings)} · ≤${pv.settings.max_provider_calls_per_ask} requests, ≤${pv.settings.max_tool_calls_per_ask} tool calls per question</small>
+        ${(pv.changes || []).length ? `<div class="inv-block"><div class="inv-label">Changes</div>${pv.changes.map((c) => kv(c.field, `${c.from} → ${c.to}`)).join("")}</div>` : ""}
+        ${(pv.unsupported || []).map((u) => `<p class="inv-warn">${esc(u.message)}</p>`).join("")}
+        ${pv.identical ? `<p class="inv-warn">An identical saved profile already exists: <b>${esc(pv.identical.name)}</b>.</p>` : ""}
+        ${pv.name_conflict ? `<p class="inv-danger">A profile named "${esc(pv.name)}" already exists. Try "${esc(pv.suggested_name)}".</p>` : ""}
+        <small>Syntax check only: availability is confirmed when the model is first used.</small></div>
+        <div class="inv-row inv-block">${actions}</div>`;
+    }
+    const cat = S.catalog
+      ? `<input class="inv-full inv-block" aria-label="Search models" placeholder="Search by provider, name or ID" data-edit="catalog-search" value="${esc(form.search || "")}"><div data-hits>${catalogHits()}</div>`
+      : `<div data-hits>${esc(S.catalogMsg)}</div>`;
+    return `<form data-model-form><label><b>OpenRouter model ID or model page URL</b><input id="inv-mid" class="inv-full inv-block" data-edit="mid" required autocomplete="off" maxlength="500" placeholder="provider/model" value="${esc(form.mid || "")}"></label>
+      <small>Paste the ID from <a href="https://openrouter.ai/models" target="_blank" rel="noopener noreferrer">OpenRouter ↗</a>. Nothing is fetched from the address you paste. No API key is needed.</small>
+      <div class="inv-block"><label>Display name (optional)<input id="inv-mn" class="inv-full" data-edit="mn" maxlength="80" placeholder="Use model ID" value="${esc(form.mn || "")}"></label></div>
+      <p class="inv-danger" role="alert">${esc(form.error || "")}</p>
+      <div class="inv-row inv-block">${btn("Cancel", "manage")}<button type="submit" class="inv-primary">${pv ? "Check again" : "Check"}</button></div></form>
+      ${previewHtml}
+      <details data-fold="catalog" ${S.open.has("catalog") ? "open" : ""}><summary>Search the OpenRouter catalog</summary><small>Loads the public model list from OpenRouter when you ask. No investigation data, prompts or keys are sent.</small>${btn(S.catalog ? "Refresh catalog" : "Load catalog", "catalog-load", "inv-block")}${cat}</details>`;
+  }
+  function catalogHits() {
+    const term = (form?.search || "").toLowerCase().trim();
+    const hits = (S.catalog || []).filter((m) => `${m.name} ${m.id}`.toLowerCase().includes(term));
+    return `<small>${hits.length === 1 ? "1 match" : `${hits.length} matches`} · showing up to 20</small>${hits
+      .slice(0, 20)
+      .map((m) => `<button type="button" class="inv-full inv-block inv-hit" data-act="pick:${esc(m.id)}">${esc(m.name)}<small class="inv-mono">${esc(m.id)}</small></button>`)
+      .join("")}`;
+  }
+  function openModelForm(profile = null) {
+    form = profile
+      ? { profileId: profile.profile_id, revision: profile.revision, mid: profile.settings.model, mn: profile.name }
+      : { mid: "", mn: "" };
+    openPop(profile ? "Edit model" : "Add model", modelFormHtml(), { kind: "model" });
+    pop.querySelector("#inv-mid")?.focus();
+  }
+  async function previewModel() {
+    const { ok, data } = await api("/api/live/runner/agents/preview", {
+      model_input: form.mid,
+      display_name: form.mn,
+      profile_id: form.profileId || null,
+    });
+    form.preview = ok ? data : null;
+    form.error = ok ? "" : data?.error || "Check failed.";
+    refreshPop(modelFormHtml());
+  }
+  async function saveModel(kind) {
+    const payload = { model_input: form.mid, display_name: form.mn };
+    let res;
+    if (kind === "reuse") {
+      res = await api("/api/live/runner/agents/restore", { profile_id: form.preview.identical.profile_id });
+    } else if (form.profileId) {
+      res = await api("/api/live/runner/agents/edit", { ...payload, profile_id: form.profileId, expected_revision: form.revision, save_as_copy: kind === "copy" });
+    } else {
+      res = await api("/api/live/runner/agents/add", { ...payload, allow_identical: Boolean(form.preview?.identical) });
+    }
+    if (!res.ok) {
+      form.error = res.data?.error || "Save failed.";
+      refreshPop(modelFormHtml());
+      return;
+    }
+    await loadAgents();
+    openPop("Manage AI models", manageHtml(), { kind: "manage" });
+    render();
+  }
+
+  // Result inspector (one recorded question with Previous/Next in plan order)
+  async function inspectSlot(index) {
+    const rows = resultRows();
+    const pos = rows.findIndex((s) => s.index === index);
+    const slot = rows[pos];
+    if (!slot) return;
+    const { ok, data } = await api("/api/live/runner/record", { run_id: S.run.run_id, slot: index });
+    const prof = S.run.profiles[slot.profile_index - 1];
+    const promptText = (S.run.prompts || [])[slot.prompt_index - 1]?.text || "";
+    const rec = ok ? data.record : null;
+    const q = rec?.question || null;
+    const warn = slot.outcome !== "completed" || slot.status === "clarification_needed";
+    const OUT = [
+      ["Q_W", "Heat rate", "W"],
+      ["dT_joint_K", "Joint temperature drop", "K"],
+      ["R_total_K_W", "Total resistance", "K/W"],
+      ["R_joint_K_W", "Joint resistance", "K/W"],
+    ];
+    const evidenceHtml = (rec?.evidence || [])
+      .map((e) => {
+        const out = e.si_outputs || {};
+        const cells = OUT.filter(([k]) => typeof out[k] === "number")
+          .map(([k, label, unit]) => `<div><b>${esc(Number(out[k]).toLocaleString(undefined, { maximumSignificantDigits: 5 }))} ${unit}</b><small>${label}</small></div>`)
+          .join("");
+        return `<div class="inv-evidence"><div class="inv-label">ThermalFEA calculation · ${esc(e.calculation_id || "")}</div><div class="inv-metrics">${cells}</div><small>${esc(e.executed_case || "")} · ${esc(e.method || "")}</small>${fold(`ev-${e.calculation_id}`, "Calculation basis", `${(e.assumptions || []).length ? `<ul>${e.assumptions.map((a) => `<li>${esc(typeof a === "string" ? a : JSON.stringify(a))}</li>`).join("")}</ul>` : ""}${jsonBlock(e)}`)}<small>Computed by ThermalFEA (read-only analytical estimate), separate from the model's interpretation.</small></div>`;
+      })
+      .join("");
+    const reply = q?.response_text
+      ? `<div class="inv-answer md-body">${renderSafeMarkdown(q.response_text)}</div>${fold(`orig-${index}`, "Original text (as received)", `<pre class="inv-raw">${esc(q.response_text)}</pre>`)}`
+      : `<p>${esc(slot.error || (slot.outcome === "unattempted" ? "This question was not attempted." : "No reply text was recorded."))}</p>`;
+    const refs = q && (q.attached_object_ids || []).length
+      ? `<small>Attached · ${esc((q.sent_summaries || []).map((r) => r.name || r.id).join(", "))}</small>`
+      : "";
+    const html = `<div class="inv-line">${tag(outcomeLabel(slot), warn)}<small>${esc(prof?.name || "")} · <span class="inv-mono">${esc(modelLabel(rec?.provider_reported_model || prof?.model || ""))}</span> · Repeat ${slot.repetition}</small></div>
+      <h2 class="inv-hero inv-text">${esc(promptText)}</h2>${refs}${reply}${evidenceHtml}
+      ${q ? fold(`insp-${index}`, "Agent Inspector · execution", '<div data-trace class="inv-trace"></div>') : ""}
+      ${q ? fold(`raw-${index}`, "Structured record", jsonBlock(q)) : ""}
+      ${!ok && slot.outcome !== "unattempted" ? `<p class="inv-muted">${esc(data?.error || "Record unavailable.")}</p>` : ""}
+      <div class="inv-line inv-block">${pos > 0 ? btn("← Previous", `inspect:${rows[pos - 1].index}`) : "<span></span>"}<small>${pos + 1} of ${rows.length}</small>${pos < rows.length - 1 ? btn("Next →", `inspect:${rows[pos + 1].index}`) : "<span></span>"}</div>`;
+    openPop(`Question ${slot.index} of ${S.run.counts.planned}`, html, { kind: "record", slot: index });
+    const box = popBody.querySelector("[data-trace]");
+    if (box && q) renderTraceExecution(box, { trace: { ...q, request_id: q.question_id }, conversationId: `run:${S.run.run_id}` });
+  }
+
+  // --------------------------------------------------------------- actions
   async function makePlan() {
     S.busy = true;
+    render();
+    await loadAgents(); // review always binds the latest saved revisions
     const prof = S.selected.map((k) => {
-      if (k === "active") {
-        return { kind: "active", settings_fingerprint: activeProfile()?.settings_fingerprint };
-      }
-      const p = savedProfiles().find((x) => x.profile_id === k);
-      return { kind: "saved", profile_id: k, revision: p?.revision, settings_fingerprint: p?.settings_fingerprint };
+      if (k === "active") return { kind: "active", settings_fingerprint: activeProfile()?.settings_fingerprint };
+      const c = cardFor(k);
+      return { kind: "saved", profile_id: k, revision: c?.profile?.revision, settings_fingerprint: c?.profile?.settings_fingerprint };
     });
+    const s = suite();
     const { ok, data } = await api("/api/live/runner/plan", {
       suite_id: S.suiteId,
-      suite_revision: current()?.revision,
+      suite_revision: s?.revision,
       sample_key: S.sampleKey,
-      confirm_sample_override: S.confirmOverride,
+      confirm_sample_override: Boolean(s && S.sampleKey !== s.source.sample_key),
       profiles: prof,
       mode: S.mode,
       repetitions: S.reps,
     });
     S.busy = false;
     if (!ok) {
-      say(data?.error || "The plan could not be prepared.", true);
-      return;
+      say(data?.error || "The investigation could not be prepared.", true);
+    } else {
+      S.plan = data.plan;
+      S.stage = 1;
+      say("");
     }
-    S.plan = data.plan;
-    S.view = "review";
-    say("");
+    render();
   }
 
   async function startRun() {
     if (!S.plan) return;
     S.busy = true;
     render();
-    const { ok, data } = await api("/api/live/runner/start", {
-      plan_id: S.plan.plan_id,
-      plan_fingerprint: S.plan.plan_fingerprint,
-    });
+    const { ok, data } = await api("/api/live/runner/start", { plan_id: S.plan.plan_id, plan_fingerprint: S.plan.plan_fingerprint });
     S.busy = false;
     if (!ok || !data?.run) {
-      say(data?.error || "The run could not start.", true);
+      say(data?.error || "The investigation could not start. Review it again.", true);
       S.plan = null;
-      S.view = "setup";
+      S.stage = 0;
+      await loadAgents();
       render();
       return;
     }
     S.run = data.run;
     S.plan = null; // a reviewed plan authorizes exactly one run
-    S.view = "progress";
+    S.stage = 2;
+    S.events = [];
     say(data.duplicate_start ? "This plan was already started; showing its run." : "");
     statusPoll.start({ scope: "runner", batchId: data.run.run_id });
     render();
+  }
+
+  function saveBlob(blob, name) {
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 3000);
   }
 
   async function downloadZip() {
@@ -513,202 +949,322 @@ export function initRunner({ button, dialog, body, getState, api }) {
       render();
       return;
     }
-    const blob = await res.blob();
-    const a = document.createElement("a");
-    a.href = URL.createObjectURL(blob);
-    a.download = `thermalfea-${S.run.run_id}.zip`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+    saveBlob(await res.blob(), `thermalfea-${S.run.run_id}.zip`);
   }
 
-  function downloadJson(obj, name) {
-    const blob = new Blob([`${JSON.stringify(obj, null, 2)}\n`], { type: "application/json" });
-    const a = document.createElement("a");
-    a.href = URL.createObjectURL(blob);
-    a.download = name;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(a.href), 2000);
-  }
-
-  async function saveDraft(suite, expectedRevision) {
-    const { ok, data } = await api("/api/live/runner/suites/save", {
-      suite: portableSuite(suite),
-      expected_revision: expectedRevision,
-    });
-    if (!ok) {
-      say(data?.error || "Save failed.", true);
-      return false;
-    }
-    say(`Saved ${data.suite.name} r${data.suite.revision}.`);
+  async function saveSuiteDoc(doc, expectedRevision) {
+    const { ok, data } = await api("/api/live/runner/suites/save", { suite: portableSuite(doc), expected_revision: expectedRevision });
+    if (!ok) return data?.error || "Save failed.";
     await loadSuites(data.suite.suite_id);
-    return true;
-  }
-
-  const slug = (name) =>
-    `${String(name || "suite").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40) || "suite"}-${Date.now().toString(36)}`;
-
-  function editDraft(fn) {
-    fn(S.draft);
-    S.dirty = true;
+    S.sampleKey = data.suite.source.sample_key;
     invalidatePlan();
-    render();
+    say(`Saved "${data.suite.name}" (revision ${data.suite.revision}).`);
+    return null;
   }
 
-  body.addEventListener("input", (e) => {
-    const f = e.target.getAttribute?.("data-run-field");
-    if (!f) return;
-    if (f === "text") {
-      const i = Number(e.target.dataset.i);
-      if (S.draft && S.draft.prompts[i]) {
-        S.draft.prompts[i].text = e.target.value;
-        S.dirty = true;
-        invalidatePlan();
-        const save = body.querySelector('[data-run-act="save"]');
-        if (save) save.disabled = Boolean(draftProblems(S.draft).length);
-        const rev = body.querySelector('[data-run-act="review"]');
-        if (rev) rev.disabled = true;
-      }
-    } else if (f === "paste") S.pasteText = e.target.value;
-    else if (f === "copy-name") S.newSuiteName = e.target.value;
-    else if (f === "reps") {
-      const n = Math.max(1, Math.min(20, Number.parseInt(e.target.value, 10) || 1));
-      S.reps = n;
-      invalidatePlan();
+  async function recover() {
+    const { ok, data } = await api("/api/live/runner/status", {});
+    if (ok && data?.run) {
+      S.run = data.run;
+      S.stage = data.run.state === "running" ? 2 : 3;
+      if (data.run.state === "running") statusPoll.start({ scope: "runner", batchId: data.run.run_id });
     }
+  }
+
+  async function handle(act, el) {
+    const [name, a1, a2] = act.split(":");
+    switch (name) {
+      case "preview": {
+        const s = suite();
+        if (s) openPop(`${s.name} · ${plural(s.prompts.length, "question")}`, questionList(s.prompts), { kind: "preview" });
+        break;
+      }
+      case "edit":
+        openEditor();
+        break;
+      case "lines":
+        openPop(
+          "Create from lines",
+          `<label>Name<input class="inv-full" data-edit="lines-name" value="Pasted questions"></label><label class="inv-block">One question per line<textarea rows="8" class="inv-full" data-edit="lines-text"></textarea></label><p class="inv-danger" role="alert" data-lines-err></p>${btn("Save question set", "lines-save", "inv-primary inv-block")}`,
+          { kind: "lines" },
+        );
+        break;
+      case "lines-save": {
+        const nm = pop.querySelector('[data-edit="lines-name"]').value.trim() || "Pasted questions";
+        const doc = suiteFromLines(pop.querySelector('[data-edit="lines-text"]').value, {
+          suiteId: `lines-${Date.now().toString(36)}`,
+          name: nm,
+          sampleKey: S.sampleKey || "wall",
+        });
+        const err = doc.prompts.length ? await saveSuiteDoc(doc, null) : "Enter at least one non-empty line.";
+        if (err) pop.querySelector("[data-lines-err]").textContent = err;
+        else {
+          pop.close();
+          render();
+        }
+        break;
+      }
+      case "export": {
+        const s = suite();
+        if (s) saveBlob(new Blob([`${JSON.stringify(portableSuite(s), null, 2)}\n`], { type: "application/json" }), `${s.suite_id}-r${s.revision}.json`);
+        break;
+      }
+      case "add-model":
+        openModelForm();
+        break;
+      case "manage":
+        openPop("Manage AI models", manageHtml(), { kind: "manage" });
+        break;
+      case "edit-model":
+        openModelForm(S.agents.entries.find((p) => p.profile_id === a1));
+        break;
+      case "remove-model": {
+        const p = S.agents.entries.find((x) => x.profile_id === a1);
+        openPop(
+          "Remove model?",
+          `<p>Remove <b>${esc(p?.name)}</b> from this list${S.selected.includes(a1) ? " and the current selection" : ""}? The saved profile, your OpenRouter account and all past records are unaffected. You can add it back with Add existing profile.</p><div class="inv-row inv-block">${btn("Cancel", "manage")}${btn("Remove model", `remove-confirm:${a1}`, "inv-danger")}</div>`,
+          { kind: "remove" },
+        );
+        break;
+      }
+      case "remove-confirm":
+        await api("/api/live/runner/agents/remove", { profile_id: a1 });
+        S.selected = S.selected.filter((k) => k !== a1);
+        invalidatePlan();
+        await loadAgents();
+        openPop("Manage AI models", manageHtml(), { kind: "manage" });
+        render();
+        break;
+      case "restore-model": {
+        const pid = pop.querySelector("#inv-restore")?.value;
+        if (pid) await api("/api/live/runner/agents/restore", { profile_id: pid });
+        await loadAgents();
+        openPop("Manage AI models", manageHtml(), { kind: "manage" });
+        render();
+        break;
+      }
+      case "model-save":
+        await saveModel("save");
+        break;
+      case "model-copy":
+        await saveModel("copy");
+        break;
+      case "model-reuse":
+        await saveModel("reuse");
+        break;
+      case "catalog-load": {
+        el.disabled = true;
+        el.textContent = "Loading…";
+        const { ok, data } = await api("/api/live/runner/catalog", {});
+        S.catalog = ok ? data.models : null;
+        S.catalogMsg = ok ? "" : data?.error || "Catalog unavailable. Paste an ID or model URL above.";
+        S.open.add("catalog");
+        refreshPop(modelFormHtml());
+        break;
+      }
+      case "pick": {
+        const m = (S.catalog || []).find((x) => x.id === act.slice(5));
+        if (m) {
+          form.mid = m.id;
+          form.mn = m.name.slice(0, 80);
+          form.preview = null;
+          refreshPop(modelFormHtml());
+          pop.querySelector("#inv-mid")?.focus();
+        }
+        break;
+      }
+      case "pop-close":
+        pop.close();
+        break;
+      case "q-add":
+        edit.prompts.push({ id: nextPromptId(edit.prompts), text: "", references: [] });
+        refreshPop(editorHtml());
+        break;
+      case "q-up":
+      case "q-down":
+        edit.prompts = moveItem(edit.prompts, Number(a1), name === "q-up" ? -1 : 1);
+        refreshPop(editorHtml());
+        break;
+      case "q-del":
+        edit.prompts.splice(Number(a1), 1);
+        refreshPop(editorHtml());
+        break;
+      case "ref-del":
+        edit.prompts[Number(a1)].references.splice(Number(a2), 1);
+        refreshPop(editorHtml());
+        break;
+      case "save-set": {
+        const problems = draftProblems(edit);
+        const err = problems.length ? problems.join(" ") : await saveSuiteDoc(edit, edit.isNew ? null : edit.revision);
+        if (err) {
+          edit.error = err;
+          refreshPop(editorHtml());
+        } else {
+          pop.close();
+          render();
+        }
+        break;
+      }
+      case "order-up":
+      case "order-down":
+        S.selected = moveItem(S.selected, Number(a1), name === "order-up" ? -1 : 1);
+        invalidatePlan();
+        render();
+        break;
+      case "rep-down":
+      case "rep-up":
+        S.reps = Math.max(1, Math.min(20, S.reps + (name === "rep-up" ? 1 : -1)));
+        invalidatePlan();
+        render();
+        break;
+      case "to-structure":
+        body.querySelector("#inv-structure")?.scrollIntoView({ block: "center" });
+        break;
+      case "review":
+        await makePlan();
+        break;
+      case "back":
+        S.stage = 0;
+        S.plan = null; // changes always require a fresh review
+        render();
+        break;
+      case "start":
+        await startRun();
+        break;
+      case "stop": {
+        el.disabled = true;
+        el.textContent = "Stopping…";
+        const { data } = await api("/api/live/runner/stop", { run_id: S.run.run_id });
+        if (data?.run) S.run = data.run;
+        if (!patchRun()) render();
+        break;
+      }
+      case "inspector":
+        openRunInspector();
+        break;
+      case "inspect":
+        await inspectSlot(Number(a1));
+        break;
+      case "download":
+        await downloadZip();
+        break;
+      case "new":
+        statusPoll.stop();
+        eventsPoll.stop();
+        S.run = null;
+        S.plan = null;
+        S.events = [];
+        S.trace = null;
+        S.filter = "all";
+        S.stage = 0;
+        say("");
+        await Promise.all([loadSuites(S.suiteId), loadAgents()]);
+        render();
+        break;
+      default:
+        break;
+    }
+  }
+
+  // --------------------------------------------------------------- events
+  const onClick = async (e) => {
+    const el = e.target.closest?.("[data-act]");
+    if (!el || el.tagName === "SELECT" || el.tagName === "INPUT") return;
+    e.preventDefault();
+    await handle(el.getAttribute("data-act"), el);
+  };
+  body.addEventListener("click", onClick);
+  pop.addEventListener("click", (e) => {
+    if (e.target.closest?.("[data-trace]")) return; // Inspector navigation handles its own clicks
+    onClick(e);
   });
 
   body.addEventListener("change", async (e) => {
-    const act = e.target.getAttribute?.("data-run-act");
-    if (!act) return;
-    if (act === "reps") return;
+    const act = e.target.getAttribute?.("data-act");
     if (act === "suite") {
-      if (S.dirty && !window.confirm("Discard unsaved suite edits?")) {
-        e.target.value = S.suiteId;
-        return;
-      }
-      selectSuite(e.target.value);
-    } else if (act === "sample") {
+      S.suiteId = e.target.value;
+      S.sampleKey = suite()?.source.sample_key || S.sampleKey;
+      invalidatePlan();
+    } else if (act === "wall") {
       S.sampleKey = e.target.value;
-      S.confirmOverride = false;
       invalidatePlan();
-    } else if (act === "confirm-override") {
-      S.confirmOverride = e.target.checked;
-      invalidatePlan();
-    } else if (act === "prof") {
+    } else if (act === "agent") {
       const k = e.target.value;
       S.selected = e.target.checked ? [...S.selected, k] : S.selected.filter((x) => x !== k);
       invalidatePlan();
     } else if (act === "mode") {
       S.mode = e.target.value;
       invalidatePlan();
-    } else if (act === "ref-add") {
-      const i = Number(e.target.dataset.i);
-      const id = e.target.value;
-      if (id) editDraft((d) => d.prompts[i].references.push(id));
-      return;
+    } else if (act === "filter") {
+      S.filter = e.target.value;
     } else if (act === "import") {
       const file = e.target.files?.[0];
       if (!file) return;
       try {
         const doc = JSON.parse(await file.text());
         const exists = S.suites.find((s) => s.suite_id === doc.suite_id);
-        if (exists?.builtin) {
-          say("That suite id belongs to a built-in suite. Change suite_id in the file, or duplicate the built-in.", true);
-        } else {
-          await saveDraft(doc, exists ? exists.revision : null);
-        }
+        const err = exists?.builtin
+          ? "That set uses a built-in identifier. Change suite_id in the file, or edit a copy of the built-in."
+          : await saveSuiteDoc(doc, exists ? exists.revision : null);
+        if (err) say(err, true);
       } catch (err) {
         say(`Import failed: ${err.message}`, true);
       }
-    }
+      e.target.value = "";
+    } else return;
     render();
   });
 
-  body.addEventListener("click", async (e) => {
-    const btn = e.target.closest?.("[data-run-act]");
-    if (!btn || btn.tagName === "SELECT" || btn.tagName === "INPUT") return;
-    const act = btn.getAttribute("data-run-act");
-    const i = Number(btn.dataset.i);
-    if (act === "p-up") editDraft((d) => (d.prompts = moveItem(d.prompts, i, -1)));
-    else if (act === "p-down") editDraft((d) => (d.prompts = moveItem(d.prompts, i, 1)));
-    else if (act === "p-del") editDraft((d) => d.prompts.splice(i, 1));
-    else if (act === "p-dup")
-      editDraft((d) => d.prompts.splice(i + 1, 0, { ...JSON.parse(JSON.stringify(d.prompts[i])), id: nextPromptId(d.prompts) }));
-    else if (act === "p-add")
-      editDraft((d) => d.prompts.push({ id: nextPromptId(d.prompts), text: "", references: [] }));
-    else if (act === "ref-del") editDraft((d) => d.prompts[i].references.splice(Number(btn.dataset.r), 1));
-    else if (act === "o-up" || act === "o-down") {
-      S.selected = moveItem(S.selected, i, act === "o-up" ? -1 : 1);
-      invalidatePlan();
-      render();
-    } else if (act === "save") {
-      await saveDraft(S.draft, current()?.revision ?? null);
-      render();
-    } else if (act === "duplicate") {
-      const s = current();
-      if (!s) return;
-      const name = S.newSuiteName.trim() || `${s.name} (copy)`;
-      const { ok, data } = await api("/api/live/runner/suites/duplicate", {
-        suite_id: s.suite_id,
-        new_suite_id: slug(name),
-        new_name: name,
-      });
-      if (ok) {
-        S.newSuiteName = "";
-        say(`Created editable copy "${data.suite.name}".`);
-        await loadSuites(data.suite.suite_id);
-      } else say(data?.error || "Duplicate failed.", true);
-      render();
-    } else if (act === "from-paste") {
-      const name = S.newSuiteName.trim() || "Pasted suite";
-      const suite = suiteFromLines(S.pasteText, {
-        suiteId: slug(name),
-        name,
-        sampleKey: pageSample() || "wall",
-      });
-      if (!suite.prompts.length) say("Paste at least one non-empty line.", true);
-      else if (await saveDraft(suite, null)) S.pasteText = "";
-      render();
-    } else if (act === "export-suite") {
-      const s = current();
-      if (s) downloadJson(portableSuite(s), `${s.suite_id}-r${s.revision}.json`);
-    } else if (act === "review") {
-      await makePlan();
-      render();
-    } else if (act === "back") {
-      S.view = "setup";
-      S.plan = null;
-      render();
-    } else if (act === "start") await startRun();
-    else if (act === "stop") {
-      btn.disabled = true;
-      const { data } = await api("/api/live/runner/stop", { run_id: S.run.run_id });
-      if (data?.run) S.run = data.run;
-      render();
-    } else if (act === "download") await downloadZip();
-    else if (act === "new") {
-      S.view = "setup";
-      S.run = null;
-      S.events = [];
-      say("");
-      await loadSuites(S.suiteId);
-      render();
+  pop.addEventListener("input", (e) => {
+    const k = e.target.getAttribute?.("data-edit");
+    if (!k) return;
+    if (k === "name" && edit) edit.name = e.target.value;
+    else if (k.startsWith("text:") && edit) edit.prompts[Number(k.slice(5))].text = e.target.value;
+    else if (k === "mid" && form) {
+      form.mid = e.target.value;
+      form.preview = null;
+    } else if (k === "mn" && form) {
+      form.mn = e.target.value;
+      form.preview = null;
+    } else if (k === "catalog-search" && form) {
+      form.search = e.target.value;
+      const hits = pop.querySelector("[data-hits]");
+      if (hits) hits.innerHTML = catalogHits();
     }
   });
+  pop.addEventListener("change", (e) => {
+    const k = e.target.getAttribute?.("data-edit");
+    if (k?.startsWith("ref:") && e.target.value && edit) {
+      edit.prompts[Number(k.slice(4))].references.push(e.target.value);
+      refreshPop(editorHtml());
+    }
+  });
+  pop.addEventListener("submit", async (e) => {
+    if (!e.target.matches("[data-model-form]")) return;
+    e.preventDefault();
+    await previewModel();
+  });
+  // Remember disclosure choices for the page session (survives re-renders and polling).
+  const onToggle = (e) => {
+    const id = e.target?.dataset?.fold;
+    if (id && e.target.isConnected) S.open[e.target.open ? "add" : "delete"](id);
+  };
+  body.addEventListener("toggle", onToggle, true);
+  pop.addEventListener("toggle", onToggle, true);
 
   button.addEventListener("click", async () => {
     if (!dialog.open) dialog.showModal();
-    say("");
     render();
-    if (!S.suites.length) await loadSuites();
-    if (!S.run && S.view === "setup") await recover(); // page refresh: reattach to a run
+    if (!S.loaded) {
+      S.loaded = true;
+      await Promise.all([loadSuites(), loadAgents()]);
+      if (!S.run && S.stage === 0) await recover();
+    } else {
+      await loadAgents();
+    }
     render();
   });
   dialog.querySelector("[data-run-close]")?.addEventListener("click", () => dialog.close());
 
-  return { state: S, render, recover };
+  return { state: S, render };
 }

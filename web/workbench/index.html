@@ -155,13 +155,13 @@
     <div id="modal-body"></div>
   </dialog>
 
-  <dialog id="runner-dialog" class="runner-dialog" aria-labelledby="runner-title">
-    <div class="row top modal-head">
-      <h2 id="runner-title">Investigations</h2>
-      <span class="sub">Send a reviewed prompt suite in sequence and download the records</span>
-      <button type="button" class="plain right" data-run-close aria-label="Close Investigations">✕</button>
-    </div>
-    <div id="runner-body"></div>
+  <dialog id="runner-dialog" class="inv-dialog" aria-labelledby="runner-title">
+    <button type="button" class="inv-close" data-run-close aria-label="Close Investigations">✕</button>
+    <div id="runner-body" class="inv"></div>
+  </dialog>
+  <dialog id="inv-pop" class="inv inv-pop" aria-labelledby="inv-pop-title">
+    <div class="inv-pop-head"><h2 id="inv-pop-title" data-pop-title></h2><button type="button" class="inv-close-pop" data-pop-close aria-label="Close">✕</button></div>
+    <div class="inv-pop-body" data-pop-body></div>
   </dialog>
 
   <script type="module" src="app.js"></script>
