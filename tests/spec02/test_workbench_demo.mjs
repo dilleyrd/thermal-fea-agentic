@@ -1725,7 +1725,21 @@ test("2C.0.1 WB-19: frontend review-to-apply blocks unsaved edits and freezes ex
     conversation_id: "conv-1",
   });
 
-  // WB19-07: Ad hoc configuration (profile_id empty) produces exact reviewed ad_hoc_settings
+  // WB19-07: Ad hoc configuration (profile_id empty) produces exact reviewed ad_hoc_settings.
+  // 2C.0.2 (WB-23): a true retention request is blocked at review; false is the only
+  // supported value and is carried exactly.
+  const adHocTrue = buildReviewApplyPlan(
+    {
+      profile_id: "",
+      revision: null,
+      name: "Ad Hoc Trial",
+      settings: { ...savedA.settings, model: "vendor-c/model-c", retain_prior_tool_payloads: true },
+    },
+    [savedA],
+  );
+  assert.equal(adHocTrue.ok, false);
+  assert.equal(adHocTrue.reason, "unsupported_setting");
+  assert.equal(adHocTrue.field, "retain_prior_tool_payloads");
   const adHocForm = {
     profile_id: "",
     revision: null,
@@ -1733,7 +1747,7 @@ test("2C.0.1 WB-19: frontend review-to-apply blocks unsaved edits and freezes ex
     settings: {
       ...savedA.settings,
       model: "vendor-c/model-c",
-      retain_prior_tool_payloads: true,
+      retain_prior_tool_payloads: false,
     },
   };
   const res07 = buildReviewApplyPlan(adHocForm, [savedA]);
@@ -1745,7 +1759,7 @@ test("2C.0.1 WB-19: frontend review-to-apply blocks unsaved edits and freezes ex
     conversationId: "conv-1",
   });
   assert.equal(payloadAdHoc.ad_hoc_settings.model, "vendor-c/model-c");
-  assert.equal(payloadAdHoc.ad_hoc_settings.retain_prior_tool_payloads, true);
+  assert.equal(payloadAdHoc.ad_hoc_settings.retain_prior_tool_payloads, false);
   assert.equal(payloadAdHoc.clear_conversation, true);
   assert.equal("profile_id" in payloadAdHoc, false);
 });

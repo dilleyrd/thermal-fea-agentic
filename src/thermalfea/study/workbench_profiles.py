@@ -91,6 +91,18 @@ class ProfileValidationError(ValueError):
     """Raised when profile metadata or settings violate 2C.0 validation rules."""
 
 
+class UnsupportedSettingError(ProfileValidationError):
+    """Raised when a structurally valid setting requests behavior ThermalFEA cannot provide.
+
+    Existing saved revisions carrying the value stay readable; only new saves and
+    activations are rejected (WB-23).
+    """
+
+    def __init__(self, field_name: str, message: str) -> None:
+        super().__init__(message)
+        self.field = field_name
+
+
 class ProfileConflictError(RuntimeError):
     """Raised when a concurrent or stale profile revision edit is attempted."""
 
@@ -269,6 +281,48 @@ def validate_profile_settings(raw: Any) -> dict[str, Any]:
     }
 
 
+RETAIN_TOOL_PAYLOADS_UNSUPPORTED_MESSAGE = (
+    "retain_prior_tool_payloads=true is unavailable: ThermalFEA never sends original tool "
+    "requests or results from earlier questions. Earlier exchanges can include assistant "
+    "replies and calculation summaries. Turn this setting off (edit or clone), save, then "
+    "review and apply."
+)
+
+
+def unsupported_settings(settings: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """List structurally valid settings whose requested behavior is unavailable (WB-23).
+
+    Returns one ``{"field", "requested", "supported", "message"}`` entry per issue.
+    Never modifies ``settings``.
+    """
+    if not isinstance(settings, dict):
+        return []
+    issues: list[dict[str, Any]] = []
+    if settings.get("retain_prior_tool_payloads") is True:
+        issues.append({
+            "field": "retain_prior_tool_payloads",
+            "requested": True,
+            "supported": False,
+            "message": RETAIN_TOOL_PAYLOADS_UNSUPPORTED_MESSAGE,
+        })
+    return issues
+
+
+def require_supported_settings(settings: dict[str, Any]) -> None:
+    """Raise :class:`UnsupportedSettingError` for the first unavailable requested setting."""
+    issues = unsupported_settings(settings)
+    if issues:
+        raise UnsupportedSettingError(issues[0]["field"], issues[0]["message"])
+
+
+def annotate_profile_support(profile: dict[str, Any]) -> dict[str, Any]:
+    """Return a copy of a stored profile with a computed, non-persisted ``support`` block."""
+    out = copy.deepcopy(profile)
+    issues = unsupported_settings(out.get("settings"))
+    out["support"] = {"activatable": not issues, "unsupported_settings": issues}
+    return out
+
+
 def settings_fingerprint(settings: dict[str, Any]) -> str:
     """Compute a deterministic SHA-256 fingerprint over canonical resolved settings."""
     return digest(settings)
@@ -377,7 +431,7 @@ class ProfileStore:
                 "ok": True,
                 "corrupt": False,
                 "error": None,
-                "profiles": copy.deepcopy(doc["profiles"]),
+                "profiles": [annotate_profile_support(p) for p in doc["profiles"]],
                 "last_selected_draft_id": doc.get("last_selected_draft_id"),
             }
 
@@ -392,6 +446,7 @@ class ProfileStore:
     def create_profile(self, *, name: str, settings: dict[str, Any]) -> dict[str, Any]:
         clean_name = _check_safe_text("Profile name", name, max_len=80)
         resolved = validate_profile_settings(settings)
+        require_supported_settings(resolved)
         with self._lock:
             doc = self._read_doc_locked()
             if any(p["name"].lower() == clean_name.lower() for p in doc["profiles"]):
@@ -452,6 +507,9 @@ class ProfileStore:
                 if settings is not None
                 else copy.deepcopy(cur["settings"])
             )
+            # A new revision may never carry an unavailable request forward (WB-23);
+            # the existing revision on disk is left untouched.
+            require_supported_settings(new_settings)
             updated = build_profile_snapshot(
                 profile_id=profile_id,
                 name=new_name,
@@ -470,12 +528,19 @@ class ProfileStore:
         *,
         profile_id: str,
         new_name: str | None = None,
+        settings: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        """Clone a saved profile; ``settings`` optionally supplies corrected settings."""
+        override = validate_profile_settings(settings) if settings is not None else None
         with self._lock:
             doc = self._read_doc_locked()
             src = next((p for p in doc["profiles"] if p["profile_id"] == profile_id), None)
             if src is None:
                 raise ProfileValidationError(f"Profile {profile_id!r} was not found.")
+            clone_settings = (
+                override if override is not None else copy.deepcopy(src["settings"])
+            )
+            require_supported_settings(clone_settings)
             existing_lower = {p["name"].lower() for p in doc["profiles"]}
             if new_name is not None:
                 candidate = _check_safe_text("Profile name", new_name, max_len=80)
@@ -495,7 +560,7 @@ class ProfileStore:
                 profile_id=new_id("prof"),
                 name=candidate,
                 revision=1,
-                settings=copy.deepcopy(src["settings"]),
+                settings=clone_settings,
                 created_at_utc=ts,
                 updated_at_utc=ts,
             )

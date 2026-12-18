@@ -1243,6 +1243,8 @@ input[type="text"] {
   padding: 10px 12px;
   font-size: 13.5px;
   line-height: 1.48;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .chat-bubble.user {
@@ -1278,6 +1280,8 @@ input[type="text"] {
   font-size: 13.5px;
   line-height: 1.5;
   overflow-wrap: anywhere;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .chat-md > :first-child {
@@ -1349,6 +1353,101 @@ input[type="text"] {
   background: transparent;
   padding: 0;
   border-radius: 0;
+}
+
+/* WB-26a: literal fenced text keeps indentation, line drawing and line breaks, scrolling
+   locally instead of widening the bubble, pane or page. */
+.chat-md pre.md-code {
+  max-width: 100%;
+  white-space: pre;
+  overflow-wrap: normal;
+  word-break: normal;
+  tab-size: 4;
+}
+
+.chat-md pre.md-code code {
+  white-space: inherit;
+  font-family: ui-monospace, "Cascadia Mono", Consolas, "DejaVu Sans Mono", Menlo, monospace;
+}
+
+/* WB-26: typeset math islands (vendored KaTeX) contained horizontally. */
+.chat-md .md-math-block {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  margin: 6px 0 8px;
+  padding: 2px 0;
+  overflow-wrap: normal;
+}
+
+.chat-md .md-math-block .katex-display {
+  margin: 0.35em 0;
+}
+
+.chat-md .md-math-inline .katex {
+  font-size: 1.05em;
+}
+
+.chat-md .md-math,
+.chat-md .md-math * {
+  overflow-wrap: normal;
+  word-break: normal;
+}
+
+.chat-md .md-math-fallback {
+  border-left: 2px dashed #c27c0e;
+  padding-left: 4px;
+}
+
+.chat-md .md-math-fallback.md-math-block pre.md-math-src {
+  margin: 2px 0 0;
+  white-space: pre;
+  overflow-x: auto;
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 12px;
+}
+
+.chat-md .md-math-flag {
+  display: inline-block;
+  margin-left: 4px;
+  font-size: 10px;
+  font-weight: 650;
+  letter-spacing: 0.3px;
+  color: #8f4700;
+  background: #fff4e0;
+  border-radius: 3px;
+  padding: 0 4px;
+  vertical-align: middle;
+}
+
+.chat-src-details {
+  margin-top: 6px;
+  font-size: 11.5px;
+}
+
+.chat-src-details summary {
+  cursor: pointer;
+  color: var(--muted);
+}
+
+.chat-src-details pre {
+  margin: 4px 0 0;
+  max-height: 260px;
+  overflow: auto;
+  white-space: pre;
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 11.5px;
+  background: #f6f9fb;
+  border: 1px solid #dde7ee;
+  border-radius: 5px;
+  padding: 6px 8px;
+}
+
+.chat-intent-note {
+  margin: 6px 0 2px;
+  font-size: 11.5px;
+  color: #29465c;
 }
 
 .md-table-wrap {
@@ -2604,11 +2703,20 @@ body.insp-wide .agent-inspector {
   body.insp-dock .insp-grid {
     grid-template-columns: 1fr;
   }
+
+  /* Single column: keep the selected-event details header in view below the list. */
+  body.insp-dock .insp-ev-list {
+    max-height: min(460px, 38vh);
+  }
 }
 
 @media (max-width: 1120px) {
   .insp-grid {
     grid-template-columns: 1fr;
+  }
+
+  .insp-ev-list {
+    max-height: min(460px, 38vh);
   }
 
   body.insp-dock .agent-inspector,
@@ -2683,11 +2791,63 @@ body.insp-wide .agent-inspector {
 }
 
 .insp-ev-list {
+  position: relative; /* rows' offsetTop is measured against the list (WB-24) */
   display: flex;
   flex-direction: column;
   gap: 5px;
   max-height: 460px;
   overflow-y: auto;
+  overflow-anchor: none; /* the app restores position explicitly */
+}
+
+.insp-ev-btn:focus-visible,
+.exec-nav-btn:focus-visible,
+.exec-follow:focus-visible {
+  outline: 2px solid #0b6bcb;
+  outline-offset: 1px;
+}
+
+.exec-follow {
+  font-size: 11.5px;
+  padding: 3px 8px;
+  border-radius: 12px;
+}
+
+.exec-follow.on {
+  background: #e2f4f2;
+  border-color: #55b2ab;
+  color: #0d5f58;
+  font-weight: 650;
+}
+
+.exec-follow.has-new {
+  background: #fff4e0;
+  border-color: #d59a3a;
+  color: #7c4200;
+}
+
+.exec-nav-btn {
+  font-size: 12px;
+  padding: 3px 9px;
+}
+
+.exec-ordinal {
+  font-size: 12px;
+  min-width: 64px;
+  text-align: center;
+}
+
+.exec-hint {
+  margin: 6px 0 0;
+  font-size: 11px;
+}
+
+.exec-intent {
+  margin: 6px 0;
+}
+
+.warn-text {
+  color: #8f4700 !important;
 }
 
 .insp-ev-btn {

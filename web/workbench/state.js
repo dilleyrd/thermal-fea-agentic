@@ -314,6 +314,13 @@ export function shortBuildId(buildId) {
 // WB-19: Pure reviewed-vs-activated profile consistency helpers
 // ---------------------------------------------------------------------------
 
+/** WB-23: earlier raw tool requests/results are never replayed to the provider. */
+export const UNSUPPORTED_RETENTION_REVIEW_ERROR =
+  "Activation blocked: this configuration requests retaining earlier raw tool payloads, which ThermalFEA never sends (earlier exchanges include assistant replies and calculation summaries only). Turn the option off in the draft or clone the profile with it off, save, then review again.";
+
+export const HISTORY_TOOL_PAYLOAD_NOTE =
+  "Earlier exchanges can include assistant replies and calculation summaries. Original tool requests and results are excluded.";
+
 export function canonicalizeProfileSettings(raw = {}) {
   const st = raw || {};
   const effortRaw =
@@ -448,6 +455,14 @@ export function buildReviewApplyPlan(formVal, savedProfiles = []) {
           "You have unsaved edits to this saved profile. Click Save profile first so the saved revision matches what you review, or click + New profile to apply as ad hoc settings.",
       };
     }
+    if (saved.settings?.retain_prior_tool_payloads === true) {
+      return {
+        ok: false,
+        reason: "unsupported_setting",
+        field: "retain_prior_tool_payloads",
+        error: UNSUPPORTED_RETENTION_REVIEW_ERROR,
+      };
+    }
     const frozenSettings = Object.freeze({ ...canonicalizeProfileSettings(saved.settings) });
     return {
       ok: true,
@@ -463,6 +478,14 @@ export function buildReviewApplyPlan(formVal, savedProfiles = []) {
   }
 
   const frozenSettings = Object.freeze({ ...canon });
+  if (canon.retain_prior_tool_payloads) {
+    return {
+      ok: false,
+      reason: "unsupported_setting",
+      field: "retain_prior_tool_payloads",
+      error: UNSUPPORTED_RETENTION_REVIEW_ERROR,
+    };
+  }
   return {
     ok: true,
     plan: Object.freeze({

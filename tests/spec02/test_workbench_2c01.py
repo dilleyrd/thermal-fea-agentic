@@ -392,15 +392,33 @@ def test_wb19_saved_revision_delete_fingerprint_and_http_binding(tmp_path: Path)
         assert st_apply_del == 404
         assert json.loads(del_err_raw.decode("utf-8"))["error_code"] == "profile_not_found"
 
-        # WB19-07: Ad hoc activation matches every reviewed setting
+        # WB19-07: Ad hoc activation matches every reviewed setting.
+        # 2C.0.2 (WB-23): retain_prior_tool_payloads=true is now rejected field-specifically,
+        # so the reviewed ad hoc settings use the only supported value (false).
         ad_hoc_settings = {
             **p1_v1_settings,
             "model": "vendor-c/adhoc-eval",
             "reasoning_effort": "medium",
             "max_output_tokens": 3072,
             "history_mode": "current_only",
-            "retain_prior_tool_payloads": True,
+            "retain_prior_tool_payloads": False,
         }
+        st_true, _, true_raw = _http_req(
+            base,
+            "/api/live/profiles/apply",
+            method="POST",
+            headers=hdrs,
+            body=json.dumps({
+                "ad_hoc_settings": {**ad_hoc_settings, "retain_prior_tool_payloads": True},
+                "ad_hoc_name": "Reviewed Ad Hoc",
+                "clear_conversation": False,
+                "conversation_id": conv_id,
+            }).encode("utf-8"),
+        )
+        assert st_true == 400
+        true_err = json.loads(true_raw.decode("utf-8"))
+        assert true_err["error_code"] == "unsupported_setting"
+        assert true_err["field"] == "retain_prior_tool_payloads"
         st_ah, _, ah_raw = _http_req(
             base,
             "/api/live/profiles/apply",
@@ -803,10 +821,32 @@ def test_wb22_recovery_export_corruptions_and_legitimate_incomplete_cases(tmp_pa
     assert any("cost_known_calls" in e for e in validate_investigation_export(d11b))
 
     # WB22-12: Mark an incomplete execution as complete
+    # (2C.0.2: also mirror the additive WB-25 intent fields a real stopped record carries.)
+    def _as_unfinished(q: dict[str, Any], *, running: bool) -> None:
+        q["intent"] = None if running else "unknown"
+        q["intent_basis"] = None if running else "unknown"
+        q["next_action"] = None if running else "unknown"
+        q["clarification"] = False
+        q["intent_signal"] = None if running else {"status": "not_evaluated", "value": None}
+        q["intent_inference"] = None
+        for ev in q["events"]:
+            for k in ("intent", "intent_basis", "next_action", "intent_signal_status"):
+                ev.get("payload", {}).pop(k, None)
+
+    stopped_with_answer = copy.deepcopy(base_doc)
+    stopped_with_answer["questions"][2]["status"] = "stopped"
+    stopped_with_answer["questions"][2]["incomplete"] = True
+    stopped_with_answer["questions"][2]["events"][-1]["type"] = "question_stopped"
+    stopped_with_answer["export"]["complete"] = False
+    assert any(
+        "cannot claim intent" in e for e in validate_investigation_export(stopped_with_answer)
+    )
+
     d12 = copy.deepcopy(base_doc)
     d12["questions"][2]["status"] = "stopped"
     d12["questions"][2]["incomplete"] = True
     d12["questions"][2]["events"][-1]["type"] = "question_stopped"
+    _as_unfinished(d12["questions"][2], running=False)
     d12["export"]["complete"] = True
     assert any("export.complete" in e for e in validate_investigation_export(d12))
 
@@ -818,6 +858,7 @@ def test_wb22_recovery_export_corruptions_and_legitimate_incomplete_cases(tmp_pa
     d13_running = copy.deepcopy(base_doc)
     d13_running["questions"][2]["status"] = "running"
     d13_running["questions"][2]["incomplete"] = True
+    _as_unfinished(d13_running["questions"][2], running=True)
     d13_running["questions"][2]["events"] = [
         ev for ev in d13_running["questions"][2]["events"] if ev["type"] != "question_completed"
     ]

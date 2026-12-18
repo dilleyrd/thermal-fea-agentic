@@ -19,6 +19,26 @@ from .workbench_trace import make_event_envelope, utc_now_iso
 MAX_ATTACHED_REFERENCES = 16
 MAX_ATTACHED_SUMMARY_BYTES = 8192
 TOOL_HEADROOM_TOKENS = 512
+HISTORY_POLICY_VERSION = "workbench-history/2"
+PRIOR_TOOL_PAYLOAD_EXCLUSION_REASON = "prior_raw_tool_messages_not_replayed"
+
+
+def history_policy_note(mode: str, recent_n: int | None = None) -> str:
+    """Plain-language description of what earlier exchanges contribute (WB-23)."""
+    if mode == "current_only":
+        return (
+            "No earlier exchanges are sent. Tool requests and results from the current "
+            "question are sent only while it runs."
+        )
+    lead = (
+        f"The last {recent_n} completed exchanges"
+        if mode == "recent" and recent_n
+        else "Earlier exchanges"
+    )
+    return (
+        f"{lead} can include assistant replies and calculation summaries. "
+        "Original tool requests and results are excluded."
+    )
 
 
 @dataclass
@@ -124,6 +144,7 @@ class QuestionRecord:
     limit_notice: str | None = None
     incomplete: bool = True
     clarification: bool = False
+    intent: dict[str, Any] | None = None
     response_text: str = ""
     user_wire_prompt: str = ""
     finished_at_utc: str | None = None
@@ -370,10 +391,15 @@ def project_history(
 
     Returns ``(history_exchanges, projection_report)`` including exact included question IDs,
     excluded question IDs with explicit reasons, and policy metadata.
+
+    The report is the single server-side statement of the effective history policy used by
+    the context preview, the actual provider request and the recorded projection (WB-23).
+    Prior raw tool requests/results are never replayed: ``effective`` retention is always
+    ``False`` regardless of what the profile requested.
     """
     mode = str(settings.get("history_mode") or "full")
     recent_n = int(settings.get("recent_exchanges") or 6)
-    retain_tools = bool(settings.get("retain_prior_tool_payloads", False))
+    requested_retain = settings.get("retain_prior_tool_payloads") is True
 
     compatible: list[QuestionRecord] = []
     excluded_map: dict[str, dict[str, Any]] = {}
@@ -442,7 +468,22 @@ def project_history(
     report = {
         "history_mode": mode,
         "requested_recent_exchanges": recent_n if mode == "recent" else None,
-        "retain_prior_tool_payloads": retain_tools,
+        # v1 key now states the EFFECTIVE behavior; an executed turn can never claim True.
+        "retain_prior_tool_payloads": False,
+        "history_policy_version": HISTORY_POLICY_VERSION,
+        "policy_note": history_policy_note(mode, recent_n if mode == "recent" else None),
+        "prior_tool_payloads": {
+            "requested": requested_retain,
+            "effective": False,
+            "support_status": "unsupported" if requested_retain else "not_requested",
+            "exclusion_reason": PRIOR_TOOL_PAYLOAD_EXCLUSION_REASON,
+            "history_content": (
+                "none"
+                if mode == "current_only"
+                else "assistant_replies_and_calculation_summaries"
+            ),
+            "active_turn_tool_messages": "sent_within_current_question_only",
+        },
         "total_prior_questions": len(questions),
         "compatible_prior_questions": len(compatible),
         "included_count": len(selected_ids),

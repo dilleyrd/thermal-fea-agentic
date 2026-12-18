@@ -13,7 +13,7 @@ import {
   formatAnalyticalUnitsNote,
   isDemoEligible,
 } from "./assistant_demo.js";
-import { renderSafeMarkdown } from "./markdown.js";
+import { containsMathMarkup, renderSafeMarkdown } from "./markdown.js";
 import {
   extractObjectiveText,
   formatInspectorField,
@@ -1788,6 +1788,36 @@ function buildLiveCalcCardHtml(calc) {
   `;
 }
 
+/**
+ * Compact conversation-level statement of what the reply asks of the engineer, how
+ * ThermalFEA knows, and whether new evidence exists (WB-25). Built only from typed server
+ * fields; never parses the assistant prose in the browser.
+ */
+export function buildLiveIntentNoteHtml(m, calcCount = 0) {
+  const intent = m?.intent;
+  if (!intent) return "";
+  const basis = m.intentBasis;
+  const basisText =
+    basis === "explicit_signal"
+      ? "model signal"
+      : basis === "inferred"
+        ? "inferred from wording (approximate)"
+        : "not established";
+  let lead;
+  if (intent === "clarification") {
+    lead = '<span class="pill pill-live">Awaiting your input</span>';
+  } else if (intent === "answer") {
+    lead = '<span class="pill pill-resolved">Answer</span>';
+  } else {
+    lead = '<span class="pill pill-unavail">Intent unknown</span>';
+  }
+  const evText =
+    calcCount > 0
+      ? `${calcCount} ThermalFEA calculation${calcCount === 1 ? "" : "s"} completed in this turn`
+      : "no new ThermalFEA calculation";
+  return `<div class="chat-intent-note" data-intent="${esc(intent)}">${lead} <span class="sub">Basis: ${esc(basisText)} · ${esc(evText)}</span></div>`;
+}
+
 function renderLiveStudyPane(dom, state) {
   const { snapshot, liveStatus, liveSession } = state;
   const study = snapshot.study || {};
@@ -1979,10 +2009,16 @@ function renderLiveStudyPane(dom, state) {
             ? "✧ Offline fixture assistant"
             : "✧ Live assistant";
           const bodyMarkup = renderSafeMarkdown(m.text);
+          const intentHtml = buildLiveIntentNoteHtml(m, calcs.length);
+          const srcHtml = containsMathMarkup(m.text)
+            ? `<details class="chat-src-details"><summary>Original text (as received)</summary><pre>${esc(m.text)}</pre></details>`
+            : "";
           return `<div class="chat-bubble assistant">
             <div class="chat-author">${esc(authorLabel)}</div>
             ${badge}
             <div class="chat-md">${bodyMarkup}</div>
+            ${srcHtml}
+            ${intentHtml}
             ${calcHtml}
             ${basisDisclaimer}
             ${truncHtml}

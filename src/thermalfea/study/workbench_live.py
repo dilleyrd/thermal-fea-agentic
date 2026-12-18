@@ -56,6 +56,11 @@ from .workbench_fixture import (
     make_offline_fixture_config,
     make_offline_fixture_transport,
 )
+from .workbench_intent import (
+    INTENT_MARKER_RULE,
+    classify_completed_reply,
+    not_evaluated_intent,
+)
 from .workbench_profiles import (
     DEFAULT_PROFILE_MAX_OUTPUT_TOKENS,
     DEFAULT_PROFILE_MAX_PROVIDER_CALLS,
@@ -65,8 +70,10 @@ from .workbench_profiles import (
     ProfileConflictError,
     ProfileStore,
     ProfileValidationError,
+    UnsupportedSettingError,
     build_profile_snapshot,
     classify_model_identity,
+    unsupported_settings,
     validate_profile_settings,
 )
 from .workbench_trace import (
@@ -117,7 +124,7 @@ and which do not (for example, total resistance vs. joint temperature drop), (d)
 and (e) any independently derived values. If you run an equivalent joint trial, optionally pass \
 a short basis_note describing how it relates to the question. Use simple Markdown tables when \
 comparing cases.
-"""
+""" + INTENT_MARKER_RULE
 
 _PROMPT_SHA256 = hashlib.sha256(WALL_SYSTEM_PROMPT.encode("utf-8")).hexdigest()
 _INSTRUCTION_ID = f"inst-{_PROMPT_SHA256[:12]}"
@@ -236,6 +243,30 @@ def _build_truncation_notice(
         "longer explanations; completed calculations were preserved and no automatic "
         "retry was attempted."
     )
+
+
+def _intent_view(qrec: QuestionRecord) -> dict[str, Any]:
+    """Flat, additive intent/evidence fields shared by trace, response and export (WB-25)."""
+    rec = qrec.intent
+    if rec is None:
+        return {
+            "intent": None,
+            "intent_basis": None,
+            "next_action": None,
+            "evidence_generated": bool(qrec.calculations),
+            "clarification": qrec.clarification,
+        }
+    return {
+        "intent_schema": rec.get("intent_schema"),
+        "intent": rec["intent"],
+        "intent_basis": rec["intent_basis"],
+        "next_action": rec["next_action"],
+        "intent_signal": copy.deepcopy(rec.get("intent_signal")),
+        "intent_inference": copy.deepcopy(rec.get("intent_inference")),
+        "intent_consistency": rec.get("intent_consistency"),
+        "evidence_generated": bool(qrec.calculations),
+        "clarification": qrec.clarification,
+    }
 
 
 class LiveWorkbenchController:
@@ -499,9 +530,11 @@ class LiveWorkbenchController:
             if action == "duplicate":
                 pid = str(body.get("profile_id") or "").strip()
                 new_name = body.get("name")
+                dup_settings = body.get("settings")
                 prof = self._profile_store.duplicate_profile(
                     profile_id=pid,
                     new_name=str(new_name) if new_name is not None else None,
+                    settings=dup_settings if isinstance(dup_settings, dict) else None,
                 )
                 return 200, {"ok": True, "profile": prof, "active_unchanged": True}
 
@@ -561,6 +594,12 @@ class LiveWorkbenchController:
                     settings=settings,
                 )
             return 200, {"ok": True, "profile": prof, "active_unchanged": True}
+        except UnsupportedSettingError as exc:
+            return 400, {
+                "error_code": "unsupported_setting",
+                "field": exc.field,
+                "error": str(exc),
+            }
         except ProfileValidationError as exc:
             return 400, {"error_code": "invalid_profile", "error": str(exc)}
         except ProfileConflictError as exc:
@@ -706,6 +745,22 @@ class LiveWorkbenchController:
                 return 400, {"error_code": "invalid_profile", "error": str(exc)}
             except CorruptProfileStoreError as exc:
                 return 500, {"error_code": "corrupt_profile_store", "error": str(exc)}
+
+            # WB-23: a reviewed revision requesting unavailable behavior stays readable but
+            # can never be activated; nothing is rewritten or substituted.
+            blocked = unsupported_settings(target_snapshot["settings"])
+            if blocked:
+                where = (
+                    f"Saved revision v{target_snapshot['revision']}"
+                    if profile_id
+                    else "These ad hoc settings"
+                )
+                return 400, {
+                    "error_code": "unsupported_setting",
+                    "field": blocked[0]["field"],
+                    "error": f"{where} cannot be activated. {blocked[0]['message']}",
+                    "unsupported_settings": blocked,
+                }
 
             old_prof = copy.deepcopy(self._active_profile)
             old_model = old_prof["settings"]["model"] if old_prof else None
@@ -1187,7 +1242,7 @@ class LiveWorkbenchController:
             "source_revision": qrec.source_revision,
         }
         attempts_copy = copy.deepcopy(qrec.attempts)
-        return summarize_question_trace(
+        live = summarize_question_trace(
             request_id=qrec.request_id,
             question=qrec.question,
             attached_objects=qrec.attached_objects,
@@ -1207,6 +1262,8 @@ class LiveWorkbenchController:
             history_projection=copy.deepcopy(qrec.history_projection),
             events=copy.deepcopy(qrec.events),
         )
+        live.update(_intent_view(qrec))
+        return live
 
     # ------------------------------------------------------------------
     # Single Execution Loop: ask()
@@ -1373,6 +1430,11 @@ class LiveWorkbenchController:
                     "included_count": history_projection["included_count"],
                     "excluded_count": history_projection["excluded_count"],
                     "included_question_ids": history_projection["included_question_ids"],
+                    "history_policy_version": history_projection["history_policy_version"],
+                    "prior_tool_payloads_requested": history_projection["prior_tool_payloads"][
+                        "requested"
+                    ],
+                    "prior_tool_payloads_effective": False,
                     "reference_count": len(refs_list),
                     "total_bytes": planned_ctx["total_bytes"],
                     "capacity": cap_check,
@@ -1434,6 +1496,7 @@ class LiveWorkbenchController:
             limit_note: str | None = None,
             response_text: str = "",
             is_clarification: bool = False,
+            intent_record: dict[str, Any] | None = None,
         ) -> tuple[int, dict[str, Any]]:
             with self._lock:
                 qrec.status = status_val
@@ -1442,6 +1505,11 @@ class LiveWorkbenchController:
                 qrec.incomplete = incomplete_val
                 qrec.limit_notice = limit_note
                 qrec.clarification = is_clarification
+                qrec.intent = copy.deepcopy(
+                    intent_record
+                    if intent_record is not None
+                    else not_evaluated_intent(termination_val)
+                )
                 if response_text and status_val in ("answer_ready", "clarification_needed"):
                     qrec.response_text = response_text
                 elif response_text and not qrec.response_text:
@@ -1464,6 +1532,11 @@ class LiveWorkbenchController:
                         "calculations_count": len(qrec.calculations),
                         "error": err_msg,
                         "limit_notice": eff_limit_note,
+                        "intent": qrec.intent["intent"],
+                        "intent_basis": qrec.intent["intent_basis"],
+                        "next_action": qrec.intent["next_action"],
+                        "intent_signal_status": qrec.intent["intent_signal"]["status"],
+                        "evidence_generated": bool(qrec.calculations),
                     },
                     is_terminal=True,
                 )
@@ -1487,8 +1560,10 @@ class LiveWorkbenchController:
                     history_projection=copy.deepcopy(history_projection),
                     events=copy.deepcopy(qrec.events),
                 )
+                trace.update(_intent_view(qrec))
                 qrec.latest_trace = trace
                 out = dict(payload_body)
+                out.update(_intent_view(qrec))
                 out["request_id"] = req_id
                 out["conversation_id"] = conversation_id
                 out["requested_model"] = model_id
@@ -2024,17 +2099,15 @@ class LiveWorkbenchController:
                         },
                     )
 
-                # Normal text completion (no tool calls)
+                # Normal text completion (no tool calls). Execution facts (status/termination),
+                # conversational intent and its basis, and evidence are recorded separately
+                # (WB-25). A calculation earlier in the turn never suppresses a clarification.
                 if not turn.tool_calls:
-                    reply_text = turn.text or "The model returned an empty response."
-                    is_clarify = (
-                        not qrec.calculations
-                        and "?" in reply_text
-                        and any(
-                            k in reply_text.lower()
-                            for k in ("design goal", "clarify", "which goal", "would you like")
-                        )
-                    )
+                    raw_reply = turn.text or "The model returned an empty response."
+                    reply_text, intent_rec = classify_completed_reply(raw_reply)
+                    if not reply_text.strip():
+                        reply_text = "The model returned an empty response."
+                    is_clarify = intent_rec["intent"] == "clarification"
                     status_val = "clarification_needed" if is_clarify else "answer_ready"
                     return _finalize(
                         200,
@@ -2044,6 +2117,7 @@ class LiveWorkbenchController:
                         incomplete_val=False,
                         response_text=reply_text,
                         is_clarification=is_clarify,
+                        intent_record=intent_rec,
                         payload_body={
                             "ok": True,
                             "status": status_val,
@@ -2615,6 +2689,12 @@ class LiveWorkbenchController:
                     "status": q.status,
                     "termination": q.termination,
                     "incomplete": q.incomplete,
+                    **{
+                        k: v
+                        for k, v in _intent_view(q).items()
+                        if k != "clarification"
+                    },
+                    "history_projection": copy.deepcopy(q.history_projection),
                     "started_at_utc": q.started_at_utc,
                     "finished_at_utc": q.finished_at_utc,
                     "evidence_ids": ev_ids,

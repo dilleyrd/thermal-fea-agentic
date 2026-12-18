@@ -1886,6 +1886,14 @@ def create_workbench_server(
                 ctype = "text/css; charset=utf-8"
             elif target.suffix == ".html":
                 ctype = "text/html; charset=utf-8"
+            elif target.suffix == ".mjs":
+                ctype = "application/javascript; charset=utf-8"
+            elif target.suffix in (".woff2", ".woff", ".ttf"):
+                # Local vendored math fonts (WB-26); explicit types independent of the OS
+                # registry so offline loading behaves the same on every platform.
+                ctype = {".woff2": "font/woff2", ".woff": "font/woff", ".ttf": "font/ttf"}[
+                    target.suffix
+                ]
             self._send_bytes(200, target.read_bytes(), ctype or "application/octet-stream")
 
         def do_POST(self) -> None:  # noqa: N802

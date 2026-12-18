@@ -1,0 +1,272 @@
+"""Provider-neutral conversational intent classification for Workbench replies (WB-25).
+
+Separates four facts about a completed live question that were previously conflated:
+
+1. How execution ended (``status`` / ``termination``; owned by the live controller).
+2. What the reply asks of the engineer (``intent`` and ``next_action``; this module).
+3. How ThermalFEA knows that (``intent_basis``: explicit model signal, inferred, unknown).
+4. Whether ThermalFEA generated new evidence (``evidence_generated``; tool records).
+
+The explicit signal is a single trailing control line requested by a small versioned
+system-prompt rule. It is parsed strictly, removed from the user-visible body, and recorded
+separately. Unmarked replies fall back to a conservative, general text heuristic that only
+recognizes clear direct requests for a missing goal, choice or constraint. Neither the
+signal nor the heuristic grants engineering authority: an intent label never approves,
+applies, discloses or runs anything.
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+INTENT_SCHEMA = "workbench-intent/1"
+INTENT_SIGNAL_VERSION = "thermalfea-intent-marker/1"
+
+INTENT_VALUES: tuple[str, ...] = ("answer", "clarification", "unknown")
+INTENT_BASES: tuple[str, ...] = ("explicit_signal", "inferred", "unknown")
+NEXT_ACTIONS: tuple[str, ...] = ("user_input", "none", "unknown")
+SIGNAL_STATUSES: tuple[str, ...] = (
+    "valid",
+    "absent",
+    "malformed",
+    "conflicting",
+    "not_evaluated",
+)
+
+#: System-prompt rule appended to the live wall instructions (kept short and generic).
+INTENT_MARKER_RULE = (
+    "8. End every final reply (a reply without tool calls) with one separate last line that "
+    "contains exactly [[thermalfea-intent: answer]] when the reply answers the request, or "
+    "[[thermalfea-intent: clarification]] when you need the engineer to choose a goal, give a "
+    "constraint or supply missing information before you can continue. Do not use this "
+    "marker anywhere else.\n"
+)
+
+_MARKER_LINE_RE = re.compile(r"^\s*\[\[\s*thermalfea-intent\s*:(?P<val>[^\]]*)\]\]\s*$", re.I)
+_FENCE_RE = re.compile(r"^\s*(```|~~~)")
+MAX_CLASSIFY_CHARS = 20_000
+
+# --- Conservative fallback vocabulary (general dialogue cues, not sample wording) ----------
+_OFFER_ANYWHERE = re.compile(
+    r"\b(would you like|do you want|want me to|if you(?:'d| would)? like|happy to|"
+    r"anything else|else would you|shall we also)\b",
+    re.I,
+)
+_OFFER_START = re.compile(r"^(shall|should|can|may|could)\s+i\b", re.I)
+_WH_START = re.compile(r"^(which|what)\b", re.I)
+_ADDRESSES_USER = re.compile(
+    r"\b(?:do|did|would|will|can)\s+you\b|\b(?:should|shall|must|do)\s+(?:i|we)\b|"
+    r"\byou\s+(?:want|prefer|need|have|mean|intend)\b",
+    re.I,
+)
+_YOUR = re.compile(r"\byour\b", re.I)
+_CHOICE_NOUN = re.compile(
+    r"\b(goal|goals|objective|objectives|direction|option|options|target|targets|"
+    r"constraint|constraints|preference|priority|priorities|requirement|requirements|"
+    r"limit|limits|criterion|criteria|outcome)\b",
+    re.I,
+)
+_DIRECT_REQUEST = re.compile(
+    r"\b(do you have (?:a|an|any) (?:preferred|specific|particular|target|required)|"
+    r"(?:could|can|would) you (?:please )?(?:specify|clarify|confirm|choose|select|provide|"
+    r"tell me|let me know)|please (?:specify|clarify|confirm|choose|select|provide|tell me))\b",
+    re.I,
+)
+_DEFERRAL = re.compile(
+    r"\b(before i (?:can )?\w+|i need (?:one|a|some|more|your)?\s*\w*\s*"
+    r"(?:clarification|input|decision|information)|(?:don[’']t|do not) want to guess|"
+    r"need to know|tell me which|let me know which)\b",
+    re.I,
+)
+
+
+def _strip_for_analysis(text: str) -> str:
+    """Remove code, quotations and table rows so examples are never read as requests."""
+    lines_out: list[str] = []
+    in_fence = False
+    for line in text.split("\n"):
+        if _FENCE_RE.match(line):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        stripped = line.strip()
+        if stripped.startswith(">"):
+            continue  # block quotation
+        if stripped.startswith("|") and stripped.endswith("|"):
+            continue  # table row (choices are read from prose questions, not cells)
+        lines_out.append(line)
+    s = "\n".join(lines_out)
+    s = re.sub(r"`[^`\n]*`", " ", s)  # inline code
+    s = re.sub(r"\\\(.*?\\\)|\\\[.*?\\\]|\$\$.*?\$\$", " ", s, flags=re.S)  # math
+    s = re.sub(r"“[^”\n]{0,200}”|‘[^’\n]{0,200}’", " ", s)  # curly quotations
+    s = re.sub(r'"[^"\n]{0,200}"', " ", s)  # straight quotations
+    s = s.replace("**", "").replace("__", "")
+    return s
+
+
+def _sentences(text: str) -> list[str]:
+    parts: list[str] = []
+    for block in re.split(r"\n\s*\n|\n(?=\s*(?:[-*]|\d+\.)\s)", text):
+        flat = " ".join(block.split())
+        if not flat:
+            continue
+        parts.extend(p.strip() for p in re.split(r"(?<=[.!?])\s+", flat) if p.strip())
+    return parts
+
+
+def parse_intent_signal(text: str) -> tuple[str, dict[str, Any]]:
+    """Strictly parse trailing intent marker lines from a completed reply.
+
+    Only marker lines at the very end of the reply (after trailing whitespace) and outside
+    any open code fence count. They are removed from the returned body and recorded in the
+    signal. Marker-like text anywhere else is left untouched and ignored.
+
+    Returns
+    -------
+    tuple[str, dict]
+        ``(visible_body, signal)`` where ``signal`` has ``status``, ``value`` and ``raw``.
+    """
+    src = str(text or "")
+    lines = src.split("\n")
+    end = len(lines)
+    while end > 0 and not lines[end - 1].strip():
+        end -= 1
+    raw: list[str] = []
+    cut = end
+    while cut > 0 and _MARKER_LINE_RE.match(lines[cut - 1]):
+        raw.insert(0, lines[cut - 1].strip())
+        cut -= 1
+    if not raw:
+        return src, {"status": "absent", "value": None, "raw": []}
+    fence_count = sum(1 for ln in lines[:cut] if _FENCE_RE.match(ln))
+    if fence_count % 2 == 1:
+        # Marker sits inside an unclosed code block: treat as literal text, not control.
+        return src, {"status": "absent", "value": None, "raw": []}
+    body = "\n".join(lines[:cut]).rstrip()
+    values: list[str] = []
+    malformed = False
+    for r in raw:
+        m = _MARKER_LINE_RE.match(r)
+        val = (m.group("val") if m else "").strip().lower()
+        if val in ("answer", "clarification"):
+            values.append(val)
+        else:
+            malformed = True
+    distinct = sorted(set(values))
+    if len(distinct) > 1:
+        status, value = "conflicting", None
+    elif malformed and not distinct:
+        status, value = "malformed", None
+    elif malformed:
+        status, value = "conflicting", None
+    else:
+        status, value = "valid", distinct[0]
+    return body, {"status": status, "value": value, "raw": raw[:4]}
+
+
+def infer_intent(body: str) -> dict[str, Any]:
+    """Conservative fallback for unmarked replies (approximate by design).
+
+    Returns ``{"intent", "rule", "excerpt"}`` with intent ``clarification`` only for a
+    clear direct request addressed to the engineer for a missing goal, choice or
+    constraint; ``answer`` when the reply contains no request at all (or only optional
+    offers); and ``unknown`` otherwise.
+    """
+    analysed = _strip_for_analysis(str(body or "")[:MAX_CLASSIFY_CHARS])
+    sentences = _sentences(analysed)
+    has_deferral = bool(_DEFERRAL.search(analysed))
+    questions: list[str] = []
+    offers = 0
+    for s in sentences:
+        if _DIRECT_REQUEST.search(s) and not _OFFER_ANYWHERE.search(s):
+            return {
+                "intent": "clarification",
+                "rule": "direct_request_for_input",
+                "excerpt": s[:200],
+            }
+        if not s.endswith("?"):
+            continue
+        if _OFFER_ANYWHERE.search(s) or _OFFER_START.search(s):
+            offers += 1
+            continue
+        questions.append(s)
+    for q in questions:
+        wh = bool(_WH_START.search(re.sub(r"^[^A-Za-z]+", "", q)) or re.search(
+            r"[,:;]\s*(?:so\s+)?(which|what)\b", q, re.I
+        ))
+        if not wh:
+            continue
+        if _ADDRESSES_USER.search(q) or (_YOUR.search(q) and _CHOICE_NOUN.search(q)):
+            return {
+                "intent": "clarification",
+                "rule": "question_addressed_to_engineer",
+                "excerpt": q[:200],
+            }
+        if _CHOICE_NOUN.search(q) and has_deferral:
+            return {
+                "intent": "clarification",
+                "rule": "choice_question_with_deferral",
+                "excerpt": q[:200],
+            }
+    if not questions:
+        return {
+            "intent": "answer",
+            "rule": "only_optional_offers" if offers else "no_request_found",
+            "excerpt": None,
+        }
+    return {"intent": "unknown", "rule": "unclassified_question", "excerpt": questions[0][:200]}
+
+
+def classify_completed_reply(text: str) -> tuple[str, dict[str, Any]]:
+    """Classify a reply that finished normally (``finish_reason`` stop, no tool calls).
+
+    Returns ``(visible_body, intent_record)``. ``intent_record`` contains ``intent``,
+    ``intent_basis``, ``next_action``, ``intent_signal`` and ``intent_inference``.
+    """
+    body, signal = parse_intent_signal(text)
+    inference = infer_intent(body)
+    if signal["status"] == "valid":
+        intent = signal["value"]
+        basis = "explicit_signal"
+    elif inference["intent"] in ("clarification", "answer"):
+        intent = inference["intent"]
+        basis = "inferred"
+    else:
+        intent = "unknown"
+        basis = "unknown"
+    consistency = None
+    if signal["status"] == "valid" and inference["intent"] == "clarification" and (
+        intent == "answer"
+    ):
+        consistency = "inference_disagrees"
+    next_action = {"clarification": "user_input", "answer": "none"}.get(intent, "unknown")
+    return body, {
+        "intent_schema": INTENT_SCHEMA,
+        "intent": intent,
+        "intent_basis": basis,
+        "next_action": next_action,
+        "intent_signal": {**signal, "version": INTENT_SIGNAL_VERSION},
+        "intent_inference": {**inference, "approximate": True},
+        "intent_consistency": consistency,
+    }
+
+
+def not_evaluated_intent(reason: str) -> dict[str, Any]:
+    """Intent record for questions that did not complete normally (stop, error, limits)."""
+    return {
+        "intent_schema": INTENT_SCHEMA,
+        "intent": "unknown",
+        "intent_basis": "unknown",
+        "next_action": "unknown",
+        "intent_signal": {
+            "status": "not_evaluated",
+            "value": None,
+            "raw": [],
+            "version": INTENT_SIGNAL_VERSION,
+            "reason": reason,
+        },
+        "intent_inference": None,
+        "intent_consistency": None,
+    }

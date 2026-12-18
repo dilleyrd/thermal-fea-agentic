@@ -19,6 +19,7 @@ from typing import Any
 
 from .openrouter_adapter import MODEL_IDENTITY_STATUSES, classify_model_identity
 from .workbench_analytical import build_tool_catalog_snapshot
+from .workbench_intent import INTENT_BASES, INTENT_VALUES, NEXT_ACTIONS, SIGNAL_STATUSES
 from .workbench_profiles import (
     ProfileValidationError,
     settings_fingerprint,
@@ -28,7 +29,7 @@ from .workbench_trace import EVENT_SCHEMA, redact_text, utc_now_iso
 
 EXPORT_SCHEMA = "thermalfea-investigation/1"
 REDACTION_POLICY_VERSION = "workbench-redaction/1"
-INSTRUCTION_VERSION = "workbench-wall-system/2c0"
+INSTRUCTION_VERSION = "workbench-wall-system/2c02"
 INSTRUCTION_TEMPLATE_ID = "thermalfea.study.workbench_live.WALL_SYSTEM_PROMPT"
 
 REQUIRED_TOP_LEVEL_SECTIONS: tuple[str, ...] = (
@@ -375,6 +376,93 @@ _STATUS_ALLOWED_TERMINAL_EVENTS: dict[str, frozenset[str]] = {
 
 _USD_TOL = 1e-5
 
+_EXPECTED_NEXT_ACTION = {"clarification": "user_input", "answer": "none", "unknown": "unknown"}
+
+
+def _check_intent_fields(
+    q: dict[str, Any],
+    qid: str,
+    status: str,
+    is_success: bool,
+    incomplete: bool,
+    errors: list[str],
+) -> None:
+    """Validate additive WB-25 intent fields when present (legacy records omit them)."""
+    if "intent" not in q:
+        return
+    intent = q.get("intent")
+    basis = q.get("intent_basis")
+    nxt = q.get("next_action")
+    if intent is None:
+        if status != "running":
+            errors.append(f"Question {qid}: finished question has null intent.")
+        return
+    if intent not in INTENT_VALUES:
+        errors.append(f"Question {qid}: invalid intent {intent!r}.")
+        return
+    if basis not in INTENT_BASES:
+        errors.append(f"Question {qid}: invalid intent_basis {basis!r}.")
+    if nxt not in NEXT_ACTIONS:
+        errors.append(f"Question {qid}: invalid next_action {nxt!r}.")
+    elif nxt != _EXPECTED_NEXT_ACTION[intent]:
+        errors.append(f"Question {qid}: next_action {nxt!r} contradicts intent {intent!r}.")
+    if (status == "clarification_needed") != (intent == "clarification"):
+        errors.append(
+            f"Question {qid}: status {status!r} contradicts recorded intent {intent!r}."
+        )
+    if "clarification" in q and bool(q.get("clarification")) != (intent == "clarification"):
+        errors.append(f"Question {qid}: clarification flag contradicts intent {intent!r}.")
+    sig = q.get("intent_signal")
+    sig_status = sig.get("status") if isinstance(sig, dict) else None
+    if sig is not None and sig_status not in SIGNAL_STATUSES:
+        errors.append(f"Question {qid}: invalid intent_signal.status {sig_status!r}.")
+    if not is_success or incomplete:
+        if intent != "unknown" or basis != "unknown":
+            errors.append(
+                f"Question {qid}: unfinished status {status!r} cannot claim intent "
+                f"{intent!r} ({basis!r})."
+            )
+        if sig_status not in (None, "not_evaluated"):
+            errors.append(
+                f"Question {qid}: intent signal must be not_evaluated for status {status!r}."
+            )
+    if basis == "explicit_signal" and not (
+        sig_status == "valid" and isinstance(sig, dict) and sig.get("value") == intent
+    ):
+        errors.append(f"Question {qid}: explicit_signal basis lacks a matching valid signal.")
+    if "evidence_generated" in q:
+        ev_ids = q.get("evidence_ids") if isinstance(q.get("evidence_ids"), list) else []
+        if bool(q.get("evidence_generated")) != bool(ev_ids):
+            errors.append(f"Question {qid}: evidence_generated contradicts evidence_ids.")
+    for ev in q.get("events") or []:
+        if not isinstance(ev, dict) or ev.get("type") not in _TERMINAL_EVENT_TYPES:
+            continue
+        pay = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
+        if "intent" in pay and (
+            pay.get("intent") != intent or pay.get("intent_basis") != basis
+        ):
+            errors.append(f"Question {qid}: terminal event intent disagrees with question.")
+
+
+def _check_history_projection(q: dict[str, Any], qid: str, errors: list[str]) -> None:
+    """An executed turn can never claim prior raw tool payloads were sent (WB-23)."""
+    projections: list[Any] = [q.get("history_projection")]
+    for ctx in q.get("context") or []:
+        if isinstance(ctx, dict):
+            projections.append(ctx.get("history_projection"))
+    for proj in projections:
+        if not isinstance(proj, dict) or "prior_tool_payloads" not in proj:
+            continue  # legacy record: effective retention was not recorded
+        ptp = proj.get("prior_tool_payloads")
+        if not isinstance(ptp, dict) or ptp.get("effective") is not False:
+            errors.append(
+                f"Question {qid}: history projection claims prior tool payloads were sent."
+            )
+        if proj.get("retain_prior_tool_payloads") not in (False, None):
+            errors.append(
+                f"Question {qid}: retain_prior_tool_payloads must record effective False."
+            )
+
 
 def _is_nonneg_int(val: Any) -> bool:
     return isinstance(val, int) and not isinstance(val, bool) and val >= 0
@@ -597,6 +685,9 @@ def validate_investigation_export(doc: Any) -> list[str]:
             )
         if status == "running" and not incomplete:
             errors.append(f"Question {qid}: running question must have incomplete=True.")
+
+        _check_intent_fields(q, qid, status, is_success, incomplete, errors)
+        _check_history_projection(q, qid, errors)
 
         pref = q.get("profile_ref")
         if not isinstance(pref, str) or pref not in prof_keys:
@@ -1031,6 +1122,55 @@ def _md_code_fence(text: str, lang: str = "json") -> str:
     return f"{fence}{lang}\n{text}\n{fence}"
 
 
+def _md_outcome_line(q: dict[str, Any]) -> str:
+    """Separate execution outcome, conversational intent/basis and evidence (WB-25)."""
+    ev_n = len(q.get("evidence_ids") or [])
+    parts = [
+        f"execution `{q.get('status')}` / `{q.get('termination')}`",
+    ]
+    if "intent" in q and q.get("intent") is not None:
+        sig = q.get("intent_signal") if isinstance(q.get("intent_signal"), dict) else {}
+        parts.append(
+            f"intent `{q.get('intent')}` (basis `{q.get('intent_basis')}`, "
+            f"signal `{sig.get('status', 'unrecorded')}`) · next action "
+            f"`{q.get('next_action')}`"
+        )
+        inf = q.get("intent_inference") if isinstance(q.get("intent_inference"), dict) else None
+        if q.get("intent_basis") == "inferred" and inf:
+            parts.append(f"inference rule `{inf.get('rule')}` (approximate)")
+    else:
+        parts.append("intent not recorded (legacy record)")
+    parts.append(f"new ThermalFEA evidence: {ev_n}")
+    return " · ".join(_md_escape_cell(p) for p in parts)
+
+
+def _md_history_line(q: dict[str, Any]) -> str:
+    """Describe the recorded history projection without retrofitting legacy claims (WB-23)."""
+    proj = q.get("history_projection")
+    if not isinstance(proj, dict):
+        ctx = q.get("context") or []
+        proj = next(
+            (c.get("history_projection") for c in ctx if isinstance(c, dict)
+             and isinstance(c.get("history_projection"), dict)),
+            None,
+        )
+    if not isinstance(proj, dict):
+        return "not recorded"
+    mode = proj.get("history_mode")
+    inc = proj.get("included_count")
+    ptp = proj.get("prior_tool_payloads")
+    if isinstance(ptp, dict):
+        req = "on" if ptp.get("requested") else "off"
+        tool_txt = (
+            f"prior raw tool payloads requested {req}, effective excluded "
+            f"(`{ptp.get('exclusion_reason')}`)"
+        )
+    else:
+        req = "on" if proj.get("retain_prior_tool_payloads") else "off"
+        tool_txt = f"prior raw tool payloads requested {req}, effective not recorded"
+    return _md_escape_cell(f"`{mode}` · {inc} earlier exchange(s) · {tool_txt}")
+
+
 def render_investigation_markdown(doc: dict[str, Any]) -> str:
     """Render a human-readable Markdown report strictly from the canonical JSON export."""
     exp = doc.get("export") or {}
@@ -1140,6 +1280,8 @@ def render_investigation_markdown(doc: dict[str, Any]) -> str:
             f"**Source rev:** `r{q.get('source_revision')}` · "
             f"**References:** `{', '.join(q.get('attached_object_ids') or []) or 'none'}`"
         )
+        lines.append(f"- **Outcome:** {_md_outcome_line(q)}")
+        lines.append(f"- **History sent:** {_md_history_line(q)}")
         if q.get("invocations"):
             lines.append("")
             lines.append(

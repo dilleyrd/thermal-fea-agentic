@@ -9,7 +9,14 @@
  *   event resynchronization without cancelling backend execution when closed.
  */
 
-import { formatNumber } from "./state.js";
+import {
+  createExecutionView,
+  eventOrdinal,
+  minimalRevealScrollTop,
+  neighborSeq,
+  reconcileExecutionView,
+} from "./exec_nav.js";
+import { HISTORY_TOOL_PAYLOAD_NOTE, formatNumber } from "./state.js";
 import { esc } from "./viewport.js";
 
 export const INSPECTOR_TABS = [
@@ -79,6 +86,34 @@ function selectActiveTrace(traces, selectedRequestId) {
   return traces[traces.length - 1];
 }
 
+function renderIntentSummary(trace) {
+  if (!trace || trace.intent == null) {
+    return trace?.status === "running"
+      ? '<span class="sub">Pending (question still running)</span>'
+      : '<span class="sub">Not recorded (record predates 2C.0.2)</span>';
+  }
+  const basis =
+    trace.intent_basis === "explicit_signal"
+      ? "explicit model signal"
+      : trace.intent_basis === "inferred"
+        ? `inferred from wording${trace.intent_inference?.rule ? ` (${trace.intent_inference.rule})` : ""}, approximate`
+        : "basis unknown";
+  const cls =
+    trace.intent === "clarification"
+      ? "pill-live"
+      : trace.intent === "answer"
+        ? "pill-resolved"
+        : "pill-unavail";
+  const label =
+    trace.intent === "clarification" ? "Awaiting engineer input" : trace.intent;
+  const sig = trace.intent_signal?.status ? ` · signal ${trace.intent_signal.status}` : "";
+  const disagree =
+    trace.intent_consistency === "inference_disagrees"
+      ? " · wording suggests a request for input"
+      : "";
+  return `${pill(label, cls)} <span class="sub">${esc(basis)}${esc(sig)}${esc(disagree)}</span>`;
+}
+
 function renderOverviewTab(state, trace) {
   const ls = state.liveSession || {};
   const liveStatus = state.liveStatus || {};
@@ -106,7 +141,9 @@ function renderOverviewTab(state, trace) {
   const recCard = trace
     ? `
       <div class="insp-kv"><span>Recorded question</span><b>${esc(trace.question || "")}</b></div>
-      <div class="insp-kv"><span>Status</span><b>${pill(trace.status || "unknown", statusPillClass(trace.status))}</b></div>
+      <div class="insp-kv"><span>Execution outcome</span><b>${pill(trace.status || "unknown", statusPillClass(trace.status))}${trace.termination ? ` <span class="sub">${esc(trace.termination)}</span>` : ""}</b></div>
+      <div class="insp-kv"><span>Conversational intent</span><b>${renderIntentSummary(trace)}</b></div>
+      <div class="insp-kv"><span>New ThermalFEA evidence</span><b>${trace.evidence_generated ? "Yes (see linked evidence)" : trace.evidence_generated === false ? "None in this question" : "Not recorded"}</b></div>
       <div class="insp-kv"><span>Recorded model</span><b class="mono">${esc(recProf?.settings?.model || (trace.models_reported || []).join(", ") || "Unavailable")}</b></div>
       <div class="insp-kv"><span>Recorded profile</span><b>${recProf ? `${esc(recProf.name)} v${recProf.revision}` : "Unavailable"}</b></div>
       <div class="insp-kv"><span>Source revision</span><b>${esc(trace.model_name || "Wall")} (${trace.source_revision != null ? `r${trace.source_revision}` : "baseline"})</b></div>
@@ -188,7 +225,6 @@ function renderOverviewTab(state, trace) {
 
 function renderExecutionTab(state, trace) {
   const ls = state.liveSession || {};
-  const insp = state.inspector || {};
   const transitions = Array.isArray(state.liveStatus?.transitions)
     ? state.liveStatus.transitions
     : [];
@@ -207,86 +243,14 @@ function renderExecutionTab(state, trace) {
   }
 
   const events = Array.isArray(trace.events) ? trace.events : [];
-  const selectedSeq = insp.selectedEventSeq;
-  const activeEv =
-    (selectedSeq != null ? events.find((e) => e.seq === selectedSeq) : null) ||
-    events[events.length - 1] ||
-    null;
-
-  // Map tool attempts by attempt_index for recovery badges & jump links
-  const attemptByIdx = new Map();
-  for (const inv of trace.invocations || []) {
-    for (const att of inv.tool_attempts || []) {
-      attemptByIdx.set(att.attempt_index, att);
-    }
-  }
+  const key = execKey(state, trace);
+  const view = reconcileExecutionView(getExecView(key, trace), events);
+  _execViews.set(key, view);
+  const activeEv = events.find((e) => e.seq === view.selectedSeq) || events[events.length - 1] || null;
 
   const evRows = events.length
-    ? events
-        .map((ev) => {
-          const isSel = activeEv && ev.seq === activeEv.seq;
-          const badgeCls =
-            ev.type.includes("rejected") || ev.type.includes("failed")
-              ? "pill-warn"
-              : ev.type.includes("completed") || ev.type === "evidence_recorded"
-                ? "pill-resolved"
-                : ev.type.includes("stop") || ev.type.includes("partial") || ev.type.includes("adjustment")
-                  ? "pill-implicit"
-                  : "pill-unavail";
-          const subtitle =
-            ev.payload?.summary ||
-            ev.payload?.error ||
-            ev.payload?.requested_model ||
-            ev.payload?.tool ||
-            ev.payload?.executed_case ||
-            ev.payload?.status ||
-            "";
-          return `<button type="button" class="insp-ev-btn ${isSel ? "on" : ""}" data-insp-event-seq="${ev.seq}">
-            <span class="mono">#${String(ev.seq).padStart(2, "0")}</span>
-            <span class="insp-ev-main"><b>${esc(ev.type)}</b>${subtitle ? `<small>${esc(String(subtitle).slice(0, 96))}</small>` : ""}</span>
-            ${pill(fmtDur(ev.elapsed_ms), badgeCls)}
-          </button>`;
-        })
-        .join("")
+    ? events.map((ev) => renderEventRow(ev, activeEv && ev.seq === activeEv.seq)).join("")
     : '<p class="sub">Waiting for server events…</p>';
-
-  let detailHtml = '<p class="sub">Select an event to inspect its sanitized server payload.</p>';
-  if (activeEv) {
-    const att =
-      activeEv.attempt_index != null ? attemptByIdx.get(activeEv.attempt_index) : null;
-    let recBlock = "";
-    if (att?.recovery) {
-      const targetEv =
-        att.recovery.by_attempt_index != null
-          ? events.find(
-              (e) =>
-                e.attempt_index === att.recovery.by_attempt_index && e.type === "tool_completed",
-            )
-          : null;
-      recBlock = `<div class="act-recovery ${esc(att.recovery.status || "unresolved")}" style="margin:8px 0">
-        ${esc(att.recovery.summary || "")}
-        ${
-          targetEv
-            ? `<div style="margin-top:6px"><button type="button" class="link" data-insp-event-seq="${targetEv.seq}">View follow-up event #${targetEv.seq} →</button></div>`
-            : ""
-        }
-      </div>`;
-    }
-    const calcBtn = activeEv.calculation_id
-      ? `<div style="margin-top:8px"><button type="button" class="link" data-action="open-method" data-calc-id="${esc(activeEv.calculation_id)}">Show calculation ${esc(activeEv.calculation_id)} ↗</button></div>`
-      : "";
-    detailHtml = `
-      <div class="row wrap" style="gap:6px;margin-bottom:6px">
-        <b>#${activeEv.seq} · ${esc(activeEv.type)}</b>
-        ${pill(activeEv.ts_utc || "", "pill-unavail")}
-        <span class="sub right">${esc(fmtDur(activeEv.elapsed_ms))}</span>
-      </div>
-      ${activeEv.invocation_index ? `<div class="sub">Invocation #${activeEv.invocation_index}${activeEv.attempt_index ? ` · Tool attempt #${activeEv.attempt_index}` : ""}</div>` : ""}
-      ${recBlock}
-      ${calcBtn}
-      ${fmtJsonBlock(activeEv.payload || {})}
-    `;
-  }
 
   const runningBanner =
     ls.busy && trace.status === "running"
@@ -300,19 +264,440 @@ function renderExecutionTab(state, trace) {
     ${transHtml}
     ${runningBanner}
     <div class="insp-grid">
-      <div class="insp-card">
-        <div class="row wrap" style="margin-bottom:8px">
+      <div class="insp-card insp-exec-list-card">
+        <div class="row wrap" style="margin-bottom:8px;gap:6px">
           <div class="insp-caps" style="margin:0">Server event sequence (${events.length})</div>
           ${pill(trace.status || "running", statusPillClass(trace.status))}
+          ${renderFollowButton(view)}
         </div>
-        <div class="insp-ev-list">${evRows}</div>
+        <div class="insp-ev-list" role="listbox" aria-label="Server event sequence" data-exec-key="${esc(key)}">${evRows}</div>
+        <p class="sub exec-hint">Click an event, or focus the list and use ↑ / ↓ (Home / End) to step through it.</p>
       </div>
-      <div class="insp-card">
-        <div class="insp-caps">Selected event details</div>
-        ${detailHtml}
+      <div class="insp-card insp-exec-detail" data-exec-detail>
+        ${renderDetailNav(events, activeEv)}
+        <div class="exec-detail-body">${renderEventDetailBody(trace, activeEv)}</div>
       </div>
     </div>
   `;
+}
+
+// ---------------------------------------------------------------------------
+// WB-24: Execution list view state, narrow patching and navigation
+// ---------------------------------------------------------------------------
+
+const _execViews = new Map();
+const EXEC_VIEW_MAX = 64;
+let _ignoreListScrollUntil = 0;
+const _wiredContainers = new WeakSet();
+const _bodyScrollByTab = new Map();
+let _lastRenderedTab = null;
+
+function execKey(state, trace) {
+  return `${state.liveSession?.conversationId || "none"}|${trace?.request_id || "none"}`;
+}
+
+function getExecView(key, trace) {
+  let view = _execViews.get(key);
+  if (!view) {
+    view = createExecutionView(trace);
+    _execViews.set(key, view);
+    while (_execViews.size > EXEC_VIEW_MAX) {
+      _execViews.delete(_execViews.keys().next().value);
+    }
+  }
+  return view;
+}
+
+/** Discard all per-question browser view state (conversation clear, revoke, source change). */
+export function resetExecutionViewState() {
+  _execViews.clear();
+  _bodyScrollByTab.clear();
+  _lastRenderedTab = null;
+}
+
+/** Read-only copy of a view (used by browser checks and tests). */
+export function peekExecutionView(key) {
+  const v = _execViews.get(key);
+  return v ? { ...v } : null;
+}
+
+function eventBadgeClass(type) {
+  return type.includes("rejected") || type.includes("failed")
+    ? "pill-warn"
+    : type.includes("completed") || type === "evidence_recorded"
+      ? "pill-resolved"
+      : type.includes("stop") || type.includes("partial") || type.includes("adjustment")
+        ? "pill-implicit"
+        : "pill-unavail";
+}
+
+function renderEventRow(ev, isSel) {
+  const subtitle =
+    ev.payload?.summary ||
+    ev.payload?.error ||
+    ev.payload?.requested_model ||
+    ev.payload?.tool ||
+    ev.payload?.executed_case ||
+    ev.payload?.status ||
+    "";
+  return `<button type="button" role="option" class="insp-ev-btn ${isSel ? "on" : ""}" data-insp-event-seq="${ev.seq}" aria-selected="${isSel ? "true" : "false"}" tabindex="${isSel ? "0" : "-1"}" aria-label="Event ${ev.seq}: ${esc(ev.type)}">
+    <span class="mono">#${String(ev.seq).padStart(2, "0")}</span>
+    <span class="insp-ev-main"><b>${esc(ev.type)}</b>${subtitle ? `<small>${esc(String(subtitle).slice(0, 96))}</small>` : ""}</span>
+    ${pill(fmtDur(ev.elapsed_ms), eventBadgeClass(ev.type))}
+  </button>`;
+}
+
+function renderFollowButton(view) {
+  const newer = Number(view.newerCount || 0);
+  const label = view.follow
+    ? "Following latest"
+    : newer > 0
+      ? `Follow latest · ${newer} newer`
+      : "Follow latest";
+  return `<button type="button" class="exec-follow right ${view.follow ? "on" : ""} ${newer > 0 && !view.follow ? "has-new" : ""}" data-exec-follow aria-pressed="${view.follow ? "true" : "false"}" title="When on, new events are selected and shown as they arrive. Scrolling back or choosing an event pauses it.">${esc(label)}</button>`;
+}
+
+function renderDetailNav(events, activeEv) {
+  const ord = eventOrdinal(events, activeEv?.seq);
+  return `<div class="row wrap exec-nav" style="gap:6px;margin-bottom:6px">
+    <div class="insp-caps" style="margin:0">Selected event details</div>
+    <div class="grow"></div>
+    <button type="button" class="exec-nav-btn" data-exec-nav="prev" aria-label="Previous event" ${ord.atStart ? "disabled" : ""}>‹ Previous</button>
+    <span class="exec-ordinal mono" aria-live="polite">${ord.total ? `${ord.position} of ${ord.total}` : "0 of 0"}</span>
+    <button type="button" class="exec-nav-btn" data-exec-nav="next" aria-label="Next event" ${ord.atEnd ? "disabled" : ""}>Next ›</button>
+  </div>`;
+}
+
+function renderIntentFacts(src) {
+  if (!src || src.intent == null) return "";
+  const basis =
+    src.intent_basis === "explicit_signal"
+      ? "explicit model signal"
+      : src.intent_basis === "inferred"
+        ? "inferred from wording (approximate)"
+        : "unknown";
+  return `<div class="insp-banner exec-intent"><b>Intent:</b> ${esc(src.intent)} · <b>basis:</b> ${esc(basis)} · <b>next action:</b> ${esc(src.next_action || "unknown")}${src.intent_signal_status ? ` · <b>signal:</b> ${esc(src.intent_signal_status)}` : ""}</div>`;
+}
+
+function renderEventDetailBody(trace, activeEv) {
+  if (!activeEv) return '<p class="sub">Select an event to inspect its sanitized server payload.</p>';
+  const events = Array.isArray(trace.events) ? trace.events : [];
+  const attemptByIdx = new Map();
+  for (const inv of trace.invocations || []) {
+    for (const att of inv.tool_attempts || []) attemptByIdx.set(att.attempt_index, att);
+  }
+  const att = activeEv.attempt_index != null ? attemptByIdx.get(activeEv.attempt_index) : null;
+  let recBlock = "";
+  if (att?.recovery) {
+    const targetEv =
+      att.recovery.by_attempt_index != null
+        ? events.find(
+            (e) => e.attempt_index === att.recovery.by_attempt_index && e.type === "tool_completed",
+          )
+        : null;
+    recBlock = `<div class="act-recovery ${esc(att.recovery.status || "unresolved")}" style="margin:8px 0">
+      ${esc(att.recovery.summary || "")}
+      ${
+        targetEv
+          ? `<div style="margin-top:6px"><button type="button" class="link" data-insp-event-seq="${targetEv.seq}" data-exec-jump>View follow-up event #${targetEv.seq} →</button></div>`
+          : ""
+      }
+    </div>`;
+  }
+  const calcBtn = activeEv.calculation_id
+    ? `<div style="margin-top:8px"><button type="button" class="link" data-action="open-method" data-calc-id="${esc(activeEv.calculation_id)}">Show calculation ${esc(activeEv.calculation_id)} ↗</button></div>`
+    : "";
+  const intentHtml = activeEv.type.startsWith("question_") ? renderIntentFacts(activeEv.payload) : "";
+  return `
+    <div class="row wrap" style="gap:6px;margin-bottom:6px">
+      <b>#${activeEv.seq} · ${esc(activeEv.type)}</b>
+      ${pill(activeEv.ts_utc || "", "pill-unavail")}
+      <span class="sub right">${esc(fmtDur(activeEv.elapsed_ms))}</span>
+    </div>
+    ${activeEv.invocation_index ? `<div class="sub">Invocation #${activeEv.invocation_index}${activeEv.attempt_index ? ` · Tool attempt #${activeEv.attempt_index}` : ""}</div>` : ""}
+    ${intentHtml}
+    ${recBlock}
+    ${calcBtn}
+    ${fmtJsonBlock(activeEv.payload || {})}
+  `;
+}
+
+function setListScrollTop(list, top) {
+  _ignoreListScrollUntil = (typeof performance !== "undefined" ? performance.now() : Date.now()) + 200;
+  list.scrollTop = top;
+}
+
+function revealRowMinimal(list, row) {
+  if (!list || !row) return;
+  const target = minimalRevealScrollTop({
+    rowTop: row.offsetTop,
+    rowBottom: row.offsetTop + row.offsetHeight,
+    viewTop: list.scrollTop,
+    viewHeight: list.clientHeight,
+  });
+  if (target != null) setListScrollTop(list, target);
+}
+
+function maxSeqInList(list) {
+  const rows = list ? list.querySelectorAll("[data-insp-event-seq]") : [];
+  return rows.length ? Number(rows[rows.length - 1].getAttribute("data-insp-event-seq")) : 0;
+}
+
+function describeFocus(container) {
+  const el = typeof document !== "undefined" ? document.activeElement : null;
+  if (!el || typeof container.contains !== "function" || !container.contains(el)) return null;
+  const attrs = [
+    "data-insp-event-seq",
+    "data-exec-nav",
+    "data-exec-follow",
+    "data-insp-tab",
+    "data-insp-action",
+    "data-prof-action",
+    "data-insp-select-q",
+  ];
+  for (const a of attrs) {
+    if (el.hasAttribute(a)) {
+      const v = el.getAttribute(a);
+      const list = el.closest(".insp-ev-list");
+      return {
+        attr: a,
+        value: v,
+        inList: Boolean(list),
+        execKey: list ? list.getAttribute("data-exec-key") : null,
+      };
+    }
+  }
+  return null;
+}
+
+function restoreFocus(container, desc) {
+  if (!desc || typeof container.querySelector !== "function") return;
+  let sel = `[${desc.attr}${desc.value ? `="${desc.value}"` : ""}]`;
+  if (desc.attr === "data-insp-event-seq") sel = `${desc.inList ? ".insp-ev-list " : ""}${sel}`;
+  if (desc.inList) {
+    // A row's seq is only meaningful within its own question: when the list now shows
+    // another question (or conversation), keep focus in the list on its selected row
+    // instead of an unrelated row that happens to share the sequence number.
+    const list = container.querySelector(".insp-ev-list[data-exec-key]");
+    if (!list) return;
+    if (list.getAttribute("data-exec-key") !== desc.execKey) {
+      list.querySelector(".insp-ev-btn.on")?.focus({ preventScroll: true });
+      return;
+    }
+  }
+  const el = container.querySelector(sel);
+  if (el && !el.disabled && typeof el.focus === "function") el.focus({ preventScroll: true });
+}
+
+function captureExecutionDom(container) {
+  if (container.hidden || typeof container.querySelector !== "function") return;
+  const body = container.querySelector(".insp-body");
+  if (body && _lastRenderedTab) _bodyScrollByTab.set(_lastRenderedTab, body.scrollTop);
+  const list = container.querySelector(".insp-ev-list[data-exec-key]");
+  if (!list || list.offsetParent === null) return;
+  const view = _execViews.get(list.getAttribute("data-exec-key"));
+  if (!view) return;
+  updateAnchor(list, view);
+}
+
+function updateAnchor(list, view) {
+  view.scrollTop = list.scrollTop;
+  const rows = list.querySelectorAll("[data-insp-event-seq]");
+  for (const row of rows) {
+    if (row.offsetTop + row.offsetHeight > list.scrollTop + 0.5) {
+      view.anchorSeq = Number(row.getAttribute("data-insp-event-seq"));
+      view.anchorOffset = row.offsetTop - list.scrollTop;
+      return;
+    }
+  }
+}
+
+function restoreExecutionDom(container, tab) {
+  _lastRenderedTab = tab;
+  if (typeof container.querySelector !== "function") return; // non-DOM render targets
+  const body = container.querySelector(".insp-body");
+  if (body && _bodyScrollByTab.has(tab)) {
+    body.scrollTop = _bodyScrollByTab.get(tab);
+  }
+  const list = container.querySelector(".insp-ev-list[data-exec-key]");
+  if (!list) return;
+  const view = _execViews.get(list.getAttribute("data-exec-key"));
+  if (!view) return;
+  const anchorRow =
+    view.anchorSeq != null
+      ? list.querySelector(`[data-insp-event-seq="${view.anchorSeq}"]`)
+      : null;
+  if (anchorRow) setListScrollTop(list, Math.max(0, anchorRow.offsetTop - view.anchorOffset));
+  else setListScrollTop(list, view.scrollTop || 0);
+  if (view.pendingReveal) {
+    revealRowMinimal(list, list.querySelector(`[data-insp-event-seq="${view.selectedSeq}"]`));
+    view.pendingReveal = false;
+  }
+  updateAnchor(list, view);
+}
+
+/**
+ * Update selection, details, navigation and follow state in place without rebuilding the
+ * list, keeping the list's on-screen position fixed (WB-24).
+ */
+function patchExecutionSelection(container, state, key, { reveal = true, focusRow = false } = {}) {
+  const list = container.querySelector(".insp-ev-list[data-exec-key]");
+  if (!list || list.getAttribute("data-exec-key") !== key) return false;
+  const traces = Array.isArray(state.liveSession?.traces) ? state.liveSession.traces : [];
+  const trace = selectActiveTrace(traces, state.inspector?.selectedRequestId);
+  if (!trace || execKey(state, trace) !== key) return false; // stale callback guard
+  const events = Array.isArray(trace.events) ? trace.events : [];
+  const view = reconcileExecutionView(getExecView(key, trace), events);
+  _execViews.set(key, view);
+  const activeEv = events.find((e) => e.seq === view.selectedSeq) || null;
+
+  const body = container.querySelector(".insp-body");
+  const listTopBefore = list.getBoundingClientRect().top;
+
+  for (const row of list.querySelectorAll("[data-insp-event-seq]")) {
+    const on = Number(row.getAttribute("data-insp-event-seq")) === view.selectedSeq;
+    row.classList.toggle("on", on);
+    row.setAttribute("aria-selected", on ? "true" : "false");
+    row.setAttribute("tabindex", on ? "0" : "-1");
+  }
+  const detail = container.querySelector("[data-exec-detail]");
+  if (detail) {
+    const prevH = detail.offsetHeight;
+    const ord = eventOrdinal(events, activeEv?.seq);
+    const prevBtn = detail.querySelector('[data-exec-nav="prev"]');
+    const nextBtn = detail.querySelector('[data-exec-nav="next"]');
+    const ordEl = detail.querySelector(".exec-ordinal");
+    if (prevBtn) prevBtn.disabled = ord.atStart;
+    if (nextBtn) nextBtn.disabled = ord.atEnd;
+    if (ordEl) ordEl.textContent = ord.total ? `${ord.position} of ${ord.total}` : "0 of 0";
+    const bodyEl = detail.querySelector(".exec-detail-body");
+    if (bodyEl) bodyEl.innerHTML = renderEventDetailBody(trace, activeEv);
+    // A shorter detail pane must never pull the list upward (body scroll clamping).
+    if (detail.offsetHeight < prevH) detail.style.minHeight = `${prevH}px`;
+  }
+  const followBtn = container.querySelector("[data-exec-follow]");
+  if (followBtn) followBtn.outerHTML = renderFollowButton(view);
+
+  const listTopAfter = list.getBoundingClientRect().top;
+  if (body && Math.abs(listTopAfter - listTopBefore) >= 0.5) {
+    body.scrollTop += listTopAfter - listTopBefore;
+  }
+  const row = list.querySelector(`[data-insp-event-seq="${view.selectedSeq}"]`);
+  if (reveal) revealRowMinimal(list, row);
+  if (focusRow && row) row.focus({ preventScroll: true });
+  updateAnchor(list, view);
+  return true;
+}
+
+function currentExecContext(container, getState) {
+  const list = container.querySelector(".insp-ev-list[data-exec-key]");
+  if (!list) return null;
+  const key = list.getAttribute("data-exec-key");
+  const state = getState();
+  const traces = Array.isArray(state.liveSession?.traces) ? state.liveSession.traces : [];
+  const trace = selectActiveTrace(traces, state.inspector?.selectedRequestId);
+  if (!trace || execKey(state, trace) !== key) return null;
+  return { list, key, state, trace, events: Array.isArray(trace.events) ? trace.events : [] };
+}
+
+function pauseFollow(view, events) {
+  if (!view.follow) return;
+  view.follow = false;
+  view.seenMaxSeq = events.length ? events[events.length - 1].seq : 0;
+}
+
+/**
+ * Wire Execution-tab interactions once on the Inspector container: event selection,
+ * Previous/Next, scoped arrow keys, recovery jumps, Follow latest, and pause-on-scroll.
+ * Returns true when it handled a click (so other delegated handlers can skip it).
+ */
+export function wireExecutionNavigation(container, getState) {
+  if (!container || _wiredContainers.has(container)) return;
+  _wiredContainers.add(container);
+
+  const select = (ctx, seq, opts) => {
+    const view = getExecView(ctx.key, ctx.trace);
+    if (seq == null) return;
+    view.selectedSeq = seq;
+    const maxSeq = ctx.events.length ? ctx.events[ctx.events.length - 1].seq : 0;
+    if (seq !== maxSeq) pauseFollow(view, ctx.events);
+    patchExecutionSelection(container, ctx.state, ctx.key, opts);
+  };
+
+  container.addEventListener("click", (e) => {
+    const ctx = currentExecContext(container, getState);
+    if (!ctx) return;
+    const followBtn = e.target.closest("[data-exec-follow]");
+    if (followBtn) {
+      const view = getExecView(ctx.key, ctx.trace);
+      if (view.follow) {
+        pauseFollow(view, ctx.events);
+        patchExecutionSelection(container, ctx.state, ctx.key, { reveal: false });
+      } else {
+        view.follow = true;
+        view.selectedSeq = ctx.events.length ? ctx.events[ctx.events.length - 1].seq : null;
+        patchExecutionSelection(container, ctx.state, ctx.key, { reveal: true });
+      }
+      container.querySelector("[data-exec-follow]")?.focus({ preventScroll: true });
+      return;
+    }
+    const navBtn = e.target.closest("[data-exec-nav]");
+    if (navBtn) {
+      const view = getExecView(ctx.key, ctx.trace);
+      const dir = navBtn.getAttribute("data-exec-nav") === "prev" ? -1 : 1;
+      const which = navBtn.getAttribute("data-exec-nav");
+      select(ctx, neighborSeq(ctx.events, view.selectedSeq, dir), { reveal: true });
+      const again = container.querySelector(`[data-exec-nav="${which}"]`);
+      if (again && !again.disabled) again.focus({ preventScroll: true });
+      else container.querySelector(".insp-ev-list .insp-ev-btn.on")?.focus({ preventScroll: true });
+      return;
+    }
+    const seqEl = e.target.closest("[data-insp-event-seq]");
+    if (seqEl) {
+      const seq = Number(seqEl.getAttribute("data-insp-event-seq"));
+      const fromList = Boolean(seqEl.closest(".insp-ev-list"));
+      select(ctx, seq, { reveal: true, focusRow: !fromList });
+      if (fromList) seqEl.focus({ preventScroll: true });
+    }
+  });
+
+  container.addEventListener("keydown", (e) => {
+    if (!e.target.closest || !e.target.closest(".insp-ev-list")) return;
+    const keys = { ArrowUp: -1, ArrowDown: 1, Home: -Infinity, End: Infinity };
+    if (!(e.key in keys) || e.altKey || e.ctrlKey || e.metaKey) return;
+    const ctx = currentExecContext(container, getState);
+    if (!ctx || !ctx.events.length) return;
+    e.preventDefault();
+    const view = getExecView(ctx.key, ctx.trace);
+    let seq;
+    if (e.key === "Home") seq = ctx.events[0].seq;
+    else if (e.key === "End") seq = ctx.events[ctx.events.length - 1].seq;
+    else seq = neighborSeq(ctx.events, view.selectedSeq, keys[e.key]);
+    select(ctx, seq, { reveal: true, focusRow: true });
+  });
+
+  container.addEventListener(
+    "scroll",
+    (e) => {
+      const list = e.target;
+      if (!(list instanceof Element) || !list.matches(".insp-ev-list[data-exec-key]")) return;
+      const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+      const view = _execViews.get(list.getAttribute("data-exec-key"));
+      if (!view) return;
+      const prevTop = view.scrollTop || 0;
+      updateAnchor(list, view);
+      if (now < _ignoreListScrollUntil) return; // programmatic restore/reveal
+      const atBottom = list.scrollHeight - (list.scrollTop + list.clientHeight) < 2;
+      if (view.follow && list.scrollTop < prevTop - 1 && !atBottom) {
+        view.follow = false;
+        view.seenMaxSeq = maxSeqInList(list);
+        view.newerCount = 0;
+        const btn = container.querySelector("[data-exec-follow]");
+        if (btn) btn.outerHTML = renderFollowButton(view);
+      }
+    },
+    true,
+  );
 }
 
 function renderContextCategoryTable(ctx) {
@@ -354,6 +739,15 @@ function renderContextCategoryTable(ctx) {
   `;
 }
 
+function describeToolPayloadPolicy(proj) {
+  if (!proj) return "";
+  const ptp = proj.prior_tool_payloads;
+  if (ptp && typeof ptp === "object") {
+    return `Prior raw tool payloads: requested ${ptp.requested ? "on (unavailable)" : "off"} · effective excluded`;
+  }
+  return `Prior raw tool payloads: requested ${proj.retain_prior_tool_payloads ? "on" : "off"} · effective not recorded (record predates 2C.0.2)`;
+}
+
 function renderContextTab(state, trace) {
   const preview = state.inspector?.contextPreview || null;
   const plannedProj = preview?.history_projection || null;
@@ -361,7 +755,8 @@ function renderContextTab(state, trace) {
 
   const plannedHtml = preview
     ? `
-      <div class="insp-kv"><span>Policy for next send</span><b>${esc(plannedProj?.history_mode || "full")}${plannedProj?.requested_recent_exchanges ? ` (last ${plannedProj.requested_recent_exchanges})` : ""} · prior tool payloads ${plannedProj?.retain_prior_tool_payloads ? "included" : "excluded"}</b></div>
+      <div class="insp-kv"><span>Policy for next send</span><b>${esc(plannedProj?.history_mode || "full")}${plannedProj?.requested_recent_exchanges ? ` (last ${plannedProj.requested_recent_exchanges})` : ""} · ${esc(describeToolPayloadPolicy(plannedProj))}</b></div>
+      <p class="sub" style="margin:4px 0 2px">${esc(plannedProj?.policy_note || HISTORY_TOOL_PAYLOAD_NOTE)}</p>
       <div class="insp-kv"><span>Planned history</span><b>${plannedProj?.included_count || 0} included · ${plannedProj?.excluded_count || 0} excluded</b></div>
       <div class="insp-kv"><span>Staged explicit references</span><b>${
         (preview.attached_objects || []).length
@@ -394,6 +789,7 @@ function renderContextTab(state, trace) {
               ? `: ${proj.excluded_questions.map((e) => `Q${e.order} [${esc(e.reason)}]`).join(", ")}`
               : ""
           }.
+          <div class="sub" style="margin-top:4px">${esc(describeToolPayloadPolicy(proj))}${proj.policy_note ? ` · ${esc(proj.policy_note)}` : ""}</div>
         </div>`
       : "";
     const invBlocks = (trace.invocations || [])
@@ -697,10 +1093,11 @@ function renderProfilesTab(state) {
         .map((p) => {
           const isSel = draft.profile_id === p.profile_id;
           const isAct = activeProf && activeProf.profile_id === p.profile_id && !activeProf.ad_hoc;
+          const blocked = p.support && p.support.activatable === false;
           return `<button type="button" class="insp-ev-btn ${isSel ? "on" : ""}" data-prof-select="${esc(p.profile_id)}">
             <span class="mono">◇</span>
-            <span class="insp-ev-main"><b>${esc(p.name)}</b><small class="mono">${esc(p.settings?.model || "")}</small></span>
-            ${pill(`v${p.revision}${isAct ? " · active" : ""}`, isAct ? "pill-resolved" : "pill-unavail")}
+            <span class="insp-ev-main"><b>${esc(p.name)}</b><small class="mono">${esc(p.settings?.model || "")}</small>${blocked ? '<small class="warn-text">Needs correction before activation</small>' : ""}</span>
+            ${pill(`v${p.revision}${isAct ? " · active" : ""}`, blocked ? "pill-warn" : isAct ? "pill-resolved" : "pill-unavail")}
           </button>`;
         })
         .join("")
@@ -793,9 +1190,20 @@ function renderProfilesTab(state) {
             <input type="number" step="0.01" min="0.01" name="advisory_cost_warning_usd" value="${esc(String(draft.advisory_cost_warning_usd ?? ""))}" placeholder="None (informational only)" ${busy ? "disabled" : ""}>
           </label>
           <label style="display:flex;align-items:center;gap:8px;margin-top:6px">
-            <input type="checkbox" name="retain_prior_tool_payloads" style="width:auto;margin:0" ${draft.retain_prior_tool_payloads ? "checked" : ""} ${busy ? "disabled" : ""}>
-            <span>Retain prior raw tool payloads in history (default off: text + SI summaries)</span>
+            <input type="checkbox" name="retain_prior_tool_payloads" style="width:auto;margin:0" ${draft.retain_prior_tool_payloads ? "checked" : ""} disabled aria-describedby="retain-note">
+            <span>Retain earlier raw tool payloads in history · <b>unavailable</b></span>
           </label>
+          <p class="sub" id="retain-note" style="margin:2px 0 4px">${esc(HISTORY_TOOL_PAYLOAD_NOTE)} Tool requests and results are sent only within the question that produced them.${(draft.history_mode || "full") === "current_only" ? " With Current question only, no earlier exchanges are sent at all." : ""}</p>
+          ${
+            draft.retain_prior_tool_payloads
+              ? `<div class="insp-banner warn" role="status"><b>Requested on / unavailable.</b> This ${draft.profile_id ? `saved revision (v${draft.revision || 1})` : "draft"} asks to retain earlier raw tool payloads, which ThermalFEA never sends. It stays readable and unchanged on disk, but cannot be activated until corrected.
+                  <div class="row wrap" style="gap:6px;margin-top:6px">
+                    <button type="button" data-prof-action="retain-off" ${busy ? "disabled" : ""}>Turn off in this draft</button>
+                    ${draft.profile_id ? `<button type="button" data-prof-action="clone-retain-off" ${busy ? "disabled" : ""}>Clone with it off</button>` : ""}
+                  </div>
+                </div>`
+              : ""
+          }
           <div class="row wrap" style="gap:6px;margin-top:10px">
             <button type="button" data-prof-action="save" ${busy ? "disabled" : ""}>Save profile</button>
             <button type="button" class="p" data-prof-action="review-apply" ${busy ? "disabled" : ""}>Review &amp; apply…</button>
@@ -896,6 +1304,8 @@ export function renderAgentInspector(container, state) {
     ? `<span class="mono insp-model-pill" title="${esc(activeProf.settings.model)}">${esc(activeProf.settings.model)}</span>`
     : '<span class="sub">No active model</span>';
 
+  const focusDesc = describeFocus(container);
+  captureExecutionDom(container);
   container.innerHTML = `
     <div class="insp-bar row wrap">
       <strong style="font-size:16px">Agent Inspector</strong>
@@ -911,4 +1321,6 @@ export function renderAgentInspector(container, state) {
     <nav class="insp-nav" role="tablist" aria-label="Agent Inspector tabs">${tabBar}</nav>
     <div class="insp-body scroll">${bodyHtml}</div>
   `;
+  restoreExecutionDom(container, tab);
+  restoreFocus(container, focusDesc);
 }

@@ -15,7 +15,12 @@ import {
   undoDemoChange,
   updateDraftConductance,
 } from "./assistant_demo.js";
-import { renderAgentInspector } from "./inspector.js";
+import {
+  renderAgentInspector,
+  resetExecutionViewState,
+  wireExecutionNavigation,
+} from "./inspector.js";
+import { loadLocalMathRenderer } from "./math.js";
 import {
   buildActivityModalContent,
   buildExamplesModalContent,
@@ -264,6 +269,7 @@ function applyConversationReset(
 ) {
   _liveEpoch += 1;
   stopLiveEventPoll();
+  resetExecutionViewState();
   if (_liveAbort) {
     _liveAbort.abort();
     _liveAbort = null;
@@ -340,6 +346,7 @@ async function handleLiveAuthorize(dom) {
     fresh.model = data.model || "";
     fresh.isFixture = Boolean(data.is_fixture);
     fresh.status = "ready";
+    resetExecutionViewState();
     store.setState((cur) => ({
       liveSession: fresh,
       inspector: {
@@ -995,6 +1002,9 @@ async function handleLiveSend(dom) {
         text: replyText,
         calculations: returnedCalcs,
         hasNewCalculation,
+        intent: data.intent || null,
+        intentBasis: data.intent_basis || null,
+        nextAction: data.next_action || null,
         trace: data.trace || null,
       },
     ];
@@ -1696,6 +1706,7 @@ function wireEvents(dom) {
 
   // Agent Inspector delegated interactions
   if (dom.agentInspector) {
+    wireExecutionNavigation(dom.agentInspector, () => store.getState());
     dom.agentInspector.addEventListener("change", (e) => {
       const qSel = e.target.closest("[data-insp-select-q]");
       if (qSel) {
@@ -1718,12 +1729,9 @@ function wireEvents(dom) {
         if (tab === "Context") refreshContextPreview(dom);
         return;
       }
-      const evBtn = e.target.closest("[data-insp-event-seq]");
-      if (evBtn) {
-        const seq = Number(evBtn.getAttribute("data-insp-event-seq"));
-        store.setState((cur) => ({
-          inspector: { ...cur.inspector, selectedEventSeq: seq },
-        }));
+      // Execution event selection, Previous/Next, Follow latest and recovery jumps are
+      // handled in place by wireExecutionNavigation (WB-24) without a full re-render.
+      if (e.target.closest("[data-insp-event-seq], [data-exec-nav], [data-exec-follow]")) {
         return;
       }
       const methodBtn = e.target.closest('[data-action="open-method"]');
@@ -1835,6 +1843,46 @@ function wireEvents(dom) {
       }
       const formVal = readProfileForm(dom.agentInspector);
       if (!formVal) return;
+      if (profAct === "retain-off") {
+        // WB-23: deliberate, visible correction in the draft only; nothing on disk changes
+        // until the engineer saves (new revision) and then reviews & applies it.
+        store.setState((cur) => ({
+          inspector: {
+            ...cur.inspector,
+            profileDraft: {
+              ...(cur.inspector.profileDraft || {}),
+              ...formVal.settings,
+              name: formVal.name,
+              retain_prior_tool_payloads: false,
+            },
+            profileMessage: formVal.profile_id
+              ? `Turned off in the draft only. Click Save profile to create v${Number(formVal.revision || 1) + 1}; v${formVal.revision || 1} stays unchanged on disk. Then Review & apply.`
+              : "Turned off in the draft. Review & apply when ready.",
+            profileError: false,
+          },
+        }));
+        return;
+      }
+      if (profAct === "clone-retain-off" && formVal.profile_id) {
+        const { ok, data } = await postLiveApi("/api/live/profiles/save", {
+          action: "duplicate",
+          profile_id: formVal.profile_id,
+          settings: { ...formVal.settings, retain_prior_tool_payloads: false },
+        });
+        await fetchLiveStatus();
+        store.setState((cur) => ({
+          inspector: {
+            ...cur.inspector,
+            profileDraft:
+              ok && data?.profile ? makeDraftFromProfile(data.profile) : cur.inspector.profileDraft,
+            profileMessage: ok
+              ? `Cloned as "${data.profile.name}" v1 with earlier raw tool payloads off. The original revision is unchanged. Review & apply when ready.`
+              : data?.error || "Could not clone profile.",
+            profileError: !ok,
+          },
+        }));
+        return;
+      }
       if (profAct === "save") {
         const payload = {
           action: "save",
@@ -2464,6 +2512,13 @@ async function init() {
   const dom = collectDom();
   store.subscribe((state) => renderAll(dom, state));
   wireEvents(dom);
+
+  // WB-26: load the vendored local math renderer; replies render as escaped source until it
+  // is ready (or permanently, with a discreet marker, if it cannot load).
+  loadLocalMathRenderer().finally(() => {
+    resetPanelRenderCache();
+    store.setState((s) => ({ feedVersion: Number(s.feedVersion || 0) + 1 }));
+  });
 
   const [{ samples, defaultSample }] = await Promise.all([
     fetchSamples(),
