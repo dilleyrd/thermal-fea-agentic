@@ -13,6 +13,7 @@ from collections.abc import Callable
 from typing import Any
 
 from .record import digest
+from .workbench_tools import ToolCatalog, ToolResult, ToolSpec
 
 MIN_CONDUCTANCE_W_M2K = 1e-3
 MAX_CONDUCTANCE_W_M2K = 1e6
@@ -841,3 +842,52 @@ def run_read_only_tool(
         return ok, payload, None, summary
 
     return _compare_joint_tool(wall, arguments, calc_id_factory)
+
+
+# ---------------------------------------------------------------------------
+# Registry entries for the two historical wall tools (2C.1). The catalog snapshot is the
+# unchanged ``build_tool_catalog_snapshot()`` so the historical catalog identity holds.
+# ---------------------------------------------------------------------------
+
+
+def _wall_executor(name: str) -> Callable[[Any, Any, Callable[[], str]], ToolResult]:
+    def _run(ctx: Any, arguments: Any, calc_id_factory: Callable[[], str]) -> ToolResult:
+        ok, payload, ev, summary = run_read_only_tool(
+            ctx.snapshot, ctx.wall, name, arguments, calc_id_factory=calc_id_factory
+        )
+        return ToolResult(ok=ok, payload=payload, summary=summary, evidence=ev)
+
+    return _run
+
+
+def _inspect_wall_target(args: Any) -> str:
+    return str(args.get("object_id") or "wall summary")
+
+
+def _compare_joint_target(args: Any) -> str:
+    h_arg = args.get("h_W_m2K")
+    return f"h = {h_arg} W/(m²·K)" if h_arg is not None else "source baseline"
+
+
+def wall_tool_catalog() -> ToolCatalog:
+    """Frozen two-tool catalog for the built-in sample walls (historical identity)."""
+    by_name = {item["function"]["name"]: item for item in TOOL_SCHEMAS}
+    specs = [
+        ToolSpec(
+            name="inspect_wall",
+            definition=copy.deepcopy(by_name["inspect_wall"]),
+            version=TOOL_CATALOG_SCHEMA_VERSION,
+            execute=_wall_executor("inspect_wall"),
+            target_desc=_inspect_wall_target,
+            defaults={"object_id": None},
+        ),
+        ToolSpec(
+            name="compare_joint",
+            definition=copy.deepcopy(by_name["compare_joint"]),
+            version=TOOL_CATALOG_SCHEMA_VERSION,
+            execute=_wall_executor("compare_joint"),
+            target_desc=_compare_joint_target,
+            defaults={"h_W_m2K": None, "joint_id": None, "basis_note": None},
+        ),
+    ]
+    return ToolCatalog(specs=tuple(specs), snapshot=build_tool_catalog_snapshot())

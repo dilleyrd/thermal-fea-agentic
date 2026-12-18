@@ -10,6 +10,7 @@ from __future__ import annotations
 import copy
 import json
 import math
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -151,6 +152,8 @@ class QuestionRecord:
     invocations: list[dict[str, Any]] = field(default_factory=list)
     attempts: list[dict[str, Any]] = field(default_factory=list)
     calculations: list[dict[str, Any]] = field(default_factory=list)
+    #: Immutable read-only inspection records (2C.1 general tools), separate from calculations.
+    inspections: list[dict[str, Any]] = field(default_factory=list)
     activity: list[dict[str, Any]] = field(default_factory=list)
     context_records: list[dict[str, Any]] = field(default_factory=list)
     history_projection: dict[str, Any] | None = None
@@ -230,6 +233,8 @@ class ConversationState:
     next_question_order: int = 1
     next_calc_seq: int = 1
     next_conv_event_seq: int = 1
+    #: Frozen :class:`~thermalfea.study.workbench_source.SourceContext` (2C.1).
+    source_context: Any = None
 
     def record_used_profile(self, profile_snapshot: dict[str, Any]) -> None:
         key = (
@@ -274,9 +279,13 @@ def validate_references(
     *,
     attached_object_id: Any = None,
     attached_object_ids: Any = None,
+    summarizer: Callable[[str], dict[str, Any] | None] | None = None,
+    source_identity: str | None = None,
 ) -> tuple[bool, list[str], list[dict[str, Any]], str, str]:
     """Validate ordered explicit references against the authorized snapshot (AD-09, AD-10, C09).
 
+    ``summarizer`` (2C.1) supplies the permitted per-source summary (default: the wall
+    summary); ``source_identity`` overrides the identity recorded on each summary.
     Returns ``(ok, ordered_ids, frozen_summaries, error_code, error_message)``.
     Rejects the entire send if any reference is ambiguous, duplicated, stale, foreign,
     unsupported, or exceeds size limits.
@@ -329,7 +338,11 @@ def validate_references(
     summaries: list[dict[str, Any]] = []
     rev = (snapshot.get("study") or {}).get("revision")
     src = (snapshot.get("meta") or {}).get("source") or {}
-    source_id = str(src.get("sample_key") or src.get("label") or "wall")
+    source_id = (
+        source_identity
+        if source_identity is not None
+        else str(src.get("sample_key") or src.get("label") or "wall")
+    )
 
     for raw in raw_ids:
         if not isinstance(raw, str) or not raw.strip():
@@ -350,7 +363,9 @@ def validate_references(
                 f"Duplicate explicit reference {oid!r}. Remove the duplicate and resend.",
             )
         seen.add(oid)
-        summary = summarize_attached_object(snapshot, oid)
+        summary = (
+            summarizer(oid) if summarizer is not None else summarize_attached_object(snapshot, oid)
+        )
         if summary is None:
             return (
                 False,

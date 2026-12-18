@@ -28,19 +28,16 @@ from .openrouter_adapter import (
     DEFAULT_TIMEOUT_S,
     HttpTransport,
     OpenRouterConfig,
-    OpenRouterError,
-    chat_completion,
     stdlib_https_transport,
 )
-from .record import canonical, new_id
+from .record import new_id
 from .workbench_analytical import (
-    ALLOWED_TOOLS,
-    TOOL_SCHEMAS,
-    build_tool_catalog_snapshot,
     extract_wall_model,
     is_live_eligible_snapshot,
-    run_read_only_tool,
+    summarize_attached_object,
+    wall_tool_catalog,
 )
+from .workbench_ask import AskRun, _intent_view
 from .workbench_events import (
     ConversationState,
     QuestionRecord,
@@ -59,9 +56,6 @@ from .workbench_fixture import (
 )
 from .workbench_intent import (
     INTENT_MARKER_RULE,
-    classify_completed_reply,
-    not_evaluated_intent,
-    parse_intent_signal,
 )
 from .workbench_profiles import (
     DEFAULT_PROFILE_MAX_OUTPUT_TOKENS,
@@ -74,15 +68,13 @@ from .workbench_profiles import (
     ProfileValidationError,
     UnsupportedSettingError,
     build_profile_snapshot,
-    classify_model_identity,
     unsupported_settings,
     validate_profile_settings,
 )
+from .workbench_source import SourceContext
 from .workbench_trace import (
-    build_sanitized_tool_attempt,
     estimate_input_context,
     link_rejections_and_recoveries,
-    redact_text,
     summarize_question_trace,
     utc_now_iso,
 )
@@ -142,6 +134,38 @@ class CachedSnapshot:
     build_id: str
     revision: int | None
     created_at: float
+    source: SourceContext | None = None
+
+
+_WALL_CATALOG = wall_tool_catalog()
+
+
+def make_wall_source(snapshot: dict[str, Any], wall: dict[str, Any]) -> SourceContext:
+    """Frozen source context for a built-in sample wall (historical prompt and catalog)."""
+    rev = wall.get("source_revision")
+    rev_tag = f"r{rev}" if rev is not None else "baseline"
+    header = (
+        f"Active wall: {wall['model_name']} (sample={wall['sample_key']}, source={rev_tag})."
+    )
+    src = (snapshot.get("meta") or {}).get("source") or {}
+    study_rev = (snapshot.get("study") or {}).get("revision")
+    return SourceContext(
+        kind="sample_wall",
+        snapshot=snapshot,
+        catalog=_WALL_CATALOG,
+        system_prompt=WALL_SYSTEM_PROMPT,
+        instruction_id=_INSTRUCTION_ID,
+        sample_key=str(src.get("sample_key") or ""),
+        revision=(
+            int(study_rev)
+            if isinstance(study_rev, int) and not isinstance(study_rev, bool)
+            else None
+        ),
+        header=lambda: header,
+        summarize_reference=lambda oid: summarize_attached_object(snapshot, oid),
+        reference_source_identity=str(src.get("sample_key") or src.get("label") or "wall"),
+        wall=wall,
+    )
 
 
 class SnapshotCache:
@@ -173,6 +197,7 @@ class SnapshotCache:
         handle = secrets.token_urlsafe(18)
         eligible = is_live_eligible_snapshot(snapshot)
         wall = extract_wall_model(snapshot) if eligible else None
+        source = make_wall_source(snapshot, wall) if (eligible and wall is not None) else None
         meta = snapshot.get("meta") or {}
         src = meta.get("source") or {}
         rev = (snapshot.get("study") or {}).get("revision")
@@ -185,6 +210,7 @@ class SnapshotCache:
             build_id=str((snapshot.get("geometry") or {}).get("build_id") or ""),
             revision=int(rev) if isinstance(rev, int) and not isinstance(rev, bool) else None,
             created_at=now_ts,
+            source=source,
         )
         with self._lock:
             self._prune_locked(now_ts)
@@ -275,75 +301,6 @@ class SharedExecution:
     unknown_charge_reason: str = ""
 
 
-def _build_truncation_notice(
-    *,
-    max_output_tokens: int,
-    completion_tokens: int | None,
-    utilization_pct: float | None,
-    reasoning_tokens: int | None,
-    non_reasoning_tokens: int | None,
-    reasoning_effort: str | None,
-) -> str:
-    """Build an actionable diagnostic explanation when ``finish_reason == 'length'``."""
-    if completion_tokens is not None:
-        util_str = f" ({utilization_pct:.1f}%)" if utilization_pct is not None else ""
-        used_part = (
-            f"used {completion_tokens:,} of {max_output_tokens:,} max output tokens{util_str}"
-        )
-    else:
-        used_part = (
-            f"hit the {max_output_tokens:,} max output token limit "
-            "(completion token count unavailable)"
-        )
-
-    if reasoning_tokens is not None:
-        vis_part = (
-            f", {non_reasoning_tokens:,} non-reasoning"
-            if non_reasoning_tokens is not None
-            else ""
-        )
-        reason_part = f" including {reasoning_tokens:,} reasoning tokens{vis_part}"
-    else:
-        reason_part = " (reasoning-token usage not reported)"
-
-    effort_hint = (
-        f" or lower reasoning effort (currently {reasoning_effort!r})"
-        if reasoning_effort
-        else " or set a lower reasoning effort"
-    )
-    return (
-        f"Response truncated (finish_reason=length): {used_part}{reason_part}. "
-        f"Increase max output tokens (THERMALFEA_OPENROUTER_MAX_OUTPUT_TOKENS or Agent "
-        f"Inspector profile){effort_hint} (THERMALFEA_OPENROUTER_REASONING_EFFORT) for "
-        "longer explanations; completed calculations were preserved and no automatic "
-        "retry was attempted."
-    )
-
-
-def _intent_view(qrec: QuestionRecord) -> dict[str, Any]:
-    """Flat, additive intent/evidence fields shared by trace, response and export (WB-25)."""
-    rec = qrec.intent
-    if rec is None:
-        return {
-            "intent": None,
-            "intent_basis": None,
-            "next_action": None,
-            "evidence_generated": bool(qrec.calculations),
-            "clarification": qrec.clarification,
-        }
-    return {
-        "intent_schema": rec.get("intent_schema"),
-        "intent": rec["intent"],
-        "intent_basis": rec["intent_basis"],
-        "next_action": rec["next_action"],
-        "intent_signal": copy.deepcopy(rec.get("intent_signal")),
-        "intent_inference": copy.deepcopy(rec.get("intent_inference")),
-        "intent_consistency": rec.get("intent_consistency"),
-        "evidence_generated": bool(qrec.calculations),
-        "clarification": qrec.clarification,
-    }
-
-
 def _poll_state_token(trace: dict[str, Any], usage: dict[str, Any]) -> str:
     """Digest of everything a request-scoped poll reply would show (WB-30).
 
@@ -388,7 +345,6 @@ class LiveWorkbenchController:
             if profile_store is not None
             else ProfileStore(profile_store_path)
         )
-        self._tool_catalog = build_tool_catalog_snapshot()
 
         self._lock = threading.Lock()
         self._conv: ConversationState | None = None
@@ -645,7 +601,11 @@ class LiveWorkbenchController:
                 "profiles_state": prof_state,
                 "env_seed_defaults": self._env_seed_defaults(),
                 "transitions": copy.deepcopy(conv.transitions) if conv else [],
-                "tool_catalog": self._tool_catalog,
+                "tool_catalog": (
+                    conv.source_context.catalog.public_snapshot()
+                    if conv is not None and conv.source_context is not None
+                    else _WALL_CATALOG.public_snapshot()
+                ),
                 "usage": self._usage_summary_locked(),
                 "spending": self._spending_dict_locked(),
                 "csrf_token": csrf_token,
@@ -936,6 +896,7 @@ class LiveWorkbenchController:
                         consent_at_utc=conv.consent_at_utc,
                         source_snapshot=conv.source_snapshot,
                         active_profile=copy.deepcopy(target_snapshot),
+                        source_context=conv.source_context,
                     )
                     fresh.record_used_profile(target_snapshot)
                     transition_rec = {
@@ -1042,6 +1003,7 @@ class LiveWorkbenchController:
                 consent_at_utc=conv.consent_at_utc,
                 source_snapshot=conv.source_snapshot,
                 active_profile=active_prof,
+                source_context=conv.source_context,
             )
             fresh.record_used_profile(active_prof)
             self._conv = fresh
@@ -1092,7 +1054,8 @@ class LiveWorkbenchController:
                 "error_code": "stale_snapshot",
                 "error": "Snapshot handle is missing or expired. Click Refresh and try again.",
             }
-        if not entry.eligible or entry.wall is None:
+        source = self._source_for(entry)
+        if source is None:
             return 403, {
                 "error_code": "source_not_eligible",
                 "error": (
@@ -1115,6 +1078,7 @@ class LiveWorkbenchController:
                 consent_at_utc=consent_utc,
                 source_snapshot=copy.deepcopy(entry.snapshot),
                 active_profile=copy.deepcopy(active_prof),
+                source_context=source,
             )
             conv.record_used_profile(active_prof)
             self._conv = conv
@@ -1308,13 +1272,17 @@ class LiveWorkbenchController:
     ) -> tuple[int, dict[str, Any]]:
         """Preview planned history projection, references, and capacity BEFORE send (AD-05, C08)."""
         entry = self._cache.get(snapshot_handle)
-        if entry is None or not entry.eligible or entry.wall is None:
+        source = self._source_for(entry) if entry is not None else None
+        if entry is None or source is None:
             return 400, {
                 "error_code": "stale_snapshot",
                 "error": "Snapshot handle is missing, expired, or ineligible.",
             }
         ok_ref, ordered_ids, refs_list, err_code, err_msg = validate_references(
-            entry.snapshot, attached_object_ids=attached_object_ids or []
+            entry.snapshot,
+            attached_object_ids=attached_object_ids or [],
+            summarizer=source.summarize_reference,
+            source_identity=source.reference_source_identity,
         )
         if not ok_ref:
             return 400, {"error_code": err_code, "error": err_msg}
@@ -1329,12 +1297,12 @@ class LiveWorkbenchController:
             prior_qs = list(conv.questions) if conv else []
         settings = prof["settings"] if prof else self._env_seed_defaults()
         hist_exchanges, projection = project_history(prior_qs, settings)
-        _, eng_header, att_json = self._build_user_prompt(
-            entry.wall, question.strip() or "(draft question)", refs_list
+        _, eng_header, att_json = source.build_user_prompt(
+            question.strip() or "(draft question)", refs_list
         )
         est = estimate_input_context(
-            system_prompt_text=WALL_SYSTEM_PROMPT,
-            tool_schemas=TOOL_SCHEMAS,
+            system_prompt_text=source.system_prompt,
+            tool_schemas=source.catalog.wire_schemas,
             engineering_header=eng_header,
             attached_objects=refs_list,
             attached_json=att_json,
@@ -1365,32 +1333,6 @@ class LiveWorkbenchController:
     # ------------------------------------------------------------------
     # Prompt Construction & Snapshot Trace Helper
     # ------------------------------------------------------------------
-
-    def _build_user_prompt(
-        self,
-        wall: dict[str, Any],
-        question: str,
-        attached_objects: list[dict[str, Any]],
-    ) -> tuple[str, str, str]:
-        rev = wall.get("source_revision")
-        rev_tag = f"r{rev}" if rev is not None else "baseline"
-        eng_header = (
-            f"Active wall: {wall['model_name']} "
-            f"(sample={wall['sample_key']}, source={rev_tag})."
-        )
-        attached_json = ""
-        header = eng_header
-        if len(attached_objects) == 1:
-            attached_json = json.dumps(attached_objects[0], allow_nan=False)
-            header += "\nUser explicitly attached this object: " + attached_json
-        elif len(attached_objects) > 1:
-            attached_json = json.dumps(attached_objects, allow_nan=False)
-            header += (
-                f"\nUser explicitly attached {len(attached_objects)} ordered references: "
-                + attached_json
-            )
-        prompt = f"{header}\n\nEngineer question: {question}"
-        return prompt, eng_header, attached_json
 
     def _snapshot_question_trace_locked(
         self,
@@ -1449,9 +1391,49 @@ class LiveWorkbenchController:
     ) -> tuple[int, dict[str, Any]]:
         """Run one synchronous bounded live ask turn with read-only tools & server event stream.
 
+        The steps live in :class:`~thermalfea.study.workbench_ask.AskRun`; this method
+        validates the request and admits the question (one lifecycle, gate and ledger).
         ``cancel_event`` (WB-33) lets a caller publish cancellation before dispatch: if it is
         already set at registration the question is recorded as stopped with no provider call.
         """
+        admitted = self._admit_question(
+            conversation_id=conversation_id,
+            snapshot_handle=snapshot_handle,
+            request_id=request_id,
+            question=question,
+            attached_object_id=attached_object_id,
+            attached_object_ids=attached_object_ids,
+            cancel_event=cancel_event,
+        )
+        if isinstance(admitted, tuple):
+            return admitted
+        try:
+            return admitted.execute()
+        finally:
+            with self._lock:
+                if self._busy_request_id == admitted.req_id:
+                    self._busy_request_id = None
+                    self._cancel_event = None
+                    self._in_provider_call = False
+                    self._active_qrec = None
+            self._shared.gate.release(self._dispatch_label)
+
+    def _source_for(self, entry: CachedSnapshot) -> SourceContext | None:
+        """The frozen source context a live conversation may use for ``entry`` (or None)."""
+        return entry.source if entry.eligible else None
+
+    def _admit_question(
+        self,
+        *,
+        conversation_id: str,
+        snapshot_handle: str,
+        request_id: str,
+        question: str,
+        attached_object_id: str | None,
+        attached_object_ids: list[str] | None,
+        cancel_event: threading.Event | None,
+    ) -> AskRun | tuple[int, dict[str, Any]]:
+        """Validate and register one question; return an :class:`AskRun` or a refusal."""
         if not isinstance(request_id, str) or not request_id.strip():
             return 400, {"error_code": "invalid_request", "error": "request_id is required."}
         req_id = request_id.strip()
@@ -1472,7 +1454,8 @@ class LiveWorkbenchController:
                 "error_code": "stale_snapshot",
                 "error": "Snapshot handle is missing or expired. Click Refresh and reauthorize.",
             }
-        if not entry.eligible or entry.wall is None:
+        source = self._source_for(entry)
+        if source is None:
             return 403, {
                 "error_code": "source_not_eligible",
                 "error": "Live OpenRouter chat is limited to the two built-in sample walls.",
@@ -1482,6 +1465,8 @@ class LiveWorkbenchController:
             entry.snapshot,
             attached_object_id=attached_object_id,
             attached_object_ids=attached_object_ids,
+            summarizer=source.summarize_reference,
+            source_identity=source.reference_source_identity,
         )
         if not ok_ref:
             return 400, {"error_code": ref_code, "error": ref_msg}
@@ -1523,12 +1508,10 @@ class LiveWorkbenchController:
             prior_qs = list(conv.questions)
             history_copy, history_projection = project_history(prior_qs, settings)
 
-            user_prompt, eng_header, attached_json = self._build_user_prompt(
-                entry.wall, q_clean, refs_list
-            )
+            user_prompt, eng_header, attached_json = source.build_user_prompt(q_clean, refs_list)
             planned_ctx = estimate_input_context(
-                system_prompt_text=WALL_SYSTEM_PROMPT,
-                tool_schemas=TOOL_SCHEMAS,
+                system_prompt_text=source.system_prompt,
+                tool_schemas=source.catalog.wire_schemas,
                 engineering_header=eng_header,
                 attached_objects=refs_list,
                 attached_json=attached_json,
@@ -1635,1079 +1618,26 @@ class LiveWorkbenchController:
                         "note": "Stop requested before dispatch; no provider call was made.",
                     },
                 )
-            model_id = str(settings["model"])
-            max_output_tokens = int(settings["max_output_tokens"])
-            reasoning_effort = settings.get("reasoning_effort")
-            max_provider_calls = int(settings["max_provider_calls_per_ask"])
-            max_tool_calls = int(settings["max_tool_calls_per_ask"])
-            repeat_guard = int(settings["repeated_failure_guard"])
-            context_capacity = settings.get("context_capacity_tokens")
             api_key = self._config.api_key or ""
 
-        turn_messages: list[dict[str, Any]] = [{"role": "system", "content": WALL_SYSTEM_PROMPT}]
-        for prev_u, prev_a in history_copy:
-            turn_messages.append(prev_u)
-            turn_messages.append(prev_a)
-        turn_messages.append({"role": "user", "content": user_prompt})
-
-        inter_asst_msgs: list[dict[str, Any]] = []
-        inter_tool_msgs: list[dict[str, Any]] = []
-        turn_prompt_tokens = 0
-        turn_completion_tokens = 0
-        turn_cost_usd: float | None = 0.0
-        turn_elapsed_s = 0.0
-        tool_calls_used = 0
-        provider_calls_used = 0
-        actual_model: str | None = None
-        last_identity_status = "unreported"
-        last_failure_sig: str | None = None
-        consecutive_same_failures = 0
-
-        def _next_calc_id() -> str:
-            with self._lock:
-                c = self._conv
-                if c is None:
-                    return f"live-calc-{secrets.token_hex(4)}"
-                cid = f"live-calc-{c.next_calc_seq}"
-                c.next_calc_seq += 1
-                return cid
-
-        def _last_calc_id() -> str | None:
-            return qrec.calculations[-1]["id"] if qrec.calculations else None
-
-        def _finalize(
-            http_code: int,
-            *,
-            status_val: str,
-            termination_val: str,
-            terminal_event_type: str,
-            payload_body: dict[str, Any],
-            err_msg: str | None = None,
-            incomplete_val: bool = False,
-            limit_note: str | None = None,
-            response_text: str = "",
-            is_clarification: bool = False,
-            intent_record: dict[str, Any] | None = None,
-        ) -> tuple[int, dict[str, Any]]:
-            with self._lock:
-                qrec.status = status_val
-                qrec.termination = termination_val
-                qrec.error = err_msg
-                qrec.incomplete = incomplete_val
-                qrec.limit_notice = limit_note
-                qrec.clarification = is_clarification
-                qrec.intent = copy.deepcopy(
-                    intent_record
-                    if intent_record is not None
-                    else not_evaluated_intent(termination_val)
-                )
-                if response_text and status_val in ("answer_ready", "clarification_needed"):
-                    qrec.response_text = response_text
-                elif response_text and not qrec.response_text:
-                    qrec.response_text = response_text
-                link_rejections_and_recoveries(qrec.attempts)
-                skipped_n = sum(1 for a in qrec.attempts if a.get("status") == "skipped")
-                eff_limit_note = limit_note
-                if eff_limit_note is None and skipped_n > 0:
-                    eff_limit_note = (
-                        f"Per-question tool attempt limit ({max_tool_calls}) reached; "
-                        f"{skipped_n} additional tool call(s) were skipped without executing."
-                    )
-                qrec.emit(
-                    terminal_event_type,
-                    elapsed_ms=(time.monotonic() - t_ask0) * 1000.0,
-                    payload={
-                        "status": status_val,
-                        "termination": termination_val,
-                        "incomplete": incomplete_val,
-                        "calculations_count": len(qrec.calculations),
-                        "error": err_msg,
-                        "limit_notice": eff_limit_note,
-                        "intent": qrec.intent["intent"],
-                        "intent_basis": qrec.intent["intent_basis"],
-                        "next_action": qrec.intent["next_action"],
-                        "intent_signal_status": qrec.intent["intent_signal"]["status"],
-                        "evidence_generated": bool(qrec.calculations),
-                    },
-                    is_terminal=True,
-                )
-                trace = summarize_question_trace(
-                    request_id=req_id,
-                    question=q_clean,
-                    attached_objects=refs_list,
-                    wall=entry.wall,
-                    status=status_val,
-                    termination=termination_val,
-                    error_message=err_msg,
-                    incomplete=incomplete_val,
-                    question_elapsed_ms=(time.monotonic() - t_ask0) * 1000.0,
-                    max_provider_calls=max_provider_calls,
-                    max_tool_calls=max_tool_calls,
-                    repeated_failure_guard=repeat_guard,
-                    invocations=copy.deepcopy(qrec.invocations),
-                    attempts=copy.deepcopy(qrec.attempts),
-                    limit_notice=eff_limit_note,
-                    profile_snapshot=copy.deepcopy(prof_snap),
-                    history_projection=copy.deepcopy(history_projection),
-                    events=copy.deepcopy(qrec.events),
-                )
-                trace.update(_intent_view(qrec))
-                qrec.latest_trace = trace
-                out = dict(payload_body)
-                out.update(_intent_view(qrec))
-                out["request_id"] = req_id
-                out["conversation_id"] = conversation_id
-                out["requested_model"] = model_id
-                out["provider_reported_model"] = actual_model
-                out["model_identity_status"] = last_identity_status
-                out["activity"] = copy.deepcopy(qrec.activity)
-                out["trace"] = trace
-                out["usage_totals"] = self._usage_summary_locked()
-                out["spending"] = self._spending_dict_locked()
-                qrec.terminal_status_code = http_code
-                qrec.terminal_response = copy.deepcopy(out)
-                return http_code, out
-
-        def _finalize_empty_reply() -> tuple[int, dict[str, Any]]:
-            """WB-27: no visible reply text after control metadata; record as incomplete."""
-            diag = (
-                "The model finished without any visible reply text (empty, whitespace or only "
-                "a control marker). No answer or clarification was recorded and nothing from "
-                "this reply is reused as conversation history."
-            )
-            has_calc = bool(qrec.calculations)
-            status_val = "partial" if has_calc else "error"
-            return _finalize(
-                200 if has_calc else 502,
-                status_val=status_val,
-                termination_val="empty_reply",
-                terminal_event_type="question_partial" if has_calc else "question_failed",
-                err_msg=diag,
-                incomplete_val=True,
-                payload_body={
-                    "ok": False,
-                    "status": status_val,
-                    "termination": "empty_reply",
-                    "error_code": "empty_reply",
-                    "error": diag,
-                    "calculations": copy.deepcopy(qrec.calculations),
-                    "has_new_calculation": has_calc,
-                    "active_calculation_id": _last_calc_id(),
-                    "model": actual_model,
-                },
-            )
-
-        try:
-            while provider_calls_used < max_provider_calls:
-                if cancel_ev.is_set():
-                    return _finalize(
-                        200,
-                        status_val="stopped",
-                        termination_val="stopped",
-                        terminal_event_type="question_stopped",
-                        incomplete_val=True,
-                        payload_body={
-                            "ok": False,
-                            "status": "stopped",
-                            "termination": "stopped",
-                            "text": "Stopped before completing the request.",
-                            "calculations": copy.deepcopy(qrec.calculations),
-                            "has_new_calculation": bool(qrec.calculations),
-                            "active_calculation_id": _last_calc_id(),
-                            "model": actual_model,
-                        },
-                    )
-
-                provider_calls_used += 1
-                inv_idx = provider_calls_used
-                sent_inter_asst = list(inter_asst_msgs)
-                sent_inter_tool = list(inter_tool_msgs)
-                inv_started_utc = utc_now_iso()
-                # WB-33: admission and cancellation are decided under one lock, so a Stop
-                # acknowledged before this point prevents the call; an admitted call settles.
-                with self._lock:
-                    admitted = not cancel_ev.is_set()
-                    if admitted:
-                        self._in_provider_call = True
-                if not admitted:
-                    provider_calls_used -= 1
-                    continue
-                with self._lock:
-                    self._in_provider_call = True
-                    qrec.emit(
-                        "provider_started",
-                        elapsed_ms=(time.monotonic() - t_ask0) * 1000.0,
-                        invocation_index=inv_idx,
-                        payload={
-                            "gateway": "openrouter",
-                            "requested_model": model_id,
-                            "max_output_tokens": max_output_tokens,
-                            "reasoning_effort": reasoning_effort,
-                            "message_count": len(turn_messages),
-                        },
-                    )
-
-                t_call0 = time.monotonic()
-                try:
-                    turn = chat_completion(
-                        api_key,
-                        model_id,
-                        turn_messages,
-                        TOOL_SCHEMAS,
-                        max_tokens=max_output_tokens,
-                        reasoning_effort=reasoning_effort,
-                        timeout_s=self._timeout_s,
-                        transport=self._transport,
-                    )
-                except OpenRouterError as exc:
-                    err_ms = round((time.monotonic() - t_call0) * 1000.0, 1)
-                    err_ctx = estimate_input_context(
-                        system_prompt_text=WALL_SYSTEM_PROMPT,
-                        tool_schemas=TOOL_SCHEMAS,
-                        engineering_header=eng_header,
-                        attached_objects=refs_list,
-                        attached_json=attached_json,
-                        history_exchanges=history_copy,
-                        current_question=q_clean,
-                        intermediate_assistant_messages=sent_inter_asst,
-                        intermediate_tool_messages=sent_inter_tool,
-                        reported_prompt_tokens=None,
-                        api_key=api_key,
-                        history_projection=history_projection,
-                        context_capacity_tokens=context_capacity,
-                        output_reserve_tokens=max_output_tokens,
-                    )
-                    err_msg = redact_text(str(exc), api_key=api_key)
-                    with self._lock:
-                        self._in_provider_call = False
-                        led = self._active_ledger_locked()
-                        if exc.uncertain_charge and not qrec.stop_requested:
-                            self._unknown_charge_advisory = True
-                            self._unknown_charge_reason = err_msg
-                        if qrec.stop_requested and led.unobserved_in_flight_calls > 0:
-                            # Error occurred after stop; leave unobserved if uncertain_charge
-                            if not exc.uncertain_charge:
-                                led.unobserved_in_flight_calls -= 1
-                        inv_fail = {
-                            "kind": "provider",
-                            "invocation_index": inv_idx,
-                            **self._executor_fields(),
-                            "gateway": "openrouter",
-                            "requested_model": model_id,
-                            "provider_reported_model": None,
-                            "actual_model": None,
-                            "model": None,
-                            "model_identity_status": "unreported",
-                            "model_metadata_malformed": False,
-                            "upstream_provider": None,
-                            "response_id": None,
-                            "instruction_id": _INSTRUCTION_ID,
-                            "catalog_id": self._tool_catalog["catalog_id"],
-                            "profile_ref": f"{prof_snap['profile_id']}:v{prof_snap['revision']}",
-                            "started_at_utc": inv_started_utc,
-                            "finished_at_utc": utc_now_iso(),
-                            "description": f"Provider call failed ({exc.code})",
-                            "finish_reason": "error",
-                            "outcome": exc.code,
-                            "error": err_msg,
-                            "error_class": exc.code,
-                            "elapsed_ms": err_ms,
-                            "prompt_tokens": None,
-                            "completion_tokens": None,
-                            "reasoning_tokens": None,
-                            "non_reasoning_completion_tokens": None,
-                            "max_output_tokens": max_output_tokens,
-                            "output_utilization_pct": None,
-                            "cost_usd": None,
-                            "model_mismatch": False,
-                            "input_context": err_ctx,
-                        }
-                        qrec.invocations.append(inv_fail)
-                        qrec.context_records.append(
-                            {"invocation_index": inv_idx, **err_ctx}
-                        )
-                        qrec.activity.append(inv_fail)
-                        qrec.emit(
-                            "provider_failed",
-                            elapsed_ms=(time.monotonic() - t_ask0) * 1000.0,
-                            invocation_index=inv_idx,
-                            payload={
-                                "error_code": exc.code,
-                                "error": err_msg,
-                                "elapsed_ms": err_ms,
-                                "uncertain_charge": exc.uncertain_charge,
-                            },
-                        )
-
-                    if cancel_ev.is_set():
-                        return _finalize(
-                            200,
-                            status_val="stopped",
-                            termination_val="stopped",
-                            terminal_event_type="question_stopped",
-                            err_msg=err_msg,
-                            incomplete_val=True,
-                            payload_body={
-                                "ok": False,
-                                "status": "stopped",
-                                "termination": "stopped",
-                                "text": "Stopped while waiting for provider response.",
-                                "calculations": copy.deepcopy(qrec.calculations),
-                                "has_new_calculation": bool(qrec.calculations),
-                                "active_calculation_id": _last_calc_id(),
-                                "model": actual_model,
-                            },
-                        )
-
-                    http_code = (
-                        429
-                        if exc.code == "provider_rate_limited"
-                        else (400 if exc.code == "context_overflow" else 502)
-                    )
-                    return _finalize(
-                        http_code,
-                        status_val="partial" if qrec.calculations else "error",
-                        termination_val=exc.code,
-                        terminal_event_type="question_failed",
-                        err_msg=err_msg,
-                        incomplete_val=True,
-                        payload_body={
-                            "ok": False,
-                            "status": "partial" if qrec.calculations else "error",
-                            "termination": exc.code,
-                            "error_code": exc.code,
-                            "error": err_msg,
-                            "calculations": copy.deepcopy(qrec.calculations),
-                            "has_new_calculation": bool(qrec.calculations),
-                            "active_calculation_id": _last_calc_id(),
-                            "model": actual_model,
-                        },
-                    )
-                finally:
-                    with self._lock:
-                        self._in_provider_call = False
-
-                actual_model = turn.model
-                last_identity_status = classify_model_identity(model_id, actual_model)
-                turn_elapsed_s += turn.elapsed_s
-                pt_raw = turn.usage.get("prompt_tokens")
-                ct_raw = turn.usage.get("completion_tokens")
-                rt_raw = turn.usage.get("reasoning_tokens")
-                nrt_raw = turn.usage.get("non_reasoning_completion_tokens")
-                util_pct = turn.usage.get("output_utilization_pct")
-                pt = int(pt_raw) if isinstance(pt_raw, int) else None
-                ct = int(ct_raw) if isinstance(ct_raw, int) else None
-                rt = int(rt_raw) if isinstance(rt_raw, int) else None
-                nrt = int(nrt_raw) if isinstance(nrt_raw, int) else None
-                if pt is not None:
-                    turn_prompt_tokens += pt
-                if ct is not None:
-                    turn_completion_tokens += ct
-
-                with self._lock:
-                    led = self._active_ledger_locked()
-                    was_stopped_in_flight = qrec.stop_requested or cancel_ev.is_set()
-                    if was_stopped_in_flight and led.unobserved_in_flight_calls > 0:
-                        led.unobserved_in_flight_calls -= 1
-                    led.record_call(
-                        prompt_tokens=pt,
-                        completion_tokens=ct,
-                        reasoning_tokens=rt,
-                        cost_usd=turn.cost_usd,
-                    )
-                    if turn.cost_usd is None:
-                        turn_cost_usd = None
-                        self._unknown_charge_advisory = True
-                        self._unknown_charge_reason = (
-                            "OpenRouter response omitted usage.cost (advisory notice; "
-                            "does not block further requests)."
-                        )
-                    elif turn_cost_usd is not None:
-                        turn_cost_usd += turn.cost_usd
-
-                finish_reason = (turn.finish_reason or "").strip().lower()
-                call_input_ctx = estimate_input_context(
-                    system_prompt_text=WALL_SYSTEM_PROMPT,
-                    tool_schemas=TOOL_SCHEMAS,
-                    engineering_header=eng_header,
-                    attached_objects=refs_list,
-                    attached_json=attached_json,
-                    history_exchanges=history_copy,
-                    current_question=q_clean,
-                    intermediate_assistant_messages=sent_inter_asst,
-                    intermediate_tool_messages=sent_inter_tool,
-                    reported_prompt_tokens=pt,
-                    api_key=api_key,
-                    history_projection=history_projection,
-                    context_capacity_tokens=context_capacity,
-                    output_reserve_tokens=max_output_tokens,
-                )
-                model_mismatch = last_identity_status == "mismatch"
-                params_sent = {
-                    "model": model_id,
-                    "max_tokens": max_output_tokens,
-                    "temperature": 0.2,
-                    "tool_choice": "auto",
-                    "stream": False,
-                }
-                params_omitted: list[str] = []
-                if reasoning_effort is not None:
-                    params_sent["reasoning"] = {"effort": reasoning_effort}
-                else:
-                    params_omitted.append("reasoning")
-
-                inv_entry = {
-                    "kind": "provider",
-                    "invocation_index": inv_idx,
-                    **self._executor_fields(),
-                    "gateway": "openrouter",
-                    "requested_model": model_id,
-                    "provider_reported_model": actual_model,
-                    "actual_model": actual_model,
-                    "model": actual_model,
-                    "model_identity_status": last_identity_status,
-                    "model_metadata_malformed": bool(turn.model_metadata_malformed),
-                    "upstream_provider": turn.provider_name,
-                    "response_id": turn.response_id,
-                    "instruction_id": _INSTRUCTION_ID,
-                    "catalog_id": self._tool_catalog["catalog_id"],
-                    "profile_ref": f"{prof_snap['profile_id']}:v{prof_snap['revision']}",
-                    "parameters_sent": params_sent,
-                    "parameters_omitted": params_omitted,
-                    "started_at_utc": inv_started_utc,
-                    "finished_at_utc": utc_now_iso(),
-                    "description": (
-                        f"Requested {len(turn.tool_calls)} tool call(s)"
-                        if turn.tool_calls
-                        else "Generated response"
-                    ),
-                    "finish_reason": finish_reason or "unknown",
-                    "outcome": finish_reason or "unknown",
-                    "elapsed_ms": round(turn.elapsed_s * 1000.0, 1),
-                    "prompt_tokens": pt,
-                    "completion_tokens": ct,
-                    "reasoning_tokens": rt,
-                    "non_reasoning_completion_tokens": nrt,
-                    "max_output_tokens": max_output_tokens,
-                    "output_utilization_pct": util_pct,
-                    "cost_usd": turn.cost_usd,
-                    "model_mismatch": model_mismatch,
-                    "input_context": call_input_ctx,
-                }
-                with self._lock:
-                    qrec.invocations.append(inv_entry)
-                    qrec.context_records.append(
-                        {"invocation_index": inv_idx, **call_input_ctx}
-                    )
-                    qrec.activity.append(inv_entry)
-                    qrec.emit(
-                        "provider_completed",
-                        elapsed_ms=(time.monotonic() - t_ask0) * 1000.0,
-                        invocation_index=inv_idx,
-                        payload={
-                            "requested_model": model_id,
-                            "provider_reported_model": actual_model,
-                            "actual_model": actual_model,
-                            "model_identity_status": last_identity_status,
-                            "model_metadata_malformed": bool(turn.model_metadata_malformed),
-                            "upstream_provider": turn.provider_name,
-                            "finish_reason": finish_reason or "unknown",
-                            "prompt_tokens": pt,
-                            "completion_tokens": ct,
-                            "reasoning_tokens": rt,
-                            "non_reasoning_completion_tokens": nrt,
-                            "cost_usd": turn.cost_usd,
-                            "elapsed_ms": inv_entry["elapsed_ms"],
-                            "tool_call_count": len(turn.tool_calls),
-                            "model_mismatch": model_mismatch,
-                        },
-                    )
-
-                # If Stop fired while this provider call was in flight: record accounting
-                # adjustment separately and NEVER resurrect assistant text or dispatch tools (C06)
-                if cancel_ev.is_set() or qrec.stop_requested:
-                    adj = {
-                        "ts_utc": utc_now_iso(),
-                        "invocation_index": inv_idx,
-                        "note": "In-flight provider call settled after Stop; response discarded.",
-                        "prompt_tokens": pt,
-                        "completion_tokens": ct,
-                        "reasoning_tokens": rt,
-                        "cost_usd": turn.cost_usd,
-                    }
-                    with self._lock:
-                        qrec.accounting_adjustments.append(adj)
-                        qrec.emit(
-                            "accounting_adjustment",
-                            elapsed_ms=(time.monotonic() - t_ask0) * 1000.0,
-                            invocation_index=inv_idx,
-                            payload=adj,
-                        )
-                    return _finalize(
-                        200,
-                        status_val="stopped",
-                        termination_val="stopped_late_settlement",
-                        terminal_event_type="question_stopped",
-                        incomplete_val=True,
-                        payload_body={
-                            "ok": False,
-                            "status": "stopped",
-                            "termination": "stopped_late_settlement",
-                            "text": (
-                                "Stopped while waiting for provider response. Late provider "
-                                "usage was recorded separately without resuming execution."
-                            ),
-                            "calculations": copy.deepcopy(qrec.calculations),
-                            "has_new_calculation": bool(qrec.calculations),
-                            "active_calculation_id": _last_calc_id(),
-                            "model": actual_model,
-                        },
-                    )
-
-                # Unexpected provider model substitution check (AD-04, C04)
-                if model_mismatch:
-                    mm_msg = (
-                        f"Unexpected model mismatch: requested {model_id!r}, but provider "
-                        f"returned {actual_model!r}. Execution halted without changing your "
-                        "selected profile; review the returned model before continuing."
-                    )
-                    with self._lock:
-                        qrec.emit(
-                            "provider_failed",
-                            elapsed_ms=(time.monotonic() - t_ask0) * 1000.0,
-                            invocation_index=inv_idx,
-                            payload={
-                                "error_code": "model_mismatch",
-                                "requested_model": model_id,
-                                "actual_model": actual_model,
-                            },
-                        )
-                    return _finalize(
-                        200 if qrec.calculations else 502,
-                        status_val="partial" if qrec.calculations else "error",
-                        termination_val="model_mismatch",
-                        terminal_event_type="question_failed",
-                        err_msg=mm_msg,
-                        incomplete_val=True,
-                        payload_body={
-                            "ok": False,
-                            "status": "partial" if qrec.calculations else "error",
-                            "termination": "model_mismatch",
-                            "error_code": "model_mismatch",
-                            "error": mm_msg,
-                            "text": mm_msg,
-                            "calculations": copy.deepcopy(qrec.calculations),
-                            "has_new_calculation": bool(qrec.calculations),
-                            "active_calculation_id": _last_calc_id(),
-                            "model": actual_model,
-                        },
-                    )
-
-                # Explicit termination checks (WB-11 / 2B.1)
-                if finish_reason == "error" or turn.choice_error:
-                    err_detail = turn.choice_error or "OpenRouter terminated with an error."
-                    if qrec.calculations:
-                        return _finalize(
-                            200,
-                            status_val="partial",
-                            termination_val="error",
-                            terminal_event_type="question_partial",
-                            err_msg=err_detail,
-                            incomplete_val=True,
-                            response_text=turn.text,
-                            payload_body={
-                                "ok": False,
-                                "status": "partial",
-                                "termination": "error",
-                                "error_code": "provider_finish_error",
-                                "error": err_detail,
-                                "text": (
-                                    turn.text
-                                    or "Provider terminated with an error after calculations."
-                                ),
-                                "calculations": copy.deepcopy(qrec.calculations),
-                                "has_new_calculation": True,
-                                "active_calculation_id": _last_calc_id(),
-                                "model": actual_model,
-                            },
-                        )
-                    return _finalize(
-                        502,
-                        status_val="error",
-                        termination_val="error",
-                        terminal_event_type="question_failed",
-                        err_msg=err_detail,
-                        incomplete_val=True,
-                        payload_body={
-                            "ok": False,
-                            "status": "error",
-                            "termination": "error",
-                            "error_code": "provider_finish_error",
-                            "error": err_detail,
-                            "calculations": [],
-                            "has_new_calculation": False,
-                            "active_calculation_id": None,
-                            "model": actual_model,
-                        },
-                    )
-
-                if finish_reason in ("content_filter", "refusal"):
-                    ref_msg = (
-                        turn.text
-                        or "The model or provider declined or filtered this response."
-                    )
-                    return _finalize(
-                        200,
-                        status_val="refusal",
-                        termination_val=finish_reason,
-                        terminal_event_type="question_refused",
-                        err_msg=ref_msg,
-                        incomplete_val=True,
-                        response_text=ref_msg,
-                        payload_body={
-                            "ok": False,
-                            "status": "refusal",
-                            "termination": finish_reason,
-                            "error_code": "provider_refusal",
-                            "error": ref_msg,
-                            "text": ref_msg,
-                            "calculations": copy.deepcopy(qrec.calculations),
-                            "has_new_calculation": bool(qrec.calculations),
-                            "active_calculation_id": _last_calc_id(),
-                            "model": actual_model,
-                        },
-                    )
-
-                if finish_reason == "length":
-                    trunc_notice = _build_truncation_notice(
-                        max_output_tokens=max_output_tokens,
-                        completion_tokens=ct,
-                        utilization_pct=util_pct,
-                        reasoning_tokens=rt,
-                        non_reasoning_tokens=nrt,
-                        reasoning_effort=reasoning_effort,
-                    )
-                    return _finalize(
-                        200,
-                        status_val="partial",
-                        termination_val="length",
-                        terminal_event_type="question_partial",
-                        err_msg=trunc_notice,
-                        incomplete_val=True,
-                        response_text=turn.text,
-                        payload_body={
-                            "ok": True,
-                            "status": "partial",
-                            "termination": "length",
-                            "truncated": True,
-                            "truncation_notice": trunc_notice,
-                            "truncation": {
-                                "max_output_tokens": max_output_tokens,
-                                "completion_tokens": ct,
-                                "output_utilization_pct": util_pct,
-                                "reasoning_tokens": rt,
-                                "non_reasoning_completion_tokens": nrt,
-                                "reasoning_effort": reasoning_effort,
-                            },
-                            "text": (
-                                turn.text
-                                or "The model reached its output token limit before writing text."
-                            ),
-                            "calculations": copy.deepcopy(qrec.calculations),
-                            "has_new_calculation": bool(qrec.calculations),
-                            "active_calculation_id": _last_calc_id(),
-                            "model": actual_model,
-                            "usage": {
-                                "prompt_tokens": turn_prompt_tokens,
-                                "completion_tokens": turn_completion_tokens,
-                                "reasoning_tokens": rt,
-                                "non_reasoning_completion_tokens": nrt,
-                                "max_output_tokens": max_output_tokens,
-                                "output_utilization_pct": util_pct,
-                                "cost_usd": turn_cost_usd,
-                                "elapsed_ms": round(turn_elapsed_s * 1000.0, 1),
-                            },
-                        },
-                    )
-
-                # Normal text completion (no tool calls). Execution facts (status/termination),
-                # conversational intent and its basis, and evidence are recorded separately
-                # (WB-25). A calculation earlier in the turn never suppresses a clarification.
-                if not turn.tool_calls:
-                    # WB-27: separate control metadata first. A reply with no visible text
-                    # (marker-only, whitespace or none) is an incomplete outcome, never an
-                    # answer or clarification, and never enters later history.
-                    visible_body, _signal = parse_intent_signal(turn.text or "")
-                    if not visible_body.strip():
-                        return _finalize_empty_reply()
-                    reply_text, intent_rec = classify_completed_reply(turn.text or "")
-                    is_clarify = intent_rec["intent"] == "clarification"
-                    status_val = "clarification_needed" if is_clarify else "answer_ready"
-                    return _finalize(
-                        200,
-                        status_val=status_val,
-                        termination_val=finish_reason or "stop",
-                        terminal_event_type="question_completed",
-                        incomplete_val=False,
-                        response_text=reply_text,
-                        is_clarification=is_clarify,
-                        intent_record=intent_rec,
-                        payload_body={
-                            "ok": True,
-                            "status": status_val,
-                            "termination": finish_reason or "stop",
-                            "truncated": False,
-                            "text": reply_text,
-                            "calculations": copy.deepcopy(qrec.calculations),
-                            "has_new_calculation": bool(qrec.calculations),
-                            "active_calculation_id": _last_calc_id(),
-                            "model": actual_model,
-                            "usage": {
-                                "prompt_tokens": turn_prompt_tokens,
-                                "completion_tokens": turn_completion_tokens,
-                                "reasoning_tokens": rt,
-                                "non_reasoning_completion_tokens": nrt,
-                                "max_output_tokens": max_output_tokens,
-                                "output_utilization_pct": util_pct,
-                                "cost_usd": turn_cost_usd,
-                                "elapsed_ms": round(turn_elapsed_s * 1000.0, 1),
-                            },
-                        },
-                    )
-
-                # Execute requested read-only tool calls
-                turn_messages.append(turn.assistant_message)
-                inter_asst_msgs.append(turn.assistant_message)
-
-                for tc in turn.tool_calls:
-                    if cancel_ev.is_set():
-                        break
-                    with self._lock:
-                        qrec.emit(
-                            "tool_requested",
-                            elapsed_ms=(time.monotonic() - t_ask0) * 1000.0,
-                            invocation_index=inv_idx,
-                            call_id=tc.call_id,
-                            payload={"tool": tc.name},
-                        )
-
-                    if tool_calls_used >= max_tool_calls:
-                        err_payload = {
-                            "error": (
-                                f"Per-question tool attempt limit ({max_tool_calls}) reached; "
-                                "this call was skipped. Summarize using already returned results."
-                            )
-                        }
-                        skipped_attempt = build_sanitized_tool_attempt(
-                            attempt_index=len(qrec.attempts) + 1,
-                            invocation_index=inv_idx,
-                            call_id=tc.call_id,
-                            tool_name=tc.name,
-                            raw_arguments=tc.arguments if tc.parse_error is None else None,
-                            parse_error=tc.parse_error,
-                            status="skipped",
-                            ok=False,
-                            elapsed_ms=0.0,
-                            target_desc="",
-                            summary="Skipped (per-question tool attempt limit reached)",
-                            tool_result=err_payload,
-                            calculation_id=None,
-                            api_key=api_key,
-                        )
-                        with self._lock:
-                            qrec.attempts.append(skipped_attempt)
-                            qrec.limit_notice = (
-                                f"Reached the per-question tool attempt limit "
-                                f"({tool_calls_used} of {max_tool_calls} tool attempts used); "
-                                "additional requested calls were skipped."
-                            )
-                            qrec.emit(
-                                "tool_rejected",
-                                elapsed_ms=(time.monotonic() - t_ask0) * 1000.0,
-                                invocation_index=inv_idx,
-                                attempt_index=skipped_attempt["attempt_index"],
-                                call_id=tc.call_id,
-                                payload={
-                                    "tool": tc.name,
-                                    "status": "skipped",
-                                    "reason": "max_tool_calls_reached",
-                                },
-                            )
-                        tool_wire_msg = {
-                            "role": "tool",
-                            "tool_call_id": tc.call_id,
-                            "content": json.dumps(err_payload),
-                        }
-                        turn_messages.append(tool_wire_msg)
-                        inter_tool_msgs.append(tool_wire_msg)
-                        continue
-
-                    tool_calls_used += 1
-                    att_idx = len(qrec.attempts) + 1
-                    t_tool0 = time.perf_counter()
-                    if tc.parse_error:
-                        ok = False
-                        tool_result: dict[str, Any] = {"error": tc.parse_error}
-                        ev = None
-                        summary = "Invalid JSON tool arguments"
-                    elif tc.name not in ALLOWED_TOOLS:
-                        ok = False
-                        tool_result = {
-                            "error": f"Tool {tc.name!r} is not allowed in read-only mode."
-                        }
-                        ev = None
-                        summary = f"Blocked unknown tool {tc.name}"
-                        with self._lock:
-                            if self._conv is not None:
-                                self._conv.denied_actions.append({
-                                    "ts_utc": utc_now_iso(),
-                                    "request_id": req_id,
-                                    "tool": tc.name,
-                                    "reason": "tool_not_in_read_only_allowlist",
-                                })
-                    else:
-                        with self._lock:
-                            qrec.emit(
-                                "tool_started",
-                                elapsed_ms=(time.monotonic() - t_ask0) * 1000.0,
-                                invocation_index=inv_idx,
-                                attempt_index=att_idx,
-                                call_id=tc.call_id,
-                                payload={"tool": tc.name},
-                            )
-                        ok, tool_result, ev, summary = run_read_only_tool(
-                            entry.snapshot,
-                            entry.wall,
-                            tc.name,
-                            tc.arguments,
-                            calc_id_factory=_next_calc_id,
-                        )
-                    t_tool_ms = round((time.perf_counter() - t_tool0) * 1000.0, 2)
-
-                    target_desc = ""
-                    if isinstance(tc.arguments, dict):
-                        if tc.name == "inspect_wall":
-                            target_desc = str(tc.arguments.get("object_id") or "wall summary")
-                        elif tc.name == "compare_joint":
-                            h_arg = tc.arguments.get("h_W_m2K")
-                            target_desc = (
-                                f"h = {h_arg} W/(m²·K)" if h_arg is not None else "source baseline"
-                            )
-                    calc_id = ev["id"] if (ok and ev is not None) else None
-                    att_record = build_sanitized_tool_attempt(
-                        attempt_index=att_idx,
-                        invocation_index=inv_idx,
-                        call_id=tc.call_id,
-                        tool_name=tc.name,
-                        raw_arguments=tc.arguments if tc.parse_error is None else None,
-                        parse_error=tc.parse_error,
-                        status="ok" if ok else "rejected",
-                        ok=ok,
-                        elapsed_ms=t_tool_ms,
-                        target_desc=target_desc,
-                        summary=summary,
-                        tool_result=tool_result,
-                        calculation_id=calc_id,
-                        api_key=api_key,
-                    )
-                    with self._lock:
-                        qrec.attempts.append(att_record)
-                        qrec.activity.append({
-                            "kind": "tool",
-                            "invocation_index": inv_idx,
-                            "attempt_index": att_idx,
-                            "tool": tc.name,
-                            "description": summary,
-                            "target": target_desc,
-                            "ok": ok,
-                            "outcome": "ok" if ok else "rejected",
-                            "elapsed_ms": t_tool_ms,
-                            "calculation_id": calc_id,
-                        })
-                        if ok:
-                            qrec.emit(
-                                "tool_validated",
-                                elapsed_ms=(time.monotonic() - t_ask0) * 1000.0,
-                                invocation_index=inv_idx,
-                                attempt_index=att_idx,
-                                call_id=tc.call_id,
-                                payload={
-                                    "tool": tc.name,
-                                    "submitted_args": att_record["submitted_args"],
-                                },
-                            )
-                            qrec.emit(
-                                "tool_completed",
-                                elapsed_ms=(time.monotonic() - t_ask0) * 1000.0,
-                                invocation_index=inv_idx,
-                                attempt_index=att_idx,
-                                call_id=tc.call_id,
-                                calculation_id=calc_id,
-                                payload={
-                                    "tool": tc.name,
-                                    "summary": summary,
-                                    "elapsed_ms": t_tool_ms,
-                                    "result_lines": att_record["result_lines"],
-                                },
-                            )
-                            if ev is not None:
-                                ev_copy = copy.deepcopy(ev)
-                                ev_copy["sourceQuestionId"] = req_id
-                                ev_copy["sourceQuestionOrder"] = qrec.order
-                                ev_copy["sourceAttemptIndex"] = att_idx
-                                qrec.calculations.append(ev_copy)
-                                if self._conv is not None:
-                                    self._conv.evidence_by_id[ev_copy["id"]] = ev_copy
-                                qrec.emit(
-                                    "evidence_recorded",
-                                    elapsed_ms=(time.monotonic() - t_ask0) * 1000.0,
-                                    invocation_index=inv_idx,
-                                    attempt_index=att_idx,
-                                    call_id=tc.call_id,
-                                    calculation_id=ev_copy["id"],
-                                    payload={
-                                        "executed_case": ev_copy.get("executedCase"),
-                                        "Q_W": ev_copy["primary"]["Q_W"],
-                                        "dT_joint_K": ev_copy["primary"]["dT_joint_K"],
-                                        "R_total_K_W": ev_copy["primary"]["R_total_K_W"],
-                                    },
-                                )
-                        else:
-                            qrec.emit(
-                                "tool_rejected",
-                                elapsed_ms=(time.monotonic() - t_ask0) * 1000.0,
-                                invocation_index=inv_idx,
-                                attempt_index=att_idx,
-                                call_id=tc.call_id,
-                                payload={
-                                    "tool": tc.name,
-                                    "error": redact_text(
-                                        str(tool_result.get("error") or summary),
-                                        api_key=api_key,
-                                    ),
-                                    "unknown_keys": att_record["unknown_keys"],
-                                    "elapsed_ms": t_tool_ms,
-                                },
-                            )
-
-                    tool_wire_msg = {
-                        "role": "tool",
-                        "tool_call_id": tc.call_id,
-                        "content": json.dumps(tool_result, allow_nan=False),
-                    }
-                    turn_messages.append(tool_wire_msg)
-                    inter_tool_msgs.append(tool_wire_msg)
-
-                    # Repeated-identical-failure guard (C11)
-                    if ok:
-                        last_failure_sig = None
-                        consecutive_same_failures = 0
-                    else:
-                        fail_sig = canonical({
-                            "tool": tc.name,
-                            "args": att_record["submitted_args"],
-                            "unknown": att_record["unknown_keys"],
-                            "err": str(tool_result.get("error") or ""),
-                        })
-                        if fail_sig == last_failure_sig:
-                            consecutive_same_failures += 1
-                        else:
-                            last_failure_sig = fail_sig
-                            consecutive_same_failures = 1
-                        if consecutive_same_failures >= repeat_guard:
-                            guard_note = (
-                                f"Stopped by repeated-identical-failure guard after "
-                                f"{consecutive_same_failures} identical failures on {tc.name!r}. "
-                                "Completed calculations were preserved; adjust your question or "
-                                "profile settings before retrying."
-                            )
-                            return _finalize(
-                                200,
-                                status_val="partial" if qrec.calculations else "error",
-                                termination_val="repeated_failure_guard",
-                                terminal_event_type=(
-                                    "question_partial" if qrec.calculations else "question_failed"
-                                ),
-                                err_msg=guard_note,
-                                incomplete_val=True,
-                                limit_note=guard_note,
-                                payload_body={
-                                    "ok": bool(qrec.calculations),
-                                    "status": "partial" if qrec.calculations else "error",
-                                    "termination": "repeated_failure_guard",
-                                    "error_code": "repeated_failure_guard",
-                                    "error": guard_note,
-                                    "limit_notice": guard_note,
-                                    "text": guard_note,
-                                    "calculations": copy.deepcopy(qrec.calculations),
-                                    "has_new_calculation": bool(qrec.calculations),
-                                    "active_calculation_id": _last_calc_id(),
-                                    "model": actual_model,
-                                },
-                            )
-
-            # Exhausted max_provider_calls without final text
-            limit_note = (
-                f"Stopped at the per-question model-call limit "
-                f"({provider_calls_used} of {max_provider_calls} model calls used). "
-                "Completed calculations were preserved. Ask a follow-up or adjust the active "
-                "profile's model-call limit in Agent Inspector."
-            )
-            if qrec.calculations:
-                return _finalize(
-                    200,
-                    status_val="partial",
-                    termination_val="max_turns_reached",
-                    terminal_event_type="question_partial",
-                    incomplete_val=True,
-                    limit_note=limit_note,
-                    payload_body={
-                        "ok": True,
-                        "status": "partial",
-                        "termination": "max_turns_reached",
-                        "limit_notice": limit_note,
-                        "text": f"Partial result: {limit_note}",
-                        "calculations": copy.deepcopy(qrec.calculations),
-                        "has_new_calculation": True,
-                        "active_calculation_id": _last_calc_id(),
-                        "model": actual_model,
-                        "usage": {
-                            "prompt_tokens": turn_prompt_tokens,
-                            "completion_tokens": turn_completion_tokens,
-                            "cost_usd": turn_cost_usd,
-                            "elapsed_ms": round(turn_elapsed_s * 1000.0, 1),
-                        },
-                    },
-                )
-            return _finalize(
-                200,
-                status_val="error",
-                termination_val="max_turns_reached",
-                terminal_event_type="question_failed",
-                err_msg=limit_note,
-                incomplete_val=True,
-                limit_note=limit_note,
-                payload_body={
-                    "ok": False,
-                    "status": "error",
-                    "termination": "max_turns_reached",
-                    "error_code": "max_turns_reached",
-                    "error": limit_note,
-                    "limit_notice": limit_note,
-                    "calculations": [],
-                    "has_new_calculation": False,
-                    "active_calculation_id": None,
-                    "model": actual_model,
-                },
-            )
-        finally:
-            with self._lock:
-                if self._busy_request_id == req_id:
-                    self._busy_request_id = None
-                    self._cancel_event = None
-                    self._in_provider_call = False
-                    self._active_qrec = None
-            self._shared.gate.release(self._dispatch_label)
+        return AskRun(
+            self,
+            source=source,
+            conversation_id=conversation_id,
+            req_id=req_id,
+            question=q_clean,
+            refs_list=refs_list,
+            cancel_ev=cancel_ev,
+            t_ask0=t_ask0,
+            qrec=qrec,
+            prof_snap=prof_snap,
+            history_copy=history_copy,
+            history_projection=history_projection,
+            user_prompt=user_prompt,
+            eng_header=eng_header,
+            attached_json=attached_json,
+            api_key=api_key,
+        )
 
     # ------------------------------------------------------------------
     # Canonical Investigation Export (thermalfea-investigation/1, C15)
@@ -2742,6 +1672,7 @@ class LiveWorkbenchController:
                     "error": "Requested conversation_id does not match the active conversation.",
                 }
 
+            src_ctx = conv.source_context
             used_profiles = list(copy.deepcopy(conv.used_profiles).values())
             transitions = copy.deepcopy(conv.transitions)
             source_snap = copy.deepcopy(conv.source_snapshot)
@@ -2975,7 +1906,7 @@ class LiveWorkbenchController:
             active_st = (self._active_profile or conv.active_profile)["settings"]
             authority_data = {
                 "powers": ["read_only"],
-                "tool_allowlist": sorted(ALLOWED_TOOLS),
+                "tool_allowlist": sorted(src_ctx.catalog.names),
                 "consent_scope": {
                     "sample_key": conv.sample_key,
                     "gateway": "openrouter",
@@ -3015,7 +1946,7 @@ class LiveWorkbenchController:
             evidence_records=evidence_out,
             usage_data=usage_data,
             authority_data=authority_data,
-            system_prompt_text=WALL_SYSTEM_PROMPT,
+            system_prompt_text=src_ctx.system_prompt,
             display_temp_unit=unit_clean,
             api_key=self._config.api_key,
         )

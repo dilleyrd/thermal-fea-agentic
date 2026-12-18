@@ -1,0 +1,1322 @@
+"""One live ask turn, decomposed into small steps (2C.1 refactor of the controller ask).
+
+Reading order:
+
+1. ``LiveWorkbenchController.ask`` (``workbench_live``) validates the request, admits the
+   question under the controller lock (gate, ledger, record, ``question_accepted`` and
+   ``context_assembled`` events) and builds an :class:`AskRun`.
+2. :meth:`AskRun.execute` is the bounded provider loop:
+   :meth:`provider_turn` (admission under the lock, one provider call, failure accounting),
+   :meth:`record_turn` (usage, invocation record, ``provider_completed``),
+   :meth:`terminate` (late settlement after Stop, model mismatch, provider error, refusal,
+   truncation, final text) and :meth:`dispatch_tools` (registry dispatch, attempt records,
+   evidence, repeated-failure guard). :meth:`finalize_limit` handles an exhausted loop.
+3. :meth:`finalize` writes the single terminal event, trace and response.
+
+There is one lifecycle, one cancellation signal, one dispatch gate and one usage ledger
+(all owned by the controller). The controller lock is never held during provider I/O or
+tool execution. Everything source-specific (catalog, instructions, wall data or inspection
+index) comes from the frozen :class:`~thermalfea.study.workbench_source.SourceContext`.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import secrets
+import threading
+import time
+from typing import TYPE_CHECKING, Any
+
+from .openrouter_adapter import OpenRouterError, chat_completion
+from .record import canonical
+from .workbench_events import QuestionRecord
+from .workbench_intent import classify_completed_reply, not_evaluated_intent, parse_intent_signal
+from .workbench_profiles import classify_model_identity
+from .workbench_source import SourceContext
+from .workbench_trace import (
+    build_sanitized_tool_attempt,
+    estimate_input_context,
+    link_rejections_and_recoveries,
+    redact_text,
+    summarize_question_trace,
+    utc_now_iso,
+)
+
+if TYPE_CHECKING:
+    from .workbench_live import LiveWorkbenchController
+
+__all__ = ["AskRun"]
+
+Result = tuple[int, dict[str, Any]]
+
+
+def _build_truncation_notice(
+    *,
+    max_output_tokens: int,
+    completion_tokens: int | None,
+    utilization_pct: float | None,
+    reasoning_tokens: int | None,
+    non_reasoning_tokens: int | None,
+    reasoning_effort: str | None,
+) -> str:
+    """Build an actionable diagnostic explanation when ``finish_reason == 'length'``."""
+    if completion_tokens is not None:
+        util_str = f" ({utilization_pct:.1f}%)" if utilization_pct is not None else ""
+        used_part = (
+            f"used {completion_tokens:,} of {max_output_tokens:,} max output tokens{util_str}"
+        )
+    else:
+        used_part = (
+            f"hit the {max_output_tokens:,} max output token limit "
+            "(completion token count unavailable)"
+        )
+
+    if reasoning_tokens is not None:
+        vis_part = (
+            f", {non_reasoning_tokens:,} non-reasoning"
+            if non_reasoning_tokens is not None
+            else ""
+        )
+        reason_part = f" including {reasoning_tokens:,} reasoning tokens{vis_part}"
+    else:
+        reason_part = " (reasoning-token usage not reported)"
+
+    effort_hint = (
+        f" or lower reasoning effort (currently {reasoning_effort!r})"
+        if reasoning_effort
+        else " or set a lower reasoning effort"
+    )
+    return (
+        f"Response truncated (finish_reason=length): {used_part}{reason_part}. "
+        f"Increase max output tokens (THERMALFEA_OPENROUTER_MAX_OUTPUT_TOKENS or Agent "
+        f"Inspector profile){effort_hint} (THERMALFEA_OPENROUTER_REASONING_EFFORT) for "
+        "longer explanations; completed calculations were preserved and no automatic "
+        "retry was attempted."
+    )
+
+
+def _intent_view(qrec: QuestionRecord) -> dict[str, Any]:
+    """Flat, additive intent/evidence fields shared by trace, response and export (WB-25)."""
+    rec = qrec.intent
+    if rec is None:
+        return {
+            "intent": None,
+            "intent_basis": None,
+            "next_action": None,
+            "evidence_generated": bool(qrec.calculations),
+            "clarification": qrec.clarification,
+        }
+    return {
+        "intent_schema": rec.get("intent_schema"),
+        "intent": rec["intent"],
+        "intent_basis": rec["intent_basis"],
+        "next_action": rec["next_action"],
+        "intent_signal": copy.deepcopy(rec.get("intent_signal")),
+        "intent_inference": copy.deepcopy(rec.get("intent_inference")),
+        "intent_consistency": rec.get("intent_consistency"),
+        "evidence_generated": bool(qrec.calculations),
+        "clarification": qrec.clarification,
+    }
+
+
+class AskRun:
+    """State and steps of one admitted question (created only by the controller)."""
+
+    def __init__(
+        self,
+        ctrl: LiveWorkbenchController,
+        *,
+        source: SourceContext,
+        conversation_id: str,
+        req_id: str,
+        question: str,
+        refs_list: list[dict[str, Any]],
+        cancel_ev: threading.Event,
+        t_ask0: float,
+        qrec: QuestionRecord,
+        prof_snap: dict[str, Any],
+        history_copy: list[tuple[dict[str, Any], dict[str, Any]]],
+        history_projection: dict[str, Any],
+        user_prompt: str,
+        eng_header: str,
+        attached_json: str,
+        api_key: str,
+    ) -> None:
+        self.ctrl = ctrl
+        self.source = source
+        self.conversation_id = conversation_id
+        self.req_id = req_id
+        self.q_clean = question
+        self.refs_list = refs_list
+        self.cancel_ev = cancel_ev
+        self.t_ask0 = t_ask0
+        self.qrec = qrec
+        self.prof_snap = prof_snap
+        self.history_copy = history_copy
+        self.history_projection = history_projection
+        self.user_prompt = user_prompt
+        self.eng_header = eng_header
+        self.attached_json = attached_json
+        self.api_key = api_key
+
+        settings = prof_snap["settings"]
+        self.model_id = str(settings["model"])
+        self.max_output_tokens = int(settings["max_output_tokens"])
+        self.reasoning_effort = settings.get("reasoning_effort")
+        self.max_provider_calls = int(settings["max_provider_calls_per_ask"])
+        self.max_tool_calls = int(settings["max_tool_calls_per_ask"])
+        self.repeat_guard = int(settings["repeated_failure_guard"])
+        self.context_capacity = settings.get("context_capacity_tokens")
+
+        self.turn_messages: list[dict[str, Any]] = [
+            {"role": "system", "content": source.system_prompt}
+        ]
+        for prev_u, prev_a in history_copy:
+            self.turn_messages.append(prev_u)
+            self.turn_messages.append(prev_a)
+        self.turn_messages.append({"role": "user", "content": user_prompt})
+
+        self.inter_asst_msgs: list[dict[str, Any]] = []
+        self.inter_tool_msgs: list[dict[str, Any]] = []
+        self.turn_prompt_tokens = 0
+        self.turn_completion_tokens = 0
+        self.turn_cost_usd: float | None = 0.0
+        self.turn_elapsed_s = 0.0
+        self.tool_calls_used = 0
+        self.provider_calls_used = 0
+        self.actual_model: str | None = None
+        self.last_identity_status = "unreported"
+        self.last_failure_sig: str | None = None
+        self.consecutive_same_failures = 0
+
+    # ------------------------------------------------------------------ helpers
+    @property
+    def _lock(self) -> threading.Lock:
+        return self.ctrl._lock
+
+    def _ms(self) -> float:
+        return (time.monotonic() - self.t_ask0) * 1000.0
+
+    def _next_calc_id(self) -> str:
+        with self._lock:
+            c = self.ctrl._conv
+            if c is None:
+                return f"live-calc-{secrets.token_hex(4)}"
+            cid = f"live-calc-{c.next_calc_seq}"
+            c.next_calc_seq += 1
+            return cid
+
+    def _last_calc_id(self) -> str | None:
+        return self.qrec.calculations[-1]["id"] if self.qrec.calculations else None
+
+    def _context(
+        self,
+        sent_asst: list[dict[str, Any]],
+        sent_tool: list[dict[str, Any]],
+        reported_prompt_tokens: int | None,
+    ) -> dict[str, Any]:
+        return estimate_input_context(
+            system_prompt_text=self.source.system_prompt,
+            tool_schemas=self.source.catalog.wire_schemas,
+            engineering_header=self.eng_header,
+            attached_objects=self.refs_list,
+            attached_json=self.attached_json,
+            history_exchanges=self.history_copy,
+            current_question=self.q_clean,
+            intermediate_assistant_messages=sent_asst,
+            intermediate_tool_messages=sent_tool,
+            reported_prompt_tokens=reported_prompt_tokens,
+            api_key=self.api_key,
+            history_projection=self.history_projection,
+            context_capacity_tokens=self.context_capacity,
+            output_reserve_tokens=self.max_output_tokens,
+        )
+
+    def _calc_fields(self) -> dict[str, Any]:
+        return {
+            "calculations": copy.deepcopy(self.qrec.calculations),
+            "has_new_calculation": bool(self.qrec.calculations),
+            "active_calculation_id": self._last_calc_id(),
+            "model": self.actual_model,
+        }
+
+    # ------------------------------------------------------------------ loop
+    def execute(self) -> Result:
+        """Bounded provider loop; returns the finalized ``(http_status, response)``."""
+        while self.provider_calls_used < self.max_provider_calls:
+            if self.cancel_ev.is_set():
+                return self.finalize(
+                    200,
+                    status_val="stopped",
+                    termination_val="stopped",
+                    terminal_event_type="question_stopped",
+                    incomplete_val=True,
+                    payload_body={
+                        "ok": False,
+                        "status": "stopped",
+                        "termination": "stopped",
+                        "text": "Stopped before completing the request.",
+                        **self._calc_fields(),
+                    },
+                )
+            outcome = self.provider_turn()
+            if outcome is None:
+                continue  # Stop acknowledged before admission (WB-33); loop finalizes
+            if isinstance(outcome, tuple):
+                return outcome
+            turn, inv_idx = outcome["turn"], outcome["inv_idx"]
+            self.record_turn(turn, inv_idx, outcome["sent_asst"], outcome["sent_tool"],
+                             outcome["started_utc"])
+            done = self.terminate(turn, inv_idx)
+            if done is not None:
+                return done
+            done = self.dispatch_tools(turn, inv_idx)
+            if done is not None:
+                return done
+        return self.finalize_limit()
+
+    # ------------------------------------------------------------------ step 1: provider
+    def provider_turn(self) -> dict[str, Any] | Result | None:
+        """Admit and perform one provider call. ``None`` means Stop won admission."""
+        ctrl = self.ctrl
+        self.provider_calls_used += 1
+        inv_idx = self.provider_calls_used
+        sent_inter_asst = list(self.inter_asst_msgs)
+        sent_inter_tool = list(self.inter_tool_msgs)
+        inv_started_utc = utc_now_iso()
+        # WB-33: admission and cancellation are decided under one lock, so a Stop
+        # acknowledged before this point prevents the call; an admitted call settles.
+        with self._lock:
+            admitted = not self.cancel_ev.is_set()
+            if admitted:
+                ctrl._in_provider_call = True
+        if not admitted:
+            self.provider_calls_used -= 1
+            return None
+        with self._lock:
+            ctrl._in_provider_call = True
+            self.qrec.emit(
+                "provider_started",
+                elapsed_ms=self._ms(),
+                invocation_index=inv_idx,
+                payload={
+                    "gateway": "openrouter",
+                    "requested_model": self.model_id,
+                    "max_output_tokens": self.max_output_tokens,
+                    "reasoning_effort": self.reasoning_effort,
+                    "message_count": len(self.turn_messages),
+                },
+            )
+
+        t_call0 = time.monotonic()
+        try:
+            turn = chat_completion(
+                self.api_key,
+                self.model_id,
+                self.turn_messages,
+                self.source.catalog.wire_schemas,
+                max_tokens=self.max_output_tokens,
+                reasoning_effort=self.reasoning_effort,
+                timeout_s=ctrl._timeout_s,
+                transport=ctrl._transport,
+            )
+        except OpenRouterError as exc:
+            return self._provider_failed(exc, inv_idx, t_call0, inv_started_utc,
+                                         sent_inter_asst, sent_inter_tool)
+        finally:
+            with self._lock:
+                ctrl._in_provider_call = False
+        return {"turn": turn, "inv_idx": inv_idx, "sent_asst": sent_inter_asst,
+                "sent_tool": sent_inter_tool, "started_utc": inv_started_utc}
+
+    def _provider_failed(
+        self,
+        exc: OpenRouterError,
+        inv_idx: int,
+        t_call0: float,
+        inv_started_utc: str,
+        sent_inter_asst: list[dict[str, Any]],
+        sent_inter_tool: list[dict[str, Any]],
+    ) -> Result:
+        ctrl = self.ctrl
+        qrec = self.qrec
+        err_ms = round((time.monotonic() - t_call0) * 1000.0, 1)
+        err_ctx = self._context(sent_inter_asst, sent_inter_tool, None)
+        err_msg = redact_text(str(exc), api_key=self.api_key)
+        with self._lock:
+            ctrl._in_provider_call = False
+            led = ctrl._active_ledger_locked()
+            if exc.uncertain_charge and not qrec.stop_requested:
+                ctrl._unknown_charge_advisory = True
+                ctrl._unknown_charge_reason = err_msg
+            if qrec.stop_requested and led.unobserved_in_flight_calls > 0:
+                # Error occurred after stop; leave unobserved if uncertain_charge
+                if not exc.uncertain_charge:
+                    led.unobserved_in_flight_calls -= 1
+            inv_fail = {
+                "kind": "provider",
+                "invocation_index": inv_idx,
+                **ctrl._executor_fields(),
+                "gateway": "openrouter",
+                "requested_model": self.model_id,
+                "provider_reported_model": None,
+                "actual_model": None,
+                "model": None,
+                "model_identity_status": "unreported",
+                "model_metadata_malformed": False,
+                "upstream_provider": None,
+                "response_id": None,
+                "instruction_id": self.source.instruction_id,
+                "catalog_id": self.source.catalog.catalog_id,
+                "profile_ref": f"{self.prof_snap['profile_id']}:v{self.prof_snap['revision']}",
+                "started_at_utc": inv_started_utc,
+                "finished_at_utc": utc_now_iso(),
+                "description": f"Provider call failed ({exc.code})",
+                "finish_reason": "error",
+                "outcome": exc.code,
+                "error": err_msg,
+                "error_class": exc.code,
+                "elapsed_ms": err_ms,
+                "prompt_tokens": None,
+                "completion_tokens": None,
+                "reasoning_tokens": None,
+                "non_reasoning_completion_tokens": None,
+                "max_output_tokens": self.max_output_tokens,
+                "output_utilization_pct": None,
+                "cost_usd": None,
+                "model_mismatch": False,
+                "input_context": err_ctx,
+            }
+            qrec.invocations.append(inv_fail)
+            qrec.context_records.append({"invocation_index": inv_idx, **err_ctx})
+            qrec.activity.append(inv_fail)
+            qrec.emit(
+                "provider_failed",
+                elapsed_ms=self._ms(),
+                invocation_index=inv_idx,
+                payload={
+                    "error_code": exc.code,
+                    "error": err_msg,
+                    "elapsed_ms": err_ms,
+                    "uncertain_charge": exc.uncertain_charge,
+                },
+            )
+
+        if self.cancel_ev.is_set():
+            return self.finalize(
+                200,
+                status_val="stopped",
+                termination_val="stopped",
+                terminal_event_type="question_stopped",
+                err_msg=err_msg,
+                incomplete_val=True,
+                payload_body={
+                    "ok": False,
+                    "status": "stopped",
+                    "termination": "stopped",
+                    "text": "Stopped while waiting for provider response.",
+                    **self._calc_fields(),
+                },
+            )
+
+        http_code = (
+            429
+            if exc.code == "provider_rate_limited"
+            else (400 if exc.code == "context_overflow" else 502)
+        )
+        status_val = "partial" if qrec.calculations else "error"
+        return self.finalize(
+            http_code,
+            status_val=status_val,
+            termination_val=exc.code,
+            terminal_event_type="question_failed",
+            err_msg=err_msg,
+            incomplete_val=True,
+            payload_body={
+                "ok": False,
+                "status": status_val,
+                "termination": exc.code,
+                "error_code": exc.code,
+                "error": err_msg,
+                **self._calc_fields(),
+            },
+        )
+
+    # ------------------------------------------------------------------ step 2: record
+    def record_turn(
+        self,
+        turn: Any,
+        inv_idx: int,
+        sent_inter_asst: list[dict[str, Any]],
+        sent_inter_tool: list[dict[str, Any]],
+        inv_started_utc: str,
+    ) -> None:
+        """Account usage once and record the invocation and ``provider_completed`` event."""
+        ctrl = self.ctrl
+        qrec = self.qrec
+        self.actual_model = turn.model
+        self.last_identity_status = classify_model_identity(self.model_id, self.actual_model)
+        self.turn_elapsed_s += turn.elapsed_s
+        pt_raw = turn.usage.get("prompt_tokens")
+        ct_raw = turn.usage.get("completion_tokens")
+        rt_raw = turn.usage.get("reasoning_tokens")
+        nrt_raw = turn.usage.get("non_reasoning_completion_tokens")
+        util_pct = turn.usage.get("output_utilization_pct")
+        pt = int(pt_raw) if isinstance(pt_raw, int) else None
+        ct = int(ct_raw) if isinstance(ct_raw, int) else None
+        rt = int(rt_raw) if isinstance(rt_raw, int) else None
+        nrt = int(nrt_raw) if isinstance(nrt_raw, int) else None
+        if pt is not None:
+            self.turn_prompt_tokens += pt
+        if ct is not None:
+            self.turn_completion_tokens += ct
+        self._usage = {"pt": pt, "ct": ct, "rt": rt, "nrt": nrt, "util_pct": util_pct}
+
+        with self._lock:
+            led = ctrl._active_ledger_locked()
+            was_stopped_in_flight = qrec.stop_requested or self.cancel_ev.is_set()
+            if was_stopped_in_flight and led.unobserved_in_flight_calls > 0:
+                led.unobserved_in_flight_calls -= 1
+            led.record_call(
+                prompt_tokens=pt,
+                completion_tokens=ct,
+                reasoning_tokens=rt,
+                cost_usd=turn.cost_usd,
+            )
+            if turn.cost_usd is None:
+                self.turn_cost_usd = None
+                ctrl._unknown_charge_advisory = True
+                ctrl._unknown_charge_reason = (
+                    "OpenRouter response omitted usage.cost (advisory notice; "
+                    "does not block further requests)."
+                )
+            elif self.turn_cost_usd is not None:
+                self.turn_cost_usd += turn.cost_usd
+
+        finish_reason = (turn.finish_reason or "").strip().lower()
+        self._finish_reason = finish_reason
+        call_input_ctx = self._context(sent_inter_asst, sent_inter_tool, pt)
+        model_mismatch = self.last_identity_status == "mismatch"
+        params_sent: dict[str, Any] = {
+            "model": self.model_id,
+            "max_tokens": self.max_output_tokens,
+            "temperature": 0.2,
+            "tool_choice": "auto",
+            "stream": False,
+        }
+        params_omitted: list[str] = []
+        if self.reasoning_effort is not None:
+            params_sent["reasoning"] = {"effort": self.reasoning_effort}
+        else:
+            params_omitted.append("reasoning")
+
+        inv_entry = {
+            "kind": "provider",
+            "invocation_index": inv_idx,
+            **ctrl._executor_fields(),
+            "gateway": "openrouter",
+            "requested_model": self.model_id,
+            "provider_reported_model": self.actual_model,
+            "actual_model": self.actual_model,
+            "model": self.actual_model,
+            "model_identity_status": self.last_identity_status,
+            "model_metadata_malformed": bool(turn.model_metadata_malformed),
+            "upstream_provider": turn.provider_name,
+            "response_id": turn.response_id,
+            "instruction_id": self.source.instruction_id,
+            "catalog_id": self.source.catalog.catalog_id,
+            "profile_ref": f"{self.prof_snap['profile_id']}:v{self.prof_snap['revision']}",
+            "parameters_sent": params_sent,
+            "parameters_omitted": params_omitted,
+            "started_at_utc": inv_started_utc,
+            "finished_at_utc": utc_now_iso(),
+            "description": (
+                f"Requested {len(turn.tool_calls)} tool call(s)"
+                if turn.tool_calls
+                else "Generated response"
+            ),
+            "finish_reason": finish_reason or "unknown",
+            "outcome": finish_reason or "unknown",
+            "elapsed_ms": round(turn.elapsed_s * 1000.0, 1),
+            "prompt_tokens": pt,
+            "completion_tokens": ct,
+            "reasoning_tokens": rt,
+            "non_reasoning_completion_tokens": nrt,
+            "max_output_tokens": self.max_output_tokens,
+            "output_utilization_pct": util_pct,
+            "cost_usd": turn.cost_usd,
+            "model_mismatch": model_mismatch,
+            "input_context": call_input_ctx,
+        }
+        with self._lock:
+            qrec.invocations.append(inv_entry)
+            qrec.context_records.append({"invocation_index": inv_idx, **call_input_ctx})
+            qrec.activity.append(inv_entry)
+            qrec.emit(
+                "provider_completed",
+                elapsed_ms=self._ms(),
+                invocation_index=inv_idx,
+                payload={
+                    "requested_model": self.model_id,
+                    "provider_reported_model": self.actual_model,
+                    "actual_model": self.actual_model,
+                    "model_identity_status": self.last_identity_status,
+                    "model_metadata_malformed": bool(turn.model_metadata_malformed),
+                    "upstream_provider": turn.provider_name,
+                    "finish_reason": finish_reason or "unknown",
+                    "prompt_tokens": pt,
+                    "completion_tokens": ct,
+                    "reasoning_tokens": rt,
+                    "non_reasoning_completion_tokens": nrt,
+                    "cost_usd": turn.cost_usd,
+                    "elapsed_ms": inv_entry["elapsed_ms"],
+                    "tool_call_count": len(turn.tool_calls),
+                    "model_mismatch": model_mismatch,
+                },
+            )
+
+    # ------------------------------------------------------------------ step 3: terminate
+    def _usage_block(self, *, full: bool) -> dict[str, Any]:
+        u = self._usage
+        block: dict[str, Any] = {
+            "prompt_tokens": self.turn_prompt_tokens,
+            "completion_tokens": self.turn_completion_tokens,
+        }
+        if full:
+            block.update({
+                "reasoning_tokens": u["rt"],
+                "non_reasoning_completion_tokens": u["nrt"],
+                "max_output_tokens": self.max_output_tokens,
+                "output_utilization_pct": u["util_pct"],
+            })
+        block["cost_usd"] = self.turn_cost_usd
+        block["elapsed_ms"] = round(self.turn_elapsed_s * 1000.0, 1)
+        return block
+
+    def terminate(self, turn: Any, inv_idx: int) -> Result | None:
+        """Return a finalized result if this turn ends the question, else ``None``."""
+        qrec = self.qrec
+        finish_reason = self._finish_reason
+        u = self._usage
+
+        # If Stop fired while this provider call was in flight: record accounting
+        # adjustment separately and NEVER resurrect assistant text or dispatch tools (C06)
+        if self.cancel_ev.is_set() or qrec.stop_requested:
+            adj = {
+                "ts_utc": utc_now_iso(),
+                "invocation_index": inv_idx,
+                "note": "In-flight provider call settled after Stop; response discarded.",
+                "prompt_tokens": u["pt"],
+                "completion_tokens": u["ct"],
+                "reasoning_tokens": u["rt"],
+                "cost_usd": turn.cost_usd,
+            }
+            with self._lock:
+                qrec.accounting_adjustments.append(adj)
+                qrec.emit(
+                    "accounting_adjustment",
+                    elapsed_ms=self._ms(),
+                    invocation_index=inv_idx,
+                    payload=adj,
+                )
+            return self.finalize(
+                200,
+                status_val="stopped",
+                termination_val="stopped_late_settlement",
+                terminal_event_type="question_stopped",
+                incomplete_val=True,
+                payload_body={
+                    "ok": False,
+                    "status": "stopped",
+                    "termination": "stopped_late_settlement",
+                    "text": (
+                        "Stopped while waiting for provider response. Late provider "
+                        "usage was recorded separately without resuming execution."
+                    ),
+                    **self._calc_fields(),
+                },
+            )
+
+        # Unexpected provider model substitution check (AD-04, C04)
+        if self.last_identity_status == "mismatch":
+            mm_msg = (
+                f"Unexpected model mismatch: requested {self.model_id!r}, but provider "
+                f"returned {self.actual_model!r}. Execution halted without changing your "
+                "selected profile; review the returned model before continuing."
+            )
+            with self._lock:
+                qrec.emit(
+                    "provider_failed",
+                    elapsed_ms=self._ms(),
+                    invocation_index=inv_idx,
+                    payload={
+                        "error_code": "model_mismatch",
+                        "requested_model": self.model_id,
+                        "actual_model": self.actual_model,
+                    },
+                )
+            status_val = "partial" if qrec.calculations else "error"
+            return self.finalize(
+                200 if qrec.calculations else 502,
+                status_val=status_val,
+                termination_val="model_mismatch",
+                terminal_event_type="question_failed",
+                err_msg=mm_msg,
+                incomplete_val=True,
+                payload_body={
+                    "ok": False,
+                    "status": status_val,
+                    "termination": "model_mismatch",
+                    "error_code": "model_mismatch",
+                    "error": mm_msg,
+                    "text": mm_msg,
+                    **self._calc_fields(),
+                },
+            )
+
+        # Explicit termination checks (WB-11 / 2B.1)
+        if finish_reason == "error" or turn.choice_error:
+            err_detail = turn.choice_error or "OpenRouter terminated with an error."
+            if qrec.calculations:
+                return self.finalize(
+                    200,
+                    status_val="partial",
+                    termination_val="error",
+                    terminal_event_type="question_partial",
+                    err_msg=err_detail,
+                    incomplete_val=True,
+                    response_text=turn.text,
+                    payload_body={
+                        "ok": False,
+                        "status": "partial",
+                        "termination": "error",
+                        "error_code": "provider_finish_error",
+                        "error": err_detail,
+                        "text": (
+                            turn.text or "Provider terminated with an error after calculations."
+                        ),
+                        "calculations": copy.deepcopy(qrec.calculations),
+                        "has_new_calculation": True,
+                        "active_calculation_id": self._last_calc_id(),
+                        "model": self.actual_model,
+                    },
+                )
+            return self.finalize(
+                502,
+                status_val="error",
+                termination_val="error",
+                terminal_event_type="question_failed",
+                err_msg=err_detail,
+                incomplete_val=True,
+                payload_body={
+                    "ok": False,
+                    "status": "error",
+                    "termination": "error",
+                    "error_code": "provider_finish_error",
+                    "error": err_detail,
+                    "calculations": [],
+                    "has_new_calculation": False,
+                    "active_calculation_id": None,
+                    "model": self.actual_model,
+                },
+            )
+
+        if finish_reason in ("content_filter", "refusal"):
+            ref_msg = turn.text or "The model or provider declined or filtered this response."
+            return self.finalize(
+                200,
+                status_val="refusal",
+                termination_val=finish_reason,
+                terminal_event_type="question_refused",
+                err_msg=ref_msg,
+                incomplete_val=True,
+                response_text=ref_msg,
+                payload_body={
+                    "ok": False,
+                    "status": "refusal",
+                    "termination": finish_reason,
+                    "error_code": "provider_refusal",
+                    "error": ref_msg,
+                    "text": ref_msg,
+                    **self._calc_fields(),
+                },
+            )
+
+        if finish_reason == "length":
+            trunc_notice = _build_truncation_notice(
+                max_output_tokens=self.max_output_tokens,
+                completion_tokens=u["ct"],
+                utilization_pct=u["util_pct"],
+                reasoning_tokens=u["rt"],
+                non_reasoning_tokens=u["nrt"],
+                reasoning_effort=self.reasoning_effort,
+            )
+            return self.finalize(
+                200,
+                status_val="partial",
+                termination_val="length",
+                terminal_event_type="question_partial",
+                err_msg=trunc_notice,
+                incomplete_val=True,
+                response_text=turn.text,
+                payload_body={
+                    "ok": True,
+                    "status": "partial",
+                    "termination": "length",
+                    "truncated": True,
+                    "truncation_notice": trunc_notice,
+                    "truncation": {
+                        "max_output_tokens": self.max_output_tokens,
+                        "completion_tokens": u["ct"],
+                        "output_utilization_pct": u["util_pct"],
+                        "reasoning_tokens": u["rt"],
+                        "non_reasoning_completion_tokens": u["nrt"],
+                        "reasoning_effort": self.reasoning_effort,
+                    },
+                    "text": (
+                        turn.text
+                        or "The model reached its output token limit before writing text."
+                    ),
+                    **self._calc_fields(),
+                    "usage": self._usage_block(full=True),
+                },
+            )
+
+        # Normal text completion (no tool calls). Execution facts (status/termination),
+        # conversational intent and its basis, and evidence are recorded separately
+        # (WB-25). A calculation earlier in the turn never suppresses a clarification.
+        if not turn.tool_calls:
+            # WB-27: separate control metadata first. A reply with no visible text
+            # (marker-only, whitespace or none) is an incomplete outcome, never an
+            # answer or clarification, and never enters later history.
+            visible_body, _signal = parse_intent_signal(turn.text or "")
+            if not visible_body.strip():
+                return self.finalize_empty_reply()
+            reply_text, intent_rec = classify_completed_reply(turn.text or "")
+            is_clarify = intent_rec["intent"] == "clarification"
+            status_val = "clarification_needed" if is_clarify else "answer_ready"
+            return self.finalize(
+                200,
+                status_val=status_val,
+                termination_val=finish_reason or "stop",
+                terminal_event_type="question_completed",
+                incomplete_val=False,
+                response_text=reply_text,
+                is_clarification=is_clarify,
+                intent_record=intent_rec,
+                payload_body={
+                    "ok": True,
+                    "status": status_val,
+                    "termination": finish_reason or "stop",
+                    "truncated": False,
+                    "text": reply_text,
+                    **self._calc_fields(),
+                    "usage": self._usage_block(full=True),
+                },
+            )
+        return None
+
+    # ------------------------------------------------------------------ step 4: tools
+    def dispatch_tools(self, turn: Any, inv_idx: int) -> Result | None:
+        """Execute requested tools through the frozen catalog; ``None`` continues the loop."""
+        self.turn_messages.append(turn.assistant_message)
+        self.inter_asst_msgs.append(turn.assistant_message)
+        for tc in turn.tool_calls:
+            if self.cancel_ev.is_set():
+                break
+            done = self._dispatch_one(tc, inv_idx)
+            if done is not None:
+                return done
+        return None
+
+    def _send_tool_message(self, call_id: str, payload: dict[str, Any]) -> None:
+        tool_wire_msg = {
+            "role": "tool",
+            "tool_call_id": call_id,
+            "content": json.dumps(payload, allow_nan=False),
+        }
+        self.turn_messages.append(tool_wire_msg)
+        self.inter_tool_msgs.append(tool_wire_msg)
+
+    def _dispatch_one(self, tc: Any, inv_idx: int) -> Result | None:
+        ctrl = self.ctrl
+        qrec = self.qrec
+        catalog = self.source.catalog
+        with self._lock:
+            qrec.emit(
+                "tool_requested",
+                elapsed_ms=self._ms(),
+                invocation_index=inv_idx,
+                call_id=tc.call_id,
+                payload={"tool": tc.name},
+            )
+
+        if self.tool_calls_used >= self.max_tool_calls:
+            err_payload = {
+                "error": (
+                    f"Per-question tool attempt limit ({self.max_tool_calls}) reached; "
+                    "this call was skipped. Summarize using already returned results."
+                )
+            }
+            skipped_attempt = build_sanitized_tool_attempt(
+                attempt_index=len(qrec.attempts) + 1,
+                invocation_index=inv_idx,
+                call_id=tc.call_id,
+                tool_name=tc.name,
+                raw_arguments=tc.arguments if tc.parse_error is None else None,
+                parse_error=tc.parse_error,
+                status="skipped",
+                ok=False,
+                elapsed_ms=0.0,
+                target_desc="",
+                summary="Skipped (per-question tool attempt limit reached)",
+                tool_result=err_payload,
+                calculation_id=None,
+                api_key=self.api_key,
+            )
+            with self._lock:
+                qrec.attempts.append(skipped_attempt)
+                qrec.limit_notice = (
+                    f"Reached the per-question tool attempt limit "
+                    f"({self.tool_calls_used} of {self.max_tool_calls} tool attempts used); "
+                    "additional requested calls were skipped."
+                )
+                qrec.emit(
+                    "tool_rejected",
+                    elapsed_ms=self._ms(),
+                    invocation_index=inv_idx,
+                    attempt_index=skipped_attempt["attempt_index"],
+                    call_id=tc.call_id,
+                    payload={
+                        "tool": tc.name,
+                        "status": "skipped",
+                        "reason": "max_tool_calls_reached",
+                    },
+                )
+            tool_wire_msg = {
+                "role": "tool",
+                "tool_call_id": tc.call_id,
+                "content": json.dumps(err_payload),
+            }
+            self.turn_messages.append(tool_wire_msg)
+            self.inter_tool_msgs.append(tool_wire_msg)
+            return None
+
+        self.tool_calls_used += 1
+        att_idx = len(qrec.attempts) + 1
+        t_tool0 = time.perf_counter()
+        spec = catalog.get(tc.name)
+        evidence: dict[str, Any] | None = None
+        inspection: dict[str, Any] | None = None
+        if tc.parse_error:
+            ok = False
+            tool_result: dict[str, Any] = {"error": tc.parse_error}
+            summary = "Invalid JSON tool arguments"
+        elif spec is None:
+            # Fail closed: names outside this source's frozen catalog never execute.
+            ok = False
+            tool_result = {"error": f"Tool {tc.name!r} is not allowed in read-only mode."}
+            summary = f"Blocked unknown tool {tc.name}"
+            with self._lock:
+                if ctrl._conv is not None:
+                    ctrl._conv.denied_actions.append({
+                        "ts_utc": utc_now_iso(),
+                        "request_id": self.req_id,
+                        "tool": tc.name,
+                        "reason": "tool_not_in_read_only_allowlist",
+                    })
+        else:
+            with self._lock:
+                qrec.emit(
+                    "tool_started",
+                    elapsed_ms=self._ms(),
+                    invocation_index=inv_idx,
+                    attempt_index=att_idx,
+                    call_id=tc.call_id,
+                    payload={"tool": tc.name},
+                )
+            res = spec.execute(self.source, tc.arguments, self._next_calc_id)
+            ok, tool_result, summary = res.ok, res.payload, res.summary
+            evidence, inspection = res.evidence, res.inspection
+        t_tool_ms = round((time.perf_counter() - t_tool0) * 1000.0, 2)
+
+        target_desc = ""
+        if isinstance(tc.arguments, dict) and spec is not None:
+            target_desc = spec.target_desc(tc.arguments)
+        calc_id = evidence["id"] if (ok and evidence is not None) else None
+        att_record = build_sanitized_tool_attempt(
+            attempt_index=att_idx,
+            invocation_index=inv_idx,
+            call_id=tc.call_id,
+            tool_name=tc.name,
+            raw_arguments=tc.arguments if tc.parse_error is None else None,
+            parse_error=tc.parse_error,
+            status="ok" if ok else "rejected",
+            ok=ok,
+            elapsed_ms=t_tool_ms,
+            target_desc=target_desc,
+            summary=summary,
+            tool_result=tool_result,
+            calculation_id=calc_id,
+            api_key=self.api_key,
+        )
+        if inspection is not None and ok:
+            att_record["inspection_id"] = inspection["inspection_id"]
+            att_record["resolution"] = copy.deepcopy(inspection.get("resolution"))
+        elif not ok and isinstance(tool_result.get("outcome"), str):
+            att_record["outcome"] = tool_result["outcome"]
+        with self._lock:
+            qrec.attempts.append(att_record)
+            act = {
+                "kind": "tool",
+                "invocation_index": inv_idx,
+                "attempt_index": att_idx,
+                "tool": tc.name,
+                "description": summary,
+                "target": target_desc,
+                "ok": ok,
+                "outcome": "ok" if ok else "rejected",
+                "elapsed_ms": t_tool_ms,
+                "calculation_id": calc_id,
+            }
+            if inspection is not None and ok:
+                act["inspection_id"] = inspection["inspection_id"]
+            qrec.activity.append(act)
+            if ok:
+                self._record_success(tc, inv_idx, att_idx, att_record, summary, t_tool_ms,
+                                     calc_id, evidence, inspection)
+            else:
+                qrec.emit(
+                    "tool_rejected",
+                    elapsed_ms=self._ms(),
+                    invocation_index=inv_idx,
+                    attempt_index=att_idx,
+                    call_id=tc.call_id,
+                    payload={
+                        "tool": tc.name,
+                        "error": redact_text(
+                            str(tool_result.get("error") or summary), api_key=self.api_key
+                        ),
+                        "unknown_keys": att_record["unknown_keys"],
+                        "elapsed_ms": t_tool_ms,
+                        **(
+                            {"outcome": tool_result["outcome"]}
+                            if isinstance(tool_result.get("outcome"), str)
+                            else {}
+                        ),
+                    },
+                )
+
+        self._send_tool_message(tc.call_id, tool_result)
+        return self._repeated_failure_guard(tc, ok, att_record, tool_result)
+
+    def _record_success(
+        self,
+        tc: Any,
+        inv_idx: int,
+        att_idx: int,
+        att_record: dict[str, Any],
+        summary: str,
+        t_tool_ms: float,
+        calc_id: str | None,
+        evidence: dict[str, Any] | None,
+        inspection: dict[str, Any] | None,
+    ) -> None:
+        """Emit validated/completed/evidence events (caller holds the lock)."""
+        qrec = self.qrec
+        qrec.emit(
+            "tool_validated",
+            elapsed_ms=self._ms(),
+            invocation_index=inv_idx,
+            attempt_index=att_idx,
+            call_id=tc.call_id,
+            payload={"tool": tc.name, "submitted_args": att_record["submitted_args"]},
+        )
+        completed_payload: dict[str, Any] = {
+            "tool": tc.name,
+            "summary": summary,
+            "elapsed_ms": t_tool_ms,
+            "result_lines": att_record["result_lines"],
+        }
+        if inspection is not None:
+            completed_payload["inspection_id"] = inspection["inspection_id"]
+            completed_payload["resolution"] = copy.deepcopy(inspection.get("resolution"))
+        qrec.emit(
+            "tool_completed",
+            elapsed_ms=self._ms(),
+            invocation_index=inv_idx,
+            attempt_index=att_idx,
+            call_id=tc.call_id,
+            calculation_id=calc_id,
+            payload=completed_payload,
+        )
+        if evidence is not None:
+            ev_copy = copy.deepcopy(evidence)
+            ev_copy["sourceQuestionId"] = self.req_id
+            ev_copy["sourceQuestionOrder"] = qrec.order
+            ev_copy["sourceAttemptIndex"] = att_idx
+            qrec.calculations.append(ev_copy)
+            if self.ctrl._conv is not None:
+                self.ctrl._conv.evidence_by_id[ev_copy["id"]] = ev_copy
+            qrec.emit(
+                "evidence_recorded",
+                elapsed_ms=self._ms(),
+                invocation_index=inv_idx,
+                attempt_index=att_idx,
+                call_id=tc.call_id,
+                calculation_id=ev_copy["id"],
+                payload={
+                    "executed_case": ev_copy.get("executedCase"),
+                    "Q_W": ev_copy["primary"]["Q_W"],
+                    "dT_joint_K": ev_copy["primary"]["dT_joint_K"],
+                    "R_total_K_W": ev_copy["primary"]["R_total_K_W"],
+                },
+            )
+        if inspection is not None:
+            rec = copy.deepcopy(inspection)
+            rec["source_question_id"] = self.req_id
+            rec["source_question_order"] = qrec.order
+            rec["source_attempt_index"] = att_idx
+            qrec.inspections.append(rec)
+            qrec.emit(
+                "evidence_recorded",
+                elapsed_ms=self._ms(),
+                invocation_index=inv_idx,
+                attempt_index=att_idx,
+                call_id=tc.call_id,
+                payload={
+                    "evidence_type": "inspection",
+                    "inspection_id": rec["inspection_id"],
+                    "tool": rec["tool"],
+                    "matched_ids": rec.get("matched_ids", []),
+                    "complete": rec.get("complete"),
+                },
+            )
+
+    def _repeated_failure_guard(
+        self, tc: Any, ok: bool, att_record: dict[str, Any], tool_result: dict[str, Any]
+    ) -> Result | None:
+        """Repeated-identical-failure guard (C11)."""
+        qrec = self.qrec
+        if ok:
+            self.last_failure_sig = None
+            self.consecutive_same_failures = 0
+            return None
+        fail_sig = canonical({
+            "tool": tc.name,
+            "args": att_record["submitted_args"],
+            "unknown": att_record["unknown_keys"],
+            "err": str(tool_result.get("error") or ""),
+        })
+        if fail_sig == self.last_failure_sig:
+            self.consecutive_same_failures += 1
+        else:
+            self.last_failure_sig = fail_sig
+            self.consecutive_same_failures = 1
+        if self.consecutive_same_failures < self.repeat_guard:
+            return None
+        guard_note = (
+            f"Stopped by repeated-identical-failure guard after "
+            f"{self.consecutive_same_failures} identical failures on {tc.name!r}. "
+            "Completed calculations were preserved; adjust your question or "
+            "profile settings before retrying."
+        )
+        status_val = "partial" if qrec.calculations else "error"
+        return self.finalize(
+            200,
+            status_val=status_val,
+            termination_val="repeated_failure_guard",
+            terminal_event_type="question_partial" if qrec.calculations else "question_failed",
+            err_msg=guard_note,
+            incomplete_val=True,
+            limit_note=guard_note,
+            payload_body={
+                "ok": bool(qrec.calculations),
+                "status": status_val,
+                "termination": "repeated_failure_guard",
+                "error_code": "repeated_failure_guard",
+                "error": guard_note,
+                "limit_notice": guard_note,
+                "text": guard_note,
+                **self._calc_fields(),
+            },
+        )
+
+    # ------------------------------------------------------------------ step 5: finalize
+    def finalize_limit(self) -> Result:
+        """The loop exhausted ``max_provider_calls`` without final text."""
+        qrec = self.qrec
+        limit_note = (
+            f"Stopped at the per-question model-call limit "
+            f"({self.provider_calls_used} of {self.max_provider_calls} model calls used). "
+            "Completed calculations were preserved. Ask a follow-up or adjust the active "
+            "profile's model-call limit in Agent Inspector."
+        )
+        if qrec.calculations:
+            return self.finalize(
+                200,
+                status_val="partial",
+                termination_val="max_turns_reached",
+                terminal_event_type="question_partial",
+                incomplete_val=True,
+                limit_note=limit_note,
+                payload_body={
+                    "ok": True,
+                    "status": "partial",
+                    "termination": "max_turns_reached",
+                    "limit_notice": limit_note,
+                    "text": f"Partial result: {limit_note}",
+                    "calculations": copy.deepcopy(qrec.calculations),
+                    "has_new_calculation": True,
+                    "active_calculation_id": self._last_calc_id(),
+                    "model": self.actual_model,
+                    "usage": self._usage_block(full=False),
+                },
+            )
+        return self.finalize(
+            200,
+            status_val="error",
+            termination_val="max_turns_reached",
+            terminal_event_type="question_failed",
+            err_msg=limit_note,
+            incomplete_val=True,
+            limit_note=limit_note,
+            payload_body={
+                "ok": False,
+                "status": "error",
+                "termination": "max_turns_reached",
+                "error_code": "max_turns_reached",
+                "error": limit_note,
+                "limit_notice": limit_note,
+                "calculations": [],
+                "has_new_calculation": False,
+                "active_calculation_id": None,
+                "model": self.actual_model,
+            },
+        )
+
+    def finalize_empty_reply(self) -> Result:
+        """WB-27: no visible reply text after control metadata; record as incomplete."""
+        diag = (
+            "The model finished without any visible reply text (empty, whitespace or only "
+            "a control marker). No answer or clarification was recorded and nothing from "
+            "this reply is reused as conversation history."
+        )
+        has_calc = bool(self.qrec.calculations)
+        status_val = "partial" if has_calc else "error"
+        return self.finalize(
+            200 if has_calc else 502,
+            status_val=status_val,
+            termination_val="empty_reply",
+            terminal_event_type="question_partial" if has_calc else "question_failed",
+            err_msg=diag,
+            incomplete_val=True,
+            payload_body={
+                "ok": False,
+                "status": status_val,
+                "termination": "empty_reply",
+                "error_code": "empty_reply",
+                "error": diag,
+                **self._calc_fields(),
+            },
+        )
+
+    def finalize(
+        self,
+        http_code: int,
+        *,
+        status_val: str,
+        termination_val: str,
+        terminal_event_type: str,
+        payload_body: dict[str, Any],
+        err_msg: str | None = None,
+        incomplete_val: bool = False,
+        limit_note: str | None = None,
+        response_text: str = "",
+        is_clarification: bool = False,
+        intent_record: dict[str, Any] | None = None,
+    ) -> Result:
+        """Write the single terminal event, the immutable trace and the response."""
+        ctrl = self.ctrl
+        qrec = self.qrec
+        with self._lock:
+            qrec.status = status_val
+            qrec.termination = termination_val
+            qrec.error = err_msg
+            qrec.incomplete = incomplete_val
+            qrec.limit_notice = limit_note
+            qrec.clarification = is_clarification
+            qrec.intent = copy.deepcopy(
+                intent_record if intent_record is not None
+                else not_evaluated_intent(termination_val)
+            )
+            if response_text and status_val in ("answer_ready", "clarification_needed"):
+                qrec.response_text = response_text
+            elif response_text and not qrec.response_text:
+                qrec.response_text = response_text
+            link_rejections_and_recoveries(qrec.attempts)
+            skipped_n = sum(1 for a in qrec.attempts if a.get("status") == "skipped")
+            eff_limit_note = limit_note
+            if eff_limit_note is None and skipped_n > 0:
+                eff_limit_note = (
+                    f"Per-question tool attempt limit ({self.max_tool_calls}) reached; "
+                    f"{skipped_n} additional tool call(s) were skipped without executing."
+                )
+            terminal_payload: dict[str, Any] = {
+                "status": status_val,
+                "termination": termination_val,
+                "incomplete": incomplete_val,
+                "calculations_count": len(qrec.calculations),
+                "error": err_msg,
+                "limit_notice": eff_limit_note,
+                "intent": qrec.intent["intent"],
+                "intent_basis": qrec.intent["intent_basis"],
+                "next_action": qrec.intent["next_action"],
+                "intent_signal_status": qrec.intent["intent_signal"]["status"],
+                "evidence_generated": bool(qrec.calculations),
+            }
+            if qrec.inspections:
+                terminal_payload["inspections_count"] = len(qrec.inspections)
+            qrec.emit(
+                terminal_event_type,
+                elapsed_ms=self._ms(),
+                payload=terminal_payload,
+                is_terminal=True,
+            )
+            trace = summarize_question_trace(
+                request_id=self.req_id,
+                question=self.q_clean,
+                attached_objects=self.refs_list,
+                wall=self.source.wall or {},
+                status=status_val,
+                termination=termination_val,
+                error_message=err_msg,
+                incomplete=incomplete_val,
+                question_elapsed_ms=self._ms(),
+                max_provider_calls=self.max_provider_calls,
+                max_tool_calls=self.max_tool_calls,
+                repeated_failure_guard=self.repeat_guard,
+                invocations=copy.deepcopy(qrec.invocations),
+                attempts=copy.deepcopy(qrec.attempts),
+                limit_notice=eff_limit_note,
+                profile_snapshot=copy.deepcopy(self.prof_snap),
+                history_projection=copy.deepcopy(self.history_projection),
+                events=copy.deepcopy(qrec.events),
+            )
+            trace.update(_intent_view(qrec))
+            qrec.latest_trace = trace
+            out = dict(payload_body)
+            out.update(_intent_view(qrec))
+            out["request_id"] = self.req_id
+            out["conversation_id"] = self.conversation_id
+            out["requested_model"] = self.model_id
+            out["provider_reported_model"] = self.actual_model
+            out["model_identity_status"] = self.last_identity_status
+            out["activity"] = copy.deepcopy(qrec.activity)
+            out["trace"] = trace
+            out["usage_totals"] = ctrl._usage_summary_locked()
+            out["spending"] = ctrl._spending_dict_locked()
+            qrec.terminal_status_code = http_code
+            qrec.terminal_response = copy.deepcopy(out)
+            return http_code, out
