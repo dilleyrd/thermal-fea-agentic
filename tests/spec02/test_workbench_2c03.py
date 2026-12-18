@@ -166,3 +166,109 @@ def test_wb27_validator_rejects_completed_status_with_blank_text(tmp_path: Path)
     doc["questions"][0]["response_text"] = "   "
     errs = validate_investigation_export(doc)
     assert any("blank response_text" in e for e in errs), errs
+
+
+# ---------------------------------------------------------------------------
+# WB-29: static asset containment is component-aware
+# ---------------------------------------------------------------------------
+
+
+def _raw_get(port: int, raw_path: str) -> tuple[int, str, bytes]:
+    import http.client
+
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    try:
+        conn.putrequest("GET", raw_path, skip_host=True, skip_accept_encoding=True)
+        conn.putheader("Host", f"127.0.0.1:{port}")
+        conn.endheaders()
+        resp = conn.getresponse()
+        return resp.status, resp.getheader("Content-Type") or "", resp.read()
+    finally:
+        conn.close()
+
+
+def test_wb29_static_root_rejects_prefix_sibling_and_serves_assets(tmp_path: Path) -> None:
+    import threading
+
+    from thermalfea.study.workbench import create_workbench_server, export_sample_snapshot
+
+    web = tmp_path / "web" / "workbench"
+    (web / "vendor" / "fonts").mkdir(parents=True)
+    (web / "index.html").write_text("<!doctype html><title>ok</title>", encoding="utf-8")
+    (web / "app.js").write_text("export const ok = 1;\n", encoding="utf-8")
+    (web / "vendor" / "fonts" / "F.woff2").write_bytes(b"wOF2fake")
+    sibling = tmp_path / "web" / "workbench-old"
+    sibling.mkdir()
+    (sibling / "secret.txt").write_text("SIBLING-SECRET", encoding="utf-8")
+    (tmp_path / "web" / "outside.txt").write_text("PARENT-SECRET", encoding="utf-8")
+
+    server = create_workbench_server(
+        lambda s: export_sample_snapshot("wall"),
+        port=0,
+        web_dir=web,
+        available_samples=[{"key": "wall", "label": "Wall", "description": ""}],
+        default_sample="wall",
+        profile_store_path=tmp_path / "p.json",
+    )
+    port = server.server_address[1]
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        st, ctype, body = _raw_get(port, "/app.js")
+        assert st == 200 and ctype.startswith("application/javascript") and b"ok" in body
+        st, ctype, _ = _raw_get(port, "/vendor/fonts/F.woff2")
+        assert st == 200 and ctype == "font/woff2"
+        st, _, body = _raw_get(port, "/")
+        assert st == 200 and b"<title>ok" in body
+        for raw in (
+            "/../workbench-old/secret.txt",
+            "/..%2Fworkbench-old/secret.txt",
+            "/../outside.txt",
+            "/vendor/../../workbench-old/secret.txt",
+        ):
+            st, _, body = _raw_get(port, raw)
+            assert st == 404, raw
+            assert b"SECRET" not in body
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+# ---------------------------------------------------------------------------
+# WB-30: unchanged polls omit the trace; any change (incl. late accounting) re-sends it
+# ---------------------------------------------------------------------------
+
+
+def test_wb30_events_state_token_unchanged_and_late_accounting(tmp_path: Path) -> None:
+    ctrl, _t, cid, handle = _session(tmp_path, [
+        ({"content": None, "tool_calls": [tool_call("c1", "compare_joint", {})]}, "tool_calls"),
+        ({"content": "Q = 333.33 W."}, "stop"),
+    ])
+    _ask(ctrl, cid, handle, "q1", "Heat rate?")
+    st, full = ctrl.get_events(conversation_id=cid, request_id="q1", after_seq=0)
+    assert st == 200 and full["unchanged"] is False and full["trace"] and full["usage"]
+    token = full["state_token"]
+    st, idle = ctrl.get_events(
+        conversation_id=cid, request_id="q1", after_seq=full["last_seq"], since_token=token
+    )
+    assert idle["unchanged"] is True and idle["state_token"] == token
+    assert "trace" not in idle and "usage" not in idle
+    assert idle["terminal"] is True and idle["last_seq"] == full["last_seq"]
+
+    full_bytes = len(json.dumps(full))
+    idle_bytes = len(json.dumps(idle))
+    assert idle_bytes * 10 < full_bytes  # controlled measurement, reported in CONTINUE.md
+
+    # Late accounting with an unchanged event sequence must still be delivered.
+    qrec = ctrl._conv.questions_by_id["q1"]  # noqa: SLF001 - focused white-box check
+    with ctrl._lock:  # noqa: SLF001
+        qrec.accounting_adjustments.append({"kind": "late_settlement", "cost_usd": 0.0002})
+    st, late = ctrl.get_events(
+        conversation_id=cid, request_id="q1", after_seq=full["last_seq"], since_token=token
+    )
+    assert late["unchanged"] is False and late["last_seq"] == full["last_seq"]
+    assert late["trace"]["accounting_adjustments"][-1]["kind"] == "late_settlement"
+    assert late["state_token"] != token
+
+    # A reconnect/full sync (no token) always returns the complete trace.
+    st, again = ctrl.get_events(conversation_id=cid, request_id="q1", after_seq=0)
+    assert again["unchanged"] is False and again["trace"]["request_id"] == "q1"

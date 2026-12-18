@@ -1876,7 +1876,9 @@ def create_workbench_server(
                 return
             rel = "index.html" if route in ("", "/") else route.lstrip("/")
             target = (static_root / rel).resolve()
-            if not str(target).startswith(str(static_root)) or not target.is_file():
+            # WB-29: component-aware containment (a sibling such as web/workbench-old must
+            # not pass a string-prefix test); only regular files inside the root are served.
+            if not target.is_relative_to(static_root) or not target.is_file():
                 self._send_json(404, {"error": f"not found: {route}"})
                 return
             ctype, _ = mimetypes.guess_type(str(target))
@@ -1966,6 +1968,11 @@ def create_workbench_server(
                     conversation_id=str(body.get("conversation_id") or ""),
                     request_id=str(rid).strip() if isinstance(rid, str) and rid.strip() else None,
                     after_seq=after_seq,
+                    since_token=(
+                        str(body.get("since_token"))[:64]
+                        if isinstance(body.get("since_token"), str)
+                        else None
+                    ),
                 )
                 self._send_json(status_code, payload)
                 return

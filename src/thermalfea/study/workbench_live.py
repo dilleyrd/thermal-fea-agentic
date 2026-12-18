@@ -270,6 +270,21 @@ def _intent_view(qrec: QuestionRecord) -> dict[str, Any]:
     }
 
 
+def _poll_state_token(trace: dict[str, Any], usage: dict[str, Any]) -> str:
+    """Digest of everything a request-scoped poll reply would show (WB-30).
+
+    The live elapsed time of a running question advances on every call, so it enters the
+    digest in whole seconds: an otherwise idle running question is re-sent at most once a
+    second. Every other field (events, status, attempts, usage, adjustments) is exact.
+    """
+    summary = trace.get("summary") if isinstance(trace.get("summary"), dict) else None
+    if summary is not None and isinstance(summary.get("question_elapsed_ms"), int | float):
+        whole_s = int(summary["question_elapsed_ms"] // 1000)
+        trace = {**trace, "summary": {**summary, "question_elapsed_ms": whole_s}}
+    blob = json.dumps([trace, usage], sort_keys=True, default=str, separators=(",", ":"))
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:32]
+
+
 class LiveWorkbenchController:
     """Server-owned Live OpenRouter state, profiles, event stream, usage, and ask loop."""
 
@@ -1076,8 +1091,15 @@ class LiveWorkbenchController:
         conversation_id: str,
         request_id: str | None = None,
         after_seq: int = 0,
+        since_token: str | None = None,
     ) -> tuple[int, dict[str, Any]]:
-        """Return ordered server-owned delta events for live Inspector polling (C06, C12, C14)."""
+        """Return ordered server-owned delta events for live Inspector polling (C06, C12, C14).
+
+        WB-30: request-scoped replies carry ``state_token``, a digest of the complete trace and
+        usage snapshot. When the caller's ``since_token`` still matches, the reply omits the
+        trace and usage (``unchanged: true``). Any change, including late accounting with an
+        unchanged event sequence, alters the token. Omit ``since_token`` for a full sync.
+        """
         if isinstance(after_seq, bool) or not isinstance(after_seq, int) or after_seq < 0:
             return 400, {
                 "error_code": "invalid_cursor",
@@ -1105,19 +1127,28 @@ class LiveWorkbenchController:
                         "trace": None,
                         "usage": self._usage_summary_locked(),
                     }
-                delta = [copy.deepcopy(ev) for ev in qrec.events if int(ev["seq"]) > after_seq]
                 last_seq = int(qrec.events[-1]["seq"]) if qrec.events else after_seq
                 live_trace = self._snapshot_question_trace_locked(qrec, conv)
-                return 200, {
+                usage = self._usage_summary_locked()
+                state_token = _poll_state_token(live_trace, usage)
+                base = {
                     "pending": False,
                     "conversation_id": conversation_id,
                     "request_id": request_id,
-                    "events": delta,
                     "last_seq": last_seq,
                     "terminal": qrec.terminal_emitted,
                     "question_status": qrec.status,
+                    "state_token": state_token,
+                }
+                if isinstance(since_token, str) and since_token == state_token:
+                    return 200, {**base, "unchanged": True, "events": []}
+                delta = [copy.deepcopy(ev) for ev in qrec.events if int(ev["seq"]) > after_seq]
+                return 200, {
+                    **base,
+                    "unchanged": False,
+                    "events": delta,
                     "trace": live_trace,
-                    "usage": self._usage_summary_locked(),
+                    "usage": usage,
                 }
 
             # Full conversation snapshot for Inspector open/reconnect without specific request_id

@@ -1,0 +1,189 @@
+// Offline Node regressions for Workbench 2C.0.3 polling (WB-28 ownership, WB-30 coalescing).
+// Deterministic: a fake scheduler and manually resolved promises replace timers and network.
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { createPollManager, liveTraceUsagePatch } from "../../web/workbench/live_poll.js";
+
+function fakeClock() {
+  const timers = [];
+  return {
+    timers,
+    schedule: (fn, ms) => {
+      const t = { fn, ms, cancelled: false, fired: false };
+      timers.push(t);
+      return t;
+    },
+    cancel: (t) => {
+      if (t) t.cancelled = true;
+    },
+    pending: () => timers.filter((t) => !t.cancelled && !t.fired),
+    async fireNext() {
+      const t = timers.find((x) => !x.cancelled && !x.fired);
+      assert.ok(t, "expected a pending timer");
+      t.fired = true;
+      await t.fn();
+    },
+  };
+}
+
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+const flush = () => new Promise((r) => setImmediate(r));
+
+function harness() {
+  const clock = fakeClock();
+  const calls = []; // { owner, cursor, token, d }
+  const updates = [];
+  const mgr = createPollManager({
+    request: (owner) => {
+      const d = deferred();
+      calls.push({ owner, cursor: owner.cursor, token: owner.token, d });
+      return d.promise;
+    },
+    onUpdate: (owner, data) => updates.push({ owner, data }),
+    schedule: clock.schedule,
+    cancel: clock.cancel,
+  });
+  return { clock, calls, updates, mgr };
+}
+
+const reply = (data) => ({ ok: true, data });
+
+for (const terminal of [true, false]) {
+  test(`WB-28: delayed Q1 ${terminal ? "terminal" : "nonterminal"} reply cannot disturb Q2`, async () => {
+    const { clock, calls, updates, mgr } = harness();
+    const q1 = mgr.start({ scope: "manual", conversationId: "c1", requestId: "q1" });
+    const q1Tick = clock.fireNext(); // Q1 poll in flight
+    await flush();
+    assert.equal(calls.length, 1);
+
+    const q2 = mgr.start({ scope: "manual", conversationId: "c1", requestId: "q2" });
+    assert.ok(q2.generation > q1.generation);
+    const q2Tick = clock.fireNext(); // Q2 poll in flight
+    await flush();
+    assert.equal(calls[1].owner, q2);
+    calls[1].d.resolve(reply({ last_seq: 3, state_token: "t2", trace: { request_id: "q2" },
+      usage: { n: 2 } }));
+    await q2Tick;
+    assert.equal(q2.cursor, 3);
+    const q2Timer = clock.pending();
+    assert.equal(q2Timer.length, 1, "Q2 scheduled its next poll");
+
+    // Now the late Q1 reply arrives (cursor 16, maybe terminal).
+    calls[0].d.resolve(reply({ last_seq: 16, terminal, state_token: "t1",
+      trace: { request_id: "q1" }, usage: { n: 99 } }));
+    await q1Tick;
+
+    assert.equal(mgr.active(), q2, "Q2 still owns polling");
+    assert.equal(q2.cursor, 3, "Q2 cursor untouched");
+    assert.equal(q2.token, "t2");
+    assert.equal(q1.cursor, 0, "stale reply did not even advance its own cursor");
+    assert.deepEqual(updates.map((u) => u.data.trace.request_id), ["q2"], "no stale trace/usage");
+    assert.equal(clock.pending().length, 1, "Q2 timer neither cancelled nor duplicated");
+    assert.equal(clock.pending()[0], q2Timer[0]);
+    assert.equal(mgr.stats.stale, 1);
+
+    // Q2 continues normally.
+    const next = clock.fireNext();
+    await flush();
+    assert.equal(calls[2].owner, q2);
+    assert.equal(calls[2].cursor, 3);
+    assert.equal(calls[2].token, "t2");
+    calls[2].d.resolve(reply({ last_seq: 3, state_token: "t2", unchanged: true }));
+    await next;
+  });
+}
+
+test("WB-28: superseded runner slot reply is ignored, including errors", async () => {
+  const { clock, calls, updates, mgr } = harness();
+  mgr.start({ scope: "runner", batchId: "b1", slot: 1, conversationId: "c-a", requestId: "r1" });
+  const t1 = clock.fireNext();
+  await flush();
+  const s2 = mgr.start({ scope: "runner", batchId: "b1", slot: 2, conversationId: "c-b",
+    requestId: "r2" });
+  calls[0].d.reject(new Error("network")); // stale failure must not schedule a retry
+  await t1;
+  assert.equal(clock.pending().length, 1, "only slot 2's first poll is pending");
+  const t2 = clock.fireNext();
+  await flush();
+  calls[1].d.resolve(reply({ last_seq: 7, state_token: "s", trace: { request_id: "r2" } }));
+  await t2;
+  assert.equal(s2.cursor, 7);
+  assert.equal(updates.length, 1);
+});
+
+test("WB-28: stop() silences an in-flight reply and schedules nothing", async () => {
+  const { clock, calls, updates, mgr } = harness();
+  mgr.start({ conversationId: "c", requestId: "q" });
+  const t = clock.fireNext();
+  await flush();
+  mgr.stop();
+  calls[0].d.resolve(reply({ last_seq: 5, trace: { request_id: "q" } }));
+  await t;
+  assert.equal(updates.length, 0);
+  assert.equal(clock.pending().length, 0);
+  assert.equal(mgr.active(), null);
+});
+
+test("WB-30: idle polls send the token and cause no updates; changes are applied once", async () => {
+  const { clock, calls, updates, mgr } = harness();
+  const o = mgr.start({ conversationId: "c", requestId: "q" });
+  let t = clock.fireNext();
+  await flush();
+  assert.equal(calls[0].token, null, "first poll is a full sync (no token)");
+  calls[0].d.resolve(reply({ last_seq: 4, state_token: "A", trace: { request_id: "q" },
+    usage: { u: 1 } }));
+  await t;
+  for (let i = 1; i <= 3; i += 1) {
+    t = clock.fireNext();
+    await flush();
+    assert.equal(calls[i].token, "A");
+    calls[i].d.resolve(reply({ last_seq: 4, state_token: "A", unchanged: true }));
+    await t;
+  }
+  assert.equal(updates.length, 1, "three idle polls produced no updates");
+  assert.equal(mgr.stats.unchanged, 3);
+  // Late accounting: same last_seq, different token -> applied.
+  t = clock.fireNext();
+  await flush();
+  calls[4].d.resolve(reply({ last_seq: 4, state_token: "B", trace: { request_id: "q" },
+    usage: { u: 2 } }));
+  await t;
+  assert.equal(updates.length, 2);
+  assert.deepEqual(updates[1].data.usage, { u: 2 });
+  assert.equal(o.cursor, 4);
+  // Terminal unchanged reply ends polling.
+  t = clock.fireNext();
+  await flush();
+  calls[5].d.resolve(reply({ last_seq: 4, state_token: "B", unchanged: true, terminal: true }));
+  await t;
+  assert.equal(mgr.active(), null);
+  assert.equal(clock.pending().length, 0);
+});
+
+test("WB-30: liveTraceUsagePatch coalesces and skips unchanged state", () => {
+  const trace = { request_id: "q", events: [{ seq: 1 }] };
+  const cur = {
+    liveSession: { traces: [{ request_id: "p" }, trace] },
+    liveStatus: { usage: { n: 1 }, other: true },
+  };
+  assert.equal(liveTraceUsagePatch(cur, { trace: { ...trace }, usage: { n: 1 } }), null);
+  const both = liveTraceUsagePatch(cur, {
+    trace: { request_id: "q", events: [{ seq: 1 }, { seq: 2 }] },
+    usage: { n: 2 },
+  });
+  assert.deepEqual(Object.keys(both).sort(), ["liveSession", "liveStatus"]);
+  assert.equal(both.liveSession.traces.length, 2, "merged by identity, no duplicate");
+  assert.equal(both.liveStatus.other, true);
+  const usageOnly = liveTraceUsagePatch(cur, { usage: { n: 3 } });
+  assert.deepEqual(Object.keys(usageOnly), ["liveStatus"]);
+});

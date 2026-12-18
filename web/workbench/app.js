@@ -20,6 +20,7 @@ import {
   resetExecutionViewState,
   wireExecutionNavigation,
 } from "./inspector.js";
+import { createPollManager, liveTraceUsagePatch } from "./live_poll.js";
 import { loadLocalMathRenderer } from "./math.js";
 import {
   buildActivityModalContent,
@@ -68,8 +69,6 @@ let _loadSeq = 0;
 let _activeAbort = null;
 let _liveAbort = null;
 let _liveEpoch = 0;
-let _pollTimer = null;
-let _pollAfterSeq = 0;
 
 function collectDom() {
   const byId = (id) => document.getElementById(id);
@@ -379,96 +378,46 @@ async function handleLiveAuthorize(dom) {
   }
 }
 
+// WB-28/WB-30: request-scoped polling with coalesced, change-only store updates.
+const _livePoll = createPollManager({
+  request: (owner) =>
+    postLiveApi("/api/live/events", {
+      conversation_id: owner.conversationId,
+      request_id: owner.requestId,
+      after_seq: owner.cursor,
+      ...(owner.token ? { since_token: owner.token } : {}),
+    }),
+  isCurrent: (owner) =>
+    owner.liveEpoch === _liveEpoch &&
+    isAsyncConversationResultCurrent(store.getState(), {
+      conversationEpoch: owner.convEpoch,
+      conversationId: owner.conversationId,
+      requireAuthorized: true,
+    }),
+  shouldContinue: () => Boolean(store.getState().liveSession?.busy),
+  onUpdate: (_owner, data) => {
+    const patch = liveTraceUsagePatch(store.getState(), data);
+    if (patch) store.setState(patch);
+  },
+});
+
 function stopLiveEventPoll() {
-  if (_pollTimer) {
-    clearTimeout(_pollTimer);
-    _pollTimer = null;
-  }
+  _livePoll.stop();
 }
 
 function mergeServerTrace(trace) {
-  if (!trace || !trace.request_id) return;
-  store.setState((cur) => {
-    const existing = Array.isArray(cur.liveSession.traces) ? cur.liveSession.traces : [];
-    const nextTraces = [
-      ...existing.filter((t) => t.request_id !== trace.request_id),
-      trace,
-    ];
-    return {
-      liveSession: {
-        ...cur.liveSession,
-        traces: nextTraces,
-      },
-    };
-  });
+  const patch = liveTraceUsagePatch(store.getState(), { trace });
+  if (patch) store.setState(patch);
 }
 
 function startLiveEventPoll(conversationId, requestId, epoch) {
-  stopLiveEventPoll();
-  _pollAfterSeq = 0;
-  const convEpoch = Number(store.getState().conversationEpoch || 0);
-  const tick = async () => {
-    const cur = store.getState();
-    if (
-      epoch !== _liveEpoch ||
-      !isAsyncConversationResultCurrent(cur, {
-        conversationEpoch: convEpoch,
-        conversationId,
-        requireAuthorized: true,
-      })
-    ) {
-      stopLiveEventPoll();
-      return;
-    }
-    try {
-      const { ok, data } = await postLiveApi("/api/live/events", {
-        conversation_id: conversationId,
-        request_id: requestId,
-        after_seq: _pollAfterSeq,
-      });
-      if (
-        epoch !== _liveEpoch ||
-        !isAsyncConversationResultCurrent(store.getState(), {
-          conversationEpoch: convEpoch,
-          conversationId,
-          requireAuthorized: true,
-        })
-      ) {
-        stopLiveEventPoll();
-        return;
-      }
-      if (ok && data) {
-        if (typeof data.last_seq === "number" && data.last_seq > _pollAfterSeq) {
-          _pollAfterSeq = data.last_seq;
-        }
-        if (data.trace) mergeServerTrace(data.trace);
-        if (data.usage) {
-          store.setState((s) => ({
-            liveStatus: s.liveStatus ? { ...s.liveStatus, usage: data.usage } : s.liveStatus,
-          }));
-        }
-        if (data.terminal) {
-          stopLiveEventPoll();
-          return;
-        }
-      }
-    } catch {
-      // Transient poll error; retry until request completes
-    }
-    const after = store.getState();
-    if (
-      epoch === _liveEpoch &&
-      isAsyncConversationResultCurrent(after, {
-        conversationEpoch: convEpoch,
-        conversationId,
-        requireAuthorized: true,
-      }) &&
-      after.liveSession?.busy
-    ) {
-      _pollTimer = setTimeout(tick, 260);
-    }
-  };
-  _pollTimer = setTimeout(tick, 180);
+  _livePoll.start({
+    scope: "manual",
+    conversationId,
+    requestId,
+    liveEpoch: epoch,
+    convEpoch: Number(store.getState().conversationEpoch || 0),
+  });
 }
 
 async function resyncConversationEvents() {
