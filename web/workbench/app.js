@@ -20,6 +20,7 @@ import {
   resetExecutionViewState,
   wireExecutionNavigation,
 } from "./inspector.js";
+import { connectionsKey } from "./connections.js";
 import { createPollManager, liveTraceUsagePatch } from "./live_poll.js";
 import { loadLocalMathRenderer } from "./math.js";
 import { initRunner } from "./runner.js";
@@ -245,6 +246,34 @@ async function postLiveApi(path, bodyObj, { signal } = {}) {
     }
   }
   return { ok: res.ok, status: res.status, data };
+}
+
+// 2C.1: local read-only relationships for the selected object (same Python tool the
+// assistant uses; computed locally, never sent to a provider, needs no credentials).
+const connectionsInFlight = new Set();
+function ensureConnections(state) {
+  const handle = state.snapshot?.meta?.snapshot_handle;
+  const id = state.selectedId;
+  if (!handle || !id || !state.snapshot?.inspection || !state.liveStatus?.csrf_token) return;
+  const key = connectionsKey(handle, id);
+  if (state.connections?.[key] || connectionsInFlight.has(key)) return;
+  connectionsInFlight.add(key);
+  const put = (entry) => {
+    connectionsInFlight.delete(key);
+    const cur = store.getState();
+    if (cur.snapshot?.meta?.snapshot_handle !== handle) return; // a newer load replaced it
+    store.setState({ connections: { ...(cur.connections || {}), [key]: entry } });
+  };
+  store.setState({ connections: { ...(state.connections || {}), [key]: { status: "loading" } } });
+  postLiveApi("/api/live/inspect", {
+    snapshot_handle: handle,
+    tool: "trace_connections",
+    arguments: { object_id: id, limit: 100 },
+  })
+    .then(({ ok, data }) =>
+      put(ok ? { status: "ok", result: data.result } : { status: "error", error: data?.error }),
+    )
+    .catch(() => put({ status: "error", error: "Connections are unavailable." }));
 }
 
 function revokeLiveOnServer(conversationId = null) {
@@ -1968,6 +1997,11 @@ function wireEvents(dom) {
   );
 
   dom.props.addEventListener("click", async (e) => {
+    const loc = e.target.closest("[data-locate-id]");
+    if (loc) {
+      locateObject(dom, loc.getAttribute("data-locate-id"));
+      return;
+    }
     const btn = e.target.closest("[data-action]");
     if (!btn) return;
     const action = btn.getAttribute("data-action");
@@ -2460,7 +2494,10 @@ function wireEvents(dom) {
 
 async function init() {
   const dom = collectDom();
-  store.subscribe((state) => renderAll(dom, state));
+  store.subscribe((state) => {
+    renderAll(dom, state);
+    ensureConnections(state);
+  });
 
   // 2C.0.3 Investigations panel: renders itself only; never triggers global renders.
   const runnerDialog = document.getElementById("runner-dialog");

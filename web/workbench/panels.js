@@ -24,6 +24,7 @@ import {
   resolveLiveCalculation,
   shortBuildId,
 } from "./state.js";
+import { connectionsHtml, connectionsKey } from "./connections.js";
 import { esc } from "./viewport.js";
 
 const LIVE_EXAMPLES_REF = [
@@ -600,6 +601,10 @@ export function renderInspector(dom, state) {
       ${askButton}
       <button type="button" class="${locateCls}" data-action="locate" ${hasGeo ? "" : 'disabled title="This object has no spatial geometry tags"'}>Locate</button>
     </div>
+    ${connectionsHtml(
+      state.connections?.[connectionsKey(state.snapshot?.meta?.snapshot_handle, obj.id)],
+      (id) => Boolean(index.objectsById.get(id)),
+    )}
     <details class="tech-details">
       <summary>Technical details</summary>
       <div class="tech-body">

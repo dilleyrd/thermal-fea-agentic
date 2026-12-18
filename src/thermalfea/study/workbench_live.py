@@ -54,6 +54,7 @@ from .workbench_fixture import (
     make_offline_fixture_config,
     make_offline_fixture_transport,
 )
+from .workbench_inspection import InspectionIndex, make_import_source, run_local_tool
 from .workbench_intent import (
     INTENT_MARKER_RULE,
 )
@@ -135,6 +136,10 @@ class CachedSnapshot:
     revision: int | None
     created_at: float
     source: SourceContext | None = None
+    #: 2C.1: server-issued per-load identity and the read-only inspection context
+    #: (local by default; sending to a provider additionally requires a grant).
+    snapshot_id: str = ""
+    inspection: SourceContext | None = None
 
 
 _WALL_CATALOG = wall_tool_catalog()
@@ -198,6 +203,13 @@ class SnapshotCache:
         eligible = is_live_eligible_snapshot(snapshot)
         wall = extract_wall_model(snapshot) if eligible else None
         source = make_wall_source(snapshot, wall) if (eligible and wall is not None) else None
+        snapshot_id = f"snap-{secrets.token_hex(6)}"
+        inspection = None
+        if isinstance(snapshot.get("inspection"), dict):
+            try:
+                inspection = make_import_source(snapshot, InspectionIndex(snapshot, snapshot_id))
+            except ValueError:
+                inspection = None
         meta = snapshot.get("meta") or {}
         src = meta.get("source") or {}
         rev = (snapshot.get("study") or {}).get("revision")
@@ -211,6 +223,8 @@ class SnapshotCache:
             revision=int(rev) if isinstance(rev, int) and not isinstance(rev, bool) else None,
             created_at=now_ts,
             source=source,
+            snapshot_id=snapshot_id,
+            inspection=inspection,
         )
         with self._lock:
             self._prune_locked(now_ts)
@@ -1016,6 +1030,24 @@ class LiveWorkbenchController:
                 "usage": self._usage_summary_locked(),
                 "spending": self._spending_dict_locked(),
             }
+
+    # ------------------------------------------------------------------
+    # Local read-only inspection (2C.1): no provider, no credentials, no conversation
+    # ------------------------------------------------------------------
+
+    def inspect_local(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """Run one inspection tool on the loaded snapshot locally (never sent anywhere)."""
+        entry = self._cache.get(str(body.get("snapshot_handle") or ""))
+        if entry is None:
+            return 400, {"error_code": "stale_snapshot",
+                         "error": "Snapshot handle is missing or expired. Reload the page."}
+        if entry.inspection is None:
+            return 404, {"error_code": "inspection_unavailable",
+                         "error": "This snapshot has no inspection index."}
+        st, out = run_local_tool(entry.inspection, body.get("tool"), body.get("arguments"))
+        out["snapshot_id"] = entry.snapshot_id
+        out["local_only"] = True
+        return st, out
 
     # ------------------------------------------------------------------
     # Authorization, Revocation, Stop & Live Event Polling

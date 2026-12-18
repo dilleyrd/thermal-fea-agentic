@@ -3651,3 +3651,49 @@ body.insp-wide .agent-inspector {
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 3;
 }
+
+/* 2C.1 Object Inspector connections (local read-only relationships) */
+.insp-conn {
+  margin: 10px 0 4px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+
+.insp-conn h4 {
+  margin: 0 0 6px;
+  font-size: 12.5px;
+}
+
+.conn-group {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  margin-bottom: 6px;
+}
+
+.conn-group small {
+  color: #50626e;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.conn-link,
+.conn-text {
+  max-width: 100%;
+  font-size: 12.5px;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+
+.conn-state {
+  color: #5c6b75;
+  font-weight: 400;
+}
+
+.conn-note {
+  margin: 4px 0 0;
+  color: #5c6b75;
+  font-size: 11px;
+}

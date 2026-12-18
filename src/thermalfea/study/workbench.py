@@ -60,6 +60,7 @@ from .record import SCHEMA as STUDY_SCHEMA
 from .record import now, physical_digest
 from .samples import SAMPLES, build_sample
 from .workbench_agents import fetch_openrouter_catalog
+from .workbench_inspection import build_inspection_facts
 from .workbench_live import (
     LiveWorkbenchController,
     SnapshotCache,
@@ -1610,6 +1611,17 @@ def build_workbench_snapshot(
         ],
     })
 
+    # 2C.1: typed facts and relationships for read-only inspection, recorded now while the
+    # typed model and the built topology are available (never re-derived from display data).
+    inspection_facts = build_inspection_facts(
+        model,
+        built,
+        geometry_facts=facts,
+        coverage=cov,
+        preview=lambda name: _safe_preview(model, built, name),
+        object_status={str(o["id"]): str(o.get("status") or "") for o in objects},
+    )
+
     active_bcs = sum(1 for bc in model.bcs if bc.active)
     suppressed_bcs = sum(1 for bc in model.bcs if not bc.active)
     phys_source_json = model_json if isinstance(model_json, dict) else to_json(model)
@@ -1660,6 +1672,7 @@ def build_workbench_snapshot(
         },
         "study": study_payload,
         "summary": summary,
+        "inspection": inspection_facts,
     }
 
 
@@ -1829,6 +1842,7 @@ def create_workbench_server(
         "/api/live/runner/agents/remove": runner.agents_remove,
         "/api/live/runner/agents/restore": runner.agents_restore,
         "/api/live/runner/catalog": runner.catalog,
+        "/api/live/inspect": live_controller.inspect_local,
     }
 
     class Handler(http.server.BaseHTTPRequestHandler):

@@ -120,6 +120,7 @@ export const store = createStore({
   attachedId: null,
   attachedName: null,
   attachedObjects: [],
+  connections: {},
   evidenceCollapsed: false,
   focusMode: false,
   focusSaved: null,
