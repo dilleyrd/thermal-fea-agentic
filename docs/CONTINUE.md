@@ -8,7 +8,7 @@ Start with [PROJECT_DIRECTION.md](../PROJECT_DIRECTION.md), [2C architectural de
 
 - **Active branch:** `workbench-web`
 - **Pushed baseline:** `a6683ab6c5db5495711c3a22b3d172478ba8c67f` (**2C.0.4**: `7aba420` WB-32/33/34, `d152a9a` server, `a6683ab` UI and docs) on `origin/workbench-web`; before it `9989dec` (2C.0.3), `e3b7287` (2C.0.2), `389dc80` (2C.0.1), `c381263` (2C.0).
-- **Local commits after the pushed baseline (not pushed):** the 2C.0.4 closeout (WB-35 to WB-41) and the 2C.1 commits. List them with `git log --oneline a6683ab..HEAD`.
+- **Local commits after the pushed baseline (not pushed):** `637f58d` 2C.0.4 closeout (WB-35 to WB-41); 2C.1: `879e8b9` + `b67a994` parity characterization, `a888970` ask() decomposition and registry, `e03b457` inspection index and tools, `c7b7c0b` sharing review and import conversations, `25713fc` label fix, then the docs commit. Full suite at 2C.1: 3,486 passed. List them with `git log --oneline a6683ab..HEAD`.
 - **Completed Workbench increments:**
   - **1 / 1.1 / WB-05:** Read-only browser Workbench (`workbench-snapshot/1`), 3-pane UI, SVG viewport, Explorer/Inspector, honest `checks.overall_recommendation()` verdicts.
   - **2A / WB-06..WB-10:** Conversational Guided demo (now frozen per AD-15), immutable per-message calculation evidence, asymmetric top-edge implicit zero-flux distinction.
@@ -45,6 +45,42 @@ Start with [PROJECT_DIRECTION.md](../PROJECT_DIRECTION.md), [2C architectural de
       - [workbench_agents.py](../src/thermalfea/study/workbench_agents.py) provides `parse_model_input()` (ID or https openrouter.ai model page; never fetched), `AgentListStore` (list membership beside the profile store; uninitialized vs intentionally empty) and `fetch_openrouter_catalog()` (one fixed credential-free GET, bounded).
       - `RunnerService` gains `agents_*`, `catalog` (no fetcher in fixture mode, so offline) and a read-only `record` lookup by server-issued run and slot. Status adds prompts, source and run totals.
       - `create_workbench_server()` builds each built-in sample once per process, so part IDs (which references bind to) stay stable across page reloads.
+  - **2C.0.4 closeout (`637f58d`, local):**
+    - WB-35: record replies are bound to run, slot and view generation.
+    - WB-36: Stop, record, events and download need an explicit run ID; status alone keeps latest-run recovery.
+    - WB-37: answers, clarifications and incomplete are disjoint and sum to processed.
+    - WB-38: invocations carry `execution_mode`, `executor` and `usage_basis`; records separate the selected profile from the simulated executor.
+    - WB-39: the Git SHA is taken only from this checkout, otherwise unknown.
+    - WB-40: primary hover contrast.
+    - WB-41: generic dialog styles no longer reach the embedded Inspector (`:where()`), and rows have `flex: none`.
+  - **2C.1 (local): general read-only inspection of imported models and studies.** Owner guide: [workbench-2c1-guide.md](workbench-2c1-guide.md).
+    - **Refactor first, with proved parity.**
+      - `ask()` is now admission in `workbench_live` plus `AskRun` in `workbench_ask.py`: provider turn, record, terminate, dispatch and finalize steps, with one lifecycle, cancel signal, gate and ledger, and no lock during provider I/O.
+      - `workbench_tools.py` holds `ToolSpec` and a frozen `ToolCatalog`, which supplies the wire schemas, hash, dispatch and allowlist.
+      - `workbench_source.py` holds the frozen `SourceContext` per load.
+      - The wall tools are registry entries with the historical catalog ID.
+      - The gzip golden `tests/spec02/golden/ask_parity_2c1.json.gz` was captured from the pre-refactor code and is reproduced exactly (wire, events, usage, history, exports; 333.33 W / 400 W).
+    - **Facts and tools.**
+      - `build_inspection_facts()` runs during snapshot creation from the typed model, built topology, geometry facts and coverage audit.
+      - `InspectionIndex` is immutable per load: snapshot ID, ID scopes, projection digest, exact-ID-first resolution, ambiguity candidates, cursors bound to query, snapshot and projection.
+      - The four tools are `inspect_model`, `list_objects`, `inspect_object` and `trace_connections`.
+      - Local use goes through `POST /api/live/inspect` and the Object Inspector **Connections** section (`connections.js`).
+    - **Sharing.**
+      - `workbench_sharing.py` provides the preview, `SharingGrant` and `grant_problem()`.
+      - Routes: `/api/live/share/preview|approve|decline`.
+      - Imports are refused by `authorize` with `sharing_review_required`.
+      - The grant is re-checked before every outbound call, including tool continuations.
+      - Revoke keeps the record readable and accounts a mid-call stop.
+      - A model switch requires renewal; Clear keeps the grant.
+      - `data_shared` events and per-grant sent categories record what was actually transmitted.
+    - **Exports** add `inspections[]`, per-question `inspection_ids` and `shared_categories`, a `sharing` section and a projection-only `source` (no file name, path or model name). The validator checks inspection references.
+    - **UI.**
+      - A Local review / Assistant toggle for imports, with a persistent Local only / Sharing indicator.
+      - The review dialog and import start card, with examples using a real part name.
+      - Inspection cards with Locate, Revoke sharing and a renewal prompt.
+      - Unresolved-reference chips with explicit rebind.
+      - Inspector overview of scope and what was actually sent.
+    - **Examples.** `examples/workbench_2c1/make_inspection_examples.py` writes a disposable three-body heat-spreader `.tfea` and `.tfstudy` (outside the repo). `tests/browser/serve_import_mock.py` serves an import with a scripted provider double that calls the real tools (test-only).
 
 ---
 
@@ -60,6 +96,8 @@ Start with [PROJECT_DIRECTION.md](../PROJECT_DIRECTION.md), [2C architectural de
 - [workbench_export.py](../src/thermalfea/study/workbench_export.py): `build_investigation_export()`, `validate_investigation_export()`, `render_investigation_markdown()` (`thermalfea-investigation/1`, 15 top-level sections).
 - [workbench_intent.py](../src/thermalfea/study/workbench_intent.py): WB-25 intent marker rule, strict trailing-signal parser and conservative fallback.
 - [workbench_suites.py](../src/thermalfea/study/workbench_suites.py) & [workbench_runner.py](../src/thermalfea/study/workbench_runner.py): 2C.0.3 prompt suites and the Automated Investigation Runner (plans, sequential runs, packaging, intent-signal counts). Routes `/api/live/runner/*` reuse the localhost token/origin checks; only `suites/save` allows a 512 KiB body.
+- [workbench_ask.py](../src/thermalfea/study/workbench_ask.py), [workbench_tools.py](../src/thermalfea/study/workbench_tools.py), [workbench_source.py](../src/thermalfea/study/workbench_source.py): 2C.1 decomposed ask steps (`AskRun`), the explicit read-only registry (`ToolSpec`, frozen `ToolCatalog`) and the frozen per-source context.
+- [workbench_inspection.py](../src/thermalfea/study/workbench_inspection.py) & [workbench_sharing.py](../src/thermalfea/study/workbench_sharing.py): 2C.1 typed inspection facts, `InspectionIndex`, the four tools, import source context; sharing preview, `SharingGrant`, `grant_problem()`.
 - [workbench_fixture.py](../src/thermalfea/study/workbench_fixture.py): Offline stand-in `--live-fixture` config and synthetic transport (keep replay logic strictly here; never teach live system prompts sample answers).
 - [openrouter_adapter.py](../src/thermalfea/study/openrouter_adapter.py): `validate_concrete_model_id()`, `parse_reported_model_id()`, `classify_model_identity()`, `load_openrouter_config()`, `chat_completion()` (injectable `HttpTransport`, preserves `reasoning_details` only inside active tool loops).
 
@@ -68,9 +106,11 @@ Start with [PROJECT_DIRECTION.md](../PROJECT_DIRECTION.md), [2C architectural de
 - [state.js](../web/workbench/state.js): Reactive store, formatting helpers, plus pure unit-tested WB-19 (`canonicalizeProfileSettings`, `hasUnsavedProfileChanges`, `buildReviewApplyPlan`, `buildApplyRequestPayload`) and WB-20 (`buildConversationResetPatch`, `isAsyncConversationResultCurrent`) helpers.
 - [inspector.js](../web/workbench/inspector.js): 7-tab `renderAgentInspector()` strictly driven by typed server records (never parses assistant prose — C18).
 - [live_poll.js](../web/workbench/live_poll.js) & [runner.js](../web/workbench/runner.js): request-scoped poll manager (WB-28/30) and the Investigations dialog (four stages, model manager and result inspection; renders itself only).
+- [connections.js](../web/workbench/connections.js) & [sharing.js](../web/workbench/sharing.js): 2C.1 Object Inspector Connections; sharing review, source/sharing indicator, import start card and inspection cards (pure HTML builders).
 - [panels.js](../web/workbench/panels.js), [viewport.js](../web/workbench/viewport.js), [markdown.js](../web/workbench/markdown.js), [assistant_demo.js](../web/workbench/assistant_demo.js), [app.js](../web/workbench/app.js): Explorer/Object Inspector, SVG diagram, safe allowlisted Markdown renderer, frozen Guided demo, and event/polling/modal orchestration.
 
 ### Tests & golden exports (`tests/spec02/`, `tests/browser/`)
+- 2C.1: [test_workbench_2c1_parity.py](../tests/spec02/test_workbench_2c1_parity.py) with [parity_scenarios.py](../tests/spec02/parity_scenarios.py) and the gzip golden (Check 1); [test_workbench_2c1_registry.py](../tests/spec02/test_workbench_2c1_registry.py); [test_workbench_2c1_inspection.py](../tests/spec02/test_workbench_2c1_inspection.py) (Checks 2-3, expected facts from the example's construction constants and an independent coverage query); [test_workbench_2c1_sharing.py](../tests/spec02/test_workbench_2c1_sharing.py) (Checks 4-5, canaries); [test_workbench_2c1.mjs](../tests/spec02/test_workbench_2c1.mjs); [test_workbench_2c04_closeout.py](../tests/spec02/test_workbench_2c04_closeout.py). Regenerate the parity golden only from pre-change code (`THERMALFEA_REGEN_PARITY=1`).
 - [test_workbench_2c03.py](../tests/spec02/test_workbench_2c03.py), [test_workbench_runner.py](../tests/spec02/test_workbench_runner.py) & [test_workbench_2c03.mjs](../tests/spec02/test_workbench_2c03.mjs): 2C.0.3 offline checks (WB-27 empty replies, WB-29 sibling-directory rejection, WB-30 state tokens; runner Checks 1-5 with a recording fake transport, including ZIP round trip, write failure, fake-clock snapshot expiry and HTTP routes; WB-28 delayed-reply ownership and runner panel helpers). Shared fakes: [workbench_fakes.py](../tests/spec02/workbench_fakes.py). WB-32/33/34 are in `test_workbench_runner.py`.
 - [test_workbench_agents.py](../tests/spec02/test_workbench_agents.py): 2C.0.4 model ID parsing, agent list add/edit/copy/remove/restore/reload, catalog success, timeout and offline, catalog request disclosure, record lookup against the reopened ZIP, and stable snapshot IDs.
 - The browser smoke test launcher [serve_fixture.py](../tests/browser/serve_fixture.py) takes `[delay] [none|mock|timeout] [fixture|live]`. Live mode injects a live-style configuration over the offline transport for label checks; nothing is sent.
@@ -92,17 +132,17 @@ Start with [PROJECT_DIRECTION.md](../PROJECT_DIRECTION.md), [2C architectural de
 # Lint
 .\.venv\Scripts\ruff.exe check .
 
-# JS syntax + Node tests (19 + 9 + 8 tests)
-Get-ChildItem web/workbench/*.js | ForEach-Object { node --check $_.FullName }; node --test tests/spec02/test_workbench_demo.mjs tests/spec02/test_workbench_2c02.mjs tests/spec02/test_workbench_2c03.mjs
+# JS syntax + Node tests
+Get-ChildItem web/workbench/*.js | ForEach-Object { node --check $_.FullName }; node --test tests/spec02/test_workbench_demo.mjs tests/spec02/test_workbench_2c02.mjs tests/spec02/test_workbench_2c03.mjs tests/spec02/test_workbench_2c1.mjs
 
 # Focused Workbench + layer tests (isolate APPDATA/XDG_CONFIG_HOME first)
 $env:QT_QPA_PLATFORM="offscreen"; $env:MPLBACKEND="Agg"; $env:OMP_NUM_THREADS="1"
-.\.venv\Scripts\python.exe -m pytest tests/spec02/test_workbench_runner.py tests/spec02/test_workbench_2c03.py tests/spec02/test_workbench_2c02.py tests/spec02/test_workbench_2c01.py tests/spec02/test_workbench_2c0.py tests/spec02/test_workbench_live.py tests/spec02/test_workbench_export.py tests/unit/test_layers.py -p no:faulthandler -p no:cacheprovider -q
+.\.venv\Scripts\python.exe -m pytest tests/spec02/test_workbench_2c1_parity.py tests/spec02/test_workbench_2c1_registry.py tests/spec02/test_workbench_2c1_inspection.py tests/spec02/test_workbench_2c1_sharing.py tests/spec02/test_workbench_2c04_closeout.py tests/spec02/test_workbench_agents.py tests/spec02/test_workbench_runner.py tests/spec02/test_workbench_2c03.py tests/spec02/test_workbench_2c02.py tests/spec02/test_workbench_2c01.py tests/spec02/test_workbench_2c0.py tests/spec02/test_workbench_live.py tests/spec02/test_workbench_export.py tests/unit/test_layers.py -p no:faulthandler -p no:cacheprovider -q
 
 # Browser smoke test (WB-31; ~10 s; SKIPPED without Chrome)
 node --test tests/browser/workbench_smoke.mjs
 
-# Full repository offscreen suite (3,428 passed at 2C.0.4; ~10 min)
+# Full repository offscreen suite (~10 min; count at 2C.1 recorded in section 1)
 $env:QT_QPA_PLATFORM="offscreen"; $env:MPLBACKEND="Agg"; $env:OMP_NUM_THREADS="1"
 .\.venv\Scripts\python.exe -m pytest -p no:faulthandler -p no:cacheprovider -q
 
@@ -129,7 +169,22 @@ $env:QT_QPA_PLATFORM="offscreen"; $env:MPLBACKEND="Agg"; $env:OMP_NUM_THREADS="1
 
 ## 4. Backlog & parked items (do NOT start without an explicit request)
 
-- **Increment 2C.1+ (next planned Workbench phase when requested):** **First planned architectural work:** decompose the ~1,200-line `LiveWorkbenchController.ask()` (provider loop, termination handling, tool dispatch) and introduce a general engineering tool registry (name → validator, executor, evidence builder; AD-03 contract) before adding tools. Then general authorized sources beyond the two built-in sample walls, additional engineering tools, proposals/approvals and FEM solver integration.
+- **After 2C.1 (only when requested):** hypothetical calculations on imported models, editing and proposals, approvals and FEM solver integration (Increment 3). The registry and source context are the extension points; keep the Investigation Runner on its sample contract until a separate request.
+- **2C.1 known limits:**
+  - Imports are rebuilt on every page load, so each reload is a new snapshot and needs a new sharing approval.
+  - The server keeps the last conversation (including a revoked one) until the next approval or clear. `/api/live/status` therefore reports that grant even after a page reload; the UI only shows it as shared for its own conversation.
+  - Exterior-segment IDs are geometry tags, valid for one build only.
+  - Shared boundaries and covered exterior segments have no Explorer entry. Connections shows them as text and links their parts or conditions.
+  - Streams, flow networks and radiation enclosures are counted, not inspected.
+  - The env-seeded defaults (3 model calls, 4 tool attempts) are too tight for broad inspection questions; raise them in a profile.
+  - Real OpenRouter behavior with the four tools is unverified; only the offline double and recording transports were used.
+  - The fixture's longest Inspector trace has 16 events (WB-41 was checked on that, not on 21).
+- **Still specific to the wall path:**
+  - `inspect_wall`/`compare_joint`, `WALL_SYSTEM_PROMPT` and `extract_wall_model()` (wall samples only).
+  - The Guided demo, the stepper's calculation phase and the readout comparison chart.
+  - `uncovered_edge_groups` and side labels (Top/Bottom/Left/Right) in the snapshot headline ("2 uncovered edges (8 segments)").
+  - The legacy contact field "Connected parts: Unavailable (Sides not declared)"; Connections supplies the sides from topology.
+  - The Investigation Runner (sample-only by contract).
 - **Deferred from 2C.0.3 review:** broader frontend rendering changes (a global render still runs on other store changes), intent-heuristic tuning, mid-line display math, minor responsive polish, and evaluation of the policy that excludes intent markers from earlier conversational text (owner-run experiments).
 - **Known limits (2C.0.3/2C.0.4, non-blocking):**
   - Runs and plans live in server memory. After a server restart the run folders remain on disk, but the panel cannot reattach to them.
