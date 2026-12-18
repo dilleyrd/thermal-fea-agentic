@@ -60,6 +60,7 @@ from .workbench_intent import (
     INTENT_MARKER_RULE,
     classify_completed_reply,
     not_evaluated_intent,
+    parse_intent_signal,
 )
 from .workbench_profiles import (
     DEFAULT_PROFILE_MAX_OUTPUT_TOKENS,
@@ -1577,6 +1578,35 @@ class LiveWorkbenchController:
                 qrec.terminal_response = copy.deepcopy(out)
                 return http_code, out
 
+        def _finalize_empty_reply() -> tuple[int, dict[str, Any]]:
+            """WB-27: no visible reply text after control metadata; record as incomplete."""
+            diag = (
+                "The model finished without any visible reply text (empty, whitespace or only "
+                "a control marker). No answer or clarification was recorded and nothing from "
+                "this reply is reused as conversation history."
+            )
+            has_calc = bool(qrec.calculations)
+            status_val = "partial" if has_calc else "error"
+            return _finalize(
+                200 if has_calc else 502,
+                status_val=status_val,
+                termination_val="empty_reply",
+                terminal_event_type="question_partial" if has_calc else "question_failed",
+                err_msg=diag,
+                incomplete_val=True,
+                payload_body={
+                    "ok": False,
+                    "status": status_val,
+                    "termination": "empty_reply",
+                    "error_code": "empty_reply",
+                    "error": diag,
+                    "calculations": copy.deepcopy(qrec.calculations),
+                    "has_new_calculation": has_calc,
+                    "active_calculation_id": _last_calc_id(),
+                    "model": actual_model,
+                },
+            )
+
         try:
             while provider_calls_used < max_provider_calls:
                 if cancel_ev.is_set():
@@ -2103,10 +2133,13 @@ class LiveWorkbenchController:
                 # conversational intent and its basis, and evidence are recorded separately
                 # (WB-25). A calculation earlier in the turn never suppresses a clarification.
                 if not turn.tool_calls:
-                    raw_reply = turn.text or "The model returned an empty response."
-                    reply_text, intent_rec = classify_completed_reply(raw_reply)
-                    if not reply_text.strip():
-                        reply_text = "The model returned an empty response."
+                    # WB-27: separate control metadata first. A reply with no visible text
+                    # (marker-only, whitespace or none) is an incomplete outcome, never an
+                    # answer or clarification, and never enters later history.
+                    visible_body, _signal = parse_intent_signal(turn.text or "")
+                    if not visible_body.strip():
+                        return _finalize_empty_reply()
+                    reply_text, intent_rec = classify_completed_reply(turn.text or "")
                     is_clarify = intent_rec["intent"] == "clarification"
                     status_val = "clarification_needed" if is_clarify else "answer_ready"
                     return _finalize(

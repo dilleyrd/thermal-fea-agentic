@@ -406,6 +406,8 @@ def _check_intent_fields(
         errors.append(f"Question {qid}: invalid next_action {nxt!r}.")
     elif nxt != _EXPECTED_NEXT_ACTION[intent]:
         errors.append(f"Question {qid}: next_action {nxt!r} contradicts intent {intent!r}.")
+    if is_success and not incomplete and not str(q.get("response_text") or "").strip():
+        errors.append(f"Question {qid}: completed status {status!r} has blank response_text.")
     if (status == "clarification_needed") != (intent == "clarification"):
         errors.append(
             f"Question {qid}: status {status!r} contradicts recorded intent {intent!r}."
