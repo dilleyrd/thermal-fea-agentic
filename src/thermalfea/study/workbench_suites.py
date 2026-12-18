@@ -129,7 +129,7 @@ def validate_suite(raw: Any, *, require_revision: bool = False) -> dict[str, Any
         text = p.get("text")
         if not isinstance(text, str) or not text.strip():
             raise SuiteValidationError(f"Prompt {pid} has empty text.")
-        if len(text.strip()) > MAX_PROMPT_CHARS:
+        if len(text) > MAX_PROMPT_CHARS:  # WB-34: validate the original text
             raise SuiteValidationError(
                 f"Prompt {pid} exceeds the {MAX_PROMPT_CHARS}-character question limit."
             )

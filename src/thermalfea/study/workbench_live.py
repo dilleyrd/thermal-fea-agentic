@@ -1432,14 +1432,21 @@ class LiveWorkbenchController:
         question: str,
         attached_object_id: str | None = None,
         attached_object_ids: list[str] | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> tuple[int, dict[str, Any]]:
-        """Run one synchronous bounded live ask turn with read-only tools & server event stream."""
+        """Run one synchronous bounded live ask turn with read-only tools & server event stream.
+
+        ``cancel_event`` (WB-33) lets a caller publish cancellation before dispatch: if it is
+        already set at registration the question is recorded as stopped with no provider call.
+        """
         if not isinstance(request_id, str) or not request_id.strip():
             return 400, {"error_code": "invalid_request", "error": "request_id is required."}
         req_id = request_id.strip()
         if not isinstance(question, str) or not question.strip():
             return 400, {"error_code": "empty_question", "error": "Enter a question first."}
-        q_clean = question.strip()
+        # WB-34: trimming only detects blank input; the authored text (Unicode, indentation,
+        # line breaks, trailing whitespace) is sent, recorded and exported unchanged.
+        q_clean = question
         if len(q_clean) > MAX_QUESTION_CHARS:
             return 400, {
                 "error_code": "question_too_long",
@@ -1466,7 +1473,7 @@ class LiveWorkbenchController:
         if not ok_ref:
             return 400, {"error_code": ref_code, "error": ref_msg}
 
-        cancel_ev = threading.Event()
+        cancel_ev = cancel_event if cancel_event is not None else threading.Event()
         t_ask0 = time.monotonic()
 
         with self._lock:
@@ -1602,6 +1609,19 @@ class LiveWorkbenchController:
             self._busy_request_id = req_id
             self._cancel_event = cancel_ev
             self._active_qrec = qrec
+            if cancel_ev.is_set():
+                # WB-33: Stop acknowledged before admission; account it like any stop.
+                qrec.stop_requested = True
+                self._active_ledger_locked().interrupted_questions += 1
+                qrec.emit(
+                    "stop_requested",
+                    elapsed_ms=0.0,
+                    payload={
+                        "in_flight_provider_call": False,
+                        "upstream_outcome_unknown": False,
+                        "note": "Stop requested before dispatch; no provider call was made.",
+                    },
+                )
             model_id = str(settings["model"])
             max_output_tokens = int(settings["max_output_tokens"])
             reasoning_effort = settings.get("reasoning_effort")
@@ -1790,6 +1810,15 @@ class LiveWorkbenchController:
                 sent_inter_asst = list(inter_asst_msgs)
                 sent_inter_tool = list(inter_tool_msgs)
                 inv_started_utc = utc_now_iso()
+                # WB-33: admission and cancellation are decided under one lock, so a Stop
+                # acknowledged before this point prevents the call; an admitted call settles.
+                with self._lock:
+                    admitted = not cancel_ev.is_set()
+                    if admitted:
+                        self._in_provider_call = True
+                if not admitted:
+                    provider_calls_used -= 1
+                    continue
                 with self._lock:
                     self._in_provider_call = True
                     qrec.emit(

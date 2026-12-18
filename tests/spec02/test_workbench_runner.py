@@ -526,15 +526,17 @@ def test_check5_zip_round_trip_integrity_and_privacy(tmp_path: Path) -> None:
         assert word not in summary.lower().replace("no grading, ranking", "")
 
 
-def test_check5_write_failure_keeps_previous_checkpoint_and_partial_zip(tmp_path: Path) -> None:
+@pytest.mark.parametrize("fail_on", [2, 1])
+def test_wb32_publication_failure_keeps_last_committed_pair(tmp_path: Path, fail_on: int) -> None:
+    """WB-32: fail the Nth publication (the atomic pointer write) of one conversation."""
     from thermalfea.study.workbench_runner import _write_text
 
-    writes = {"json": 0}
+    commits = {"n": 0}
 
     def flaky(path: Path, text: str) -> None:
-        if path.name == "investigation.json.next":
-            writes["json"] += 1
-            if writes["json"] == 2:
+        if path.name == ".committed":
+            commits["n"] += 1
+            if commits["n"] == fail_on:
                 raise OSError("disk full (simulated)")
         _write_text(path, text)
 
@@ -544,19 +546,129 @@ def test_check5_write_failure_keeps_previous_checkpoint_and_partial_zip(tmp_path
     st, res = env.plan(suite, [{"kind": "active"}])
     run = env.run(res["plan"])
     assert run["state"] == "halted" and run["reason"] == "export_failed"
+    assert len(t.bodies) == fail_on  # nothing dispatched after the failed publication
     zf = env.zip(run["run_id"])
-    doc = json.loads(zf.read(f"{run['run_id']}/runs/p001/r001/investigation.json"))
-    assert len(doc["questions"]) == 1 and validate_investigation_export(doc) == []
-    man = json.loads(zf.read(f"{run['run_id']}/manifest.json"))
-    assert man["outcome"]["reason"] == "export_failed"
-    # The earlier checkpoint pair is still a matching, valid pair.
-    md = zf.read(f"{run['run_id']}/runs/p001/r001/investigation.md").decode("utf-8")
-    assert render_investigation_markdown(doc) == md
-    # Slot 2 completed but its checkpoint could not be written: the package says so.
+    rid = run["run_id"]
+    names = [n.split("/", 1)[1] for n in zf.namelist()]
+    assert not any(".gen" in n or ".committed" in n for n in names)  # staging excluded
+    man = json.loads(zf.read(f"{rid}/manifest.json"))
     assert man["package"]["status"] == "partial"
-    assert any("slot 2" in e and "missing from export" in e
-               for e in man["package"]["validation_errors"])
-    assert not any(n.endswith(".next") for n in zf.namelist())
+    errs = man["package"]["validation_errors"]
+    assert any(f"slot {fail_on}" in e and "missing from export" in e for e in errs), errs
+    if fail_on == 2:
+        doc = json.loads(zf.read(f"{rid}/runs/p001/r001/investigation.json"))
+        md = zf.read(f"{rid}/runs/p001/r001/investigation.md").decode("utf-8")
+        assert [q["question_id"] for q in doc["questions"]] == [run["slots"][0]["request_id"]]
+        assert render_investigation_markdown(doc) == md  # Q1 matches in both formats
+        assert validate_investigation_export(doc) == []
+        art = {a["path"]: a["sha256"] for a in man["artifacts"]}
+        import hashlib
+
+        assert art["runs/p001/r001/investigation.json"] == hashlib.sha256(
+            zf.read(f"{rid}/runs/p001/r001/investigation.json")).hexdigest()
+    else:
+        # First checkpoint failed: no pair is invented.
+        assert "runs/p001/r001/investigation.json" not in names
+
+
+def test_wb33_stop_before_registration_prevents_the_call(tmp_path: Path) -> None:
+    """WB-33: a deterministic barrier between slot publication and controller registration."""
+    t = RecordingTransport(default=ANSWER)
+    env = Env(tmp_path, t)
+    published = threading.Event()
+    release = threading.Event()
+
+    def barrier(run: Any, slot: Any) -> None:
+        published.set()
+        assert release.wait(10)
+
+    env.svc.dispatch_hook = barrier
+    suite = env.suite(_prompts2())
+    st, res = env.plan(suite, [{"kind": "active"}], repetitions=2)
+    run = env.run(res["plan"], wait=False)
+    assert published.wait(10)
+    _, s1 = env.svc.stop({"run_id": run["run_id"]})
+    _, s2 = env.svc.stop({"run_id": run["run_id"]})
+    assert s1["stop_already_requested"] is False and s2["stop_already_requested"] is True
+    release.set()
+    done = env.wait(run["run_id"])
+    assert t.bodies == []  # zero sends: the published slot never reached the provider
+    assert done["state"] == "stopped"
+    assert [s["outcome"] for s in done["slots"]] == ["interrupted"] + ["unattempted"] * 3
+    assert env.ctrl.shared.gate.state() == {"holder": None, "reservation": None}
+    led = env.ctrl.usage_summary()["real"]
+    assert led["provider_calls"] == 0 and led["interrupted_questions"] == 1
+    doc = json.loads(env.zip(run["run_id"]).read(
+        f"{run['run_id']}/runs/p001/r001/investigation.json"))
+    q = doc["questions"][0]
+    assert q["status"] == "stopped" and q["invocations"] == []
+    assert any(e["type"] == "stop_requested" for e in q["events"])
+    assert validate_investigation_export(doc) == []
+
+
+def test_wb33_stop_during_call_settles_honestly_and_releases_gate(tmp_path: Path) -> None:
+    entered, release = threading.Event(), threading.Event()
+
+    def held(req: dict[str, Any]) -> tuple[dict[str, Any], str]:
+        entered.set()
+        assert release.wait(10)
+        return ANSWER
+
+    t = RecordingTransport(default=held)
+    env = Env(tmp_path, t)
+    suite = env.suite(_prompts2())
+    st, res = env.plan(suite, [{"kind": "active"}])
+    run = env.run(res["plan"], wait=False)
+    assert entered.wait(10)
+    env.svc.stop({"run_id": run["run_id"]})
+    env.svc.stop({"run_id": run["run_id"]})
+    release.set()
+    done = env.wait(run["run_id"])
+    assert len(t.bodies) == 1 and done["state"] == "stopped"
+    assert [s["outcome"] for s in done["slots"]] == ["interrupted", "unattempted"]
+    led = env.ctrl.usage_summary()["real"]
+    # The admitted call settled and was accounted once; the stop is counted once.
+    assert led["provider_calls"] == 1 and led["interrupted_questions"] == 1
+    # It settled after Stop, so it is observed (not left as an unobserved in-flight call).
+    assert led["unobserved_in_flight_calls"] == 0
+    assert env.ctrl.shared.gate.state() == {"holder": None, "reservation": None}
+    doc = json.loads(env.zip(run["run_id"]).read(
+        f"{run['run_id']}/runs/p001/r001/investigation.json"))
+    q = doc["questions"][0]
+    assert q["status"] == "stopped" and len(q["invocations"]) == 1
+    assert validate_investigation_export(doc) == []
+
+
+def test_wb34_exact_prompt_whitespace_through_transport_history_and_export(
+    tmp_path: Path,
+) -> None:
+    t = RecordingTransport(default=ANSWER)
+    env = Env(tmp_path, t)
+    p1 = "  Indented first line\n\tTabbed ΔT = Q·R W/(m²·K)  \n\n  "
+    p2 = "Second prompt.   "
+    suite = env.suite([{"id": "W1", "text": p1, "references": []},
+                       {"id": "W2", "text": p2, "references": []}])
+    assert suite["prompts"][0]["text"] == p1
+    st, res = env.plan(suite, [{"kind": "active"}])
+    assert res["plan"]["prompts"][0]["text"] == p1
+    run = env.run(res["plan"])
+    assert _user_question(t.bodies[0]).endswith("Engineer question: " + p1)
+    assert _user_question(t.bodies[1]).endswith("Engineer question: " + p2)
+    assert "Engineer question: " + p1 in t.bodies[1]["messages"][1]["content"]  # history
+    zf = env.zip(run["run_id"])
+    rid = run["run_id"]
+    assert json.loads(zf.read(f"{rid}/prompts.json"))["prompts"][0]["text"] == p1
+    doc = json.loads(zf.read(f"{rid}/runs/p001/r001/investigation.json"))
+    assert [q["user_text"] for q in doc["questions"]] == [p1, p2]
+    assert validate_investigation_export(doc) == []
+    # Blank input is still rejected; length is checked on the original text.
+    with pytest.raises(SuiteValidationError):
+        validate_suite({**{k: suite[k] for k in ("schema", "suite_id", "name", "source")},
+                        "prompts": [{"id": "B", "text": " \n\t ", "references": []}]})
+    with pytest.raises(SuiteValidationError):
+        validate_suite({**{k: suite[k] for k in ("schema", "suite_id", "name", "source")},
+                        "prompts": [{"id": "L", "text": "x" * 1990 + " " * 20,
+                                     "references": []}]})
 
 
 def test_check5_zero_denominator_and_simulated_labels(tmp_path: Path) -> None:

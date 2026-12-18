@@ -145,6 +145,7 @@ class Run:
     stop_requested: bool = False
     current_slot: int | None = None
     current_request_id: str | None = None
+    current_cancel: threading.Event | None = None
     started_at_utc: str = field(default_factory=utc_now_iso)
     started_mono: float = field(default_factory=time.monotonic)
     finished_at_utc: str | None = None
@@ -283,6 +284,9 @@ class RunnerService:
         self._plan_snapshots: dict[str, dict[str, Any]] = {}
         self._plan_runs: dict[str, str] = {}
         self._runs: OrderedDict[str, Run] = OrderedDict()
+        #: Test seam (WB-33): called after a slot is published and before the worker registers
+        #: its request, so tests can place a deterministic barrier exactly there.
+        self.dispatch_hook: Callable[[Run, Slot], None] | None = None
 
     @property
     def output_root(self) -> Path:
@@ -637,6 +641,10 @@ class RunnerService:
             already = run.stop_requested
             run.stop_requested = True
             rid = run.current_request_id
+            if run.current_cancel is not None:
+                # WB-33: the published slot's cancel signal is set before the worker may admit
+                # its next provider call, even if the request is not registered yet.
+                run.current_cancel.set()
         if rid is not None:
             run.worker.stop(rid)
         st, payload = self.status({"run_id": run.run_id})
@@ -764,22 +772,24 @@ class RunnerService:
         if not isinstance(doc, dict) or not isinstance(md, str):
             return "export payload incomplete"
         base = run.run_dir / key
-        staged = {
-            base / "investigation.md": md,
-            base / "investigation.json":
-                json.dumps(doc, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
-        }
+        info = run.conversations.get(key, {})
+        gen = int(info.get("generation") or 0) + 1
+        gen_dir = base / ".gen" / f"{gen:04d}"
         try:
-            # Stage both files first; only when both are written do they replace the previous
-            # checkpoint, so a failed write keeps the prior valid pair intact.
-            for final, text in staged.items():
-                self._write(final.with_name(final.name + ".next"), text)
-            for final in staged:
-                os.replace(final.with_name(final.name + ".next"), final)
+            # WB-32: write a complete immutable generation, then publish it with ONE atomic
+            # pointer write. Any failure leaves the previously committed pair untouched.
+            self._write(gen_dir / "investigation.md", md)
+            self._write(gen_dir / "investigation.json",
+                        json.dumps(doc, indent=2, ensure_ascii=False, allow_nan=False) + "\n")
+            self._write(base / ".committed", json.dumps({"generation": gen}) + "\n")
         except Exception as exc:  # noqa: BLE001
+            shutil.rmtree(gen_dir, ignore_errors=True)
             return f"write failed: {type(exc).__name__}: {exc}"
+        for old in (base / ".gen").iterdir():  # best-effort cleanup of superseded generations
+            if old.name != gen_dir.name:
+                shutil.rmtree(old, ignore_errors=True)
         info = run.conversations.setdefault(key, {})
-        info.update({"conversation_id": conversation_id, "export_id":
+        info.update({"generation": gen, "conversation_id": conversation_id, "export_id":
                      (doc.get("export") or {}).get("export_id"), "last_export": doc,
                      "last_markdown": md})
         return None
@@ -818,15 +828,21 @@ class RunnerService:
                     slot.started_at_utc = utc_now_iso()
                     run.current_slot = slot.index
                     run.current_request_id = rid
+                    cancel = threading.Event()
+                    run.current_cancel = cancel
+                if self.dispatch_hook is not None:
+                    self.dispatch_hook(run, slot)
                 st, res = run.worker.ask(
                     conversation_id=conv_id,
                     snapshot_handle=run.handle,
                     request_id=rid,
                     question=prompt["text"],
                     attached_object_ids=list(prompt["references"]) or None,
+                    cancel_event=cancel,
                 )
                 with run.lock:
                     run.current_request_id = None
+                    run.current_cancel = None
                     slot.finished_at_utc = utc_now_iso()
                     slot.status = res.get("status")
                     slot.termination = res.get("termination")
@@ -875,6 +891,7 @@ class RunnerService:
                     run.state, run.reason = "halted", "internal_error"
                 run.current_slot = None
                 run.current_request_id = None
+                run.current_cancel = None
                 run.finished_at_utc = utc_now_iso()
                 run.wall_ms = round((time.monotonic() - run.started_mono) * 1000.0)
             self._manual.shared.gate.unreserve(run.run_id)
@@ -942,11 +959,10 @@ class RunnerService:
         plan = run.plan
         artifacts = []
         for key in sorted(run.conversations):
-            for fname in ("investigation.json", "investigation.md"):
-                path = run.run_dir / key / fname
-                if path.is_file():
-                    artifacts.append({"path": f"{key}/{fname}",
-                                      "sha256": _sha256_bytes(path.read_bytes())})
+            pair = self._committed_pair(run, key)
+            for fname, path in sorted((pair or {}).items()):
+                artifacts.append({"path": f"{key}/{fname}",
+                                  "sha256": _sha256_bytes(path.read_bytes())})
         for fname in ("prompts.json", "execution-summary.md"):
             path = run.run_dir / fname
             if path.is_file():
@@ -1040,8 +1056,11 @@ class RunnerService:
     def _validate_package(self, run: Run) -> list[str]:
         errors: list[str] = []
         for key, c in sorted(run.conversations.items()):
-            jpath = run.run_dir / key / "investigation.json"
-            mpath = run.run_dir / key / "investigation.md"
+            pair = self._committed_pair(run, key)
+            if pair is None:
+                errors.append(f"{key}: no committed checkpoint")
+                continue
+            jpath, mpath = pair["investigation.json"], pair["investigation.md"]
             try:
                 doc = json.loads(jpath.read_text(encoding="utf-8"))
                 md = mpath.read_text(encoding="utf-8")
@@ -1059,14 +1078,32 @@ class RunnerService:
                 errors.append(f"slot {s.index}: question {s.request_id} missing from export")
         return errors
 
+    @staticmethod
+    def _committed_pair(run: Run, key: str) -> dict[str, Path] | None:
+        """Files of the one committed generation of ``key`` (WB-32), or None."""
+        base = run.run_dir / key
+        try:
+            gen = int(json.loads((base / ".committed").read_text(encoding="utf-8"))["generation"])
+        except Exception:  # noqa: BLE001
+            return None
+        gdir = base / ".gen" / f"{gen:04d}"
+        pair = {f: gdir / f for f in ("investigation.json", "investigation.md")}
+        return pair if all(p.is_file() for p in pair.values()) else None
+
+    def _package_files(self, run: Run) -> list[tuple[str, Path]]:
+        """Public relative ZIP path -> on-disk file (committed generations only)."""
+        out: list[tuple[str, Path]] = []
+        for fname in ("manifest.json", "prompts.json", "execution-summary.md"):
+            if (run.run_dir / fname).is_file():
+                out.append((fname, run.run_dir / fname))
+        for key in sorted(run.conversations):
+            pair = self._committed_pair(run, key)
+            if pair is not None:
+                out.extend((f"{key}/{f}", p) for f, p in sorted(pair.items()))
+        return [(rel, p) for rel, p in out if _MEMBER_RE.match(rel)]
+
     def _members(self, run: Run) -> list[str]:
-        out = []
-        for path in run.run_dir.rglob("*"):
-            if path.is_file():
-                rel = path.relative_to(run.run_dir).as_posix()
-                if _MEMBER_RE.match(rel):
-                    out.append(rel)
-        return out
+        return [rel for rel, _p in self._package_files(run)]
 
     def download(self, body: dict[str, Any]) -> tuple[int, Any, str]:
         """ZIP of the run folder's batch files (server-issued run IDs only)."""
@@ -1075,8 +1112,8 @@ class RunnerService:
             return 404, {"error_code": "run_not_found", "error": "Run not found."}, ""
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            for rel in sorted(self._members(run)):
-                data = (run.run_dir / rel).read_bytes()
+            for rel, path in sorted(self._package_files(run)):
+                data = path.read_bytes()
                 info = zipfile.ZipInfo(f"{run.run_id}/{rel}", date_time=(2026, 1, 1, 0, 0, 0))
                 info.compress_type = zipfile.ZIP_DEFLATED
                 zf.writestr(info, data)
