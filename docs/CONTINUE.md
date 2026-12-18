@@ -8,7 +8,7 @@ Start with [PROJECT_DIRECTION.md](../PROJECT_DIRECTION.md), [2C architectural de
 
 - **Active branch:** `workbench-web`
 - **Pushed baseline:** `e3b728781e7da347983913090f07dfc4c58ce479` (**2C.0.2**) on `origin/workbench-web`; before it `389dc80` (2C.0.1), `c381263` (2C.0) and documentation handoff `214b2b6`.
-- **Local commits after the pushed baseline (not pushed):** `7057c7d` WB-27 (empty visible replies), `386e673` WB-28/29/30 (polling ownership, static containment, idle polls), then the 2C.0.3 Automated Investigation Runner commit (WB-31 smoke test, docs). Check `git log origin/workbench-web..HEAD` for the exact list.
+- **Local commits after the pushed baseline (not pushed):** `7057c7d` WB-27 (empty visible replies), `386e673` WB-28/29/30 (polling ownership, static containment, idle polls), then the 2C.0.3 Automated Investigation Runner commit (WB-31 smoke test, docs). List them with `git log --oneline e3b7287..HEAD`.
 - **Completed Workbench increments:**
   - **1 / 1.1 / WB-05:** Read-only browser Workbench (`workbench-snapshot/1`), 3-pane UI, SVG viewport, Explorer/Inspector, honest `checks.overall_recommendation()` verdicts.
   - **2A / WB-06..WB-10:** Conversational Guided demo (now frozen per AD-15), immutable per-message calculation evidence, asymmetric top-edge implicit zero-flux distinction.
