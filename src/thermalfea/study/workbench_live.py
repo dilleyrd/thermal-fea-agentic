@@ -19,7 +19,8 @@ import secrets
 import threading
 import time
 from collections import OrderedDict
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -151,9 +152,11 @@ class SnapshotCache:
         *,
         max_entries: int = SNAPSHOT_CACHE_MAX,
         ttl_s: float = SNAPSHOT_TTL_S,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._max_entries = max_entries
         self._ttl_s = ttl_s
+        self._clock = clock
         self._lock = threading.Lock()
         self._entries: OrderedDict[str, CachedSnapshot] = OrderedDict()
 
@@ -166,7 +169,7 @@ class SnapshotCache:
 
     def put(self, snapshot: dict[str, Any]) -> str:
         """Store a snapshot under a fresh unpredictable handle and return the handle."""
-        now_ts = time.monotonic()
+        now_ts = self._clock()
         handle = secrets.token_urlsafe(18)
         eligible = is_live_eligible_snapshot(snapshot)
         wall = extract_wall_model(snapshot) if eligible else None
@@ -191,7 +194,7 @@ class SnapshotCache:
     def get(self, handle: str) -> CachedSnapshot | None:
         if not isinstance(handle, str) or not handle.strip():
             return None
-        now_ts = time.monotonic()
+        now_ts = self._clock()
         with self._lock:
             self._prune_locked(now_ts)
             entry = self._entries.get(handle)
@@ -199,6 +202,77 @@ class SnapshotCache:
                 return None
             self._entries.move_to_end(handle)
             return entry
+
+    def latest_for_sample(self, sample_key: str) -> CachedSnapshot | None:
+        """Most recent live-eligible entry built from built-in sample ``sample_key``."""
+        now_ts = self._clock()
+        with self._lock:
+            self._prune_locked(now_ts)
+            for entry in reversed(self._entries.values()):
+                src = (entry.snapshot.get("meta") or {}).get("source") or {}
+                is_sample = src.get("kind") == "sample"
+                if entry.eligible and entry.sample_key == sample_key and is_sample:
+                    return entry
+        return None
+
+
+class DispatchGate:
+    """Process-wide single-flight gate shared by the manual session and the runner (2C.0.3).
+
+    One provider-bound question runs at a time across every controller. While an
+    investigation run holds a reservation, only that run's worker may dispatch; manual
+    questions are refused with an explanation instead of interleaving with the batch.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._holder: str | None = None
+        self._reservation: str | None = None
+
+    def reserve(self, run_id: str) -> bool:
+        with self._lock:
+            if self._reservation is not None or self._holder is not None:
+                return False
+            self._reservation = run_id
+            return True
+
+    def unreserve(self, run_id: str) -> None:
+        with self._lock:
+            if self._reservation == run_id:
+                self._reservation = None
+
+    def try_acquire(self, label: str) -> str | None:
+        """Claim the gate for ``label``; return None on success or a refusal message."""
+        with self._lock:
+            if self._reservation is not None and label != f"runner:{self._reservation}":
+                return (
+                    "An investigation run is in progress. Manual questions are paused until it "
+                    "finishes or you stop it (Investigations panel)."
+                )
+            if self._holder is not None:
+                return "Another question is waiting for the provider. Wait or click Stop."
+            self._holder = label
+            return None
+
+    def release(self, label: str) -> None:
+        with self._lock:
+            if self._holder == label:
+                self._holder = None
+
+    def state(self) -> dict[str, Any]:
+        with self._lock:
+            return {"holder": self._holder, "reservation": self._reservation}
+
+
+@dataclass
+class SharedExecution:
+    """State shared by every controller in one server process (usage is accounted once)."""
+
+    real_usage: UsageLedger = field(default_factory=UsageLedger)
+    simulated_usage: UsageLedger = field(default_factory=UsageLedger)
+    gate: DispatchGate = field(default_factory=DispatchGate)
+    unknown_charge: bool = False
+    unknown_charge_reason: str = ""
 
 
 def _build_truncation_notice(
@@ -300,7 +374,11 @@ class LiveWorkbenchController:
         max_tool_calls: int | None = None,
         profile_store: ProfileStore | None = None,
         profile_store_path: Path | None = None,
+        shared: SharedExecution | None = None,
+        dispatch_label: str = "manual",
     ) -> None:
+        self._shared = shared if shared is not None else SharedExecution()
+        self._dispatch_label = dispatch_label
         self._config = config
         self._cache = snapshot_cache
         self._transport = transport
@@ -363,16 +441,60 @@ class LiveWorkbenchController:
                 self._active_profile = None
 
         # Separate real vs. simulated process-wide usage ledgers (AD-01, C10, C13)
-        self._real_usage = UsageLedger()
-        self._simulated_usage = UsageLedger()
-        self._unknown_charge_advisory: bool = False
-        self._unknown_charge_reason: str = ""
+        self._real_usage = self._shared.real_usage
+        self._simulated_usage = self._shared.simulated_usage
 
         # In-flight single-request state
         self._busy_request_id: str | None = None
         self._cancel_event: threading.Event | None = None
         self._in_provider_call: bool = False
         self._active_qrec: QuestionRecord | None = None
+
+    # Unknown-charge advisory lives in the shared state so every view reports it.
+    @property
+    def _unknown_charge_advisory(self) -> bool:
+        return self._shared.unknown_charge
+
+    @_unknown_charge_advisory.setter
+    def _unknown_charge_advisory(self, value: bool) -> None:
+        self._shared.unknown_charge = bool(value)
+
+    @property
+    def _unknown_charge_reason(self) -> str:
+        return self._shared.unknown_charge_reason
+
+    @_unknown_charge_reason.setter
+    def _unknown_charge_reason(self, value: str) -> None:
+        self._shared.unknown_charge_reason = str(value)
+
+    @property
+    def shared(self) -> SharedExecution:
+        return self._shared
+
+    @property
+    def config(self) -> OpenRouterConfig:
+        return self._config
+
+    @property
+    def profile_store(self) -> ProfileStore:
+        return self._profile_store
+
+    @property
+    def transport(self) -> HttpTransport:
+        return self._transport
+
+    @property
+    def timeout_s(self) -> float:
+        return self._timeout_s
+
+    def usage_summary(self) -> dict[str, Any]:
+        """Process-wide usage (shared ledgers) without touching the profile store."""
+        with self._lock:
+            return self._usage_summary_locked()
+
+    def active_profile_snapshot(self) -> dict[str, Any] | None:
+        with self._lock:
+            return copy.deepcopy(self._active_profile)
 
     def _active_ledger_locked(self) -> UsageLedger:
         return self._simulated_usage if self._config.is_fixture else self._real_usage
@@ -1422,6 +1544,10 @@ class LiveWorkbenchController:
                         "Clear conversation",
                     ],
                 }
+
+            gate_refusal = self._shared.gate.try_acquire(self._dispatch_label)
+            if gate_refusal is not None:
+                return 409, {"error_code": "dispatch_busy", "error": gate_refusal}
 
             qrec = QuestionRecord(
                 request_id=req_id,
@@ -2537,6 +2663,7 @@ class LiveWorkbenchController:
                     self._cancel_event = None
                     self._in_provider_call = False
                     self._active_qrec = None
+            self._shared.gate.release(self._dispatch_label)
 
     # ------------------------------------------------------------------
     # Canonical Investigation Export (thermalfea-investigation/1, C15)

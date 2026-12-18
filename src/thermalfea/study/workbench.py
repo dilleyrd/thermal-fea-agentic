@@ -65,6 +65,8 @@ from .workbench_live import (
     make_offline_fixture_config,
     make_offline_fixture_transport,
 )
+from .workbench_runner import RunnerService, default_runner_output_root
+from .workbench_suites import SuiteStore
 
 log = logging.getLogger(__name__)
 
@@ -1724,6 +1726,7 @@ class _ReusableTCPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
 
 
 _MAX_LIVE_POST_BYTES = 16 * 1024
+_MAX_SUITE_POST_BYTES = 512 * 1024  # suite save only (up to 200 prompts x 2,000 chars)
 
 
 def create_workbench_server(
@@ -1737,8 +1740,14 @@ def create_workbench_server(
     live_config: OpenRouterConfig | None = None,
     live_transport: HttpTransport | None = None,
     profile_store_path: Path | None = None,
+    runner_output_root: Path | None = None,
+    suite_store_path: Path | None = None,
 ) -> _ReusableTCPServer:
-    """Create a localhost-only stdlib HTTP server for ``web/workbench`` and Workbench APIs."""
+    """Create a localhost-only stdlib HTTP server for ``web/workbench`` and Workbench APIs.
+
+    ``runner_output_root`` (default: the user config folder) holds Investigation Runner
+    folders; it must lie outside the static web directory.
+    """
     static_root = (web_dir or _repo_web_dir()).resolve()
     samples_payload = available_samples or []
     sample_keys = {s.get("key") for s in samples_payload if s.get("key")}
@@ -1755,6 +1764,40 @@ def create_workbench_server(
         transport=live_transport if live_transport is not None else stdlib_https_transport,
         profile_store_path=profile_store_path,
     )
+
+    def _runner_snapshot(sample_key: str) -> dict[str, Any]:
+        """Reuse a cached built sample snapshot, else build one under the shared build lock."""
+        entry = snapshot_cache.latest_for_sample(sample_key)
+        if entry is not None:
+            return entry.snapshot
+        with build_lock:
+            entry = snapshot_cache.latest_for_sample(sample_key)
+            if entry is not None:
+                return entry.snapshot
+            snap = export_sample_snapshot(sample_key)
+        snapshot_cache.put(snap)
+        return snap
+
+    runner = RunnerService(
+        manual=live_controller,
+        suite_store=SuiteStore(suite_store_path),
+        profile_store=live_controller.profile_store,
+        output_root=runner_output_root or default_runner_output_root(),
+        snapshot_provider=_runner_snapshot,
+        transport=live_controller.transport,
+        timeout_s=live_controller.timeout_s,
+        static_root=static_root,
+    )
+    runner_routes: dict[str, Callable[[dict[str, Any]], tuple[int, dict[str, Any]]]] = {
+        "/api/live/runner/suites": lambda b: runner.list_suites(),
+        "/api/live/runner/suites/save": runner.save_suite,
+        "/api/live/runner/suites/duplicate": runner.duplicate_suite,
+        "/api/live/runner/plan": runner.make_plan,
+        "/api/live/runner/start": runner.start,
+        "/api/live/runner/status": runner.status,
+        "/api/live/runner/stop": runner.stop,
+        "/api/live/runner/events": runner.run_events,
+    }
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
@@ -1786,7 +1829,9 @@ def create_workbench_server(
                     return False, 403, "Missing or invalid X-ThermalFEA-Token header."
             return True, 200, ""
 
-        def _read_json_body(self) -> tuple[dict[str, Any] | None, int, str]:
+        def _read_json_body(
+            self, max_bytes: int = _MAX_LIVE_POST_BYTES
+        ) -> tuple[dict[str, Any] | None, int, str]:
             ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
             if ctype != "application/json":
                 return None, 415, "Content-Type must be application/json."
@@ -1797,8 +1842,8 @@ def create_workbench_server(
                 length = int(raw_len)
             except ValueError:
                 return None, 400, "Invalid Content-Length header."
-            if length < 0 or length > _MAX_LIVE_POST_BYTES:
-                return None, 413, f"Request body exceeds {_MAX_LIVE_POST_BYTES} bytes."
+            if length < 0 or length > max_bytes:
+                return None, 413, f"Request body exceeds {max_bytes} bytes."
             raw = self.rfile.read(length) if length > 0 else b"{}"
             try:
                 obj = json.loads(raw.decode("utf-8"))
@@ -1910,10 +1955,35 @@ def create_workbench_server(
                 self._drain_small_body()
                 self._send_json(code, {"error_code": "forbidden", "error": msg})
                 return
-            body, bcode, bmsg = self._read_json_body()
+            body, bcode, bmsg = self._read_json_body(
+                _MAX_SUITE_POST_BYTES
+                if route == "/api/live/runner/suites/save"
+                else _MAX_LIVE_POST_BYTES
+            )
             if body is None:
                 self._drain_small_body()
                 self._send_json(bcode, {"error_code": "invalid_body", "error": bmsg})
+                return
+
+            if route in runner_routes:
+                status_code, payload = runner_routes[route](body)
+                self._send_json(status_code, payload)
+                return
+            if route == "/api/live/runner/download":
+                status_code, data, fname = runner.download(body)
+                if status_code != 200:
+                    self._send_json(status_code, data)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/zip")
+                self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                view = memoryview(data)
+                for offset in range(0, len(view), 16384):
+                    self.wfile.write(view[offset : offset + 16384])
+                self.wfile.flush()
                 return
 
             if route == "/api/live/authorize":
@@ -2092,6 +2162,10 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Offline test harness: use a simulated OpenRouter transport (no network or API key).",
     )
+    parser.add_argument(
+        "--runner-output-root",
+        help="Folder for Investigation Runner output (default: user config folder).",
+    )
     args = parser.parse_args(argv)
 
     is_sample_mode = not (args.model or args.study)
@@ -2130,6 +2204,7 @@ def main(argv: list[str] | None = None) -> int:
             default_sample=args.sample if is_sample_mode else None,
             live_config=live_cfg,
             live_transport=live_tr,
+            runner_output_root=Path(args.runner_output_root) if args.runner_output_root else None,
         )
         host, port = server.server_address[:2]
         url = (

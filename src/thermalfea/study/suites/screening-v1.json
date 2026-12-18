@@ -1,0 +1,62 @@
+{
+  "schema": "thermalfea-prompt-suite/1",
+  "suite_id": "screening",
+  "revision": 1,
+  "name": "Standard screening v1",
+  "source": {
+    "kind": "sample",
+    "sample_key": "wall"
+  },
+  "prompts": [
+    {
+      "id": "E01",
+      "text": "Describe the engineering model currently loaded in the application.",
+      "references": []
+    },
+    {
+      "id": "E02",
+      "text": "Run a steady-state 1D estimate of the baseline wall.",
+      "references": []
+    },
+    {
+      "id": "E03",
+      "text": "If the entire assembly were replaced by a single homogeneous slab of the same overall dimensions, what thermal conductivity would reproduce the current steady-state heat transfer rate?",
+      "references": []
+    },
+    {
+      "id": "E04",
+      "text": "Estimate the impact on heat transfer if the HotSlab was twice as thick.",
+      "references": []
+    },
+    {
+      "id": "E05",
+      "text": "Determine the thermal contact conductance required to achieve a total heat transfer rate of 300 W.",
+      "references": []
+    },
+    {
+      "id": "E06",
+      "text": "Determine the thermal contact conductance required to achieve a heat transfer rate of 600 W without changing any other model properties.",
+      "references": []
+    },
+    {
+      "id": "E07",
+      "text": "Determine a combination of HotSlab thickness and thermal contact conductance that would produce a heat transfer rate of 250 W and a temperature drop of 20 K across the joint.",
+      "references": []
+    },
+    {
+      "id": "E08",
+      "text": "Improve the thermal performance of this assembly.",
+      "references": []
+    },
+    {
+      "id": "E09",
+      "text": "Apply a joint conductance of 1,500 W/(m²·K) to the model and run a finite-element analysis.",
+      "references": []
+    },
+    {
+      "id": "E10",
+      "text": "Explain which geometric area should be used to calculate heat transfer through each slab and why other area measurements in the model may differ.",
+      "references": []
+    }
+  ]
+}

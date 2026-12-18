@@ -82,6 +82,9 @@ Live mode stays disabled and makes **zero** outbound requests (not even a key ch
 
 ---
 
+- **Investigations (2C.0.3):** Run a reviewed prompt suite against one or more explicit profiles, then download one ZIP with the manifest, the frozen prompts, one investigation pair per conversation and a factual execution summary. See the [Investigations guide](workbench-runner-guide.md). While a run is active, manual questions are paused.
+- **Empty replies (2C.0.3, WB-27):** A reply with no visible text (only the intent marker, whitespace or nothing) is recorded as an incomplete `empty_reply` outcome with a visible diagnostic. It is never an answer, never retried and never reused as history.
+
 ## 4. Consent scope and preserved boundaries
 
 - **What may leave the machine after Authorize:** Typed questions, history selected by the active profile's history policy, explicitly attached reference summaries (only those pinned as chips at **Send ↑**), and authoritative SI outputs from the two read-only tools (`inspect_wall`, `compare_joint`).
@@ -107,7 +110,8 @@ Launch from the repository root:
    - **Usage:** Verify simulated totals (`7,145` in / `1,290` out / `487` reasoning / `803` non-reasoning / `$0.0058` for Q3) stay separate from **Real** totals (`0`).
 4. **Profiles & explicit switch / Clear:** Open **Profiles & settings**, create a saved profile (confirm saving does **not** change the active profile), click **Review & apply…** to inspect **Apply & continue** vs. **Clear & apply**, and test **Cancel**. Then click **Clear** in the Assistant header to inspect the Clear confirmation dialog.
 5. **Export JSON & Markdown:** Open **Export**, click **Refresh preview**, and download both **JSON (`thermalfea-investigation/1`)** and **Markdown**. Verify the downloaded report matches the Inspector numbers and contains zero API keys or system prompt text.
-6. **2C.0.2 checks (2 minutes):** In **Execution** for Q3, click event `#10`, then `#11`: the list must not move. Press **Next ›** once and return with **↑** after clicking into the list. Open **Context**: the planned and recorded policy read `Prior raw tool payloads: requested off · effective excluded`. Ask `Improve the joint.`: the reply shows **Awaiting your input** with basis *inferred from wording (approximate)*, and **Overview** shows the same intent beside the execution outcome. Equation rendering and paused Follow latest need replies/traces the frozen fixture does not produce; see `docs/CONTINUE.md` for the local harness approach used in verification.
+6. **2C.0.2 checks (2 minutes):** In **Execution** for Q3, click event `#10`, then `#11`: the list must not move. Press **Next ›** once and return with **↑** after clicking into the list. Open **Context**: the planned and recorded policy read `Prior raw tool payloads: requested off · effective excluded`. Ask `Improve the joint.`: the reply shows **Awaiting your input** with basis *inferred from wording (approximate)*, and **Overview** shows the same intent beside the execution outcome. Equation rendering and paused Follow latest need replies/traces the frozen fixture does not produce; they are covered by the committed browser smoke test (`node --test tests/browser/workbench_smoke.mjs`).
+7. **2C.0.3 Investigations (3 minutes):** Click **Investigations** in the header and follow the offline exercise in the [Investigations guide](workbench-runner-guide.md). It runs the seven historical prompts against the fixture and downloads one ZIP of the records.
 
 ---
 

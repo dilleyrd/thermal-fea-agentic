@@ -27,6 +27,7 @@
     <div class="grow"></div>
 
     <div class="header-actions">
+      <button id="runner-btn" type="button" title="Investigations: run a reviewed prompt suite against selected profiles and download the records">Investigations</button>
       <button id="inspector-btn" type="button" title="Open Agent Inspector (live execution, profiles, context, usage, export)">Agent Inspector</button>
       <label class="sr-only" for="unit-select">Temperature units</label>
       <select id="unit-select" aria-label="Temperature units" title="Display temperature units (differences ΔT and coefficients stay in K)">
@@ -152,6 +153,15 @@
       <button id="modal-close" type="button" class="plain right" aria-label="Close">✕</button>
     </div>
     <div id="modal-body"></div>
+  </dialog>
+
+  <dialog id="runner-dialog" class="runner-dialog" aria-labelledby="runner-title">
+    <div class="row top modal-head">
+      <h2 id="runner-title">Investigations</h2>
+      <span class="sub">Send a reviewed prompt suite in sequence and download the records</span>
+      <button type="button" class="plain right" data-run-close aria-label="Close Investigations">✕</button>
+    </div>
+    <div id="runner-body"></div>
   </dialog>
 
   <script type="module" src="app.js"></script>

@@ -22,6 +22,7 @@ import {
 } from "./inspector.js";
 import { createPollManager, liveTraceUsagePatch } from "./live_poll.js";
 import { loadLocalMathRenderer } from "./math.js";
+import { initRunner } from "./runner.js";
 import {
   buildActivityModalContent,
   buildExamplesModalContent,
@@ -2460,6 +2461,19 @@ function wireEvents(dom) {
 async function init() {
   const dom = collectDom();
   store.subscribe((state) => renderAll(dom, state));
+
+  // 2C.0.3 Investigations panel: renders itself only; never triggers global renders.
+  const runnerDialog = document.getElementById("runner-dialog");
+  const runnerBtn = document.getElementById("runner-btn");
+  if (runnerDialog && runnerBtn) {
+    initRunner({
+      button: runnerBtn,
+      dialog: runnerDialog,
+      body: document.getElementById("runner-body"),
+      getState: () => store.getState(),
+      api: postLiveApi,
+    });
+  }
   wireEvents(dom);
 
   // WB-26: load the vendored local math renderer; replies render as escaped source until it

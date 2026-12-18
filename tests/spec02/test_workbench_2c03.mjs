@@ -187,3 +187,45 @@ test("WB-30: liveTraceUsagePatch coalesces and skips unchanged state", () => {
   const usageOnly = liveTraceUsagePatch(cur, { usage: { n: 3 } });
   assert.deepEqual(Object.keys(usageOnly), ["liveStatus"]);
 });
+
+// ---------------------------------------------------------------------------
+// 2C.0.3 Investigations panel helpers
+// ---------------------------------------------------------------------------
+import {
+  draftProblems,
+  moveItem,
+  nextPromptId,
+  outcomeLabel,
+  planCounts,
+  portableSuite,
+  suiteFromLines,
+} from "../../web/workbench/runner.js";
+
+test("Runner: pasted lines become literal prompts (blank lines skipped, text exact)", () => {
+  const s = suiteFromLines("  First  prompt \n\n\r\nΔT = Q·R in W/(m²·K)\n", {
+    suiteId: "p", name: "P", sampleKey: "wall_asymmetric",
+  });
+  assert.equal(s.schema, "thermalfea-prompt-suite/1");
+  assert.deepEqual(s.prompts.map((p) => p.id), ["P01", "P02"]);
+  assert.equal(s.prompts[0].text, "  First  prompt ");
+  assert.equal(s.prompts[1].text, "ΔT = Q·R in W/(m²·K)");
+  assert.equal(s.source.sample_key, "wall_asymmetric");
+});
+
+test("Runner: reorder, ids, counts and draft checks", () => {
+  assert.deepEqual(moveItem(["a", "b", "c"], 2, -1), ["a", "c", "b"]);
+  assert.deepEqual(moveItem(["a", "b"], 0, -1), ["a", "b"]);
+  assert.equal(nextPromptId([{ id: "P01" }, { id: "P03" }]), "P02");
+  assert.deepEqual(planCounts({ profiles: 2, prompts: 2, repetitions: 2, mode: "continuous" }),
+    { questions: 8, conversations: 4 });
+  assert.deepEqual(planCounts({ profiles: 2, prompts: 2, repetitions: 2, mode: "independent" }),
+    { questions: 8, conversations: 8 });
+  assert.deepEqual(draftProblems({ prompts: [{ id: "A", text: " " }, { id: "A", text: "x" }] }),
+    ["Prompt 1 is empty.", "Duplicate prompt id A."]);
+  assert.equal(outcomeLabel("returned_incomplete"), "Returned incomplete");
+  const port = portableSuite({ suite_id: "x", revision: 3, name: "X", builtin: true,
+    fingerprint: "f", source: { kind: "sample", sample_key: "wall" },
+    prompts: [{ id: "P1", text: "t", references: ["r1"] }] });
+  assert.deepEqual(Object.keys(port).sort(), ["name", "prompts", "revision", "schema", "source",
+    "suite_id"]);
+});

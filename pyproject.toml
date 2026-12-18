@@ -42,7 +42,7 @@ where = ["src"]
 [tool.setuptools.package-data]
 "thermalfea.materials" = ["data/*.json"]
 "thermalfea.gui" = ["examples/*.json", "examples/*.tfea"]
-"thermalfea.study" = ["templates/*.tfea-template", "methods/packages/*/*/*"]
+"thermalfea.study" = ["templates/*.tfea-template", "methods/packages/*/*/*", "suites/*.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

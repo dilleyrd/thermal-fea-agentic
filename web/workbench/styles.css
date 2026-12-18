@@ -2935,3 +2935,181 @@ body.insp-wide .agent-inspector {
     grid-template-columns: 1fr;
   }
 }
+
+/* ---------------------------------------------------------------------------
+   2C.0.3 Investigations (Automated Investigation Runner)
+   --------------------------------------------------------------------------- */
+.runner-dialog {
+  width: min(980px, 96vw);
+}
+
+.runner-dialog .modal-head {
+  gap: 10px;
+  align-items: baseline;
+  border-bottom: 1px solid #dde7ee;
+}
+
+#runner-body {
+  padding: 10px 18px 18px;
+  overflow-x: hidden;
+}
+
+.run-mode {
+  margin: 6px 0 10px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  font-size: 13px;
+}
+
+.run-mode.sim {
+  background: #fff6db;
+  border: 1px solid #e3b341;
+  color: #5c4100;
+}
+
+.run-mode.live {
+  background: #fde8e6;
+  border: 1px solid #d9534f;
+  color: #6b1712;
+}
+
+.run-sec {
+  margin: 0 0 14px;
+  padding: 10px 12px;
+  border: 1px solid #dde7ee;
+  border-radius: 8px;
+  min-width: 0;
+}
+
+.run-sec h3 {
+  margin: 0 0 8px;
+  font-size: 14px;
+}
+
+.run-prompts,
+.run-preview {
+  margin: 8px 0;
+  padding-left: 0;
+  list-style: none;
+  max-height: 46vh;
+  overflow: auto;
+}
+
+.run-prompt {
+  display: grid;
+  gap: 4px;
+  padding: 6px 0;
+  border-bottom: 1px solid #eef3f6;
+}
+
+.run-prompt textarea,
+.run-paste textarea {
+  width: 100%;
+  box-sizing: border-box;
+  font: 13px/1.4 ui-sans-serif, system-ui, sans-serif;
+  resize: vertical;
+}
+
+.run-prompt textarea[readonly] {
+  background: #f6f9fb;
+}
+
+.run-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 1px 6px;
+  border-radius: 10px;
+  background: #e8f2f8;
+  font-size: 12px;
+}
+
+.run-chip.stale {
+  background: #fde8e6;
+  color: #8a1f17;
+}
+
+.run-profiles,
+.run-order,
+.run-facts {
+  margin: 4px 0;
+  padding-left: 18px;
+}
+
+.run-profiles li {
+  margin: 4px 0;
+  overflow-wrap: anywhere;
+}
+
+.run-table {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+  border-collapse: collapse;
+  font-size: 12.5px;
+  margin-top: 8px;
+}
+
+.run-table th,
+.run-table td {
+  padding: 3px 8px;
+  border-bottom: 1px solid #eef3f6;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.run-table tr.failed td,
+.run-table tr.interrupted td {
+  color: #8a1f17;
+}
+
+.run-table tr.running td {
+  background: #eef7ff;
+}
+
+.run-preview pre,
+.run-current pre {
+  margin: 2px 0 6px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: 12.5px/1.4 ui-monospace, Consolas, monospace;
+  background: #f6f9fb;
+  border-radius: 5px;
+  padding: 6px 8px;
+  max-height: 160px;
+  overflow: auto;
+}
+
+.run-events {
+  margin: 4px 0;
+  padding-left: 0;
+  list-style: none;
+  font-size: 12px;
+  max-height: 180px;
+  overflow: auto;
+}
+
+.run-warn {
+  color: #7c4200;
+}
+
+.run-err {
+  color: #8a1f17;
+}
+
+.run-ok {
+  color: #1f6b3a;
+}
+
+.file-btn {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  border: 1px solid #c9d6df;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.file-btn:focus-within {
+  outline: 2px solid #0b6bcb;
+}
