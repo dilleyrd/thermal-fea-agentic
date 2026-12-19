@@ -1116,6 +1116,36 @@ class LiveWorkbenchController:
         out["local_only"] = True
         return st, out
 
+    def request_records(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """2C.2A: the per-call request records and original replies of one question.
+
+        Served on demand (not in the event poll), with only the content entries those
+        records reference, so polling never carries whole histories.
+        """
+        cid = str(body.get("conversation_id") or "")
+        rid = str(body.get("request_id") or "")
+        with self._lock:
+            conv = self._conv
+            if conv is None or conv.conversation_id != cid:
+                return 404, {"error_code": "conversation_not_found",
+                             "error": "No such active conversation."}
+            q = conv.questions_by_id.get(rid)
+            if q is None:
+                return 404, {"error_code": "question_not_found", "error": "No such question."}
+            reqs = copy.deepcopy(q.requests)
+            ids = {m["entry_id"] for rq in reqs for m in rq.get("messages", []) + rq.get(
+                "tools", [])}
+            store = conv.content_store
+            return 200, {
+                "ok": True,
+                "conversation_id": cid,
+                "request_id": rid,
+                "status": q.status,
+                "requests": reqs,
+                "responses": copy.deepcopy(q.responses),
+                "content": store.subset(ids) if store is not None else {},
+            }
+
     # ------------------------------------------------------------------
     # Authorization, Revocation, Stop & Live Event Polling
     # ------------------------------------------------------------------
@@ -2226,6 +2256,8 @@ class LiveWorkbenchController:
                     "attempts": attempts_copy,
                     "events": copy.deepcopy(q.events),
                     "accounting_adjustments": copy.deepcopy(q.accounting_adjustments),
+                    "requests": copy.deepcopy(q.requests),
+                    "responses": copy.deepcopy(q.responses),
                     **(
                         {
                             "inspection_ids": [i["inspection_id"] for i in q.inspections],
@@ -2350,6 +2382,15 @@ class LiveWorkbenchController:
                     "the imported model. Review it before sharing.",
                 ],
             }
+        # 2C.2A: the safe content entries referenced by the exported request records.
+        ref_ids = {m["entry_id"] for q in questions_out for rq in q.get("requests") or []
+                   for m in rq.get("messages", []) + rq.get("tools", [])}
+        store = getattr(conv, "content_store", None)
+        content = store.subset(ref_ids) if store is not None else {}
+        if import_export:
+            import_export["extra_sections"]["request_content"] = content
+        else:
+            import_export = {"extra_sections": {"request_content": content}}
         doc = build_investigation_export(
             export_id=new_id("exp"),
             conversation_id=conv_id,

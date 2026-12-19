@@ -428,6 +428,10 @@ class ChatTurn:
     requested_model: str = ""
     model_identity_status: str = "unreported"
     model_metadata_malformed: bool = False
+    #: 2C.2A: decoded user-visible text exactly as returned (before any trimming), or None
+    #: when the message had no content; and how it was encoded (string, blocks, absent).
+    original_text: str | None = None
+    content_kind: str = "absent"
 
 
 def _sanitize_error_detail(text: str, api_key: str | None) -> str:
@@ -653,8 +657,13 @@ def chat_completion(
     reasoning_effort: str | None = None,
     timeout_s: float = DEFAULT_TIMEOUT_S,
     transport: HttpTransport = stdlib_https_transport,
+    on_request: Callable[[dict[str, Any], int], None] | None = None,
 ) -> ChatTurn:
-    """Execute one non-streaming OpenRouter Chat Completions turn with tools."""
+    """Execute one non-streaming OpenRouter Chat Completions turn with tools.
+
+    ``on_request`` (2C.2A) receives the exact body object and its serialized byte length
+    immediately before the transport is called, so a record is made from what is sent.
+    """
     url = f"{OPENROUTER_API_BASE}/chat/completions"
     effective_max_tokens = int(max_tokens)
     body_obj: dict[str, Any] = {
@@ -669,6 +678,8 @@ def chat_completion(
     if reasoning_effort is not None:
         body_obj["reasoning"] = {"effort": reasoning_effort}
     body_bytes = json.dumps(body_obj, allow_nan=False).encode("utf-8")
+    if on_request is not None:
+        on_request(body_obj, len(body_bytes))
 
     t0 = time.perf_counter()
     try:
@@ -811,7 +822,9 @@ def chat_completion(
         finish_reason = "error"
 
     raw_content = msg.get("content")
+    original_text: str | None
     if isinstance(raw_content, str):
+        original_text, content_kind = raw_content, "string"
         text = raw_content.strip()
     elif isinstance(raw_content, list):
         parts = [
@@ -819,8 +832,10 @@ def chat_completion(
             for b in raw_content
             if isinstance(b, dict) and b.get("type") == "text"
         ]
+        original_text, content_kind = "".join(parts), "text_blocks"
         text = "".join(parts).strip()
     else:
+        original_text, content_kind = None, "absent"
         text = ""
 
     parsed_calls: list[ParsedToolCall] = []
@@ -966,4 +981,6 @@ def chat_completion(
         requested_model=model,
         model_identity_status=identity_status,
         model_metadata_malformed=model_malformed,
+        original_text=original_text,
+        content_kind=content_kind,
     )

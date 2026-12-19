@@ -906,8 +906,13 @@ export function initRunner({ button, dialog, body, pop, getState, api }) {
         return `<div class="inv-evidence"><div class="inv-label">ThermalFEA calculation · ${esc(e.calculation_id || "")}</div><div class="inv-metrics">${cells}</div><small>${esc(e.executed_case || "")} · ${esc(e.method || "")}</small>${fold(`ev-${e.calculation_id}`, "Calculation basis", `${(e.assumptions || []).length ? `<ul>${e.assumptions.map((a) => `<li>${esc(typeof a === "string" ? a : JSON.stringify(a))}</li>`).join("")}</ul>` : ""}${jsonBlock(e)}`)}<small>Computed by ThermalFEA (read-only analytical estimate), separate from the model's interpretation.</small></div>`;
       })
       .join("");
+    // 2C.2A: the original is the stored text exactly as the model returned it (before
+    // trimming and intent-marker removal); older records fall back to the displayed text.
+    const lastResp = (q?.responses || []).slice(-1)[0];
+    const origText = typeof lastResp?.original?.text === "string" ? lastResp.original.text : null;
+    const origLabel = origText != null ? "Original response (as returned by the model)" : "Displayed text (no original recorded)";
     const reply = q?.response_text
-      ? `<div class="inv-answer md-body">${renderSafeMarkdown(q.response_text)}</div>${fold(`orig-${index}`, "Original text (as received)", `<pre class="inv-raw">${esc(q.response_text)}</pre>`)}`
+      ? `<div class="inv-answer md-body">${renderSafeMarkdown(q.response_text)}</div>${fold(`orig-${index}`, origLabel, `<pre class="inv-raw">${esc(origText ?? q.response_text)}</pre>${(lastResp?.transformations || []).length ? `<small>Application transformations: ${esc(lastResp.transformations.join("; "))}</small>` : ""}`)}`
       : `<p>${esc(slot.error || (slot.outcome === "unattempted" ? "This question was not attempted." : "No reply text was recorded."))}</p>`;
     const refs = q && (q.attached_object_ids || []).length
       ? `<small>Attached · ${esc((q.sent_summaries || []).map((r) => r.name || r.id).join(", "))}</small>`

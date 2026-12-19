@@ -77,7 +77,7 @@ function statusPillClass(status) {
   return "pill-warn";
 }
 
-function selectActiveTrace(traces, selectedRequestId) {
+export function selectActiveTrace(traces, selectedRequestId) {
   if (!Array.isArray(traces) || traces.length === 0) return null;
   if (selectedRequestId) {
     const found = traces.find((t) => t.request_id === selectedRequestId);
@@ -776,6 +776,105 @@ function describeToolPayloadPolicy(proj) {
   return `Prior raw tool payloads: requested ${proj.retain_prior_tool_payloads ? "on" : "off"} · effective not recorded (record predates 2C.0.2)`;
 }
 
+// ------------------------------------------------------------------ 2C.2A request view
+/** Open <details> keys in the request view, kept across re-renders and appends. */
+export const REQUEST_VIEW_OPEN = new Set();
+
+const INCLUSION_LABELS = { new: "New", repeated: "Included again" };
+const AVAIL_LABELS = { included: "", redacted: "Redacted", withheld: "Withheld (version and fingerprint only)", unavailable: "Unavailable" };
+const STATE_LABELS_REQ = {
+  attempted: "sent, awaiting response",
+  returned: "response returned",
+  failed: "failed",
+  cancelled: "cancelled",
+  receipt_unknown: "receipt unknown (timeout or transport error)",
+  returned_after_stop: "returned after Stop (discarded)",
+  blocked_before_dispatch: "blocked before dispatch (nothing sent)",
+};
+
+/** Pure: what changed between two consecutive calls (by content entry). */
+export function diffCalls(prev, cur) {
+  const p = new Set((prev?.messages || []).map((m) => m.entry_id));
+  const c = new Set((cur?.messages || []).map((m) => m.entry_id));
+  return {
+    added: [...c].filter((id) => !p.has(id)).length,
+    kept: [...c].filter((id) => p.has(id)).length,
+    removed: [...p].filter((id) => !c.has(id)).length,
+  };
+}
+
+/** Pure: which call to show (explicit choice, else the latest). */
+export function pickCall(records, chosen) {
+  const reqs = records?.requests || [];
+  if (!reqs.length) return null;
+  return reqs.find((r) => r.invocation_index === chosen) || reqs[reqs.length - 1];
+}
+
+export function renderRequestView(records, chosen, requestId) {
+  const reqs = records?.requests || [];
+  if (!reqs.length) {
+    return '<div class="insp-card" data-testid="request-view"><div class="insp-caps">Requests sent for this question</div><p class="sub">No request recorded yet (records begin with 2C.2A).</p></div>';
+  }
+  const cur = pickCall(records, chosen);
+  const idx = reqs.indexOf(cur);
+  const prev = idx > 0 ? reqs[idx - 1] : null;
+  const content = records.content || {};
+  const resp = (records.responses || []).find((r) => r.invocation_index === cur.invocation_index);
+  const sel = reqs
+    .map(
+      (r) =>
+        `<button type="button" class="call-chip${r === cur ? " sel" : ""}" data-insp-action="select-call" data-call="${Number(r.invocation_index)}" aria-pressed="${r === cur}">Call #${Number(r.invocation_index)}<small>${esc(STATE_LABELS_REQ[r.state] || r.state)}</small></button>`,
+    )
+    .join("");
+  const d = prev ? diffCalls(prev, cur) : null;
+  const key = (suffix) => `${requestId}|${cur.invocation_index}|${suffix}`;
+  const open = (suffix) => (REQUEST_VIEW_OPEN.has(key(suffix)) ? " open" : "");
+  const msgs = (cur.messages || [])
+    .map((m) => {
+      const e = content[m.entry_id] || {};
+      const flags = [INCLUSION_LABELS[m.inclusion] || m.inclusion, AVAIL_LABELS[m.availability] || ""].filter(Boolean);
+      const ev = (m.evidence_ids || []).map((id) => `<button type="button" class="link ev-chip" data-insp-action="goto-evidence" data-evidence-id="${esc(id)}">${esc(id)}</button>`).join(" ");
+      const link = m.tool_call_id ? ` · result for <span class="mono">${esc(m.tool_call_id)}</span>` : (m.tool_call_ids || []).length ? ` · requests ${m.tool_call_ids.map((c) => `<span class="mono">${esc(c)}</span>`).join(", ")}` : "";
+      const calls = (e.tool_calls || []).map((c) => `<li><span class="mono">${esc(c.tool)}</span>(${esc(JSON.stringify(c.arguments ?? null))})${c.unsupported_keys ? ` · unsupported keys ${esc(c.unsupported_keys.join(", "))}` : ""}</li>`).join("");
+      const body = e.text == null ? `<p class="sub">${esc(e.note || "Text not stored.")} ${e.instruction_id ? `Instruction <span class="mono">${esc(e.instruction_id)}</span>.` : ""}</p>` : `<pre class="req-text" tabindex="0">${esc(e.text)}</pre>`;
+      return `<li><details data-req-key="${esc(key(`m${m.ordinal}`))}"${open(`m${m.ordinal}`)}><summary><b>#${Number(m.ordinal)} ${esc(m.role)}</b> · ${esc(m.origin)}${m.source_question_id ? ` (${esc(m.source_question_id)})` : ""} · ${flags.map((f) => `<span class="req-flag">${esc(f)}</span>`).join(" ")} · ${esc(fmtBytes(m.bytes || 0))}${link}${m.opaque_fields_omitted_bytes ? ` · opaque fields omitted (${esc(fmtBytes(m.opaque_fields_omitted_bytes))})` : ""} ${ev}</summary>${calls ? `<ul class="req-calls">${calls}</ul>` : ""}${body}</details></li>`;
+    })
+    .join("");
+  const tools = (cur.tools || [])
+    .map((t) => `<li><details data-req-key="${esc(key(`t${t.ordinal}`))}"${open(`t${t.ordinal}`)}><summary><span class="mono">${esc(t.name)}</span> · ${esc(INCLUSION_LABELS[t.inclusion] || t.inclusion)} · ${esc(fmtBytes(t.bytes || 0))}</summary><pre class="req-text">${esc(content[t.entry_id]?.text || "")}</pre></details></li>`)
+    .join("");
+  const excl = (cur.history?.excluded || []).map((x) => `<li><span class="mono">${esc(x.question_id)}</span> · ${esc(x.reason)}</li>`).join("");
+  const bc = cur.byte_counts || {};
+  const u = cur.usage;
+  const orig = resp?.original || null;
+  const origHtml = resp
+    ? `<details data-req-key="${esc(key("orig"))}"${open("orig")}><summary>Original response for call #${Number(cur.invocation_index)} · ${esc(orig?.availability || "unavailable")}${orig?.bytes != null ? ` · ${esc(fmtBytes(orig.bytes))}` : ""}</summary>${
+        typeof orig?.text === "string"
+          ? `<pre class="req-text orig" tabindex="0">${esc(orig.text)}</pre><button type="button" class="link" data-insp-action="copy-original" data-call="${Number(cur.invocation_index)}">Copy original</button>`
+          : '<p class="sub">No visible text was returned for this call.</p>'
+      }${(resp.transformations || []).length ? `<p class="sub">Application transformations: ${esc(resp.transformations.join("; "))}</p>` : ""}</details>`
+    : "";
+  return `<div class="insp-card" data-testid="request-view">
+    <div class="insp-caps">Requests sent for this question</div>
+    <div class="call-sel" role="group" aria-label="Model calls">${sel}</div>
+    <p class="sub">${d ? `Since call #${Number(prev.invocation_index)}: ${d.added} new, ${d.kept} included again, ${d.removed} no longer included.` : "First call of this question."} Full request below.</p>
+    <div class="insp-kv"><span>State</span><b>${esc(STATE_LABELS_REQ[cur.state] || cur.state)}</b></div>
+    <div class="insp-kv"><span>Model · transport</span><b class="mono">${esc(cur.model || "")} · ${esc(cur.transport || "")}</b></div>
+    <div class="insp-kv"><span>Request size</span><b>${bc.body_bytes != null ? `${esc(fmtBytes(bc.body_bytes))} serialized (messages ${esc(fmtBytes(bc.messages_bytes || 0))}, tools ${esc(fmtBytes(bc.tools_bytes || 0))})` : "Not sent"}</b></div>
+    <div class="insp-kv"><span>Reported usage</span><b>${u && u.prompt_tokens != null ? `${formatNumber(u.prompt_tokens, 6)} input · ${u.completion_tokens != null ? formatNumber(u.completion_tokens, 6) : "unavailable"} output (provider-reported)` : "Unavailable (not reported)"}</b></div>
+    <div class="insp-kv"><span>Instructions · catalog</span><b class="mono">${esc(cur.instruction?.version || "")} ${esc(String(cur.instruction?.sha256 || "").slice(0, 12))} · ${esc(cur.catalog?.catalog_id || "")}</b></div>
+    <div class="insp-kv"><span>Profile · scope</span><b class="mono">${esc(cur.profile?.profile_id || "")} v${Number(cur.profile?.revision || 0)} · ${esc(cur.authorization_scope?.scope_id || "")}</b></div>
+    <div class="insp-caps" style="margin-top:8px">Messages (array order)</div>
+    <ol class="req-msgs">${msgs || "<li class='sub'>No messages (blocked before dispatch).</li>"}</ol>
+    <div class="insp-caps">Tool definitions (separate request field)</div>
+    <ul class="req-tools">${tools || "<li class='sub'>None</li>"}</ul>
+    <details data-req-key="${esc(key("settings"))}"${open("settings")}><summary>Other settings</summary>${fmtJsonBlock(cur.settings || {})}</details>
+    ${excl ? `<div class="insp-caps">Excluded history</div><ul class="req-excl">${excl}</ul>` : ""}
+    ${origHtml}
+    <p class="sub">${esc((cur.unknowns || [])[0] || "")} Application request, simulation and external response are labeled separately above.</p>
+  </div>`;
+}
+
 function renderContextTab(state, trace) {
   const preview = state.inspector?.contextPreview || null;
   const plannedProj = preview?.history_projection || null;
@@ -841,6 +940,7 @@ function renderContextTab(state, trace) {
       </div>
       ${plannedHtml}
     </div>
+    ${trace ? renderRequestView(state.inspector?.requestRecords?.[trace.request_id], state.inspector?.contextCall?.[trace.request_id], trace.request_id) : ""}
     <div class="insp-card">
       <div class="insp-caps">Actual transmitted context for selected question</div>
       ${recordedHtml}
@@ -1367,7 +1467,11 @@ export function renderAgentInspector(container, state) {
 
   let bodyHtml = "";
   if (tab === "Overview") bodyHtml = renderOverviewTab(state, activeTrace);
-  else if (tab === "Execution") bodyHtml = renderExecutionTab(state, activeTrace);
+  else if (tab === "Execution")
+    bodyHtml =
+      (insp.returnToContext
+        ? '<div class="row" style="margin-bottom:6px"><button type="button" class="link" data-insp-action="back-to-context">← Back to the request view</button></div>'
+        : "") + renderExecutionTab(state, activeTrace);
   else if (tab === "Context") bodyHtml = renderContextTab(state, activeTrace);
   else if (tab === "Tools") bodyHtml = renderToolsTab(state, activeTrace);
   else if (tab === "Usage") bodyHtml = renderUsageTab(state, activeTrace);

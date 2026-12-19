@@ -167,6 +167,9 @@ class QuestionRecord:
     terminal_response: dict[str, Any] | None = None
     stop_requested: bool = False
     latest_trace: dict[str, Any] | None = None
+    #: 2C.2A: sanitized per-call request records and original reply records.
+    requests: list[dict[str, Any]] = field(default_factory=list)
+    responses: list[dict[str, Any]] = field(default_factory=list)
 
     def emit(
         self,
@@ -240,6 +243,8 @@ class ConversationState:
     source_context: Any = None
     #: Session-only sharing grant for an imported source (2C.1); None for samples.
     grant: Any = None
+    #: 2C.2A: conversation-scoped safe content entries referenced by request records.
+    content_store: Any = None
 
     def record_used_profile(self, profile_snapshot: dict[str, Any]) -> None:
         key = (

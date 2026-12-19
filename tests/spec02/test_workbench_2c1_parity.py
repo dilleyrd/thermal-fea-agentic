@@ -65,7 +65,14 @@ INTENDED_2C2A = (
     (re.compile(r"/repeat_guard$"), "additive workbench-repeat-guard/1 record"),
     (re.compile(r"/(invocations|activity)\[\d+\]/transport$"),
      "additive per-invocation transport kind (here: injected_test_transport)"),
+    (re.compile(r"/original_response$"),
+     "additive original reply record (text as returned, display and history text)"),
+    (re.compile(r"/export/(questions\[\d+\]/(requests|responses)|request_content|build|"
+                r"solver_execution|evidence_summary)$"),
+     "additive export sections: per-call request records, original replies, shared content, "
+     "build identity, solver execution and evidence counts"),
 )
+MD_2C2A = "\n## 9. Model Calls"  # Markdown sections 9-11 are new; 1-8 must match exactly.
 
 
 def _all_diffs(a: object, b: object, path: str = "") -> list[str]:
@@ -100,7 +107,11 @@ def test_ask_parity_against_pre_refactor_golden(tmp_path: Path) -> None:
         # Outbound requests (wire input, tools, history) are compared with no exception.
         diff = _diff_path(golden[name].get("wire"), current[name].get("wire"), name + "/wire")
         assert diff is None, diff
-        for d in _all_diffs(golden[name], current[name], name):
+        cur = dict(current[name])
+        if isinstance(cur.get("markdown"), str):
+            assert MD_2C2A in cur["markdown"]
+            cur["markdown"] = cur["markdown"].split(MD_2C2A)[0]
+        for d in _all_diffs(golden[name], cur, name):
             reason = next((r for pat, r in INTENDED_2C2A if pat.search(d)), None)
             assert reason is not None, f"unintended difference at {d}"
             seen.add(reason)

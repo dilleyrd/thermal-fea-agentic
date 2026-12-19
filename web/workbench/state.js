@@ -52,6 +52,8 @@ export function createEmptyInspectorState() {
     contextPreview: null,
     exportPreview: null,
     lastOpenerId: null,
+    requestRecords: {},
+    contextCall: {},
   };
 }
 
@@ -569,6 +571,8 @@ export function buildConversationResetPatch(
     liveEventSeq: 0,
     contextPreview: null,
     exportPreview: null,
+    requestRecords: {},
+    contextCall: {},
   };
   if (profileMessage !== undefined) {
     nextInsp.profileMessage = profileMessage;

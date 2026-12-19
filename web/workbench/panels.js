@@ -25,6 +25,7 @@ import {
   shortBuildId,
 } from "./state.js";
 import { connectionsHtml, connectionsKey, constructionStagesHtml } from "./connections.js";
+import { responseViewHtml } from "./response_view.js";
 import {
   buildImportStartCardHtml,
   buildInspectionCardsHtml,
@@ -2065,13 +2066,17 @@ function renderLiveStudyPane(dom, state) {
             : "✧ Live assistant";
           const bodyMarkup = renderSafeMarkdown(m.text);
           const intentHtml = buildLiveIntentNoteHtml(m, calcs.length);
-          const srcHtml = containsMathMarkup(m.text)
+          const rv = responseViewHtml(m);
+          // Older records without an original keep the 2C.0.2 math-source disclosure.
+          const srcHtml = !rv.switchHtml && containsMathMarkup(m.text)
             ? `<details class="chat-src-details"><summary>Original text (as received)</summary><pre>${esc(m.text)}</pre></details>`
             : "";
           return `<div class="chat-bubble assistant">
             <div class="chat-author">${esc(authorLabel)}</div>
             ${badge}
-            <div class="chat-md">${bodyMarkup}</div>
+            ${rv.switchHtml}
+            <div class="chat-md" ${rv.view === "original" ? "hidden" : ""}>${bodyMarkup}</div>
+            ${rv.originalHtml}
             ${srcHtml}
             ${intentHtml}
             ${calcHtml}

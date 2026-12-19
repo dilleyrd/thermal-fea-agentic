@@ -386,10 +386,44 @@ def build_investigation_export(
             f"Unexpected provider model mismatch occurred on {len(changed_providers)} call(s); "
             "see questions[].invocations[] for requested vs. actual model IDs."
         )
-    if source_override is not None:
+    # 2C.2A: build identity with explicit reasons, and evidence counted by kind.
+    doc["build"] = {
+        "app_version": app_version,
+        "commit": git_sha,
+        "dirty": git_dirty,
+        "commit_unavailable_reason": None if git_sha else (
+            "Git metadata could not be read for this checkout (no repository, Git not "
+            "available, or another checkout); no remote lookup is made."),
+        "dirty_unavailable_reason": None if git_dirty is not None else (
+            "Working-tree state could not be determined; it is not reported as clean."),
+    }
+    is_import = source_override is not None
+    if is_import:
         doc["source"] = copy.deepcopy(source_override)
+        # An imported inspection never claims the wall solver or series-resistance model.
+        doc["environment"]["solver_backend"] = "none (read-only inspection; no solver executed)"
+        doc["environment"]["numerical_settings"] = None
+        doc["limitations"] = [x for x in doc["limitations"]
+                              if not x.startswith("ThermalFEA Workbench 2C.0 analytical")]
+    doc["solver_execution"] = {
+        "finite_element": "not executed",
+        "analytical": "none" if is_import
+        else "1D steady series conduction by the sample tools (compare_joint) only",
+    }
     for key, val in (extra_sections or {}).items():
         doc[key] = copy.deepcopy(val)
+    calc_ids = [str(e.get("id") or e.get("calculation_id")) for e in doc["evidence"]]
+    insp_ids = [str(i.get("inspection_id")) for i in doc.get("inspections") or []]
+    doc["evidence_summary"] = {
+        "schema": "workbench-evidence-summary/1",
+        "calculations": {"count": len(calc_ids), "ids": calc_ids},
+        "inspections": {"count": len(insp_ids), "ids": insp_ids},
+        "any_recorded": bool(calc_ids or insp_ids),
+        "legacy_note": "questions[].evidence_generated (2C.0.2) counts calculations only; "
+                       "inspection evidence is listed in questions[].inspection_ids. A contact "
+                       "resistance returned by inspect_object is an inspection-derived field, "
+                       "not a separate calculation.",
+    }
     doc["limitations"].extend(extra_limitations or [])
 
     return _sanitize_export_obj(doc, api_key)
@@ -1106,7 +1140,75 @@ def validate_investigation_export(doc: Any) -> list[str]:
             )
         _check_usage_rollup(errors, "usage.conversation", conv_u, all_invs, zero_when_empty=True)
 
+    _validate_requests(doc, errors)
     return errors
+
+
+_REQUEST_STATES = frozenset({"attempted", "returned", "failed", "cancelled", "receipt_unknown",
+                             "returned_after_stop", "blocked_before_dispatch"})
+_ORIGINAL_AVAIL = frozenset({"present", "empty", "absent", "redacted", "withheld",
+                             "unavailable"})
+
+
+def _validate_requests(doc: dict[str, Any], errors: list[str]) -> None:
+    """2C.2A additive checks; exports without request records stay valid (older files)."""
+    content = doc.get("request_content")
+    if content is not None and not isinstance(content, dict):
+        errors.append("request_content must be a JSON object.")
+        return
+    questions = doc.get("questions")
+    for q in questions if isinstance(questions, list) else []:
+        if not isinstance(q, dict):
+            continue
+        qid = q.get("question_id")
+        reqs = q.get("requests")
+        if reqs is None:
+            continue
+        if not isinstance(reqs, list) or not all(isinstance(x, dict) for x in reqs):
+            errors.append(f"Question {qid}: requests must be a list of objects.")
+            continue
+        if content is None and reqs:
+            errors.append("request records present but request_content is missing.")
+            return
+        invs = [r.get("invocation_index") for r in reqs]
+        if invs != sorted(invs) or len(set(invs)) != len(invs):
+            errors.append(f"Question {qid}: request records are not in call order.")
+        for rq in reqs:
+            if rq.get("state") not in _REQUEST_STATES:
+                errors.append(f"{rq.get('request_record_id')}: unknown state {rq.get('state')!r}.")
+            msgs = rq.get("messages") or []
+            if [m.get("ordinal") for m in msgs] != list(range(1, len(msgs) + 1)):
+                errors.append(f"{rq.get('request_record_id')}: message ordinals are not 1..n.")
+            for m in msgs + (rq.get("tools") or []):
+                if m.get("entry_id") not in (content or {}):
+                    errors.append(f"{rq.get('request_record_id')}: entry {m.get('entry_id')!r} "
+                                  "is not in request_content.")
+            calls: set[str] = set()
+            for m in msgs:
+                calls.update(m.get("tool_call_ids") or [])
+                if m.get("role") == "tool" and m.get("tool_call_id") not in calls:
+                    errors.append(f"{rq.get('request_record_id')}: tool result "
+                                  f"{m.get('tool_call_id')!r} precedes its request.")
+            if rq.get("state") == "blocked_before_dispatch" and msgs:
+                errors.append(f"{rq.get('request_record_id')}: a blocked request lists contents.")
+        for rs in q.get("responses") or []:
+            if not isinstance(rs, dict):
+                errors.append(f"Question {qid}: response records must be objects.")
+                continue
+            orig = rs.get("original") or {}
+            if orig.get("availability") not in _ORIGINAL_AVAIL:
+                errors.append(f"Question {qid}: response availability "
+                              f"{orig.get('availability')!r} is unknown.")
+            if orig.get("availability") in ("present", "redacted", "empty") and not isinstance(
+                    orig.get("text"), str):
+                errors.append(f"Question {qid}: original response text is missing.")
+    ev = doc.get("evidence_summary")
+    if isinstance(ev, dict):
+        n_ins = len(doc.get("inspections") or [])
+        if ev.get("inspections", {}).get("count") != n_ins:
+            errors.append("evidence_summary.inspections.count does not match inspections[].")
+        if ev.get("calculations", {}).get("count") != len(doc.get("evidence") or []):
+            errors.append("evidence_summary.calculations.count does not match evidence[].")
 
 
 def _check_usage_rollup(
@@ -1546,4 +1648,143 @@ def render_investigation_markdown(doc: dict[str, Any]) -> str:
             f"| Inspection | `{_md_escape_cell(ins.get('inspection_id'))}` | `inspections[]` |"
         )
     lines.append("")
+    lines.extend(_md_requests_sections(doc))
     return "\n".join(lines)
+
+
+def _md_requests_sections(doc: dict[str, Any]) -> list[str]:
+    """2C.2A sections: ordered model calls, original replies, shared content, build."""
+    from .workbench_requests import fence_for
+
+    out: list[str] = ["## 9. Model Calls (as sent) & Original Responses", ""]
+    out.append("Each call lists the request in array order. Message text is stored once in "
+               "section 10 and referenced by entry ID; *new* means first sent in this "
+               "conversation, *repeated* means sent again. The JSON is canonical.")
+    out.append("")
+    for q in doc.get("questions") or []:
+        reqs = q.get("requests") or []
+        resps = {r.get("invocation_index"): r for r in q.get("responses") or []}
+        if not reqs and not resps:
+            continue
+        out.append(f"### Q{q.get('order')} · `{q.get('question_id')}`")
+        out.append("")
+        for rq in reqs:
+            inv = rq.get("invocation_index")
+            bc = rq.get("byte_counts") or {}
+            out.append(
+                f"#### Call #{inv} · `{rq.get('request_record_id')}` · state `{rq.get('state')}`"
+                f" · model `{rq.get('model')}` · transport `{rq.get('transport')}`"
+                f" · body {bc.get('body_bytes', 'n/a')} bytes")
+            out.append("")
+            for m in rq.get("messages") or []:
+                extra = []
+                if m.get("tool_call_ids"):
+                    extra.append("tool calls " + ", ".join(m["tool_call_ids"]))
+                if m.get("tool_call_id"):
+                    extra.append(f"result for {m['tool_call_id']}")
+                if m.get("evidence_ids"):
+                    extra.append("evidence " + ", ".join(m["evidence_ids"]))
+                if m.get("source_question_id"):
+                    extra.append(f"from {m['source_question_id']}")
+                out.append(
+                    f"{m.get('ordinal')}. `{m.get('role')}` · {m.get('origin')} · "
+                    f"{m.get('inclusion')} · {m.get('availability')} · {m.get('bytes')} bytes · "
+                    f"entry `{m.get('entry_id')}`" + (f" · {'; '.join(extra)}" if extra else ""))
+            if rq.get("tools"):
+                out.append("")
+                out.append("Tools field: " + ", ".join(
+                    f"`{t.get('name')}` (`{t.get('entry_id')}`, {t.get('inclusion')})"
+                    for t in rq["tools"]))
+            for ex in rq.get("exclusions") or []:
+                out.append(f"- Excluded: {_md_escape_cell(ex.get('kind'))} "
+                           f"`{_md_escape_cell(ex.get('id') or ex.get('question_id'))}` "
+                           f"({_md_escape_cell(ex.get('reason'))})")
+            out.append("")
+            rs = resps.get(inv)
+            if rs is not None:
+                orig = rs.get("original") or {}
+                out.append(f"Original response for call #{inv}: availability "
+                           f"`{orig.get('availability')}`, {orig.get('bytes')} bytes"
+                           + (" · transformations: " + "; ".join(rs.get("transformations") or [])
+                              if rs.get("transformations") else ""))
+                if isinstance(orig.get("text"), str):
+                    f = fence_for(orig["text"])
+                    out.append("")
+                    out.append(f"{f}text original q={q.get('question_id')} call={inv}")
+                    out.append(orig["text"])
+                    out.append(f)
+                out.append("")
+    out.append("## 10. Request Content (shared entries)")
+    out.append("")
+    for eid, e in sorted((doc.get("request_content") or {}).items()):
+        out.append(f"### `{eid}` · {e.get('kind')} · {e.get('role')}")
+        if e.get("text") is None:
+            out.append("")
+            out.append(f"_Text withheld ({e.get('availability') or 'not stored'})._"
+                       + (f" Instruction `{e.get('instruction_id')}`." if e.get('instruction_id')
+                          else ""))
+        else:
+            f = fence_for(e["text"])
+            out.append("")
+            out.append(f"{f}text entry={eid}")
+            out.append(e["text"])
+            out.append(f)
+        out.append("")
+    b = doc.get("build") or {}
+    ev = doc.get("evidence_summary") or {}
+    out.append("## 11. Build & Evidence Summary")
+    out.append("")
+    out.append(f"- **Commit:** `{b.get('commit') or 'unavailable'}` · dirty: "
+               f"`{b.get('dirty') if b.get('dirty') is not None else 'unknown'}`"
+               + (f" ({b['commit_unavailable_reason']})" if b.get("commit_unavailable_reason")
+                  else ""))
+    se = doc.get("solver_execution") or {}
+    out.append(f"- **Solver execution:** finite element {se.get('finite_element')}; "
+               f"analytical {se.get('analytical')}")
+    out.append(f"- **Evidence:** {ev.get('calculations', {}).get('count', 0)} calculation(s), "
+               f"{ev.get('inspections', {}).get('count', 0)} inspection(s)")
+    out.append("")
+    return out
+
+
+def _md_fenced_blocks(md: str, tag: str) -> dict[str, str]:
+    """Extract exact text of fenced blocks whose info string starts with ``text <tag>``."""
+    found: dict[str, str] = {}
+    lines = md.split("\n")
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        stripped = line.lstrip("`")
+        n = len(line) - len(stripped)
+        if n >= 3 and stripped.startswith(f"text {tag}"):
+            fence = "`" * n
+            j = i + 1
+            while j < len(lines) and lines[j] != fence:
+                j += 1
+            found[stripped[len("text "):]] = "\n".join(lines[i + 1:j])
+            i = j + 1
+            continue
+        i += 1
+    return found
+
+
+def validate_markdown_correspondence(doc: dict[str, Any], md: str) -> list[str]:
+    """2C.2A: every stored original reply and content entry round-trips exactly."""
+    errors: list[str] = []
+    origs = _md_fenced_blocks(md, "original")
+    for q in doc.get("questions") or []:
+        for rs in q.get("responses") or []:
+            text = (rs.get("original") or {}).get("text")
+            if not isinstance(text, str):
+                continue
+            key = f"original q={q.get('question_id')} call={rs.get('invocation_index')}"
+            if origs.get(key) != text:
+                errors.append(f"Markdown original response differs from JSON at {key}.")
+        for rq in q.get("requests") or []:
+            if f"`{rq.get('request_record_id')}`" not in md:
+                errors.append(f"Markdown is missing request {rq.get('request_record_id')}.")
+    entries = _md_fenced_blocks(md, "entry")
+    for eid, e in (doc.get("request_content") or {}).items():
+        if isinstance(e.get("text"), str) and entries.get(f"entry={eid}") != e["text"]:
+            errors.append(f"Markdown content entry {eid} differs from JSON.")
+    return errors

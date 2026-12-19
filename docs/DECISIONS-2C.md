@@ -36,6 +36,7 @@ When screen space is scarce, move detail into an accessible secondary view while
 | AD-14 | Separate engineering authority from inference configuration. | Changing a profile, context, model, or limit grants zero additional authority over data sharing, model changes, approvals, solver jobs, or engineering acceptance. |
 | AD-15 | Freeze sample-specific demonstration development. | Keep Guided demo and existing scripts as regressions. Extend reusable transport tests for infrastructure. No new scripted conversational intelligence or feature parity requirement. |
 | AD-16 | Implement saved Agent Profiles. | Users create, revise, clone, select, and explicitly apply named configurations in Inspector. Exports embed every profile revision used. Profiles contain no secrets, permissions, or chat content. |
+| AD-17 | Preserve experimental fidelity of model output and requests. | Keep the decoded visible text each model call returned, before trimming, intent-marker removal, math or Markdown processing, separately from the displayed text and the text that enters history, and name every transformation. Record each call's request from the exact serialized body (ordered messages, tools, settings, byte counts, exclusions), never from a display approximation. Mandatory redaction wins and is marked; removed values, credentials, private reasoning and signature blobs are never stored. Switching views never rewrites an answer or sends a request. (2C.2A) |
 
 ## Delivery Sequence
 

@@ -3787,3 +3787,110 @@ body.insp-wide .agent-inspector {
   background: #fff4e0;
   color: #7c4200;
 }
+
+/* 2C.2A: reply views, request view and construction-stage rows */
+.resp-views {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: 2px 0 6px;
+}
+.resp-view-btn {
+  font: inherit;
+  font-size: 11.5px;
+  padding: 2px 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: #fff;
+  color: var(--ink);
+  cursor: pointer;
+}
+.resp-view-btn.sel {
+  background: var(--accent-tint);
+  border-color: var(--accent);
+  color: var(--accent-dark);
+  font-weight: 600;
+}
+.resp-view-btn:hover,
+.resp-view-btn:focus-visible {
+  border-color: var(--accent-dark);
+  color: var(--accent-dark);
+}
+.orig-text,
+.req-text {
+  margin: 4px 0;
+  max-height: 320px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 11.5px;
+  background: #f6f9fb;
+  border: 1px solid #dde7ee;
+  border-radius: 5px;
+  padding: 6px 8px;
+  user-select: text;
+}
+.call-sel {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: 4px 0;
+}
+.call-chip {
+  font: inherit;
+  font-size: 11.5px;
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-start;
+  padding: 3px 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: #fff;
+  color: var(--ink);
+  cursor: pointer;
+}
+.call-chip small {
+  color: var(--muted);
+  font-size: 10.5px;
+}
+.call-chip.sel {
+  border-color: var(--accent);
+  background: var(--accent-tint);
+  color: var(--accent-dark);
+}
+.call-chip:hover,
+.call-chip:focus-visible {
+  border-color: var(--accent-dark);
+}
+.req-msgs,
+.req-tools,
+.req-excl {
+  margin: 4px 0 8px;
+  padding-left: 22px;
+  font-size: 12px;
+  min-width: 0;
+}
+.req-msgs summary,
+.req-tools summary {
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.req-flag {
+  display: inline-block;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: #eef3f7;
+  color: var(--ink);
+  font-size: 10.5px;
+}
+.req-calls {
+  margin: 2px 0;
+  padding-left: 16px;
+  overflow-wrap: anywhere;
+}
+.conn-stages {
+  margin: 2px 0;
+  padding-left: 16px;
+  font-size: 12px;
+}

@@ -16,11 +16,14 @@ import {
   updateDraftConductance,
 } from "./assistant_demo.js";
 import {
+  REQUEST_VIEW_OPEN,
   renderAgentInspector,
   resetExecutionViewState,
+  selectActiveTrace,
   wireExecutionNavigation,
 } from "./inspector.js";
 import { connectionsKey } from "./connections.js";
+import { applyResponseViewDom, setResponseView } from "./response_view.js";
 import { buildShareReviewHtml, isImportSource, isLiveSource } from "./sharing.js";
 import { createPollManager, liveTraceUsagePatch } from "./live_poll.js";
 import { loadLocalMathRenderer } from "./math.js";
@@ -603,6 +606,46 @@ async function resyncConversationEvents() {
   }
 }
 
+// 2C.2A: request records are fetched on demand for the question shown in Context and
+// refreshed when that question gains a call or finishes (never carried by the event poll).
+const _requestFetchKeys = new Map();
+function ensureRequestRecords(state) {
+  const insp = state.inspector;
+  if (!insp || insp.mode === "closed" || insp.tab !== "Context") return;
+  const cid = state.liveSession?.conversationId;
+  if (!cid) return;
+  const trace = selectActiveTrace(state.liveSession?.traces || [], insp.selectedRequestId);
+  const rid = trace?.request_id;
+  if (!rid) return;
+  const evs = (insp.liveEvents || []).filter(
+    (e) => e.request_id === rid && /^(provider_|question_|sharing_blocked)/.test(e.type || ""),
+  ).length;
+  const key = `${cid}|${evs}|${trace.status || ""}|${(trace.invocations || []).length}`;
+  if (_requestFetchKeys.get(rid) === key) return;
+  _requestFetchKeys.set(rid, key);
+  postLiveApi("/api/live/requests", { conversation_id: cid, request_id: rid })
+    .then(({ ok, data }) => {
+      if (!ok || !data) return;
+      if (store.getState().liveSession?.conversationId !== cid) return;
+      store.setState((cur) => ({
+        inspector: {
+          ...cur.inspector,
+          requestRecords: { ...(cur.inspector.requestRecords || {}), [rid]: data },
+        },
+      }));
+    })
+    .catch(() => _requestFetchKeys.delete(rid));
+}
+
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function refreshContextPreview(dom) {
   const s = store.getState();
   const handle = s.snapshot?.meta?.snapshot_handle;
@@ -1097,6 +1140,7 @@ async function handleLiveSend(dom) {
         intentBasis: data.intent_basis || null,
         nextAction: data.next_action || null,
         trace: data.trace || null,
+        original: data.original_response || null,
       },
     ];
     store.setState({
@@ -1824,6 +1868,17 @@ function wireEvents(dom) {
         }));
       }
     });
+    // 2C.2A: remember which request-view sections are expanded across re-renders.
+    dom.agentInspector.addEventListener(
+      "toggle",
+      (e) => {
+        const key = e.target?.getAttribute?.("data-req-key");
+        if (!key) return;
+        if (e.target.open) REQUEST_VIEW_OPEN.add(key);
+        else REQUEST_VIEW_OPEN.delete(key);
+      },
+      true,
+    );
     dom.agentInspector.addEventListener("click", async (e) => {
       const tabBtn = e.target.closest("[data-insp-tab]");
       if (tabBtn) {
@@ -1874,6 +1929,56 @@ function wireEvents(dom) {
       }
       if (inspAct === "refresh-context") {
         await refreshContextPreview(dom);
+        return;
+      }
+      if (inspAct === "back-to-context") {
+        store.setState((cur) => ({
+          inspector: { ...cur.inspector, tab: "Context", returnToContext: false },
+        }));
+        return;
+      }
+      if (inspAct === "select-call") {
+        const n = Number(e.target.closest("[data-call]")?.getAttribute("data-call"));
+        store.setState((cur) => {
+          const t = selectActiveTrace(cur.liveSession?.traces || [], cur.inspector.selectedRequestId);
+          if (!t) return {};
+          return {
+            inspector: {
+              ...cur.inspector,
+              contextCall: { ...(cur.inspector.contextCall || {}), [t.request_id]: n },
+            },
+          };
+        });
+        return;
+      }
+      if (inspAct === "copy-original") {
+        const s = store.getState();
+        const t = selectActiveTrace(s.liveSession?.traces || [], s.inspector.selectedRequestId);
+        const recs = t ? s.inspector.requestRecords?.[t.request_id] : null;
+        const n = Number(e.target.closest("[data-call]")?.getAttribute("data-call"));
+        const resp = (recs?.responses || []).find((r) => r.invocation_index === n);
+        if (typeof resp?.original?.text === "string") {
+          const done = await copyText(resp.original.text);
+          e.target.textContent = done ? "Copied" : "Copy failed (select the text instead)";
+        }
+        return;
+      }
+      if (inspAct === "goto-evidence") {
+        const evId = e.target.closest("[data-evidence-id]")?.getAttribute("data-evidence-id");
+        const s = store.getState();
+        const t = selectActiveTrace(s.liveSession?.traces || [], s.inspector.selectedRequestId);
+        const ev = (t?.events || []).find(
+          (x) => x.type === "evidence_recorded" &&
+            (x.payload?.inspection_id === evId || x.calculation_id === evId),
+        );
+        store.setState((cur) => ({
+          inspector: {
+            ...cur.inspector,
+            tab: "Execution",
+            selectedEventSeq: ev ? ev.seq : cur.inspector.selectedEventSeq,
+            returnToContext: true,
+          },
+        }));
         return;
       }
       if (inspAct === "export-json") {
@@ -2339,6 +2444,27 @@ function wireEvents(dom) {
       return;
     }
 
+    const viewBtn = e.target.closest("[data-resp-view]");
+    if (viewBtn) {
+      const bubble = viewBtn.closest(".chat-bubble");
+      const view = viewBtn.getAttribute("data-resp-view");
+      setResponseView(viewBtn.getAttribute("data-request-id"), view);
+      if (bubble) applyResponseViewDom(bubble, view);
+      return;
+    }
+    const copyBtn = e.target.closest('[data-action="copy-original-reply"]');
+    if (copyBtn) {
+      const rid = copyBtn.getAttribute("data-request-id");
+      const m = (store.getState().liveSession?.messages || []).find(
+        (x) => x.trace?.request_id === rid,
+      );
+      if (typeof m?.original?.original?.text === "string") {
+        copyText(m.original.original.text).then((done) => {
+          copyBtn.textContent = done ? "Copied" : "Copy failed (select the text instead)";
+        });
+      }
+      return;
+    }
     const qActBtn = e.target.closest('[data-action="open-question-activity"]');
     if (qActBtn) {
       const s = store.getState();
@@ -2639,6 +2765,7 @@ async function init() {
   store.subscribe((state) => {
     renderAll(dom, state);
     ensureConnections(state);
+    ensureRequestRecords(state);
   });
 
   // 2C.0.3 Investigations panel: renders itself only; never triggers global renders.

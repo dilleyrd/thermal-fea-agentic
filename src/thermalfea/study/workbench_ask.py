@@ -33,6 +33,13 @@ from .record import canonical
 from .workbench_events import QuestionRecord
 from .workbench_intent import classify_completed_reply, not_evaluated_intent, parse_intent_signal
 from .workbench_profiles import classify_model_identity
+from .workbench_requests import (
+    ContentStore,
+    blocked_request_record,
+    build_request_record,
+    build_response_record,
+    settle_request,
+)
 from .workbench_source import SourceContext
 from .workbench_trace import (
     arg_rules_from_schemas,
@@ -195,6 +202,8 @@ class AskRun:
         self._batch_failures: dict[str, dict[str, Any]] = {}
         self._streaks: dict[str, dict[str, Any]] = {}
         self.guard_record: dict[str, Any] | None = None
+        self._current_request: dict[str, Any] | None = None
+        self._response_rec: dict[str, Any] | None = None
         # Imported sources (2C.1): data categories queued for the next admitted send.
         self._pending_share: dict[str, int] = {}
         self._pending_ids: set[str] = set()
@@ -366,6 +375,7 @@ class AskRun:
             )
 
         t_call0 = time.monotonic()
+        self._current_request = None
         try:
             turn = chat_completion(
                 self.api_key,
@@ -376,8 +386,17 @@ class AskRun:
                 reasoning_effort=self.reasoning_effort,
                 timeout_s=ctrl._timeout_s,
                 transport=ctrl._transport,
+                on_request=lambda body, n: self._record_request(body, n, inv_idx),
             )
         except OpenRouterError as exc:
+            if self._current_request is not None:
+                with self._lock:
+                    settle_request(
+                        self._current_request,
+                        "cancelled" if self.cancel_ev.is_set() else (
+                            "receipt_unknown" if exc.uncertain_charge else "failed"),
+                        note=f"{exc.code}: the provider's receipt of this request is unknown."
+                        if exc.uncertain_charge else exc.code)
             return self._provider_failed(exc, inv_idx, t_call0, inv_started_utc,
                                          sent_inter_asst, sent_inter_tool)
         finally:
@@ -385,6 +404,95 @@ class AskRun:
                 ctrl._in_provider_call = False
         return {"turn": turn, "inv_idx": inv_idx, "sent_asst": sent_inter_asst,
                 "sent_tool": sent_inter_tool, "started_utc": inv_started_utc}
+
+    # ------------------------------------------------------------------ request records
+    def request_meta(self, inv_idx: int) -> dict[str, Any]:
+        """Identity of one call: links, model, source, profile, prompt, catalog, scope."""
+        src, prof = self.source, self.prof_snap
+        grant = getattr(self.conv, "grant", None) if self.conv is not None else None
+        settings = {k: v for k, v in prof["settings"].items() if k not in ("api_key",)}
+        return {
+            "conversation_id": self.conversation_id,
+            "question_id": self.req_id,
+            "invocation_index": inv_idx,
+            "gateway": "openrouter",
+            "model": self.model_id,
+            "transport": self.ctrl.transport_kind,
+            "source": {
+                "kind": src.kind,
+                "sample_key": src.sample_key or None,
+                "snapshot_id": getattr(src.index, "snapshot_id", None),
+                "revision": src.revision,
+                "projection_digest": getattr(src.index, "projection_digest", None),
+            },
+            "profile": {"profile_id": prof.get("profile_id"), "revision": prof.get("revision"),
+                        "settings_fingerprint": prof.get("settings_fingerprint"),
+                        "settings": settings},
+            "catalog": {"catalog_id": src.catalog.catalog_id,
+                        "schema_version": src.catalog.snapshot.get("schema_version"),
+                        "sha256": src.catalog.snapshot.get("sha256")},
+            "limits": {"max_provider_calls": self.max_provider_calls,
+                       "max_tool_calls": self.max_tool_calls,
+                       "repeated_failure_guard": self.repeat_guard,
+                       "max_output_tokens": self.max_output_tokens},
+            "authorization_scope": (
+                {"scope_id": grant.scope_id, "grant_id": grant.grant_id,
+                 "destination": grant.destination}
+                if grant is not None else {"scope_id": "sample-conversation-consent"}),
+            "history": {
+                "included_question_ids": list(
+                    self.history_projection.get("included_question_ids") or []),
+                "excluded": [
+                    {"question_id": e.get("question_id"), "reason": e.get("reason")}
+                    for e in self.history_projection.get("excluded_questions") or []],
+            },
+        }
+
+    def _instruction(self) -> dict[str, Any]:
+        import hashlib
+
+        from .workbench_export import INSTRUCTION_VERSION
+        from .workbench_inspection import INSPECTION_INSTRUCTION_VERSION
+
+        return {
+            "instruction_id": self.source.instruction_id,
+            "version": INSPECTION_INSTRUCTION_VERSION if self.source.kind == "import"
+            else INSTRUCTION_VERSION,
+            "sha256": hashlib.sha256(self.source.system_prompt.encode("utf-8")).hexdigest(),
+        }
+
+    def _store(self) -> ContentStore:
+        conv = self.ctrl._conv
+        if conv is None:
+            return ContentStore()
+        if conv.content_store is None:
+            conv.content_store = ContentStore()
+        return conv.content_store
+
+    def _record_request(self, body: dict[str, Any], n_bytes: int, inv_idx: int) -> None:
+        """Adapter hook: the exact body about to be sent becomes the sanitized record."""
+        with self._lock:
+            rec = build_request_record(
+                body, n_bytes, store=self._store(), meta=self.request_meta(inv_idx),
+                layout={"history_question_ids": list(
+                    self.history_projection.get("included_question_ids") or [])},
+                arg_rules=self._arg_rules, api_key=self.api_key,
+                instruction=self._instruction())
+            self.qrec.requests.append(rec)
+            self._current_request = rec
+
+    def _record_response(self, turn: Any, inv_idx: int) -> dict[str, Any]:
+        transforms = []
+        if turn.original_text is not None and turn.original_text != turn.original_text.strip():
+            transforms.append("leading and trailing whitespace trimmed for display")
+        rec = build_response_record(
+            invocation_index=inv_idx, original=turn.original_text,
+            content_kind=turn.content_kind, display_text=None, history_text=None,
+            transformations=transforms, accompanies_tool_requests=bool(turn.tool_calls),
+            api_key=self.api_key)
+        with self._lock:
+            self.qrec.responses.append(rec)
+        return rec
 
     def _provider_failed(
         self,
@@ -502,6 +610,7 @@ class AskRun:
     def _finalize_blocked(self, blocked: tuple[str, str], inv_idx: int) -> Result:
         code, msg = blocked
         with self._lock:
+            self.qrec.requests.append(blocked_request_record(self.request_meta(inv_idx), code))
             self.qrec.emit("sharing_blocked", elapsed_ms=self._ms(), invocation_index=inv_idx,
                            payload={"error_code": code, "note": "No provider call was made."})
         status_val = "partial" if self._has_evidence() else "error"
@@ -567,6 +676,10 @@ class AskRun:
             elif self.turn_cost_usd is not None:
                 self.turn_cost_usd += turn.cost_usd
 
+        if self._current_request is not None:
+            with self._lock:
+                settle_request(self._current_request, "returned", usage=turn.usage)
+        self._response_rec = self._record_response(turn, inv_idx)
         finish_reason = (turn.finish_reason or "").strip().lower()
         self._finish_reason = finish_reason
         call_input_ctx = self._context(sent_inter_asst, sent_inter_tool, pt)
@@ -686,6 +799,9 @@ class AskRun:
                 "cost_usd": turn.cost_usd,
             }
             with self._lock:
+                if self._current_request is not None:
+                    settle_request(self._current_request, "returned_after_stop",
+                                   note="Response arrived after Stop and was discarded.")
                 qrec.accounting_adjustments.append(adj)
                 qrec.emit(
                     "accounting_adjustment",
@@ -797,6 +913,7 @@ class AskRun:
 
         if finish_reason in ("content_filter", "refusal"):
             ref_msg = turn.text or "The model or provider declined or filtered this response."
+            self._describe_response(ref_msg, None, "Refusal: shown, not added to history.")
             return self.finalize(
                 200,
                 status_val="refusal",
@@ -817,6 +934,8 @@ class AskRun:
             )
 
         if finish_reason == "length":
+            self._describe_response(turn.text or None, None,
+                                    "Truncated reply: shown as partial, not added to history.")
             trunc_notice = _build_truncation_notice(
                 max_output_tokens=self.max_output_tokens,
                 completion_tokens=u["ct"],
@@ -866,8 +985,15 @@ class AskRun:
             # answer or clarification, and never enters later history.
             visible_body, _signal = parse_intent_signal(turn.text or "")
             if not visible_body.strip():
+                self._describe_response(None, None, "No visible text remained after the "
+                                        "control marker; not shown as an answer and excluded "
+                                        "from later history.")
                 return self.finalize_empty_reply()
             reply_text, intent_rec = classify_completed_reply(turn.text or "")
+            self._describe_response(
+                reply_text, reply_text,
+                "Intent marker line removed for display and history."
+                if (intent_rec.get("intent_signal") or {}).get("status") != "absent" else None)
             is_clarify = intent_rec["intent"] == "clarification"
             status_val = "clarification_needed" if is_clarify else "answer_ready"
             return self.finalize(
@@ -891,9 +1017,27 @@ class AskRun:
             )
         return None
 
+    def _describe_response(self, display: str | None, history: str | None,
+                           transformation: str | None) -> None:
+        rec = self._response_rec
+        if rec is None:
+            return
+        with self._lock:
+            rec["display_text"] = None if display is None else redact_text(
+                display, api_key=self.api_key)
+            rec["history_text"] = None if history is None else redact_text(
+                history, api_key=self.api_key)
+            if transformation:
+                rec["transformations"].append(transformation)
+
     # ------------------------------------------------------------------ step 4: tools
     def dispatch_tools(self, turn: Any, inv_idx: int) -> Result | None:
         """Execute requested tools through the frozen catalog; ``None`` continues the loop."""
+        self._describe_response(
+            None, None,
+            "Accompanied tool requests: not displayed as a reply; sent back unchanged with the "
+            "tool results in this question's later model calls only."
+            if (self._response_rec or {}).get("original", {}).get("text") else None)
         self.turn_messages.append(turn.assistant_message)
         self.inter_asst_msgs.append(turn.assistant_message)
         self._batch_failures = {}
@@ -1503,6 +1647,8 @@ class AskRun:
             out.update(_intent_view(qrec))
             out["request_id"] = self.req_id
             out["conversation_id"] = self.conversation_id
+            if qrec.responses:
+                out["original_response"] = copy.deepcopy(qrec.responses[-1])
             out["requested_model"] = self.model_id
             out["provider_reported_model"] = self.actual_model
             out["model_identity_status"] = self.last_identity_status
