@@ -37,7 +37,9 @@ from .workbench_tools import ToolCatalog, ToolResult, ToolSpec, build_catalog
 
 FACTS_SCHEMA = "workbench-inspection/2"
 RECONCILIATION_SCHEMA = "workbench-geometry-reconciliation/1"
-TOOL_SCHEMA_VERSION = "workbench-inspect-tools/1"
+# 2C.2A: result content changed (lookup suggestions, geometry stages, owner counts);
+# the wire definitions, and so the catalog ID, are unchanged.
+TOOL_SCHEMA_VERSION = "workbench-inspect-tools/2"
 DEFAULT_LIMIT = 20
 MAX_LIMIT = 100
 MAX_QUERY_CHARS = 120

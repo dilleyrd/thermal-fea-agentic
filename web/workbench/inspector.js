@@ -1514,7 +1514,7 @@ export function renderAgentInspector(container, state) {
     <div class="insp-bar row wrap">
       <strong style="font-size:16px">Agent Inspector</strong>
       ${pill("Read-only", "pill-resolved")}
-      ${pill(isFixture ? "Offline fixture" : "OpenRouter", isFixture ? "pill-fixture" : "pill-live")}
+      ${pill(isFixture ? "Offline fixture" : cfg.transport_kind === "injected_test_transport" ? "Simulated transport" : "OpenRouter", isFixture || cfg.transport_kind === "injected_test_transport" ? "pill-fixture" : "pill-live")}
       ${modelPill}
       <div class="grow"></div>
       ${qSelect}

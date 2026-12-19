@@ -22,6 +22,37 @@ from pathlib import Path
 from typing import Any
 
 
+def _calls(calls: list[tuple[str, str, dict[str, Any]]]) -> dict[str, Any]:
+    return {"content": "", "tool_calls": [
+        {"id": cid, "type": "function", "function": {"name": name, "arguments": json.dumps(a)}}
+        for cid, name, a in calls]}
+
+
+Q6_NAMES = ("barrier_foot", "vertical_fit", "stud_anchor")
+
+
+def _q6_reply(tool_msgs: list[dict[str, Any]]) -> dict[str, Any]:
+    """2C.2A pump Q6 replay: three distinct ambiguous names in ONE call, then full IDs."""
+    rounds = sum(1 for _ in tool_msgs) // 3
+    if rounds == 0:
+        return _calls([("q6a", "inspect_model", {}),
+                       ("q6b", "list_objects", {"kind": "shared_boundary"}),
+                       ("q6c", "list_objects", {"kind": "contact"})])
+    if rounds == 1:
+        return _calls([(f"q6n{i}", "inspect_object", {"name": n}) for i, n in enumerate(Q6_NAMES)])
+    if rounds == 2:
+        ids = []
+        for m in tool_msgs[3:6]:
+            res = json.loads(m["content"])
+            ids.append(next(c["id"] for c in res.get("candidates", []) if c["kind"] == "contact"))
+        return _calls([(f"q6i{i}", "inspect_object", {"object_id": x}) for i, x in enumerate(ids)])
+    return {"content": (
+        "  Three contacts join casing and flange-side parts: barrier_foot, vertical_fit and "
+        "stud_anchor.\n\n```text\nliteral ``` fence inside\n```\n\n"
+        "Series form: $$R = \\frac{1}{hA}$$  \n<b>not HTML</b>\n\n"
+        "[[thermalfea-intent: answer]]\n")}
+
+
 def _reply(body: dict[str, Any], delay: float) -> dict[str, Any]:
     msgs = body.get("messages") or []
     last_user = max(i for i, m in enumerate(msgs) if m.get("role") == "user")
@@ -29,6 +60,17 @@ def _reply(body: dict[str, Any], delay: float) -> dict[str, Any]:
     question = str(msgs[last_user].get("content") or "")
     if delay:
         time.sleep(delay)
+    if "routes for heat transfer" in question:
+        return _q6_reply(tool_msgs)
+    if "long trace" in question:  # wall sample, for nested Runner navigation (>= 21 events)
+        if not tool_msgs:
+            return _calls([(f"lt{i}", "compare_joint", {"h_W_m2K": h})
+                           for i, h in enumerate((100, 200, 300, 400, 500))]
+                          + [("lt5", "inspect_wall", {})])
+        if len(tool_msgs) == 6:
+            return _calls([("lt6", "compare_joint", {"joint_id": "bad"}),
+                           ("lt7", "compare_joint", {"h_W_m2K": 600})])
+        return {"content": "Six trials ran (offline mock reply).\n[[thermalfea-intent: answer]]"}
     if not tool_msgs:
         calls = [("t1", "inspect_model", {}), ("t2", "list_objects", {"kind": "part"})]
         if "attached" in question:
@@ -109,13 +151,25 @@ def main() -> int:
     server = create_workbench_server(
         lambda _s: loader(src),
         live_config=OpenRouterConfig(api_key="sk-or-v1-fake-browser-mock-not-a-key",
-                                     model="mock-vendor/inspection-double"),
+                                     model="mock-vendor/inspection-double",
+                                     max_provider_calls_per_ask=8,
+                                     max_tool_calls_per_ask=20,
+                                     env_max_provider_calls_set=True,
+                                     env_max_tool_calls_set=True),
         live_transport=transport,
         profile_store_path=tmp / "appdata" / "profiles.json",
         runner_output_root=tmp / "runs",
         suite_store_path=tmp / "appdata" / "suites.json",
         catalog_fetcher=None,
     )
+    if os.environ.get("MOCK_RUNNER_SUITE"):
+        from thermalfea.study.workbench_suites import SuiteStore
+
+        SuiteStore(tmp / "appdata" / "suites.json").save({
+            "schema": "thermalfea-prompt-suite/1", "suite_id": "long-trace",
+            "name": "Long trace (test)", "source": {"kind": "sample", "sample_key": "wall"},
+            "prompts": [{"id": "L1", "text": "Run a long trace of joint trials.",
+                         "references": []}]}, expected_revision=None)
     port = server.server_address[1]
     threading.Thread(target=server.serve_forever, daemon=True).start()
     sys.stdout.write(f"READY http://127.0.0.1:{port}/\n")

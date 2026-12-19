@@ -665,7 +665,7 @@ function summarizeGeometryForReadout(snapshot) {
     meta.depth_m != null
       ? `${formatNumber(meta.depth_m * 1000, 4)} mm depth`
       : meta.analysis === "axisymmetric"
-        ? "axisymmetric"
+        ? "r–z section, full 360°"
         : "varied depth";
 
   const valid = surfaces.filter((s) => Array.isArray(s.bbox_m) && s.bbox_m.length === 4);
