@@ -1,7 +1,11 @@
 """Prompt suites for the Workbench Automated Investigation Runner (2C.0.3).
 
 A prompt suite is data only: an ordered list of literal prompts with optional ordered
-object references and a designated built-in sample. It never carries scripts, paths,
+object references and a designated source: a built-in sample (``{"kind": "sample",
+"sample_key": ...}``) or, since 2C.2A.1, the generic loaded-source selector
+``{"kind": "loaded"}``. The selector names no file, path, snapshot or permission; it means
+"the imported model or study the Workbench has loaded when a plan is reviewed". Suites for
+the loaded source carry no references. It never carries scripts, paths,
 inference settings, authority, expected answers or grading fields; unknown keys are
 rejected. Built-in suites ship with the package and are immutable; saved suites live in a
 small atomic local store separate from Agent Profiles, with stable IDs, revisions,
@@ -103,10 +107,14 @@ def validate_suite(raw: Any, *, require_revision: bool = False) -> dict[str, Any
     if not isinstance(src, dict):
         raise SuiteValidationError("source must be an object.")
     _check_unknown(src, _SOURCE_KEYS, "source")
-    if src.get("kind") != "sample" or src.get("sample_key") not in ELIGIBLE_SAMPLE_KEYS:
+    loaded = src == {"kind": "loaded"}
+    if not loaded and (
+        src.get("kind") != "sample" or src.get("sample_key") not in ELIGIBLE_SAMPLE_KEYS
+    ):
         raise SuiteValidationError(
-            "source must be a built-in sample: {'kind': 'sample', 'sample_key': 'wall' or "
-            "'wall_asymmetric'}. Imported engineering files are not supported."
+            "source must be a built-in sample ({'kind': 'sample', 'sample_key': 'wall' or "
+            "'wall_asymmetric'}) or exactly {'kind': 'loaded'} for the imported model or "
+            "study loaded in the Workbench."
         )
 
     prompts = raw.get("prompts")
@@ -143,6 +151,11 @@ def validate_suite(raw: Any, *, require_revision: bool = False) -> dict[str, Any
             )
         if len(set(refs)) != len(refs):
             raise SuiteValidationError(f"Prompt {pid} lists a reference more than once.")
+        if loaded and refs:
+            raise SuiteValidationError(
+                f"Prompt {pid} has references, but question sets for the loaded source "
+                "support none. Remove them, or write the object into the question text."
+            )
         out_prompts.append({"id": pid, "text": text, "references": list(refs)})
 
     suite = {
@@ -150,7 +163,8 @@ def validate_suite(raw: Any, *, require_revision: bool = False) -> dict[str, Any
         "suite_id": suite_id,
         "revision": rev if isinstance(rev, int) and not isinstance(rev, bool) and rev > 0 else 1,
         "name": name,
-        "source": {"kind": "sample", "sample_key": src["sample_key"]},
+        "source": ({"kind": "loaded"} if loaded
+                   else {"kind": "sample", "sample_key": src["sample_key"]}),
         "prompts": out_prompts,
     }
     return suite

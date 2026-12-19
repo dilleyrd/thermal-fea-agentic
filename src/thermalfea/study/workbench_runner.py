@@ -51,10 +51,13 @@ from .workbench_export import (
     render_investigation_markdown,
     validate_investigation_export,
 )
+from .workbench_inspection import INSPECTION_INSTRUCTION_VERSION
 from .workbench_live import (
     _PROMPT_SHA256,
+    CachedSnapshot,
     LiveWorkbenchController,
     SnapshotCache,
+    _context_disclosure,
 )
 from .workbench_profiles import (
     CorruptProfileStoreError,
@@ -68,6 +71,7 @@ from .workbench_profiles import (
     utc_now_iso,
     validate_profile_settings,
 )
+from .workbench_sharing import build_share_preview
 from .workbench_suites import SuiteConflictError, SuiteStore, SuiteValidationError
 
 log = logging.getLogger(__name__)
@@ -93,6 +97,38 @@ _MEMBER_RE = re.compile(
 #: Operational slot outcomes (what happened, never how good the reply was).
 OUTCOMES = ("completed", "returned_incomplete", "failed", "interrupted", "unattempted")
 _COMPLETED = ("answer_ready", "clarification_needed")
+
+#: 2C.2A.1: shown when a loaded-source question set has no imported model or study to use.
+NO_LOADED_SOURCE = (
+    "No imported model or study is loaded in this Workbench. Start it with "
+    "--model <file>.tfea or --study <folder>.tfstudy, open the Workbench, then reopen "
+    "Investigations. A built-in wall is never used in its place."
+)
+FRESH_WORKER_NOTE = (
+    "Each investigation conversation starts fresh in its own worker. No manual chat history, "
+    "manually selected results or manual sharing approval is used, changed or carried over; "
+    "a profile that includes selected earlier results starts with none."
+)
+
+
+def _same_loaded_source(a: CachedSnapshot, b: CachedSnapshot) -> bool:
+    """Two loads present the same content: equal physical digest and study revision.
+
+    (The projection digest includes the per-load snapshot ID, so it differs on every load.)
+    """
+    if a.inspection is None or b.inspection is None:
+        return False
+    return (a.inspection.index.physical_digest == b.inspection.index.physical_digest
+            and a.revision == b.revision)
+
+
+def source_label(source: dict[str, Any]) -> str:
+    """Short factual label of a plan source for summaries (no file name or path)."""
+    if source.get("kind") == "loaded":
+        rev = source.get("revision")
+        return (f"loaded {source.get('source_kind')} snapshot {source.get('snapshot_id')}"
+                + (f" r{rev}" if rev is not None else ""))
+    return f"sample {source.get('sample_key')}"
 
 
 def default_runner_output_root() -> Path:
@@ -347,6 +383,8 @@ class RunnerService:
         self._lock = threading.Lock()
         self._plans: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._plan_snapshots: dict[str, dict[str, Any]] = {}
+        #: 2C.2A.1: the reviewed cached load behind a loaded-source plan.
+        self._plan_entries: dict[str, CachedSnapshot] = {}
         self._plan_runs: dict[str, str] = {}
         self._runs: OrderedDict[str, Run] = OrderedDict()
         #: Test seam (WB-33): called after a slot is published and before the worker registers
@@ -678,18 +716,31 @@ class RunnerService:
         if isinstance(reps, bool) or not isinstance(reps, int) or not 1 <= reps <= MAX_REPETITIONS:
             return 400, {"error_code": "invalid_repetitions",
                          "error": f"repetitions must be an integer from 1 to {MAX_REPETITIONS}."}
-        designated = suite["source"]["sample_key"]
-        sample_key = str(body.get("sample_key") or designated)
-        if sample_key not in ELIGIBLE_SAMPLE_KEYS:
-            return 400, {"error_code": "source_not_eligible",
-                         "error": "Only the two built-in sample walls can be used."}
-        override = sample_key != designated
-        if override and body.get("confirm_sample_override") is not True:
-            return 400, {
-                "error_code": "sample_override_unconfirmed",
-                "error": (f"The suite is designed for {designated!r}. Confirm the change to "
-                          f"{sample_key!r} explicitly; it is recorded in the plan."),
-            }
+        loaded = suite["source"]["kind"] == "loaded"
+        entry: CachedSnapshot | None = None
+        if loaded:
+            if body.get("sample_key"):
+                return 400, {"error_code": "source_mismatch",
+                             "error": "This question set is for the loaded model or study. It "
+                                      "cannot run on a built-in wall."}
+            entry, err = self._resolve_loaded(body.get("snapshot_handle"))
+            if err is not None:
+                return err
+            designated = sample_key = ""
+            override = False
+        else:
+            designated = suite["source"]["sample_key"]
+            sample_key = str(body.get("sample_key") or designated)
+            if sample_key not in ELIGIBLE_SAMPLE_KEYS:
+                return 400, {"error_code": "source_not_eligible",
+                             "error": "Only the two built-in sample walls can be used."}
+            override = sample_key != designated
+            if override and body.get("confirm_sample_override") is not True:
+                return 400, {
+                    "error_code": "sample_override_unconfirmed",
+                    "error": (f"The suite is designed for {designated!r}. Confirm the change "
+                              f"to {sample_key!r} explicitly; it is recorded in the plan."),
+                }
         sels = body.get("profiles")
         if not isinstance(sels, list) or not sels:
             return 400, {"error_code": "no_profiles", "error": "Select at least one profile."}
@@ -708,11 +759,14 @@ class RunnerService:
                          "error": f"Plan has {total} questions; the limit is "
                                   f"{MAX_PLANNED_QUESTIONS}."}
 
-        try:
-            snapshot = self._snapshot_provider(sample_key)
-        except Exception as exc:  # noqa: BLE001
-            log.exception("runner snapshot build failed")
-            return 500, {"error_code": "snapshot_failed", "error": str(exc)}
+        if entry is not None:
+            snapshot = entry.snapshot
+        else:
+            try:
+                snapshot = self._snapshot_provider(sample_key)
+            except Exception as exc:  # noqa: BLE001
+                log.exception("runner snapshot build failed")
+                return 500, {"error_code": "snapshot_failed", "error": str(exc)}
         meta = snapshot.get("meta") or {}
         refs_out: list[list[dict[str, Any]]] = []
         for p in suite["prompts"]:
@@ -751,11 +805,23 @@ class RunnerService:
                     "tool_calls": reps * n_prompts * int(st["max_tool_calls_per_ask"]),
                 },
             })
+            if entry is not None:
+                assert entry.inspection is not None
+                policy, _h, _proj, block = LiveWorkbenchController._plan_context(
+                    None, entry.inspection, st)
+                if block["support_issues"]:
+                    return 409, {"error_code": "policy_unsupported_for_source",
+                                 "error": f"{snap['name']}: " + " ".join(
+                                     i["reason"] for i in block["support_issues"])}
+                prof_rows[-1]["context_policy"] = policy
+                prof_rows[-1]["sharing_disclosure"] = _context_disclosure(policy, block)
             if st["history_mode"] != "full" and mode == "continuous":
                 lim = (f"the last {st['recent_exchanges']} exchanges"
                        if st["history_mode"] == "recent" else "no earlier exchanges")
                 warnings.append(f"Profile {i} ({snap['name']}) restricts history: each prompt "
                                 f"sees {lim} of its run.")
+        if entry is not None:
+            warnings.append(FRESH_WORKER_NOTE)
         if not simulated:
             warnings.append("Live mode: every question is sent to the listed provider models "
                             "and billed by OpenRouter. Ceilings are upper bounds, not "
@@ -763,14 +829,38 @@ class RunnerService:
         if total > 100:
             warnings.append(f"Large plan: {total} sequential questions.")
 
-        content = {
-            "schema": PLAN_SCHEMA,
-            "suite": {"suite_id": suite["suite_id"], "revision": suite["revision"],
-                      "name": suite["name"], "fingerprint": suite["fingerprint"],
-                      "builtin": suite["builtin"]},
-            "prompts": copy.deepcopy(suite["prompts"]),
-            "prompt_references": refs_out,
-            "source": {
+        if entry is not None:
+            assert entry.inspection is not None
+            insp = entry.inspection
+            ident = insp.index.identity()
+            source_out: dict[str, Any] = {
+                "kind": "loaded",
+                "source_kind": insp.index.source_kind,
+                "source_kind_label": ident["source_kind"],
+                "snapshot_id": entry.snapshot_id,
+                "projection_digest": insp.index.projection_digest,
+                "physical_digest": ident["physical_digest"],
+                "revision": ident["revision"],
+                "revision_note": ident["revision_note"],
+                "build_id": entry.build_id,
+                "suite_designated_source": "loaded",
+            }
+            instructions = {"version": INSPECTION_INSTRUCTION_VERSION,
+                            "sha256": hashlib.sha256(
+                                insp.system_prompt.encode("utf-8")).hexdigest(),
+                            "instruction_id": insp.instruction_id}
+            catalog_sha = insp.catalog.snapshot["sha256"]
+            disclosure = (
+                ("SIMULATED: the offline fixture answers locally; nothing leaves this "
+                 "computer. " if simulated else "")
+                + "Each question sends its literal text, one identity line (source kind, "
+                "revision and snapshot ID; no file name or path), the results of the four "
+                "read-only inspection tools the model requests, and the history and context "
+                "each profile's policy allows, to the listed model via OpenRouter. "
+                + FRESH_WORKER_NOTE + " Approval covers this plan only."
+            )
+        else:
+            source_out = {
                 "kind": "sample",
                 "sample_key": sample_key,
                 "suite_designated_sample": designated,
@@ -778,39 +868,99 @@ class RunnerService:
                 "model_name": meta.get("model_name"),
                 "physical_digest": meta.get("physical_digest"),
                 "source_revision": (snapshot.get("study") or {}).get("revision"),
-            },
-            "profiles": prof_rows,
-            "mode": mode,
-            "repetitions": reps,
-            "execution_mode": "simulated" if simulated else "live",
-            "gateway": "openrouter",
-            "instructions": {"version": INSTRUCTION_VERSION, "sha256": _PROMPT_SHA256},
-            "tool_catalog_sha256": build_tool_catalog_snapshot()["sha256"],
-            "counts": {"questions": total, "conversations": convs,
-                       "provider_call_ceiling": sum(p["ceilings"]["provider_calls"]
-                                                    for p in prof_rows),
-                       "tool_call_ceiling": sum(p["ceilings"]["tool_calls"] for p in prof_rows)},
-            "warnings": warnings,
-            "disclosure": (
+            }
+            instructions = {"version": INSTRUCTION_VERSION, "sha256": _PROMPT_SHA256}
+            catalog_sha = build_tool_catalog_snapshot()["sha256"]
+            disclosure = (
                 ("SIMULATED: the offline fixture answers locally; nothing leaves this computer. "
                  if simulated else "")
                 + f"Each question sends its literal prompt, the {meta.get('model_name') or 'wall'}"
                 f" sample summary, listed references and history allowed by its profile to the "
                 "listed model via the configured gateway. Nothing else is shared. The plan "
                 "authorizes this run only."
-            ),
+            )
+        content = {
+            "schema": PLAN_SCHEMA,
+            "suite": {"suite_id": suite["suite_id"], "revision": suite["revision"],
+                      "name": suite["name"], "fingerprint": suite["fingerprint"],
+                      "builtin": suite["builtin"]},
+            "prompts": copy.deepcopy(suite["prompts"]),
+            "prompt_references": refs_out,
+            "source": source_out,
+            "profiles": prof_rows,
+            "mode": mode,
+            "repetitions": reps,
+            "execution_mode": "simulated" if simulated else "live",
+            "gateway": "openrouter",
+            "instructions": instructions,
+            "tool_catalog_sha256": catalog_sha,
+            "counts": {"questions": total, "conversations": convs,
+                       "provider_call_ceiling": sum(p["ceilings"]["provider_calls"]
+                                                    for p in prof_rows),
+                       "tool_call_ceiling": sum(p["ceilings"]["tool_calls"] for p in prof_rows)},
+            "warnings": warnings,
+            "disclosure": disclosure,
         }
         plan_fp = digest(content)
         plan_id = new_id("plan")
         plan = {**content, "plan_id": plan_id, "plan_fingerprint": plan_fp,
                 "created_at_utc": utc_now_iso()}
+        out = copy.deepcopy(plan)
+        if entry is not None:
+            assert entry.inspection is not None
+            # Local review only: the file name is shown here and never stored in the plan,
+            # manifest or exports, and never sent.
+            out["sharing_review"] = build_share_preview(
+                entry.inspection,
+                local_label=str(((entry.snapshot.get("meta") or {}).get("source") or {})
+                                .get("label") or "") or None)
+            out["requires_sharing_approval"] = True
         with self._lock:
             self._plans[plan_id] = plan
             self._plan_snapshots[plan_id] = snapshot
+            if entry is not None:
+                self._plan_entries[plan_id] = entry
             while len(self._plans) > _MAX_PLANS:
                 old, _ = self._plans.popitem(last=False)
                 self._plan_snapshots.pop(old, None)
-        return 200, {"ok": True, "plan": copy.deepcopy(plan)}
+                self._plan_entries.pop(old, None)
+        return 200, {"ok": True, "plan": out}
+
+    def _resolve_loaded(
+        self, handle: Any
+    ) -> tuple[CachedSnapshot | None, tuple[int, dict[str, Any]] | None]:
+        """The imported load the browser is showing, or an explicit refusal (2C.2A.1)."""
+        entry = self._manual.snapshot_entry(handle) if isinstance(handle, str) and handle \
+            else None
+        if entry is None or entry.eligible or entry.inspection is None or (
+            entry.inspection.kind != "import"
+        ):
+            return None, (409, {"error_code": "source_unavailable", "error": NO_LOADED_SOURCE})
+        latest = self._manual.latest_import_entry()
+        if latest is not None and not _same_loaded_source(latest, entry):
+            return None, (409, {"error_code": "source_changed",
+                                "error": "A newer load of the model or study differs from the "
+                                         "one on screen. Reload the Workbench page, then "
+                                         "review again."})
+        return entry, None
+
+    def _loaded_source_problem(self, plan: dict[str, Any], *, reviewed: CachedSnapshot | None,
+                               require_alive: bool) -> str | None:
+        """Why a loaded-source plan must not send now (changed or expired source), or None."""
+        src = plan["source"]
+        if require_alive:
+            alive = self._manual.snapshot_entry(reviewed.handle) if reviewed else None
+            if alive is None or alive.snapshot_id != src["snapshot_id"]:
+                return ("The reviewed load of the model or study expired or is no longer "
+                        "available. Reload it and review again.")
+        latest = self._manual.latest_import_entry()
+        if latest is not None and latest.inspection is not None and (
+            latest.inspection.index.physical_digest != src["physical_digest"]
+            or latest.revision != src["revision"]
+        ):
+            return ("The loaded model or study changed after review (a newer load differs). "
+                    "Nothing more is sent; review again.")
+        return None
 
     # ----------------------------------------------------------------- start
     def start(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
@@ -853,6 +1003,16 @@ class RunnerService:
                          "error": "Live OpenRouter credentials are not configured."}
         if bool(cfg.is_fixture) != (plan["execution_mode"] == "simulated"):
             return 409, {"error_code": "stale_plan", "error": "Execution mode changed."}
+        if plan["source"]["kind"] == "loaded":
+            if body.get("approve_sharing") is not True:
+                return 403, {"error_code": "sharing_approval_required",
+                             "error": "Approve sharing for every listed agent and its context "
+                                      "policy in this plan, or go back. Nothing was sent."}
+            with self._lock:
+                reviewed = self._plan_entries.get(plan_id)
+            problem = self._loaded_source_problem(plan, reviewed=reviewed, require_alive=True)
+            if problem is not None:
+                return 409, {"error_code": "stale_plan", "error": problem}
 
         run_id = new_id("run")
         gate = self._manual.shared.gate
@@ -897,7 +1057,15 @@ class RunnerService:
         run_dir = self._root / f"{stamp}-{run_id}"
         run_dir.mkdir(parents=False, exist_ok=False)
         cache = SnapshotCache(max_entries=2, ttl_s=self._snapshot_ttl_s, clock=self._clock)
-        handle = cache.put(copy.deepcopy(snapshot))
+        with self._lock:
+            reviewed = self._plan_entries.get(plan["plan_id"])
+        if plan["source"]["kind"] == "loaded":
+            if reviewed is None:
+                raise RuntimeError("the reviewed load is no longer available")
+            # Same snapshot ID, projection and inspection context as the reviewed load.
+            handle = cache.adopt(reviewed)
+        else:
+            handle = cache.put(copy.deepcopy(snapshot))
         worker = LiveWorkbenchController(
             self._manual.config,
             cache,
@@ -906,6 +1074,8 @@ class RunnerService:
             profile_store=self._profiles,
             shared=self._manual.shared,
             dispatch_label=f"runner:{run_id}",
+            source_guard=(self._source_guard(plan) if plan["source"]["kind"] == "loaded"
+                          else None),
         )
         return Run(run_id=run_id, plan=copy.deepcopy(plan), run_dir=run_dir,
                    slots=build_slots(plan), worker=worker, handle=handle)
@@ -1057,7 +1227,11 @@ class RunnerService:
     # ----------------------------------------------------------------- execution
     def _open_conversation(self, run: Run, prof: dict[str, Any]) -> tuple[str | None, str]:
         w = run.worker
-        w.revoke()
+        loaded = run.plan["source"]["kind"] == "loaded"
+        if loaded:
+            w.close_conversation()  # the previous grant cannot send once detached
+        else:
+            w.revoke()
         if prof["ad_hoc"]:
             st, res = w.apply_profile(ad_hoc_settings=prof["settings"], ad_hoc_name=prof["name"],
                                       expected_settings_fingerprint=prof["settings_fingerprint"])
@@ -1067,11 +1241,48 @@ class RunnerService:
                                       expected_settings_fingerprint=prof["settings_fingerprint"])
         if st != 200:
             return None, f"profile: {res.get('error')}"
+        if loaded:
+            return self._approve_loaded(run, prof)
         st, res = w.authorize(run.handle)
         if st != 200:
             code = res.get("error_code")
             reason = "snapshot_expired" if code == "stale_snapshot" else "authorization_failed"
             return None, f"{reason}: {res.get('error')}"
+        return str(res["conversation_id"]), ""
+
+    def _source_guard(self, plan: dict[str, Any]) -> Callable[[], tuple[str, str] | None]:
+        """Per-call check for a loaded-source worker: refuse once the reviewed load changed."""
+        def guard() -> tuple[str, str] | None:
+            problem = self._loaded_source_problem(plan, reviewed=None, require_alive=False)
+            return None if problem is None else ("source_changed", problem)
+        return guard
+
+    def _approve_loaded(self, run: Run, prof: dict[str, Any]) -> tuple[str | None, str]:
+        """Open a fresh imported-source conversation through the manual sharing checks.
+
+        The owner's explicit approval of this reviewed plan is applied per conversation with
+        the existing review and grant (same snapshot, projection, destination, exact model
+        and context policy). Any difference from the plan halts before a provider call.
+        """
+        w = run.worker
+        src = run.plan["source"]
+        st, prev = w.share_preview({"snapshot_handle": run.handle})
+        if st != 200:
+            return None, f"sharing_review_failed: {prev.get('error')}"
+        if prev["source"]["snapshot_id"] != src["snapshot_id"] or (
+            prev["scope"]["projection_digest"] != src["projection_digest"]
+        ):
+            return None, "source_changed: the worker's source differs from the reviewed plan."
+        if prev["destination"]["model"] != prof["settings"]["model"] or (
+            prev["context_policy"] != prof.get("context_policy")
+        ):
+            return None, ("sharing_policy_changed: the destination or context policy differs "
+                          "from the reviewed plan.")
+        st, res = w.share_approve({"review_id": prev["review_id"],
+                                   "model": prof["settings"]["model"],
+                                   "projection_digest": src["projection_digest"]})
+        if st != 200:
+            return None, f"sharing_review_failed: {res.get('error')}"
         return str(res["conversation_id"]), ""
 
     def _checkpoint(self, run: Run, key: str, conversation_id: str) -> str | None:
@@ -1118,6 +1329,12 @@ class RunnerService:
                     if run.stop_requested:
                         run.state, run.reason = "stopped", "stop_requested"
                         run.message = "Stopped by the owner before the next question."
+                        break
+                if plan["source"]["kind"] == "loaded":
+                    problem = self._loaded_source_problem(plan, reviewed=None,
+                                                          require_alive=False)
+                    if problem is not None:
+                        self._halt(run, "source_changed", problem)
                         break
                 prof = plan["profiles"][slot.profile_index - 1]
                 if slot.conversation_key != current_key:
@@ -1310,7 +1527,7 @@ class RunnerService:
                     [{"kind": "sample_override",
                       "suite_designated_sample": plan["source"]["suite_designated_sample"],
                       "used_sample": plan["source"]["sample_key"]}]
-                    if plan["source"]["sample_override"] else []
+                    if plan["source"].get("sample_override") else []
                 ),
                 "slots": [
                     s.to_dict() | {"artifact_dir": s.conversation_key if s.request_id else None}
@@ -1384,6 +1601,13 @@ class RunnerService:
                 errors.append(f"{key}: Markdown does not match its JSON export")
             if (doc.get("export") or {}).get("conversation_id") != c.get("conversation_id"):
                 errors.append(f"{key}: conversation ID does not match the manifest")
+            plan_src = run.plan["source"]
+            if plan_src["kind"] == "loaded":
+                got = doc.get("source") or {}
+                if got.get("snapshot_id") != plan_src["snapshot_id"] or (
+                    got.get("projection_digest") != plan_src["projection_digest"]
+                ):
+                    errors.append(f"{key}: exported source does not match the reviewed plan")
         for s in run.slots:
             if s.request_id and s.status is not None and self._final_question(run, s) is None:
                 errors.append(f"slot {s.index}: question {s.request_id} missing from export")
@@ -1460,7 +1684,7 @@ def render_execution_summary(
         "",
         f"**{'SIMULATED (offline fixture) — not live model evidence' if sim else 'LIVE'}** · "
         f"Plan `{plan['plan_id']}` · suite `{plan['suite']['suite_id']}` "
-        f"r{plan['suite']['revision']} · sample `{plan['source']['sample_key']}` · "
+        f"r{plan['suite']['revision']} · {source_label(plan['source'])} · "
         f"mode `{plan['mode']}` · repetitions {plan['repetitions']}",
         "",
         "This is an operational record of what was sent and what came back. It contains no "

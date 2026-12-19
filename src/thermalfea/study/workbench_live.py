@@ -12,6 +12,7 @@ Responsibilities:
 from __future__ import annotations
 
 import copy
+import dataclasses
 import hashlib
 import json
 import math
@@ -261,6 +262,35 @@ class SnapshotCache:
             self._entries.move_to_end(handle)
             return entry
 
+    def adopt(self, entry: CachedSnapshot) -> str:
+        """Store an existing entry under a fresh handle, keeping its identity (2C.2A.1).
+
+        The snapshot, its server-issued ``snapshot_id`` and its frozen inspection context are
+        reused unchanged, so an Investigation worker sees exactly what the reviewed manual
+        load showed (same object IDs, header and inspection IDs).
+        """
+        now_ts = self._clock()
+        handle = secrets.token_urlsafe(18)
+        adopted = dataclasses.replace(entry, handle=handle, created_at=now_ts)
+        with self._lock:
+            self._prune_locked(now_ts)
+            self._entries[handle] = adopted
+        return handle
+
+    def latest_import(self) -> CachedSnapshot | None:
+        """Most recently loaded imported model or study (2C.2A.1), or None.
+
+        Ordered by load time, not by last access, so resolving an older handle does not
+        make it look current.
+        """
+        now_ts = self._clock()
+        with self._lock:
+            self._prune_locked(now_ts)
+            imports = [(e.created_at, i, e) for i, e in enumerate(self._entries.values())
+                       if not e.eligible and e.inspection is not None
+                       and e.inspection.kind == "import"]
+        return max(imports, key=lambda t: (t[0], t[1]))[2] if imports else None
+
     def latest_for_sample(self, sample_key: str) -> CachedSnapshot | None:
         """Most recent live-eligible entry built from built-in sample ``sample_key``."""
         now_ts = self._clock()
@@ -432,8 +462,12 @@ class LiveWorkbenchController:
         profile_store_path: Path | None = None,
         shared: SharedExecution | None = None,
         dispatch_label: str = "manual",
+        source_guard: Callable[[], tuple[str, str] | None] | None = None,
     ) -> None:
         self._shared = shared if shared is not None else SharedExecution()
+        #: 2C.2A.1: optional extra check before every outbound call for an imported source
+        #: (an Investigation worker stops when the reviewed load changed). None for manual.
+        self._source_guard = source_guard
         self._dispatch_label = dispatch_label
         self._config = config
         self._cache = snapshot_cache
@@ -548,6 +582,25 @@ class LiveWorkbenchController:
         """Process-wide usage (shared ledgers) without touching the profile store."""
         with self._lock:
             return self._usage_summary_locked()
+
+    def snapshot_entry(self, handle: str) -> CachedSnapshot | None:
+        """The cached snapshot behind ``handle`` (read-only; 2C.2A.1 Investigations)."""
+        return self._cache.get(handle)
+
+    def latest_import_entry(self) -> CachedSnapshot | None:
+        """The most recently loaded imported model or study in this server, or None."""
+        return self._cache.latest_import()
+
+    def close_conversation(self) -> None:
+        """Detach the active conversation without sending or recording anything (2C.2A.1).
+
+        Used by an Investigation worker before it opens the next fresh conversation. The
+        detached conversation (and any grant it holds) can no longer send: every outbound
+        call requires the conversation to be active. Its exported record is unchanged.
+        """
+        with self._lock:
+            if self._busy_request_id is None:
+                self._conv = None
 
     def active_profile_snapshot(self) -> dict[str, Any] | None:
         with self._lock:
@@ -1909,11 +1962,14 @@ class LiveWorkbenchController:
             return ("sharing_not_approved",
                     "This conversation is no longer active. Review sharing to start again.")
         prof = self._active_profile or conv.active_profile
-        return grant_problem(
+        problem = grant_problem(
             conv.grant, source=source, model_id=model_id,
             snapshot_alive=lambda h: self._cache.get(h) is not None,
             current_policy=context_policy(prof["settings"]) if prof else None,
         )
+        if problem is None and self._source_guard is not None:
+            problem = self._source_guard()
+        return problem
 
     @staticmethod
     def _plan_context(

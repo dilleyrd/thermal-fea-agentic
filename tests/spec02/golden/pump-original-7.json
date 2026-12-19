@@ -1,0 +1,46 @@
+{
+  "schema": "thermalfea-prompt-suite/1",
+  "suite_id": "pump-original-7",
+  "revision": 1,
+  "name": "Pump Original 7",
+  "source": {
+    "kind": "loaded"
+  },
+  "prompts": [
+    {
+      "id": "Q1",
+      "text": "Describe the engineering model currently loaded. What physical system does it appear to represent, and what are the limitations of its geometric representation?",
+      "references": []
+    },
+    {
+      "id": "Q2",
+      "text": "What is connected directly to the casing? Explain how each connection is represented and how you established which parts meet.",
+      "references": []
+    },
+    {
+      "id": "Q3",
+      "text": "Compare the seal_land and main_seat interfaces. Determine the physical area and thermal resistance of each. Explain the basis for the areas and what the comparison tells us about heat transfer.",
+      "references": []
+    },
+    {
+      "id": "Q4",
+      "text": "What thermal boundary conditions are applied to this assembly? Identify any exterior surfaces without an active condition and distinguish them from explicitly insulated surfaces.",
+      "references": []
+    },
+    {
+      "id": "Q5",
+      "text": "How are the studs, nuts and flange represented? What can you establish about the material properties and their directional dependence?",
+      "references": []
+    },
+    {
+      "id": "Q6",
+      "text": "What distinct routes for heat transfer exist between the casing and flange? Which conclusions can be supported from the model definition, and which require additional analysis?",
+      "references": []
+    },
+    {
+      "id": "Q7",
+      "text": "What engineering concerns would you prioritize before solving this model? Explain how you would investigate each concern.",
+      "references": []
+    }
+  ]
+}
