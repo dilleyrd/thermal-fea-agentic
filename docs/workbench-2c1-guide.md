@@ -42,7 +42,7 @@ It writes two sources:
 | Input | Value |
 |---|---|
 | Aluminium 6061 conductivity k | 167 W/(m·K), constant |
-| Silicon die conductivity k | table against temperature (148 W/(m·K) at 300 K, 98 W/(m·K) at 400 K); **no single constant value** |
+| Silicon die conductivity k | **Differs between the two files.** `heat-spreader.tfea` (model file): table against temperature (148 W/(m·K) at 300 K, 98 W/(m·K) at 400 K), so **no single constant value**. `heat-spreader.tfstudy` (study): constant 148 W/(m·K), because the study tools create materials from one value. |
 | Die attach contact | h = 25,000 W/(m²·K) between Power die and Spreader base |
 | Spreader base ↔ Fin block | shared boundary **without** a contact: perfect continuity (shared mesh nodes, no temperature jump) |
 | Conditions | Cold plate (fixed 313.15 K), Base left insulation (explicit adiabatic), Die power (heat flux), Fin top convection (active), Fin side convection (**suppressed**) |

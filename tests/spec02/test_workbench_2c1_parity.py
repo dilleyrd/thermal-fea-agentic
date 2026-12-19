@@ -63,6 +63,8 @@ INTENDED_2C2A = (
      "repeated-failure guard, model-call limit and truncation notices state what was "
      "recorded instead of a blanket 'completed calculations were preserved'"),
     (re.compile(r"/repeat_guard$"), "additive workbench-repeat-guard/1 record"),
+    (re.compile(r"/(invocations|activity)\[\d+\]/transport$"),
+     "additive per-invocation transport kind (here: injected_test_transport)"),
 )
 
 

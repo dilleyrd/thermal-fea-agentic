@@ -35,12 +35,14 @@ from typing import Any
 from .record import canonical
 from .workbench_tools import ToolCatalog, ToolResult, ToolSpec, build_catalog
 
-FACTS_SCHEMA = "workbench-inspection/1"
+FACTS_SCHEMA = "workbench-inspection/2"
+RECONCILIATION_SCHEMA = "workbench-geometry-reconciliation/1"
 TOOL_SCHEMA_VERSION = "workbench-inspect-tools/1"
 DEFAULT_LIMIT = 20
 MAX_LIMIT = 100
 MAX_QUERY_CHARS = 120
 MAX_SELECTOR_CHARS = 200
+MAX_SUGGESTIONS = 5
 
 KINDS = (
     "part",
@@ -405,9 +407,20 @@ def build_inspection_facts(
     sol = model.solution
     transient = str(sol.kind).lower() == "transient"
     depths = sorted({float(r.thickness) for r in model.regions}) if not axisym else []
+    reconciliation = reconcile_construction_candidates(
+        built, geometry_facts.get("coincident_disconnected") or [], surf_owner, pairs)
     gaps: list[dict[str, Any]] = []
+    rc = reconciliation["counts"]
+    if rc["confirmed_separation"]:
+        gaps.append({"category": "confirmed_separations", "count": rc["confirmed_separation"],
+                     "note": "Construction-stage coincident edges that remain separate after "
+                             "fragmentation (no shared boundary): heat does not cross there."})
+    unresolved = rc["partially_resolved"] + rc["indeterminate"]
+    if unresolved:
+        gaps.append({"category": "unresolved_construction_candidates", "count": unresolved,
+                     "note": "Construction-stage coincident edges whose final state could not "
+                             "be fully reconciled; see geometry_stages for the next check."})
     for key, label in (
-        ("disconnected_candidates", "coincident boundaries that are not connected"),
         ("unexpected_merges", "unexpected merged boundaries"),
         ("unsupported", "interfaces the audit could not classify"),
     ):
@@ -464,7 +477,157 @@ def build_inspection_facts(
             k: _finite(v) for k, v in (coverage.get("global") or {}).items()
         },
         "audit_gaps": gaps,
+        "geometry_stages": reconciliation,
         "unsupported": unsupported,
+    }
+
+
+def _on_line(cand: Any, curve: Any, tol: float) -> bool:
+    """True when a final straight curve lies on a straight candidate's segment."""
+    t = cand.tangent
+    if not t or curve.kind != "Line" or cand.kind != "Line":
+        return False
+    nt = math.hypot(*t[:2])
+    if nt <= 0:
+        return False
+    ux, uy = t[0] / nt, t[1] / nt
+    ct = curve.tangent
+    if not ct:
+        return False
+    nc = math.hypot(*ct[:2])
+    if nc <= 0 or abs(ux * ct[1] / nc - uy * ct[0] / nc) > 1e-6:
+        return False
+    dx, dy = curve.center[0] - cand.center[0], curve.center[1] - cand.center[1]
+    if abs(dx * uy - dy * ux) > tol:
+        return False
+    along = dx * ux + dy * uy
+    return abs(along) + 0.5 * curve.measure <= 0.5 * cand.measure + tol
+
+
+def reconcile_construction_candidates(
+    built: Any, candidates: list[dict[str, Any]], surf_owner: dict[int, str],
+    pairs: dict[tuple[str, str], dict[str, Any]],
+) -> dict[str, Any]:
+    """Reconcile pre-fragment coincidences with the final shared topology (2C.2A).
+
+    A coincidence between two construction-stage surfaces means they were separate
+    entities before fragmentation; it does not by itself establish a final gap. For each
+    candidate, the two pre-fragment surfaces are followed through the fragment map to
+    their final surfaces, and the final curves lying on the candidate segment are
+    measured: shared by both sides (resolved, with the final treatment), still separate on
+    both sides (confirmed separation) or neither fully (partially resolved). Missing
+    mappings, non-straight edges and coincident surfaces stay indeterminate. Tags are
+    build-local and never equated across stages; no coordinates are recorded.
+    """
+    pre_curves = {e.tag: e for e in built.pre_fragment.boundaries}
+    final_curves = list(built.topology.boundaries)
+    to_final: dict[int, set[int]] = {}
+    for m in built.fragment_map:
+        sdim, stag = m.source
+        if sdim == 2:
+            to_final.setdefault(int(stag), set()).update(
+                int(t) for d, t in m.targets if d == 2)
+    seg_info = {seg["curve_tag"]: (key, seg) for key, rec in pairs.items()
+                for seg in rec["segments"]}
+    scale = float(getattr(built, "diagonal", 1.0) or 1.0)
+    tol = 1e-7 * max(1.0, scale)
+    out: list[dict[str, Any]] = []
+    for n, cand in enumerate(candidates, start=1):
+        rec: dict[str, Any] = {
+            "id": f"construction:{n}",
+            "stage": "pre_fragment",
+            "candidate_dim": int(cand.get("dim", 1)),
+            "candidate_length_m": _finite(cand.get("measure")),
+            "part_ids": [],
+            "disposition": "indeterminate",
+            "final_shared_curve_tags": [],
+            "shared_length_m": 0.0,
+            "separate_length_m": [0.0, 0.0],
+            "treatments": [],
+            "contact_ids": [],
+            "shared_boundary_id": None,
+            "basis": "fragment map of the two construction-stage surfaces, then the final "
+                     "curves lying on the candidate segment",
+            "uncertainty": None,
+            "next_check": None,
+        }
+        sides_pre = [list(d) for d in cand.get("domains") or []]
+        finals = [set().union(*(to_final.get(int(t), set()) for t in side)) if side else set()
+                  for side in sides_pre]
+        owners = [sorted({surf_owner[t] for t in f if t in surf_owner}) for f in finals]
+        rec["part_ids"] = sorted({p for o in owners for p in o})
+        pre = pre_curves.get(int((cand.get("tags") or [0])[0]))
+        if rec["candidate_dim"] != 1 or pre is None:
+            rec["uncertainty"] = "Coincident surfaces (or an unmapped edge) are not reconciled."
+            rec["next_check"] = "Inspect the build in the desktop application."
+            out.append(rec)
+            continue
+        if len(finals) != 2 or not all(finals):
+            rec["uncertainty"] = "A construction-stage surface has no final surface mapping."
+            rec["next_check"] = "Rebuild and inspect the fragment map in the desktop application."
+            out.append(rec)
+            continue
+        if pre.kind != "Line":
+            rec["uncertainty"] = ("The candidate edge is not straight; final pieces are not "
+                                  "matched by position.")
+            rec["next_check"] = "Inspect the final shared boundaries of these parts."
+            out.append(rec)
+            continue
+        f1, f2 = finals
+        shared_len, sep = 0.0, [0.0, 0.0]
+        for c in final_curves:
+            par = set(int(p) for p in c.parents)
+            if not par & (f1 | f2) or not _on_line(pre, c, tol):
+                continue
+            if par & f1 and par & f2:
+                shared_len += float(c.measure)
+                rec["final_shared_curve_tags"].append(int(c.tag))
+                info = seg_info.get(int(c.tag))
+                if info is not None:
+                    key, seg = info
+                    rec["shared_boundary_id"] = f"shared:{key[0]}:{key[1]}"
+                    rec["treatments"].append(seg["treatment"])
+                    rec["contact_ids"].extend(seg["contact_ids"])
+                elif len({surf_owner.get(t) for t in par}) == 1:
+                    rec["treatments"].append("same_part_partition")
+            elif par & f1:
+                sep[0] += float(c.measure)
+            else:
+                sep[1] += float(c.measure)
+        length = float(pre.measure)
+        ltol = 1e-6 * max(1.0, length)
+        rec["shared_length_m"] = round(shared_len, 12)
+        rec["separate_length_m"] = [round(sep[0], 12), round(sep[1], 12)]
+        rec["treatments"] = sorted(set(rec["treatments"]))
+        rec["contact_ids"] = sorted(set(rec["contact_ids"]))
+        rec["final_shared_curve_tags"].sort()
+        if shared_len >= length - ltol:
+            rec["disposition"] = "resolved"
+        elif shared_len > ltol:
+            rec["disposition"] = "partially_resolved"
+            rec["uncertainty"] = (f"Only {shared_len:.6g} m of {length:.6g} m is shared in the "
+                                  "final topology; the rest remains separate or unmatched.")
+            rec["next_check"] = "Inspect the remaining length in the desktop application."
+        elif sep[0] >= length - ltol and sep[1] >= length - ltol:
+            rec["disposition"] = "confirmed_separation"
+            rec["uncertainty"] = None
+            rec["next_check"] = ("If these parts should exchange heat here, correct the "
+                                 "geometry so the edges fragment into a shared boundary.")
+        else:
+            rec["uncertainty"] = "Final curves on this segment could not be fully matched."
+            rec["next_check"] = "Inspect the build in the desktop application."
+        out.append(rec)
+    counts = {k: sum(1 for x in out if x["disposition"] == k)
+              for k in ("resolved", "partially_resolved", "confirmed_separation",
+                        "indeterminate")}
+    return {
+        "schema": RECONCILIATION_SCHEMA,
+        "stage_note": "Construction-stage (pre-fragment) coincidences are candidates, not "
+                      "findings. Resolved candidates are connected in the final topology and "
+                      "raise no disconnection warning.",
+        "candidate_count": len(out),
+        "counts": counts,
+        "candidates": out,
     }
 
 
@@ -747,6 +910,7 @@ class InspectionIndex:
             },
             "coverage_totals": self._facts["coverage_totals"],
             "audit_gaps": self._facts["audit_gaps"],
+            "geometry_stages": self._facts.get("geometry_stages"),
             "unsupported": self._facts["unsupported"],
         }
 
@@ -832,7 +996,7 @@ class InspectionIndex:
                                        "resolved_by": "exact_id", "object_id": oid}}
             stale = oid.startswith(_STALE_PREFIXES) or (
                 len(oid) == 32 and all(ch in "0123456789abcdef" for ch in oid))
-            return {
+            out = {
                 "outcome": "stale_reference" if stale else "not_found",
                 "submitted": {"object_id": oid},
                 "error": (
@@ -842,6 +1006,15 @@ class InspectionIndex:
                 ),
                 "next_step": "Call list_objects to discover current IDs, then retry with one.",
             }
+            sugg = self._id_suggestions(oid)
+            if sugg:
+                # 2C.2A: an abbreviated or prefixed ID never selects an object; full IDs
+                # are offered for a fresh explicit choice.
+                out["suggestions"] = sugg
+                out["suggestion_basis"] = "full IDs that contain this abbreviated ID"
+                out["next_step"] = ("Abbreviated IDs are not accepted. If one suggestion is "
+                                    "intended, call again with its full object_id.")
+            return out
         pool = [o for o in self._objects.values() if kind is None or o.kind == kind]
         hits = sorted((o for o in pool if o.label == name),
                       key=lambda o: (KINDS.index(o.kind), o.id))
@@ -851,17 +1024,42 @@ class InspectionIndex:
                     "resolution": {"submitted": {"name": name, "kind": kind},
                                    "resolved_by": "unique_exact_name", "object_id": o.id}}
         if not hits:
-            return {"outcome": "not_found", "submitted": {"name": name, "kind": kind},
-                    "error": "No object has exactly this name"
-                    + (f" among kind {kind!r}." if kind else "."),
-                    "next_step": "Call list_objects with a query to find the exact name or ID."}
+            out = {"outcome": "not_found", "submitted": {"name": name, "kind": kind},
+                   "error": "No object has exactly this name"
+                   + (f" among kind {kind!r}." if kind else "."),
+                   "next_step": "Call list_objects with a query to find the exact name or ID."}
+            folded = str(name).casefold()
+            near = sorted((o for o in pool if o.label.casefold() == folded),
+                          key=lambda o: (KINDS.index(o.kind), o.id))
+            if near:
+                # Case-insensitive suggestions only; names are case-sensitive and a
+                # suggestion is never bound without a fresh explicit choice.
+                out["suggestions"] = [self._cand(o) for o in near[:MAX_SUGGESTIONS]]
+                out["suggestion_basis"] = "same name with different letter case"
+                out["next_step"] = ("Names are case-sensitive. If one suggestion is "
+                                    "intended, call again with its object_id.")
+            return out
         return {
             "outcome": "ambiguous",
             "submitted": {"name": name, "kind": kind},
-            "candidates": [{"id": o.id, "kind": o.kind, "label": o.label} for o in hits],
+            "candidates": [self._cand(o) for o in hits],
             "error": f"{len(hits)} objects have exactly this name; none was chosen.",
-            "next_step": "Retry with one candidate's object_id (or add kind).",
+            "next_step": ("Call again with one candidate's full object_id, or repeat the "
+                          "name with kind set to one candidate's kind."),
         }
+
+    @staticmethod
+    def _cand(o: IndexObject) -> dict[str, Any]:
+        return {"id": o.id, "kind": o.kind, "label": o.label}
+
+    def _id_suggestions(self, oid: str) -> list[dict[str, Any]]:
+        """Bounded full-ID suggestions for an abbreviated or prefixed ID (never bound)."""
+        frag = oid.split(":")[-1].strip()
+        if len(frag) < 6:
+            return []
+        hits = sorted((o for o in self._objects.values() if frag in o.id and o.id != oid),
+                      key=lambda o: (KINDS.index(o.kind), o.id))
+        return [self._cand(o) for o in hits[:MAX_SUGGESTIONS]]
 
 
 # ---------------------------------------------------------------------------
@@ -958,6 +1156,19 @@ def _fail(payload: dict[str, Any], summary: str) -> ToolResult:
     return ToolResult(ok=False, payload=payload, summary=summary)
 
 
+def _uncovered_by_owner(index: InspectionIndex, segs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Uncovered exterior segments counted by owning part (never by side label)."""
+    by: dict[str | None, int] = {}
+    for seg in segs:
+        if seg["coverage"] == "uncovered":
+            by[seg["owner_part_id"]] = by.get(seg["owner_part_id"], 0) + 1
+    rows = []
+    for pid, n in by.items():
+        o = index.get(pid) if pid else None
+        rows.append({"part_id": pid, "part": o.label if o else "unowned", "segments": n})
+    return sorted(rows, key=lambda r: (r["part"].casefold(), str(r["part_id"])))
+
+
 def tool_inspect_model(ctx: Any, args: Any, _ids: Callable[[], str]) -> ToolResult:
     index: InspectionIndex = ctx.index
     bad = _check_keys(args, set(), "inspect_model")
@@ -977,6 +1188,7 @@ def tool_inspect_model(ctx: Any, args: Any, _ids: Callable[[], str]) -> ToolResu
         "uncovered_with_suppressed_condition": sum(
             1 for s in segs if s["coverage"] == "uncovered" and s["suppressed_condition_ids"]),
         "symmetry_axis": sum(1 for s in segs if s["coverage"] == "symmetry_axis"),
+        "uncovered_by_owner": _uncovered_by_owner(index, segs),
         "solver_default": SOLVER_DEFAULT_NOTE,
     }
     payload = {
@@ -986,6 +1198,7 @@ def tool_inspect_model(ctx: Any, args: Any, _ids: Callable[[], str]) -> ToolResu
         "available_kinds": [k for k in KINDS if k in counts],
         "exterior_coverage": cov,
         "audit_gaps": copy.deepcopy(f["audit_gaps"]),
+        "geometry_stages": copy.deepcopy(f.get("geometry_stages")),
         "unsupported": copy.deepcopy(f["unsupported"]),
         "unavailable": [
             "Finite-element results (no solution is loaded; no temperatures or heat rates)",

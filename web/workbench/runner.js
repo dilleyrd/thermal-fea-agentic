@@ -214,6 +214,13 @@ export function initRunner({ button, dialog, body, pop, getState, api }) {
   const isFixture = () => Boolean(getState().liveStatus?.config?.is_fixture);
   const pageSnapshot = () => getState().snapshot || null;
   const pageSample = () => pageSnapshot()?.meta?.source?.sample_key || null;
+  // 2C.2A: runs are sample-only. When the page shows an imported model, say so plainly;
+  // a run never falls back from an imported source to a sample silently.
+  const pageIsImport = () => ["tfea", "tfstudy"].includes(pageSnapshot()?.meta?.source?.kind);
+  const importWarning = () =>
+    pageIsImport()
+      ? `<p class="inv-warn" data-testid="runner-import-warning">The Workbench is showing an imported model. Investigation runs use only the built-in sample selected here (${esc(WALLS[S.sampleKey]?.label || S.sampleKey || "none")}); the imported model is not used and nothing from it is sent.</p>`
+      : "";
   const simulated = () =>
     S.run
       ? S.run.execution_mode === "simulated"
@@ -426,6 +433,7 @@ export function initRunner({ button, dialog, body, pop, getState, api }) {
         )
         .join("")}</div>
         ${s && S.sampleKey !== s.source.sample_key ? `<p class="inv-warn">This question set was written for the ${esc(WALLS[s.source.sample_key]?.label)}. Your choice is recorded in the plan.</p>` : ""}
+        ${importWarning()}
       </section>
       <section><div class="inv-line"><h2>AI agents</h2><span class="inv-row">${btn("＋ Add model", "add-model", "inv-link")}${btn("Manage list", "manage")}</span></div>
         <div class="inv-pair inv-block">${
@@ -481,7 +489,7 @@ export function initRunner({ button, dialog, body, pop, getState, api }) {
     };
     return `<aside class="inv-aside"><div class="inv-label">Investigation summary</div><h2 class="inv-block">${esc(s?.name || "—")}</h2>
       <div class="inv-metrics"><div><b>${counts.questions}</b><small>Total questions</small></div><div><b>${counts.conversations}</b><small>${counts.conversations === 1 ? "Conversation" : "Conversations"}</small></div></div>
-      ${kv("Model", WALLS[S.sampleKey]?.label || "—")}${kv("Questions per set", n)}${kv("AI agents", S.selected.length)}${kv("Repeats", S.reps)}${kv("History", S.mode === "independent" ? "Fresh start" : "Shared")}
+      ${kv("Model (built-in sample)", WALLS[S.sampleKey]?.label || "—")}${kv("Questions per set", n)}${kv("AI agents", S.selected.length)}${kv("Repeats", S.reps)}${kv("History", S.mode === "independent" ? "Fresh start" : "Shared")}
       ${btn("Change history or repeats ↓", "to-structure", "inv-link")}
       ${fold("limits", "Execution limits", `${kv("Model requests", `${lim.calls.toLocaleString()} maximum`)}${kv("Tool calls", `${lim.tools.toLocaleString()} maximum`)}<small>Upper bounds from each agent's own per-question limits, summed. Actual use is usually far lower.</small>`)}
       ${fold("tech-config", "Technical details", jsonBlock(tech))}
@@ -515,13 +523,14 @@ export function initRunner({ button, dialog, body, pop, getState, api }) {
       <p class="inv-block">Each agent will work through ${plural(p.prompts.length, "question")} ${p.mode === "independent" ? "in separate conversations" : "in a single conversation per repeat"}. The sequence will run ${p.repetitions === 1 ? "once" : `${p.repetitions} times`} for each agent, in the order below.</p>
       <h3 class="inv-block">Agent order</h3>${order}
       ${p.warnings.map((w) => `<p class="inv-warn">${esc(w)}</p>`).join("")}
+      ${importWarning()}
       ${fold("rv-questions", `Questions and references (${p.prompts.length})`, questionList(p.prompts, p.prompt_references))}
       ${fold("rv-data", "What information is used?", `<p>${esc(p.disclosure)}</p><p>${sim ? "This is a local simulation: the offline fixture answers on this computer and nothing is sent to OpenRouter." : "Each question goes to OpenRouter for the model shown, under your OpenRouter account. Starting authorizes this plan only; a new investigation needs a new review."}</p>`)}
       ${fold("rv-tech", "Technical details", jsonBlock(tech))}
       </section><section><h2>What to expect</h2><p class="inv-block">You can open the Agent Inspector for the current question or stop early. Closing this window does not stop the investigation. Completed answers stay available after a stop, and every result can be downloaded as a ZIP.</p></section></div>
       <aside class="inv-aside"><div class="inv-label">Investigation summary</div><h2 class="inv-block">${esc(p.suite.name)}</h2>
         <div class="inv-metrics"><div><b>${p.counts.questions}</b><small>Total questions</small></div><div><b>${p.counts.conversations}</b><small>${p.counts.conversations === 1 ? "Conversation" : "Conversations"}</small></div></div>
-        ${kv("Model", WALLS[p.source.sample_key]?.label || p.source.sample_key)}${kv("Questions per set", p.prompts.length)}${kv("AI agents", p.profiles.length)}${kv("Repeats", p.repetitions)}${kv("History", p.mode === "independent" ? "Fresh start" : "Shared")}
+        ${kv("Model (built-in sample)", WALLS[p.source.sample_key]?.label || p.source.sample_key)}${kv("Questions per set", p.prompts.length)}${kv("AI agents", p.profiles.length)}${kv("Repeats", p.repetitions)}${kv("History", p.mode === "independent" ? "Fresh start" : "Shared")}
         ${fold("rv-limits", "Execution limits", `${kv("Model requests", `${p.counts.provider_call_ceiling.toLocaleString()} maximum`)}${kv("Tool calls", `${p.counts.tool_call_ceiling.toLocaleString()} maximum`)}<small>Upper bounds, not estimates.</small>`)}
         ${btn(sim ? "Start simulation →" : "Start investigation →", "start", "inv-primary inv-full inv-block", S.busy ? "disabled" : "")}
         ${btn("← Back to setup", "back", "inv-link inv-full")}

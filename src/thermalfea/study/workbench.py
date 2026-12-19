@@ -1135,12 +1135,22 @@ def build_workbench_snapshot(
             if (h_val and area_val and h_val > 0 and area_val > 0)
             else None
         )
+        derived: list[str] = []
+        if not between and entries:
+            # 2C.2A: a contact without declared sides still has geometry-derived sides.
+            pids = sorted({str(sd.get("part_id")) for e in entries for sd in e.get("sides") or []
+                           if sd.get("part_id")})
+            derived = [inspect.part_name(model, pid) for pid in pids]
         fields = [
             _field(
                 "Connected parts",
-                " ↔ ".join(between) if between else None,
-                reason="Sides not declared",
+                " ↔ ".join(between) if between
+                else (" ↔ ".join(derived) + " (from built geometry; sides not declared)"
+                      if derived else None),
+                reason="Sides not declared and not found in the built geometry",
             ),
+            *([_field("Sides basis", "Derived from built geometry (not declared in the model)",
+                      reason="Unavailable")] if derived else []),
             _field(
                 "Physical area",
                 round(float(area_val), 9) if (area_val is not None and area_val > 0) else None,

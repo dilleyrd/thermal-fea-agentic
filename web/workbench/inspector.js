@@ -226,7 +226,7 @@ function renderOverviewTab(state, trace) {
         <div class="insp-caps">Active configuration for next send</div>
         ${activeCard}
         <div class="insp-line"></div>
-        <div class="insp-kv"><span>Mode &amp; sharing</span><b>${isFixture ? "Offline test fixture (no network)" : ls.authorized ? "Live OpenRouter · Authorized (read-only)" : "Not authorized (zero outbound traffic)"}</b></div>
+        <div class="insp-kv"><span>Mode &amp; sharing</span><b>${isFixture ? "Offline test fixture (no network)" : cfg.transport_kind === "injected_test_transport" ? "Simulated transport (injected; not OpenRouter)" : ls.authorized ? "Live OpenRouter · Authorized (read-only)" : "Not authorized (zero outbound traffic)"}</b></div>
         <div class="insp-kv"><span>Active source</span><b>${imported ? `${esc(snap.meta?.source?.label || "Imported source")} (local name, never sent)` : esc(snap.meta?.model_name || "Wall")} · ${esc(rev)} (unchanged)</b></div>
         ${sharingRows}
         <div class="insp-kv"><span>Allowed tools</span><b class="mono">${esc(toolNames)} (read-only)</b></div>

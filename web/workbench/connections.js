@@ -54,11 +54,44 @@ export function stateLabel(state) {
   return STATE_LABELS[state] || "";
 }
 
+/** 2C.2A: contact sides say whether they were declared or derived from the built geometry. */
+export function provenanceLabel(c) {
+  if (c.relation !== "side" && c.relation !== "contact") return "";
+  const p = String(c.provenance || "");
+  if (p.startsWith("declared")) return "declared sides";
+  if (p.startsWith("built topology")) return "sides from built geometry (not declared)";
+  return "";
+}
+
+const DISPOSITION_LABELS = {
+  resolved: "connected in the final geometry",
+  partially_resolved: "partly connected; rest unresolved",
+  confirmed_separation: "still separate after fragmentation",
+  indeterminate: "final state undetermined",
+};
+
+/**
+ * 2C.2A: construction-stage (pre-fragment) coincidences involving one part, with the final
+ * disposition. ``stages`` is ``snapshot.inspection.geometry_stages``.
+ */
+export function constructionStagesHtml(stages, partId, labelOf) {
+  const rows = (stages?.candidates || []).filter((c) => (c.part_ids || []).includes(partId));
+  if (!rows.length) return "";
+  const items = rows
+    .map((c) => {
+      const others = c.part_ids.filter((p) => p !== partId).map(labelOf).join(", ") || "same part";
+      const treat = (c.treatments || []).map((t) => STATE_LABELS[t] || t).join(", ");
+      return `<li data-testid="construction-row"><b>${esc(others)}</b> · ${esc(DISPOSITION_LABELS[c.disposition] || c.disposition)}${treat ? ` (${esc(treat)})` : ""}${c.uncertainty ? `<br><span class="sub">${esc(c.uncertainty)} ${esc(c.next_check || "")}</span>` : ""}</li>`;
+    })
+    .join("");
+  return `<div class="conn-group"><small>Construction-stage coincidences</small><ul class="conn-stages">${items}</ul><p class="conn-note">Edges that coincided before fragmentation are candidates, not findings; the final state is shown.</p></div>`;
+}
+
 /**
  * HTML for one Connections section. ``entry`` is ``{status, result, error}``;
  * ``locatable`` reports whether an object ID has an Explorer entry (for Locate).
  */
-export function connectionsHtml(entry, locatable) {
+export function connectionsHtml(entry, locatable, extraHtml = "") {
   if (!entry) return "";
   if (entry.status === "loading") {
     return '<div class="insp-conn"><h4>Connections</h4><p class="sub">Tracing connections…</p></div>';
@@ -75,7 +108,7 @@ export function connectionsHtml(entry, locatable) {
     .map(
       (g) => `<div class="conn-group"><small>${esc(g.label)}</small>${g.items
         .map((c) => {
-          const st = stateLabel(c.state);
+          const st = [stateLabel(c.state), provenanceLabel(c)].filter(Boolean).join(" · ");
           const label = `${esc(c.to_label)}${st ? ` <span class="conn-state">· ${esc(st)}</span>` : ""}`;
           return locatable(c.to_id)
             ? `<button type="button" class="link conn-link" data-locate-id="${esc(c.to_id)}" title="Select and locate ${esc(c.to_label)}">${label}</button>`
@@ -85,7 +118,7 @@ export function connectionsHtml(entry, locatable) {
     )
     .join("");
   const partial = res.complete === false ? '<p class="sub">Partial list (more than 100 connections).</p>' : "";
-  return `<div class="insp-conn"><h4>Connections</h4>${rows || '<p class="sub">No connections.</p>'}${partial}<p class="conn-note">Computed locally from the loaded model (read-only). Nothing was sent. Connections do not state a heat-flow direction.</p></div>`;
+  return `<div class="insp-conn"><h4>Connections</h4>${rows || '<p class="sub">No connections.</p>'}${partial}${extraHtml}<p class="conn-note">Computed locally from the loaded model (read-only). Nothing was sent. Connections do not state a heat-flow direction.</p></div>`;
 }
 
 export function connectionsKey(handle, id) {

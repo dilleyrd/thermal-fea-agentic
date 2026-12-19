@@ -515,7 +515,22 @@ class LiveWorkbenchController:
             "execution_mode": "simulated" if sim else "live",
             "executor": "offline_fixture" if sim else "openrouter",
             "usage_basis": "synthetic" if sim else "provider_reported",
+            "transport": self.transport_kind,
         }
+
+    @property
+    def transport_kind(self) -> str:
+        """2C.2A: which transport actually carried requests (never inferred from a model).
+
+        ``openrouter_https`` is the standard network transport; ``offline_fixture`` the
+        built-in stand-in; ``injected_test_transport`` any other injected callable (tests
+        and scripted browser doubles), whose replies are not from OpenRouter.
+        """
+        if self._config.is_fixture:
+            return "offline_fixture"
+        if self._transport is stdlib_https_transport:
+            return "openrouter_https"
+        return "injected_test_transport"
 
     def _active_ledger_locked(self) -> UsageLedger:
         return self._simulated_usage if self._config.is_fixture else self._real_usage
@@ -572,6 +587,7 @@ class LiveWorkbenchController:
 
     def _effective_config_summary_locked(self) -> dict[str, Any]:
         base = self._config.public_summary()
+        base["transport_kind"] = self.transport_kind
         prof = self._active_profile
         if prof is not None:
             st = prof["settings"]
@@ -1182,6 +1198,7 @@ class LiveWorkbenchController:
                 "consent_at_utc": consent_utc,
                 "active_profile": copy.deepcopy(active_prof),
                 "is_fixture": self._config.is_fixture,
+                "transport_kind": self.transport_kind,
                 "usage": self._usage_summary_locked(),
                 "spending": self._spending_dict_locked(),
             }
@@ -1352,6 +1369,7 @@ class LiveWorkbenchController:
                 "sharing": conv.grant.view(),
                 "active_profile": copy.deepcopy(prof),
                 "is_fixture": self._config.is_fixture,
+                "transport_kind": self.transport_kind,
                 "usage": self._usage_summary_locked(),
                 "spending": self._spending_dict_locked(),
             }

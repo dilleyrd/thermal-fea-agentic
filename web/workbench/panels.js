@@ -24,7 +24,7 @@ import {
   resolveLiveCalculation,
   shortBuildId,
 } from "./state.js";
-import { connectionsHtml, connectionsKey } from "./connections.js";
+import { connectionsHtml, connectionsKey, constructionStagesHtml } from "./connections.js";
 import {
   buildImportStartCardHtml,
   buildInspectionCardsHtml,
@@ -629,6 +629,11 @@ export function renderInspector(dom, state) {
     ${connectionsHtml(
       state.connections?.[connectionsKey(state.snapshot?.meta?.snapshot_handle, obj.id)],
       (id) => Boolean(index.objectsById.get(id)),
+      constructionStagesHtml(
+        state.snapshot?.inspection?.geometry_stages,
+        obj.id,
+        (id) => index.objectsById.get(id)?.name || id,
+      ),
     )}
     <details class="tech-details">
       <summary>Technical details</summary>
@@ -1884,7 +1889,7 @@ function renderLiveStudyPane(dom, state) {
       <div class="row wrap">
         ${
           imported
-            ? `${sharingPillHtml(share)}${isFixture ? '<span class="pill pill-fixture">Offline fixture</span>' : ""}`
+            ? `${sharingPillHtml(share)}${isFixture ? '<span class="pill pill-fixture">Offline fixture</span>' : liveStatus?.config?.transport_kind === "injected_test_transport" ? '<span class="pill pill-fixture" data-testid="sim-transport">Simulated transport · not OpenRouter</span>' : ""}`
             : `<span class="pill ${isFixture ? "pill-fixture" : "pill-live"}">${
                 isFixture
                   ? "Offline test fixture · simulated OpenRouter"
@@ -2516,18 +2521,24 @@ export function renderFooter(dom, state) {
   const buildShort = shortBuildId(snapshot.geometry?.build_id);
   const inLive = isLiveSource(snapshot) && assistantMode === "live";
   const isFixture = Boolean(liveStatus?.config?.is_fixture || liveSession?.isFixture);
+  const injected = liveStatus?.config?.transport_kind === "injected_test_transport";
   dom.status.textContent = inLive
     ? isFixture
       ? `● Offline fixture · build ${buildShort}`
-      : `● Live OpenRouter · build ${buildShort}`
+      : injected
+        ? `● Simulated transport (not OpenRouter) · build ${buildShort}`
+        : `● Live OpenRouter · build ${buildShort}`
     : demo
       ? `● Guided demo · build ${buildShort}`
       : `● Live snapshot · build ${buildShort}`;
 
+  // 2C.2A: the analysis kind is already named first; do not repeat "Axisymmetric".
   const depthText =
     meta.depth_m != null
       ? `${formatNumber(meta.depth_m * 1000, 4)} mm depth`
-      : "Axisymmetric";
+      : meta.analysis === "axisymmetric"
+        ? "r–z section, full 360°"
+        : "Depth varies by region";
   const cap = (s) => (s ? s.charAt(0).toUpperCase() + s.slice(1) : "");
   const modeSuffix = inLive
     ? " · Read-only · No FEM solve"
