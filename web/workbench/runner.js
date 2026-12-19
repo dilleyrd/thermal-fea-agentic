@@ -27,6 +27,22 @@ const WALLS = {
 // Pure helpers (unit-tested in Node)
 // ---------------------------------------------------------------------------
 
+/** Source key of a suite: "loaded" (2C.2A.1) or its built-in sample key. */
+export function suiteSourceKey(s) {
+  return s?.source?.kind === "loaded" ? "loaded" : s?.source?.sample_key || null;
+}
+
+/** Plain label of a plan or run source (no path; the local file label only if given). */
+export function sourceText(src, localLabel = null) {
+  if (!src) return "—";
+  if (src.kind === "loaded") {
+    const kind = src.source_kind === "tfstudy" ? "Loaded study" : "Loaded model";
+    const rev = src.revision != null ? ` · r${src.revision}` : "";
+    return `${kind}${localLabel ? ` · ${localLabel}` : ""}${rev} · snapshot ${src.snapshot_id}`;
+  }
+  return WALLS[src.sample_key]?.label || src.sample_key || "—";
+}
+
 /** One prompt per non-empty line; ids P01, P02, ... (text kept exactly, minus the newline). */
 export function suiteFromLines(text, { suiteId, name, sampleKey = "wall" }) {
   const lines = String(text ?? "")
@@ -37,7 +53,7 @@ export function suiteFromLines(text, { suiteId, name, sampleKey = "wall" }) {
     schema: SUITE_SCHEMA,
     suite_id: suiteId,
     name,
-    source: { kind: "sample", sample_key: sampleKey },
+    source: sampleKey === "loaded" ? { kind: "loaded" } : { kind: "sample", sample_key: sampleKey },
     prompts: lines.map((t, i) => ({
       id: `P${String(i + 1).padStart(2, "0")}`,
       text: t,
@@ -198,6 +214,7 @@ export function initRunner({ button, dialog, body, pop, getState, api }) {
     catalog: null,
     catalogMsg: "",
     loaded: false,
+    approveSharing: false,
   };
   const popBody = pop.querySelector("[data-pop-body]");
   const popTitle = pop.querySelector("[data-pop-title]");
@@ -214,13 +231,28 @@ export function initRunner({ button, dialog, body, pop, getState, api }) {
   const isFixture = () => Boolean(getState().liveStatus?.config?.is_fixture);
   const pageSnapshot = () => getState().snapshot || null;
   const pageSample = () => pageSnapshot()?.meta?.source?.sample_key || null;
-  // 2C.2A: runs are sample-only. When the page shows an imported model, say so plainly;
-  // a run never falls back from an imported source to a sample silently.
+  // 2C.2A.1: a run uses the loaded import only when "Loaded model/study" is chosen with a
+  // question set written for it. A run never switches between a wall and an import silently.
   const pageIsImport = () => ["tfea", "tfstudy"].includes(pageSnapshot()?.meta?.source?.kind);
+  /** The import the page shows: kind, local label (shown here only), revision and handle. */
+  const pageLoaded = () => {
+    const snap = pageSnapshot();
+    if (!pageIsImport() || !snap?.meta?.snapshot_handle) return null;
+    const rev = snap.study?.revision;
+    return {
+      kind: snap.meta.source.kind,
+      label: snap.meta.source.label || "",
+      revision: Number.isInteger(rev) ? rev : null,
+      handle: snap.meta.snapshot_handle,
+    };
+  };
+  const loadedTitle = (l) => (l?.kind === "tfstudy" ? "Loaded study" : "Loaded model");
   const importWarning = () =>
-    pageIsImport()
-      ? `<p class="inv-warn" data-testid="runner-import-warning">The Workbench is showing an imported model. Investigation runs use only the built-in sample selected here (${esc(WALLS[S.sampleKey]?.label || S.sampleKey || "none")}); the imported model is not used and nothing from it is sent.</p>`
+    pageIsImport() && S.sampleKey !== "loaded"
+      ? `<p class="inv-warn" data-testid="runner-import-warning">The Workbench is showing an imported model, but this run uses the built-in wall selected here (${esc(WALLS[S.sampleKey]?.label || S.sampleKey || "none")}). The imported model is not used and nothing from it is sent.</p>`
       : "";
+  const NO_IMPORT_HELP =
+    "No imported model or study is loaded. Start the Workbench with --model <file>.tfea or --study <folder>.tfstudy, then reopen Investigations. A built-in wall is never used instead.";
   const simulated = () =>
     S.run
       ? S.run.execution_mode === "simulated"
@@ -259,7 +291,7 @@ export function initRunner({ button, dialog, body, pop, getState, api }) {
     S.suites = data.suites || [];
     if (selectId) S.suiteId = selectId;
     if (!suite() && S.suites.length) S.suiteId = S.suites[0].suite_id;
-    if (!S.sampleKey && suite()) S.sampleKey = suite().source.sample_key;
+    if (!S.sampleKey && suite()) S.sampleKey = suiteSourceKey(suite());
     return null;
   }
 
@@ -387,6 +419,7 @@ export function initRunner({ button, dialog, body, pop, getState, api }) {
   function unresolvedRefs() {
     const s = suite();
     if (!s) return 0;
+    if (S.sampleKey === "loaded") return 0; // loaded-source sets carry no references
     if (pageSample() !== S.sampleKey) return null; // cannot check against an unloaded wall
     return s.prompts.reduce((n, p) => n + (p.references || []).filter((r) => !refName(r)).length, 0);
   }
@@ -426,13 +459,8 @@ export function initRunner({ button, dialog, body, pop, getState, api }) {
         ${refCount && unresolved === null ? `<p class="inv-warn">${plural(refCount, "attached reference")} cannot be checked until the ${esc(WALLS[S.sampleKey]?.label || S.sampleKey)} is loaded in the Workbench. Review refuses references that do not resolve.</p>` : ""}
         ${unresolved ? `<p class="inv-warn">${unresolved === 1 ? "1 reference no longer resolves" : `${unresolved} references no longer resolve`} on this wall. Open ${s?.builtin ? "a copy" : "Edit"} to rebind ${unresolved === 1 ? "it" : "them"}.</p>` : ""}
       </section>
-      <section><h2>Engineering model</h2><div class="inv-pair inv-block">${Object.entries(WALLS)
-        .map(
-          ([key, w]) =>
-            `<label class="inv-choice"><input type="radio" name="inv-wall" value="${key}" data-act="wall" ${S.sampleKey === key ? "checked" : ""}><div><b>${esc(w.label)}</b><small>${esc(w.desc)}</small>${s && s.source.sample_key === key ? "<small>Designed for this question set</small>" : ""}</div>${wallDiagram(key)}</label>`,
-        )
-        .join("")}</div>
-        ${s && S.sampleKey !== s.source.sample_key ? `<p class="inv-warn">This question set was written for the ${esc(WALLS[s.source.sample_key]?.label)}. Your choice is recorded in the plan.</p>` : ""}
+      <section><h2>Engineering model</h2>${modelChoices(s)}
+        ${s && !forLoaded(s) && S.sampleKey !== s.source.sample_key ? `<p class="inv-warn">This question set was written for the ${esc(WALLS[s.source.sample_key]?.label)}. Your choice is recorded in the plan.</p>` : ""}
         ${importWarning()}
       </section>
       <section><div class="inv-line"><h2>AI agents</h2><span class="inv-row">${btn("＋ Add model", "add-model", "inv-link")}${btn("Manage list", "manage")}</span></div>
@@ -453,6 +481,29 @@ export function initRunner({ button, dialog, body, pop, getState, api }) {
         ${histNotes.map((n) => `<p class="inv-warn">${n}</p>`).join("")}
         <div class="inv-row inv-block"><b id="inv-rep-l">Repeat investigation</b>${btn("−", "rep-down", "inv-thin", `aria-label="Fewer repeats" ${S.reps <= 1 ? "disabled" : ""}`)}<span aria-labelledby="inv-rep-l" aria-live="polite">${S.reps}</span>${btn("+", "rep-up", "inv-thin", `aria-label="More repeats" ${S.reps >= 20 ? "disabled" : ""}`)}<small>Each repeat starts fresh (1–20).</small></div>
       </section></div>${summaryAside()}</div>`;
+  }
+
+  const forLoaded = (s) => s?.source?.kind === "loaded";
+
+  /** Walls for wall question sets; the loaded import for loaded-source sets (2C.2A.1). */
+  function modelChoices(s) {
+    const loadedSet = forLoaded(s);
+    const walls = Object.entries(WALLS)
+      .map(
+        ([key, w]) =>
+          `<label class="inv-choice ${loadedSet ? "disabled" : ""}"><input type="radio" name="inv-wall" value="${key}" data-act="wall" ${S.sampleKey === key ? "checked" : ""} ${loadedSet ? "disabled" : ""}><div><b>${esc(w.label)}</b><small>${esc(w.desc)}</small>${s && s.source.sample_key === key ? "<small>Designed for this question set</small>" : ""}</div>${wallDiagram(key)}</label>`,
+      )
+      .join("");
+    const l = pageLoaded();
+    const loadedCard = l
+      ? `<label class="inv-choice ${loadedSet ? "" : "disabled"}" data-testid="runner-loaded-choice"><input type="radio" name="inv-wall" value="loaded" data-act="wall" ${S.sampleKey === "loaded" ? "checked" : ""} ${loadedSet ? "" : "disabled"}><div><b>${loadedTitle(l)}</b><small class="inv-mono">${esc(l.label)}</small><small>${l.revision != null ? `Study revision r${l.revision}` : "No study revision"} · read-only inspection tools</small>${loadedSet ? "<small>Designed for this question set</small>" : "<small>Choose a question set written for the loaded source</small>"}</div></label>`
+      : "";
+    const help = loadedSet
+      ? l
+        ? '<p class="inv-block"><small>The question set is portable text. Confirm this is the model or study you mean; the file name is shown here only and is never sent.</small></p>'
+        : `<p class="inv-warn" data-testid="runner-no-import">${esc(NO_IMPORT_HELP)}</p>`
+      : "";
+    return `<div class="inv-pair inv-block">${walls}${loadedCard}</div>${help}`;
   }
 
   function agentOrder(editable) {
@@ -476,12 +527,24 @@ export function initRunner({ button, dialog, body, pop, getState, api }) {
     const counts = planCounts({ profiles: S.selected.length, prompts: n, repetitions: S.reps, mode: S.mode });
     const settings = S.selected.map((k) => cardFor(k)?.settings).filter(Boolean);
     const lim = ceilings(settings, n, S.reps);
-    const reason = !S.selected.length ? "Select at least one agent." : !s ? "Choose a question set." : "";
+    const noImport = forLoaded(s) && !pageLoaded();
+    const reason = !S.selected.length
+      ? "Select at least one agent."
+      : !s
+        ? "Choose a question set."
+        : noImport
+          ? "Load an imported model or study first (see Engineering model)."
+          : "";
+    const l = pageLoaded();
+    const modelKv =
+      S.sampleKey === "loaded" && l
+        ? kv(loadedTitle(l), `${l.label}${l.revision != null ? ` · r${l.revision}` : ""}`)
+        : kv("Model (built-in sample)", WALLS[S.sampleKey]?.label || "—");
     const tech = {
       suite_id: s?.suite_id,
       suite_revision: s?.revision,
       suite_fingerprint: s?.fingerprint,
-      source: S.sampleKey,
+      source: S.sampleKey === "loaded" ? { kind: "loaded", snapshot: "shown in Review" } : S.sampleKey,
       mode: S.mode,
       repetitions: S.reps,
       requested_agents: S.selected.map((k) => ({ key: k, settings: cardFor(k)?.settings })),
@@ -489,7 +552,7 @@ export function initRunner({ button, dialog, body, pop, getState, api }) {
     };
     return `<aside class="inv-aside"><div class="inv-label">Investigation summary</div><h2 class="inv-block">${esc(s?.name || "—")}</h2>
       <div class="inv-metrics"><div><b>${counts.questions}</b><small>Total questions</small></div><div><b>${counts.conversations}</b><small>${counts.conversations === 1 ? "Conversation" : "Conversations"}</small></div></div>
-      ${kv("Model (built-in sample)", WALLS[S.sampleKey]?.label || "—")}${kv("Questions per set", n)}${kv("AI agents", S.selected.length)}${kv("Repeats", S.reps)}${kv("History", S.mode === "independent" ? "Fresh start" : "Shared")}
+      ${modelKv}${kv("Questions per set", n)}${kv("AI agents", S.selected.length)}${kv("Repeats", S.reps)}${kv("History", S.mode === "independent" ? "Fresh start" : "Shared")}
       ${btn("Change history or repeats ↓", "to-structure", "inv-link")}
       ${fold("limits", "Execution limits", `${kv("Model requests", `${lim.calls.toLocaleString()} maximum`)}${kv("Tool calls", `${lim.tools.toLocaleString()} maximum`)}<small>Upper bounds from each agent's own per-question limits, summed. Actual use is usually far lower.</small>`)}
       ${fold("tech-config", "Technical details", jsonBlock(tech))}
@@ -519,6 +582,22 @@ export function initRunner({ button, dialog, body, pop, getState, api }) {
       tool_catalog_sha256: p.tool_catalog_sha256,
       profiles: p.profiles.map((x) => ({ index: x.index, profile_id: x.profile_id, revision: x.revision, settings_fingerprint: x.settings_fingerprint, settings: x.settings })),
     };
+    const loaded = p.source.kind === "loaded";
+    const sr = p.sharing_review || null;
+    const localLabel = sr?.source?.local_label || null;
+    const sharing = loaded
+      ? `<section data-testid="runner-sharing"><h2>Sharing review</h2>
+        <p class="inv-block">${esc(sourceText(p.source, localLabel))}. ${esc(sr?.source?.local_label_note || "")}</p>
+        <h3 class="inv-block">Sent with each question</h3><ul>${(sr?.transmitted_per_send || []).map((t) => `<li>${esc(t)}</li>`).join("")}</ul>
+        <h3 class="inv-block">Each agent's destination and context policy</h3>${p.profiles
+          .map((x) => `<div class="inv-q"><div><b>${x.index} · ${esc(x.name)}</b><small class="inv-mono">OpenRouter → ${esc(modelLabel(x.settings.model, sim))}</small><small>${esc(x.sharing_disclosure?.summary || "")}</small></div></div>`)
+          .join("")}
+        ${fold("rv-excluded", "Never sent", `<ul>${(sr?.excluded || []).map((t) => `<li>${esc(t)}</li>`).join("")}</ul>`)}
+        <p class="inv-warn">${esc(sr?.sensitivity_note || "")} ${esc(sr?.destination_note || "")}</p>
+        <label class="inv-choice inv-block"><input type="checkbox" data-act="approve-sharing" ${S.approveSharing ? "checked" : ""}><div><b>Approve sharing for this plan</b><small>Send the information above to each listed model via OpenRouter, under its context policy, for this plan only. Manual chat sharing is not used or changed.</small></div></label>
+        <div class="inv-row">${btn("Decline", "decline-sharing", "inv-link")}<small>Declining sends nothing and returns to setup.</small></div>
+      </section>`
+      : "";
     return `<div class="inv-grid"><div class="inv-main"><section><h2>Review investigation</h2>
       <p class="inv-block">Each agent will work through ${plural(p.prompts.length, "question")} ${p.mode === "independent" ? "in separate conversations" : "in a single conversation per repeat"}. The sequence will run ${p.repetitions === 1 ? "once" : `${p.repetitions} times`} for each agent, in the order below.</p>
       <h3 class="inv-block">Agent order</h3>${order}
@@ -527,12 +606,13 @@ export function initRunner({ button, dialog, body, pop, getState, api }) {
       ${fold("rv-questions", `Questions and references (${p.prompts.length})`, questionList(p.prompts, p.prompt_references))}
       ${fold("rv-data", "What information is used?", `<p>${esc(p.disclosure)}</p><p>${sim ? "This is a local simulation: the offline fixture answers on this computer and nothing is sent to OpenRouter." : "Each question goes to OpenRouter for the model shown, under your OpenRouter account. Starting authorizes this plan only; a new investigation needs a new review."}</p>`)}
       ${fold("rv-tech", "Technical details", jsonBlock(tech))}
-      </section><section><h2>What to expect</h2><p class="inv-block">You can open the Agent Inspector for the current question or stop early. Closing this window does not stop the investigation. Completed answers stay available after a stop, and every result can be downloaded as a ZIP.</p></section></div>
+      </section>${sharing}<section><h2>What to expect</h2><p class="inv-block">You can open the Agent Inspector for the current question or stop early. Closing this window does not stop the investigation. Completed answers stay available after a stop, and every result can be downloaded as a ZIP.</p></section></div>
       <aside class="inv-aside"><div class="inv-label">Investigation summary</div><h2 class="inv-block">${esc(p.suite.name)}</h2>
         <div class="inv-metrics"><div><b>${p.counts.questions}</b><small>Total questions</small></div><div><b>${p.counts.conversations}</b><small>${p.counts.conversations === 1 ? "Conversation" : "Conversations"}</small></div></div>
-        ${kv("Model (built-in sample)", WALLS[p.source.sample_key]?.label || p.source.sample_key)}${kv("Questions per set", p.prompts.length)}${kv("AI agents", p.profiles.length)}${kv("Repeats", p.repetitions)}${kv("History", p.mode === "independent" ? "Fresh start" : "Shared")}
+        ${loaded ? kv(p.source.source_kind === "tfstudy" ? "Loaded study" : "Loaded model", `${localLabel || "—"}${p.source.revision != null ? ` · r${p.source.revision}` : ""}`) : kv("Model (built-in sample)", WALLS[p.source.sample_key]?.label || p.source.sample_key)}${kv("Questions per set", p.prompts.length)}${kv("AI agents", p.profiles.length)}${kv("Repeats", p.repetitions)}${kv("History", p.mode === "independent" ? "Fresh start" : "Shared")}
         ${fold("rv-limits", "Execution limits", `${kv("Model requests", `${p.counts.provider_call_ceiling.toLocaleString()} maximum`)}${kv("Tool calls", `${p.counts.tool_call_ceiling.toLocaleString()} maximum`)}<small>Upper bounds, not estimates.</small>`)}
-        ${btn(sim ? "Start simulation →" : "Start investigation →", "start", "inv-primary inv-full inv-block", S.busy ? "disabled" : "")}
+        ${loaded && !S.approveSharing ? '<p class="inv-block"><small>Approve sharing (left) to enable Start.</small></p>' : ""}
+        ${btn(sim ? "Start simulation →" : "Start investigation →", "start", "inv-primary inv-full inv-block", S.busy || (loaded && !S.approveSharing) ? "disabled" : "")}
         ${btn("← Back to setup", "back", "inv-link inv-full")}
       </aside></div>`;
   }
@@ -672,7 +752,7 @@ export function initRunner({ button, dialog, body, pop, getState, api }) {
         : "Unknown";
     const stats = `${kv("Model requests", tot.provider_calls ?? "—")}${kv("Tool calls", tot.tool_attempts ?? "—")}${kv("Prompt / completion tokens", tot.prompt_tokens != null ? `${tot.prompt_tokens.toLocaleString()} / ${tot.completion_tokens.toLocaleString()}` : "—")}${kv(sim ? "Simulated cost" : "Reported cost", cost)}${kv("Provider time", fmtDuration(tot.provider_ms))}${kv("Total time", fmtDuration(r.wall_ms))}<small>Investigation totals from its own records.${sim ? " Simulated usage, not money spent." : " Unknown costs are not counted as zero."}</small>`;
     return `<div class="inv-grid"><div class="inv-main"><section>
-      <h2>${title}</h2><p>${esc(r.suite?.name || "")} · ${esc(WALLS[r.source?.sample_key]?.label || r.source?.sample_key || "")}${sim ? " · Offline simulation" : ""}</p>
+      <h2>${title}</h2><p>${esc(r.suite?.name || "")} · ${esc(sourceText(r.source))}${sim ? " · Offline simulation" : ""}</p>
       <div class="inv-metrics">${metrics.map(([n, t]) => `<div><b>${n}</b><small>${t}</small></div>`).join("")}</div>
       ${r.reason && r.state !== "completed" ? `<p>${esc(r.message || r.reason)}</p>` : ""}
       <div class="inv-line inv-block"><h2>Questions and responses</h2>${
@@ -743,7 +823,8 @@ export function initRunner({ button, dialog, body, pop, getState, api }) {
   // Suite editor (copy of a built-in, or a saved copy edited in place)
   let edit = null;
   function editorHtml() {
-    const canPick = pageSample() === edit.source.sample_key;
+    const loadedSet = edit.source.kind === "loaded";
+    const canPick = !loadedSet && pageSample() === edit.source.sample_key;
     const objs = canPick ? pageSnapshot()?.objects || [] : [];
     const items = edit.prompts
       .map((q, i) => {
@@ -759,7 +840,7 @@ export function initRunner({ button, dialog, body, pop, getState, api }) {
       .join("");
     return `<label>Question set name<input class="inv-full inv-block" data-edit="name" value="${esc(edit.name)}"></label>
       <small class="inv-block">${edit.isNew ? "Saved as a new local question set." : `Saving creates revision ${edit.revision + 1}.`} Built-in sets never change. Text is kept exactly as typed.</small>
-      ${canPick ? "" : `<p class="inv-warn">References are picked from the wall loaded in the Workbench. Load the ${esc(WALLS[edit.source.sample_key]?.label)} to add or rebind references.</p>`}
+      ${loadedSet ? '<p class="inv-block"><small>Question sets for the loaded model or study have no references. Name objects in the question text.</small></p>' : canPick ? "" : `<p class="inv-warn">References are picked from the wall loaded in the Workbench. Load the ${esc(WALLS[edit.source.sample_key]?.label)} to add or rebind references.</p>`}
       ${items}<p class="inv-danger" role="alert">${esc(edit.error || "")}</p>
       <div class="inv-line inv-block">${btn("＋ Add question", "q-add")}${btn("Save", "save-set", "inv-primary")}</div>`;
   }
@@ -772,7 +853,9 @@ export function initRunner({ button, dialog, body, pop, getState, api }) {
       edit.name = `${s.name} · copy`;
       edit.suite_id = `local-${Date.now().toString(36)}`;
       edit.revision = 1;
-      edit.source.sample_key = S.sampleKey || s.source.sample_key;
+      if (edit.source.kind === "sample" && S.sampleKey !== "loaded") {
+        edit.source.sample_key = S.sampleKey || s.source.sample_key;
+      }
     }
     openPop(edit.isNew ? "Edit a copy" : "Edit question set", editorHtml(), { kind: "editor" });
   }
@@ -943,11 +1026,13 @@ export function initRunner({ button, dialog, body, pop, getState, api }) {
       return { kind: "saved", profile_id: k, revision: c?.profile?.revision, settings_fingerprint: c?.profile?.settings_fingerprint };
     });
     const s = suite();
+    const source = forLoaded(s)
+      ? { snapshot_handle: pageLoaded()?.handle || "" }
+      : { sample_key: S.sampleKey, confirm_sample_override: Boolean(s && S.sampleKey !== s.source.sample_key) };
     const { ok, data } = await api("/api/live/runner/plan", {
       suite_id: S.suiteId,
       suite_revision: s?.revision,
-      sample_key: S.sampleKey,
-      confirm_sample_override: Boolean(s && S.sampleKey !== s.source.sample_key),
+      ...source,
       profiles: prof,
       mode: S.mode,
       repetitions: S.reps,
@@ -957,6 +1042,7 @@ export function initRunner({ button, dialog, body, pop, getState, api }) {
       say(data?.error || "The investigation could not be prepared.", true);
     } else {
       S.plan = data.plan;
+      S.approveSharing = false; // each plan needs its own explicit approval
       S.stage = 1;
       say("");
     }
@@ -967,7 +1053,8 @@ export function initRunner({ button, dialog, body, pop, getState, api }) {
     if (!S.plan) return;
     S.busy = true;
     render();
-    const { ok, data } = await api("/api/live/runner/start", { plan_id: S.plan.plan_id, plan_fingerprint: S.plan.plan_fingerprint });
+    const approval = S.plan.source?.kind === "loaded" ? { approve_sharing: S.approveSharing === true } : {};
+    const { ok, data } = await api("/api/live/runner/start", { plan_id: S.plan.plan_id, plan_fingerprint: S.plan.plan_fingerprint, ...approval });
     S.busy = false;
     if (!ok || !data?.run) {
       say(data?.error || "The investigation could not start. Review it again.", true);
@@ -979,6 +1066,7 @@ export function initRunner({ button, dialog, body, pop, getState, api }) {
     }
     S.run = data.run;
     S.plan = null; // a reviewed plan authorizes exactly one run
+    S.approveSharing = false;
     S.stage = 2;
     S.events = [];
     say(data.duplicate_start ? "This plan was already started; showing its run." : "");
@@ -1016,7 +1104,7 @@ export function initRunner({ button, dialog, body, pop, getState, api }) {
     const { ok, data } = await api("/api/live/runner/suites/save", { suite: portableSuite(doc), expected_revision: expectedRevision });
     if (!ok) return data?.error || "Save failed.";
     await loadSuites(data.suite.suite_id);
-    S.sampleKey = data.suite.source.sample_key;
+    S.sampleKey = suiteSourceKey(data.suite);
     invalidatePlan();
     say(`Saved "${data.suite.name}" (revision ${data.suite.revision}).`);
     return null;
@@ -1045,7 +1133,7 @@ export function initRunner({ button, dialog, body, pop, getState, api }) {
       case "lines":
         openPop(
           "Create from lines",
-          `<label>Name<input class="inv-full" data-edit="lines-name" value="Pasted questions"></label><label class="inv-block">One question per line<textarea rows="8" class="inv-full" data-edit="lines-text"></textarea></label><p class="inv-danger" role="alert" data-lines-err></p>${btn("Save question set", "lines-save", "inv-primary inv-block")}`,
+          `<label>Name<input class="inv-full" data-edit="lines-name" value="Pasted questions"></label><label class="inv-block">Written for<select class="inv-full" data-edit="lines-source">${pageLoaded() ? `<option value="loaded" ${pageIsImport() ? "selected" : ""}>${loadedTitle(pageLoaded())} (no references)</option>` : ""}${Object.entries(WALLS).map(([k, w]) => `<option value="${k}" ${!pageIsImport() && (S.sampleKey || "wall") === k ? "selected" : ""}>${esc(w.label)}</option>`).join("")}</select></label><label class="inv-block">One question per line<textarea rows="8" class="inv-full" data-edit="lines-text"></textarea></label><p class="inv-danger" role="alert" data-lines-err></p>${btn("Save question set", "lines-save", "inv-primary inv-block")}`,
           { kind: "lines" },
         );
         break;
@@ -1054,7 +1142,7 @@ export function initRunner({ button, dialog, body, pop, getState, api }) {
         const doc = suiteFromLines(pop.querySelector('[data-edit="lines-text"]').value, {
           suiteId: `lines-${Date.now().toString(36)}`,
           name: nm,
-          sampleKey: S.sampleKey || "wall",
+          sampleKey: pop.querySelector('[data-edit="lines-source"]')?.value || S.sampleKey || "wall",
         });
         const err = doc.prompts.length ? await saveSuiteDoc(doc, null) : "Enter at least one non-empty line.";
         if (err) pop.querySelector("[data-lines-err]").textContent = err;
@@ -1222,6 +1310,13 @@ export function initRunner({ button, dialog, body, pop, getState, api }) {
         await Promise.all([loadSuites(S.suiteId), loadAgents()]);
         render();
         break;
+      case "decline-sharing":
+        S.plan = null;
+        S.approveSharing = false;
+        S.stage = 0;
+        say("Sharing declined. Nothing was sent.");
+        render();
+        break;
       default:
         break;
     }
@@ -1244,11 +1339,13 @@ export function initRunner({ button, dialog, body, pop, getState, api }) {
     const act = e.target.getAttribute?.("data-act");
     if (act === "suite") {
       S.suiteId = e.target.value;
-      S.sampleKey = suite()?.source.sample_key || S.sampleKey;
+      S.sampleKey = suiteSourceKey(suite()) || S.sampleKey;
       invalidatePlan();
     } else if (act === "wall") {
       S.sampleKey = e.target.value;
       invalidatePlan();
+    } else if (act === "approve-sharing") {
+      S.approveSharing = e.target.checked;
     } else if (act === "agent") {
       const k = e.target.value;
       S.selected = e.target.checked ? [...S.selected, k] : S.selected.filter((x) => x !== k);
