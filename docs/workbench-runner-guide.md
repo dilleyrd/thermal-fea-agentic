@@ -1,4 +1,4 @@
-# Workbench Investigations (2C.0.3 runner, 2C.0.4 design)
+# Workbench Investigations (2C.0.3 runner, 2C.0.4 design, 2C.2A.1 loaded source)
 
 The **Investigations** button in the Workbench header runs a list of questions, one at a time, against one or more AI agents. You then review the replies in the panel and download a ZIP of the records, for your own review or for review with an assistant such as ChatGPT.
 
@@ -13,10 +13,20 @@ The panel follows four steps: **Configure → Review → Run → Results**. Clos
   - **Standard screening v1:** ten questions, including the read-only boundary question E09 and the geometry question E10.
 
   Use **Preview questions** to read the exact numbered text. Built-in sets never change; **Edit a copy** creates an editable local set. In the editor you can change text, reorder, add and remove questions, and attach references. Text is kept exactly as typed, including indentation and trailing spaces. **Create from lines**, **Import JSON** and **Export JSON** (`thermalfea-prompt-suite/1`) are also available.
-- **Engineering model.** Choose the **Reference wall** or the **Asymmetric wall**. Each set records the wall it was written for; choosing the other one is allowed and recorded in the plan. References are object IDs of one wall. If a reference does not exist on the chosen wall, the panel says so and the editor marks it **Unresolved reference · rebind**. Review refuses unresolved references.
+- **Engineering model.** For a wall question set, choose the **Reference wall** or the **Asymmetric wall**. For a question set written for the loaded source, choose **Loaded model** or **Loaded study** (see [the loaded model or study](#the-loaded-model-or-study-2c2a1)). A wall set records the wall it was written for; choosing the other wall is allowed and recorded in the plan. References are object IDs of one wall. If a reference does not exist on the chosen wall, the panel says so and the editor marks it **Unresolved reference · rebind**. Review refuses unresolved references.
 - **AI agents.** Each card is a saved Agent Profile: a model ID plus named settings (reasoning effort, output tokens, history, per-question limits). **Current agent settings** uses a snapshot of the settings active in the Study assistant. Tick the agents to include; **Agent order and settings** sets the run order. Two cards may use the same model with different settings. Nothing is preselected, and the run never picks, switches or substitutes a model.
 - **Conversation structure.** **Shared conversation** gives one conversation per agent per repeat, and each agent's own history setting still applies. If an agent's history is off, each question starts empty even in a shared conversation, and the panel says so. **Separate conversations** starts every question fresh. **Repeat investigation** (1–20) repeats the whole set in new conversations.
 - **Summary.** Total questions = agents × repeats × questions. Conversations = agents × repeats (shared) or one per question (separate). **Execution limits** sums each agent's own per-question limits; these are upper bounds, not estimates.
+
+## The loaded model or study (2C.2A.1)
+
+When the Workbench was started with `--model <file>.tfea` or `--study <folder>.tfstudy`, an investigation can run on that import instead of a wall.
+
+- **Question sets.** The set must name `"source": {"kind": "loaded"}`. This names no file, path or snapshot; it means "whatever model or study is loaded when you review". Such sets have no references; name objects in the question text instead. **Import JSON** reads them as they are, and **Create from lines** asks which source the set is written for. A wall set never runs on the import, and a loaded-source set never runs on a wall.
+- **Configure.** **Loaded model** (or **Loaded study**) shows the file name and study revision. The file name is shown only on your screen; it is never sent or exported. Check that this is the model you mean, because the question set itself is portable text. With nothing loaded, the panel explains how to load an import, and Review stays unavailable.
+- **Review.** The plan binds the exact load you see (snapshot ID, physical and projection digests, revision), the four read-only inspection tools and their instructions, and each agent's model and context policy. **Sharing review** lists what each question sends, each agent's destination and context policy, and what is never sent. **Start** stays disabled until you tick **Approve sharing for this plan**. **Decline** sends nothing. Approval covers this plan only. It does not use or change the sharing you approved in manual chat, and a saved question set carries no approval.
+- **Run.** Each conversation starts fresh in its own worker, under the same sharing checks as manual chat. No manual history, selected results or manual approval is carried over. A profile set to include selected earlier results starts with none. If the same file is reloaded unchanged, the run continues on the snapshot you reviewed. If a newer load differs (an edited file or a new study revision), Start is refused, or a running investigation halts before its next model request. Completed records are kept. Nothing is re-approved or re-bound automatically.
+- **Records.** `manifest.json` and `prompts.json` record the source kind, snapshot ID, digests and revision; the manifest adds the instruction ID and tool catalog hash, and every conversation export carries its own source identity, instructions and catalog. `execution-summary.md` names the source kind and snapshot. File names, paths and the model name are not included.
 
 ## Managing the AI agent list
 
@@ -94,7 +104,8 @@ Saved question sets are in `workbench-suites.json`, and the agent list preferenc
 - **Server restart:** plans and progress live in the server process. Run folders remain on disk after a restart, but the panel cannot reattach to them.
 - **References after a restart:** built-in walls are built once per server process, so reference IDs stay valid across page reloads. After a server restart, part references must be rebound. Contacts such as Joint keep their IDs.
 - **Simulation:** the offline fixture answers for every agent. Model IDs are shown as "simulated by the offline fixture", and the replies are not live model evidence.
-- **Scope:** only the two built-in walls are available, and investigations are strictly sequential.
+- **Scope:** the two built-in walls, or the one imported model or study the server loaded. Investigations are strictly sequential.
+- **Loaded source:** source changes are detected when the server reloads the file (opening or refreshing the page), not while a file is edited on disk. A model request already in flight when the source changes may still complete and be billed.
 
 ## Offline exercise (about 5 minutes)
 
@@ -113,3 +124,20 @@ Saved question sets are in `workbench-suites.json`, and the agent list preferenc
 7. Click **Download ZIP**. *Expect:* `manifest.json`, `prompts.json`, `execution-summary.md` and one investigation pair.
 
 Use the committed offline tests for timing-sensitive stops and for several distinct live-looking profiles; the fixture has a single identity.
+
+## Offline exercise: the loaded pump (about 5 minutes)
+
+This uses the scripted test double from `tests/browser`, so nothing leaves the computer and the replies are not model evidence.
+
+1. Serve a copy of the pump closure with temporary data:
+
+   ```powershell
+   .\.venv\Scripts\python.exe tests\browser\serve_import_mock.py $env:TEMP\tfea-2c2a1 pump
+   ```
+
+   Open the printed address, then **Investigations**.
+2. **Import JSON** `tests\spec02\golden\pump-behavior-12.json`. *Expect:* the set is selected, **Loaded model · closure_steady.tfea · No study revision** is chosen, and both walls are disabled.
+3. Tick **Current agent settings** and click **Review investigation →**. *Expect:* a **Sharing review** listing what is sent per question and the agent's context policy, and **Start investigation** disabled.
+4. Click **Decline**. *Expect:* "Sharing declined. Nothing was sent." Click Review again, tick **Approve sharing for this plan**, then **Start investigation →**.
+5. *Expect:* 12 questions in one conversation, then **Investigation complete** with the header "Loaded model · snapshot snap-…". Open question 1: the literal P01 text and an **Original response** fold.
+6. **Download ZIP**. *Expect:* `manifest.json` with `"source": {"kind": "loaded", "source_kind": "tfea", ...}` and one `runs/p001/r001` pair. The file name `closure_steady` appears nowhere in the ZIP.
