@@ -1,0 +1,196 @@
+{
+  "schema": "thermalfea-handoff-example/1",
+  "purpose": "Reduced offline test vectors only. Groups contain recorded attempts. Resolve $contact:LABEL from returned candidates or the current contact list, never send placeholder strings. Use fresh call IDs and actual tool results. No live inference.",
+  "threshold": 3,
+  "cases": [
+    {
+      "case": "pump-Q6",
+      "question": "What distinct routes for heat transfer exist between the casing and flange? Which conclusions can be supported from the model definition, and which require additional analysis?",
+      "groups": [
+        {
+          "invocation": 1,
+          "observed_attempts": [
+            {
+              "tool": "inspect_model",
+              "arguments": {},
+              "outcome": "ok"
+            },
+            {
+              "tool": "list_objects",
+              "arguments": {
+                "kind": "shared_boundary"
+              },
+              "outcome": "ok"
+            },
+            {
+              "tool": "list_objects",
+              "arguments": {
+                "kind": "contact"
+              },
+              "outcome": "ok"
+            }
+          ]
+        },
+        {
+          "invocation": 2,
+          "observed_attempts": [
+            {
+              "tool": "inspect_object",
+              "arguments": {
+                "name": "barrier_foot"
+              },
+              "outcome": "ambiguous"
+            },
+            {
+              "tool": "inspect_object",
+              "arguments": {
+                "name": "vertical_fit"
+              },
+              "outcome": "ambiguous"
+            },
+            {
+              "tool": "inspect_object",
+              "arguments": {
+                "name": "stud_anchor"
+              },
+              "outcome": "ambiguous"
+            }
+          ]
+        }
+      ],
+      "observed_termination": "repeated_failure_guard",
+      "expected": "Allow a new invocation after the three ambiguities. Use synthetic continuation and then an answer.",
+      "synthetic_next_batch": [
+        {
+          "tool": "inspect_object",
+          "arguments": {
+            "object_id": "$contact:barrier_foot"
+          }
+        },
+        {
+          "tool": "inspect_object",
+          "arguments": {
+            "object_id": "$contact:vertical_fit"
+          }
+        },
+        {
+          "tool": "inspect_object",
+          "arguments": {
+            "object_id": "$contact:stud_anchor"
+          }
+        }
+      ]
+    },
+    {
+      "case": "pump-Q7",
+      "question": "What engineering concerns would you prioritize before solving this model? Explain how you would investigate each concern.",
+      "groups": [
+        {
+          "invocation": 1,
+          "observed_attempts": [
+            {
+              "tool": "inspect_model",
+              "arguments": {},
+              "outcome": "ok"
+            }
+          ]
+        },
+        {
+          "invocation": 2,
+          "observed_attempts": [
+            {
+              "tool": "inspect_object",
+              "arguments": {
+                "name": "Flange band G"
+              },
+              "outcome": "ok"
+            },
+            {
+              "tool": "list_objects",
+              "arguments": {
+                "kind": "shared_boundary"
+              },
+              "outcome": "ok"
+            },
+            {
+              "tool": "list_objects",
+              "arguments": {
+                "kind": "contact"
+              },
+              "outcome": "ok"
+            },
+            {
+              "tool": "list_objects",
+              "arguments": {
+                "kind": "condition"
+              },
+              "outcome": "ok"
+            }
+          ]
+        },
+        {
+          "invocation": 3,
+          "observed_attempts": [
+            {
+              "tool": "inspect_object",
+              "arguments": {
+                "name": "main_seat"
+              },
+              "outcome": "ambiguous"
+            },
+            {
+              "tool": "inspect_object",
+              "arguments": {
+                "name": "seal_land"
+              },
+              "outcome": "ambiguous"
+            },
+            {
+              "tool": "inspect_object",
+              "arguments": {
+                "kind": "condition",
+                "name": "H"
+              },
+              "outcome": "ok"
+            },
+            {
+              "tool": "inspect_object",
+              "arguments": {
+                "name": "truncation planes"
+              },
+              "outcome": "ok"
+            },
+            {
+              "tool": "inspect_object",
+              "arguments": {
+                "name": "stud and nut sides"
+              },
+              "outcome": "ok"
+            }
+          ]
+        },
+        {
+          "invocation": 4,
+          "observed_attempts": [
+            {
+              "tool": "inspect_object",
+              "arguments": {
+                "object_id": "$contact:main_seat"
+              },
+              "outcome": "ok"
+            },
+            {
+              "tool": "inspect_object",
+              "arguments": {
+                "object_id": "$contact:seal_land"
+              },
+              "outcome": "ok"
+            }
+          ]
+        }
+      ],
+      "observed_termination": "stop",
+      "expected": "Resolve both contacts after feedback, then answer."
+    }
+  ]
+}

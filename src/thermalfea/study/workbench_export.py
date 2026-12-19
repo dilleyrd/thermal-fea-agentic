@@ -14,6 +14,7 @@ import importlib.metadata
 import math
 import platform
 import re
+import shutil
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -74,9 +75,14 @@ def _git_metadata(repo_root: Path | None = None) -> tuple[str | None, bool | Non
     if not (root / ".git").exists():
         return None, None
 
-    def _git(*args: str) -> str:
+    git_exe = shutil.which("git")
+    if git_exe is None:
+        return None, None
+
+    def _git(*args: str, timeout: float = 10.0) -> str:
         return subprocess.check_output(
-            ["git", *args], cwd=str(root), stderr=subprocess.DEVNULL, timeout=2.0, text=True
+            [git_exe, *args], cwd=str(root), stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL, timeout=timeout, text=True,
         ).strip()
 
     try:
@@ -86,10 +92,15 @@ def _git_metadata(repo_root: Path | None = None) -> tuple[str | None, bool | Non
         sha = _git("rev-parse", "HEAD").lower()
         if not _SHA_RE.match(sha):
             return None, None
-        porcelain = _git("status", "--porcelain")
-        return sha, bool(porcelain)
     except Exception:  # noqa: BLE001 (git missing, timeout, not a repository)
         return None, None
+    try:
+        # 2C.2A: the commit is known even when the (slower) working-tree scan is not;
+        # an undeterminable dirty state is reported as None, never as clean.
+        porcelain = _git("status", "--porcelain", timeout=10.0)
+        return sha, bool(porcelain)
+    except Exception:  # noqa: BLE001
+        return sha, None
 
 
 def _usd_decimal(val: float | None) -> str | None:

@@ -791,7 +791,7 @@ function openReviewApplyModal(dom, reviewPlan) {
       <ul class="clean-list" style="margin-top:6px">
         <li><b>Reasoning effort:</b> ${esc(st.reasoning_effort || "Provider default (omit)")} · <b>Max output tokens:</b> ${st.max_output_tokens}</li>
         <li><b>History mode:</b> ${esc(st.history_mode)}${st.history_mode === "recent" ? ` (last ${st.recent_exchanges} exchanges)` : ""} · <b>Prior tool payloads:</b> ${st.retain_prior_tool_payloads ? "Retain" : "Omit (text + SI evidence summary)"}</li>
-        <li><b>Execution guards:</b> ${st.max_provider_calls_per_ask} model calls · ${st.max_tool_calls_per_ask} tool attempts · pause after ${st.repeated_failure_guard} identical failures</li>
+        <li><b>Execution guards:</b> ${st.max_provider_calls_per_ask} model calls · ${st.max_tool_calls_per_ask} tool attempts · stop when the same request fails in ${st.repeated_failure_guard} consecutive model calls</li>
         <li><b>Context capacity:</b> ${esc(capText)} · <b>Advisory cost warning:</b> ${esc(warnText)}</li>
       </ul>
       <p class="sub" style="margin-top:8px">Applying activates this exact reviewed configuration for future requests only. Historical questions retain their original model, settings, and evidence. No provider call is made on apply.</p>

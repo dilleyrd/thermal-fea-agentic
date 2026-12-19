@@ -148,7 +148,7 @@ function renderOverviewTab(state, trace) {
       <div class="insp-kv"><span>Reasoning effort</span><b>${esc(activeSt.reasoning_effort || "Provider default (omitted)")}</b></div>
       <div class="insp-kv"><span>Max output tokens</span><b>${esc(formatNumber(activeSt.max_output_tokens || 0, 6))}</b></div>
       <div class="insp-kv"><span>History policy</span><b>${esc(activeSt.history_mode || "full")}${activeSt.history_mode === "recent" ? ` (last ${activeSt.recent_exchanges})` : ""}</b></div>
-      <div class="insp-kv"><span>Execution guards</span><b>${activeSt.max_provider_calls_per_ask} calls · ${activeSt.max_tool_calls_per_ask} tools · pause after ${activeSt.repeated_failure_guard} identical failures</b></div>
+      <div class="insp-kv"><span>Execution guards</span><b>${activeSt.max_provider_calls_per_ask} calls · ${activeSt.max_tool_calls_per_ask} tools · stop after the same failed request in ${activeSt.repeated_failure_guard} consecutive calls</b></div>
       <div class="insp-kv"><span>Spending policy</span><b>Owner-managed advisory (no local spend cutoff)${activeSt.advisory_cost_warning_usd ? ` · warn at $${Number(activeSt.advisory_cost_warning_usd).toFixed(2)}` : ""}</b></div>
     `
     : `<p class="sub">No active model profile selected. Open <b>Profiles &amp; settings</b> to create or select a concrete OpenRouter vendor/model ID and explicitly apply it.</p>`;
@@ -159,10 +159,10 @@ function renderOverviewTab(state, trace) {
       <div class="insp-kv"><span>Recorded question</span><b>${esc(trace.question || "")}</b></div>
       <div class="insp-kv"><span>Execution outcome</span><b>${pill(trace.status || "unknown", statusPillClass(trace.status))}${trace.termination ? ` <span class="sub">${esc(trace.termination)}</span>` : ""}</b></div>
       <div class="insp-kv"><span>Conversational intent</span><b>${renderIntentSummary(trace)}</b></div>
-      <div class="insp-kv"><span>New ThermalFEA evidence</span><b>${trace.evidence_generated ? "Yes (see linked evidence)" : trace.evidence_generated === false ? "None in this question" : "Not recorded"}</b></div>
+      <div class="insp-kv"><span>New ThermalFEA evidence</span><b>${renderEvidenceCounts(trace)}</b></div>
       <div class="insp-kv"><span>Recorded model</span><b class="mono">${esc(recProf?.settings?.model || (trace.models_reported || []).join(", ") || "Unavailable")}</b></div>
       <div class="insp-kv"><span>Recorded profile</span><b>${recProf ? `${esc(recProf.name)} v${recProf.revision}` : "Unavailable"}</b></div>
-      <div class="insp-kv"><span>Source revision</span><b>${esc(trace.model_name || "Wall")} (${trace.source_revision != null ? `r${trace.source_revision}` : "baseline"})</b></div>
+      <div class="insp-kv"><span>Source revision</span><b>${esc(trace.model_name || "Wall")} (${trace.source_revision != null ? `r${trace.source_revision}` : trace.source_kind === "import" ? "no study revision" : "baseline"})</b></div>
       <div class="insp-kv"><span>Explicit references sent</span><b>${
         (trace.attached_objects || []).length
           ? esc(trace.attached_objects.map((r) => r.name || r.id).join(", "))
@@ -178,6 +178,7 @@ function renderOverviewTab(state, trace) {
           ? `<div class="insp-banner">${esc(trace.limit_notice)}</div>`
           : ""
       }
+      ${renderRepeatGuard(trace.repeat_guard)}
     `
     : '<p class="sub">No live question recorded in this conversation yet.</p>';
 
@@ -1206,7 +1207,7 @@ function renderProfilesTab(state) {
             </label>
           </div>
           <div class="insp-pair">
-            <label>Repeated identical failure pause (1–20)
+            <label>Stop after the same failed request in N consecutive model calls (1–20)
               <input type="number" name="repeated_failure_guard" min="1" max="20" value="${esc(String(draft.repeated_failure_guard ?? 3))}" required ${busy ? "disabled" : ""}>
             </label>
             <label>Known context capacity (optional tokens)
@@ -1301,6 +1302,36 @@ export function renderTraceExecution(container, { trace, conversationId }) {
   container.innerHTML = `<div class="insp-body">${renderExecutionTab(state, trace)}</div>`;
   restoreExecutionDom(container, "Execution", false);
   restoreFocus(container, focusDesc);
+}
+
+/** 2C.2A: calculations and inspections are separate kinds of evidence. */
+export function renderEvidenceCounts(trace) {
+  if (!trace) return "Not recorded";
+  let calcs = 0;
+  let insps = 0;
+  for (const inv of trace.invocations || []) {
+    for (const att of inv.tool_attempts || []) {
+      if (att.calculation_id) calcs += 1;
+      if (att.inspection_id) insps += 1;
+    }
+  }
+  if (!calcs && !insps) return trace.evidence_generated === undefined ? "Not recorded" : "None in this question";
+  const parts = [];
+  if (calcs) parts.push(`${calcs} calculation${calcs === 1 ? "" : "s"}`);
+  if (insps) parts.push(`${insps} inspection${insps === 1 ? "" : "s"}`);
+  return esc(parts.join(" · "));
+}
+
+/** 2C.2A: the specific repeated-failure stop, with rounds and what was not sent. */
+export function renderRepeatGuard(g) {
+  if (!g || !Array.isArray(g.signatures)) return "";
+  const rows = g.signatures
+    .map(
+      (s) => `<li><b>${esc(s.tool)}</b>${s.target ? ` · ${esc(s.target)}` : ""} · ${esc(s.failure_category)} in model calls ${s.rounds.map((n) => `#${Number(n)}`).join(", ")} (attempts ${s.attempt_indexes.map((n) => `#${Number(n)}`).join(", ")})</li>`,
+    )
+    .join("");
+  const unsent = (g.unsent_feedback_attempt_indexes || []).map((n) => `#${Number(n)}`).join(", ");
+  return `<div class="insp-banner warn" data-testid="repeat-guard"><b>Repeated-failure guard</b> stopped after ${Number(g.observed_count)} consecutive model calls (threshold ${Number(g.threshold)}).<ul>${rows}</ul>${unsent ? `Results of attempts ${unsent} were recorded but not sent to the model.` : ""} No automatic retry was made.</div>`;
 }
 
 export function renderAgentInspector(container, state) {

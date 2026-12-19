@@ -61,10 +61,119 @@ _SECRET_PATTERNS = (
     re.compile(r"(?i)bearer\s+[A-Za-z0-9._\-]{8,}"),
 )
 
+# Historical display order of the wall tools' arguments (kept so sample records are
+# unchanged). Which arguments exist always comes from the frozen catalog (2C.2A).
 _ALLOWLIST_ARGS: dict[str, tuple[str, ...]] = {
     "inspect_wall": ("object_id",),
     "compare_joint": ("joint_id", "h_W_m2K", "basis_note"),
 }
+_SAFE_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,40}$")
+INVALID_VALUE = "<value outside the tool schema; not shown>"
+NON_SCALAR_VALUE = "<non-scalar value; not shown>"
+
+ArgRules = dict[str, dict[str, dict[str, Any]]]
+
+
+def arg_rules_from_schemas(tool_schemas: list[dict[str, Any]] | None) -> ArgRules:
+    """Derive per-tool argument rules (name -> property schema) from wire schemas.
+
+    The rules come from the exact frozen catalog sent with the question, so diagnostics
+    and the tools can never disagree about which arguments exist. Order follows the
+    schema, except that the two historical wall tools keep their recorded display order.
+    """
+    rules: ArgRules = {}
+    for item in tool_schemas or []:
+        fn = item.get("function") if isinstance(item, dict) else None
+        if not isinstance(fn, dict) or not isinstance(fn.get("name"), str):
+            continue
+        props = (fn.get("parameters") or {}).get("properties") or {}
+        if not isinstance(props, dict):
+            props = {}
+        legacy = _ALLOWLIST_ARGS.get(fn["name"])
+        order = list(legacy) if legacy and set(legacy) == set(props) else list(props)
+        rules[fn["name"]] = {k: dict(props[k]) for k in order}
+    return rules
+
+
+_WALL_RULES: ArgRules = {
+    name: {k: {} for k in keys} for name, keys in _ALLOWLIST_ARGS.items()
+}
+
+
+def safe_key_name(key: Any) -> str:
+    """Return an unsupported argument key for display only if it is a plain identifier."""
+    k = str(key)
+    return k if _SAFE_KEY_RE.match(k) else "<unprintable key>"
+
+
+def safe_arg_value(val: Any, prop: dict[str, Any], *, api_key: str | None = None) -> Any:
+    """Render one recognized argument value for diagnostics, never echoing invalid input.
+
+    Values outside a declared enum and non-scalar values are replaced by a marker.
+    Scalars are redacted and bounded; opaque cursors are shown as bounded text and are
+    never decoded.
+    """
+    if isinstance(val, (dict, list, tuple)):
+        return NON_SCALAR_VALUE
+    enum = prop.get("enum") if isinstance(prop, dict) else None
+    if isinstance(enum, list) and val not in enum:
+        return INVALID_VALUE
+    ptype = prop.get("type") if isinstance(prop, dict) else None
+    if isinstance(val, str) and ptype in ("number", "integer", "boolean"):
+        return INVALID_VALUE  # free text in a field that accepts no text
+    return _sanitize_scalar(val, api_key=api_key)
+
+
+def _string_leaves(val: Any) -> list[str]:
+    if isinstance(val, str):
+        return [val]
+    if isinstance(val, dict):
+        return [s for k, v in val.items() for s in (*_string_leaves(str(k)), *_string_leaves(v))]
+    if isinstance(val, (list, tuple)):
+        return [s for v in val for s in _string_leaves(v)]
+    return []
+
+
+def invalid_fragments(tool_name: str, raw_arguments: Any, arg_rules: ArgRules | None) -> list[str]:
+    """Text forms of argument values that diagnostics must never show (in memory only).
+
+    Covers values of unsupported keys and recognized values outside the schema, so an
+    executor's error text or a target label cannot echo them into records or exports.
+    """
+    if not isinstance(raw_arguments, dict):
+        return []
+    rules = _WALL_RULES if arg_rules is None else arg_rules
+    allowed = rules.get(tool_name, {})
+    bad: list[Any] = []
+    for k, v in raw_arguments.items():
+        if k not in allowed:
+            bad.append(v)
+        elif safe_arg_value(v, allowed[k]) in (INVALID_VALUE, NON_SCALAR_VALUE):
+            bad.append(v)
+    # Only text can carry free-form content; numbers and booleans are shown as values.
+    frags = {leaf for v in bad for leaf in _string_leaves(v) if len(leaf) >= 3}
+    for leaf in list(frags):
+        frags.add(json.dumps(leaf, ensure_ascii=False)[1:-1])  # escaped form inside JSON
+    return sorted(frags, key=len, reverse=True)
+
+
+def _scrub_obj(obj: Any, fragments: list[str]) -> Any:
+    if isinstance(obj, str):
+        return scrub_fragments(obj, fragments)
+    if isinstance(obj, dict):
+        return {scrub_fragments(str(k), fragments): _scrub_obj(v, fragments)
+                for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_scrub_obj(v, fragments) for v in obj]
+    return obj
+
+
+def scrub_fragments(text: str, fragments: list[str]) -> str:
+    out = text
+    for f in fragments:
+        if f in out:
+            out = out.replace(f, "<invalid value>")
+    return out
 
 
 def redact_text(text: str, api_key: str | None = None) -> str:
@@ -161,14 +270,19 @@ def _format_sanitized_tool_call_preview(
     raw_arguments_str: str,
     *,
     api_key: str | None = None,
+    arg_rules: ArgRules | None = None,
 ) -> str:
-    """Format a safe tool-call preview using the exact same allowlist as tool attempts (WB-16).
+    """Format a safe tool-call preview using the exact same rules as tool attempts (WB-16).
 
     Unsupported argument keys are listed by name only (values are NEVER included).
     Malformed JSON or unknown tools emit structural placeholders without raw text.
     """
-    clean_name = redact_text(tool_name, api_key=api_key)[:60] or "unknown_tool"
-    allowed = _ALLOWLIST_ARGS.get(tool_name)
+    rules = _WALL_RULES if arg_rules is None else arg_rules
+    clean_name = (
+        safe_key_name(tool_name) if tool_name in rules
+        else redact_text(tool_name, api_key=api_key)[:60]
+    ) or "unknown_tool"
+    allowed = rules.get(tool_name)
     if allowed is None:
         return f"{clean_name}(<unsupported tool; arguments omitted>)"
     try:
@@ -178,11 +292,11 @@ def _format_sanitized_tool_call_preview(
     if not isinstance(parsed, dict):
         return f"{clean_name}(<non-object arguments omitted>)"
     parts: list[str] = []
-    for k in allowed:
+    for k, prop in allowed.items():
         if k in parsed:
-            val = _sanitize_scalar(parsed[k], api_key=api_key)
+            val = safe_arg_value(parsed[k], prop, api_key=api_key)
             parts.append(f"{k}={json.dumps(val, ensure_ascii=False)}")
-    unknown = [str(k)[:60] for k in sorted(parsed.keys()) if k not in allowed]
+    unknown = [safe_key_name(k) for k in sorted(map(str, parsed.keys())) if k not in allowed]
     if unknown:
         parts.append(f"unsupported_keys={unknown!r}")
     return f"{clean_name}({', '.join(parts)})"
@@ -229,6 +343,24 @@ def estimate_input_context(
         list(attached_objects)
         if attached_objects is not None
         else ([attached_object] if attached_object else [])
+    )
+    arg_rules = arg_rules_from_schemas(tool_schemas)
+    tool_names = list(arg_rules)
+    if len(tool_names) > 1:
+        names_text = ", ".join(tool_names[:-1]) + " and " + tool_names[-1]
+    else:
+        names_text = tool_names[0] if tool_names else "no tools"
+    is_wall = set(tool_names) <= set(_ALLOWLIST_ARGS) and bool(tool_names)
+    sys_desc = (
+        "Read-only wall assistant rules and scope guidance (hidden prompt text omitted)."
+        if is_wall
+        else "Read-only inspection assistant rules and scope guidance "
+        "(prompt text omitted; see its version and fingerprint)."
+    )
+    eng_desc = (
+        "Active sample wall header and source revision supplied with this question."
+        if is_wall
+        else "Loaded source identity line (kind, revision, snapshot) supplied with this question."
     )
     sys_bytes = _utf8_len(system_prompt_text)
     tools_bytes = _json_utf8_len(tool_schemas)
@@ -284,6 +416,7 @@ def estimate_input_context(
     # are counted ONLY as aggregate byte size under Other / overhead and never serialized here.
     asst_bytes = 0
     opaque_bytes = 0
+    invalid_call_fragments: dict[str, list[str]] = {}
     asst_preview_lines: list[str] = []
     for am in intermediate_assistant_messages:
         c = am.get("content")
@@ -316,11 +449,19 @@ def estimate_input_context(
             for k_extra, v_extra in tc.items():
                 if k_extra not in ("id", "type", "function") and v_extra is not None:
                     opaque_bytes += _json_utf8_len({k_extra: v_extra})
+            try:
+                parsed_args = json.loads(pub_tc["function"]["arguments"] or "{}")
+            except Exception:  # noqa: BLE001
+                parsed_args = None
+            frags = invalid_fragments(pub_tc["function"]["name"], parsed_args, arg_rules)
+            if frags:
+                invalid_call_fragments[pub_tc["id"]] = frags
             asst_preview_lines.append(
                 _format_sanitized_tool_call_preview(
                     pub_tc["function"]["name"],
                     pub_tc["function"]["arguments"],
                     api_key=api_key,
+                    arg_rules=arg_rules,
                 )
             )
 
@@ -330,7 +471,9 @@ def estimate_input_context(
         tcontent = str(tm.get("content") or "")
         tool_res_bytes += _utf8_len(tcontent)
         tid = str(tm.get("tool_call_id") or "")
-        tool_res_lines.append(f"[{tid}] {tcontent[:260]}")
+        frags = invalid_call_fragments.get(tid)
+        shown = scrub_fragments(tcontent, frags) if frags else tcontent
+        tool_res_lines.append(f"[{tid}] {shown[:260]}")
 
     # Visible JSON message framing (roles, keys, delimiters) + aggregate opaque continuation bytes
     msg_count = (
@@ -359,7 +502,7 @@ def estimate_input_context(
             "system_instructions",
             "System instructions",
             sys_bytes,
-            "Read-only wall assistant rules and scope guidance (hidden prompt text omitted).",
+            sys_desc,
             None,
             True,
         ),
@@ -367,7 +510,7 @@ def estimate_input_context(
             "tool_definitions",
             "Tool definitions",
             tools_bytes,
-            "Names, descriptions, and schemas for inspect_wall and compare_joint.",
+            f"Names, descriptions, and schemas for {names_text}.",
             _summarize_tool_schemas_preview(tool_schemas),
             False,
         ),
@@ -375,7 +518,7 @@ def estimate_input_context(
             "engineering_context",
             "Engineering context",
             eng_bytes,
-            "Active sample wall header and source revision supplied with this question.",
+            eng_desc,
             engineering_header,
             False,
         ),
@@ -516,9 +659,21 @@ def build_sanitized_tool_attempt(
     tool_result: dict[str, Any],
     calculation_id: str | None,
     api_key: str | None = None,
+    arg_rules: ArgRules | None = None,
 ) -> dict[str, Any]:
-    """Build a bounded, sanitized B3 tool-attempt record at execution time."""
-    allowed_keys = _ALLOWLIST_ARGS.get(tool_name, ())
+    """Build a bounded, sanitized B3 tool-attempt record at execution time.
+
+    ``arg_rules`` comes from the frozen catalog of the question (2C.2A); without it the
+    historical wall rules apply. Recognized values outside the schema are replaced by a
+    marker, and unsupported keys are listed by safe name only.
+    """
+    rules = _WALL_RULES if arg_rules is None else arg_rules
+    allowed = rules.get(tool_name, {})
+    frags = invalid_fragments(tool_name, raw_arguments, arg_rules)
+    if frags:
+        target_desc = scrub_fragments(target_desc, frags)
+        summary = scrub_fragments(summary, frags)
+        tool_result = _scrub_obj(tool_result, frags)
     submitted: dict[str, Any] = {}
     omitted_args: list[str] = []
     unknown_keys: list[str] = []
@@ -527,14 +682,14 @@ def build_sanitized_tool_attempt(
     if parse_error:
         args_note = redact_text(parse_error, api_key=api_key)
     elif isinstance(raw_arguments, dict):
-        for k in allowed_keys:
+        for k, prop in allowed.items():
             if k in raw_arguments:
-                submitted[k] = _sanitize_scalar(raw_arguments[k], api_key=api_key)
+                submitted[k] = safe_arg_value(raw_arguments[k], prop, api_key=api_key)
             else:
                 omitted_args.append(k)
-        for k in sorted(raw_arguments.keys()):
-            if k not in allowed_keys:
-                unknown_keys.append(str(k)[:60])
+        for k in sorted(map(str, raw_arguments.keys())):
+            if k not in allowed:
+                unknown_keys.append(safe_key_name(k))
     else:
         args_note = "Arguments were not a JSON object."
 
@@ -592,6 +747,8 @@ def build_sanitized_tool_attempt(
                 f"Joint temperature drop: {base.get('dT_joint_K', 0):.2f} K · "
                 f"Total R: {base.get('R_total_K_W', 0):.3f} K/W"
             )
+    elif summary:
+        result_lines.append(redact_text(summary, api_key=api_key))
 
     result_json_preview, result_truncated = _sanitize_json_bounded(
         tool_result, api_key=api_key, max_bytes=MAX_PREVIEW_BYTES
@@ -630,6 +787,9 @@ def link_rejections_and_recoveries(attempts: list[dict[str, Any]]) -> None:
     claimed_recoveries: set[int] = set()
     for att in attempts:
         if att.get("status") != "rejected":
+            continue
+        if "outcome" in att:  # structured outcomes (inspection-family tools, 2C.2A)
+            _link_by_target(att, attempts, claimed_recoveries)
             continue
         idx = int(att["attempt_index"])
         inv_idx = int(att.get("invocation_index") or 0)
@@ -777,6 +937,94 @@ def link_rejections_and_recoveries(attempts: list[dict[str, Any]]) -> None:
                     f"(attempt #{cand_idx}); causality is not assumed."
                 ),
             }
+
+
+_SELECTOR_KEYS = ("object_id", "name", "kind")
+
+
+def _target_of(att: dict[str, Any]) -> dict[str, Any]:
+    args = att.get("submitted_args") or {}
+    return {k: args[k] for k in _SELECTOR_KEYS if k in args}
+
+
+def _link_by_target(
+    att: dict[str, Any], attempts: list[dict[str, Any]], claimed: set[int]
+) -> None:
+    """Recovery attribution for catalog tools other than the wall tools (2C.2A).
+
+    A rejection is only labeled ``corrected`` when a valid call in a strictly later model
+    call (the first opportunity after the rejection was delivered) demonstrably resolves
+    the same target: it chose one of the returned candidates or suggestions, or it
+    repeated the same exact selector with changed arguments. A later success on another
+    target or operation is never attributed; same-call siblings are never corrections.
+    """
+    inv_idx = int(att.get("invocation_index") or 0)
+    tool = att["tool"]
+    target = _target_of(att)
+    offered = set(att.get("candidate_ids") or []) | set(att.get("suggestion_ids") or [])
+    later = [
+        b for b in attempts
+        if int(b.get("invocation_index") or 0) > inv_idx and b.get("status") == "ok"
+        and int(b["attempt_index"]) not in claimed
+    ]
+    for b in later:
+        resolved = (b.get("resolution") or {}).get("object_id")
+        how: str | None = None
+        if resolved and resolved in offered:
+            how = "chose a returned candidate"
+        elif (
+            b.get("tool") == tool and target and _target_of(b) == target
+            and (b.get("submitted_args") or {}) != (att.get("submitted_args") or {})
+        ):
+            how = "same target with revised arguments"
+        elif (
+            b.get("tool") == tool and target and _target_of(b) == target
+            and att.get("unknown_keys") and not b.get("unknown_keys")
+        ):
+            how = "removed unsupported argument(s)"
+        if how is None:
+            continue
+        b_idx = int(b["attempt_index"])
+        b_inv = int(b.get("invocation_index") or 0)
+        claimed.add(b_idx)
+        att["recovery"] = {
+            "status": "corrected",
+            "by_attempt_index": b_idx,
+            "by_invocation_index": b_inv,
+            "basis": "target",
+            "summary": (
+                f"Followed in model call #{b_inv} by valid call #{b_idx} on the same target "
+                f"({how}), after this rejection was returned in model call #{inv_idx + 1}."
+            ),
+        }
+        return
+    same_tool_later = [b for b in later if b.get("tool") == tool]
+    if same_tool_later and not target:
+        b = same_tool_later[0]
+        b_idx = int(b["attempt_index"])
+        b_inv = int(b.get("invocation_index") or 0)
+        att["recovery"] = {
+            "status": "later_succeeded",
+            "by_attempt_index": b_idx,
+            "by_invocation_index": b_inv,
+            "basis": "chronology",
+            "summary": (
+                f"Later model call #{b_inv} succeeded on {tool} (attempt #{b_idx}); "
+                "causality is not assumed."
+            ),
+        }
+        return
+    att["recovery"] = {
+        "status": "unresolved",
+        "by_attempt_index": None,
+        "by_invocation_index": None,
+        "basis": "target",
+        "summary": (
+            "Unresolved: no later model call in this question resolved this target."
+            if target else
+            f"Unresolved: no later model call succeeded on {tool} in this question."
+        ),
+    }
 
 
 def summarize_question_trace(

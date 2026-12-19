@@ -13,6 +13,7 @@ from __future__ import annotations
 import gzip
 import json
 import os
+import re
 from pathlib import Path
 
 import pytest
@@ -53,6 +54,37 @@ def _diff_path(a: object, b: object, path: str = "") -> str | None:
     return None if a == b else f"{path}: {str(a)[:160]!r} != {str(b)[:160]!r}"
 
 
+# Intended 2C.2A deviations from the pre-refactor golden (documented in
+# docs/workbench-2c2a-guide.md, "Model-facing and record changes"). None of them changes
+# an outbound request: the guard and limit wording is app-side text, and repeat_guard is
+# an additive record. Every other path must still match exactly.
+INTENDED_2C2A = (
+    (re.compile(r"(error|limit_notice|text|truncation_notice)$"),
+     "repeated-failure guard, model-call limit and truncation notices state what was "
+     "recorded instead of a blanket 'completed calculations were preserved'"),
+    (re.compile(r"/repeat_guard$"), "additive workbench-repeat-guard/1 record"),
+)
+
+
+def _all_diffs(a: object, b: object, path: str = "") -> list[str]:
+    if type(a) is not type(b):
+        return [path]
+    if isinstance(a, dict):
+        out: list[str] = []
+        for k in sorted(set(a) | set(b)):
+            if k not in a or k not in b:
+                out.append(f"{path}/{k}")
+            else:
+                out.extend(_all_diffs(a[k], b[k], f"{path}/{k}"))
+        return out
+    if isinstance(a, list):
+        if len(a) != len(b):
+            return [path]
+        return [d for i, (x, y) in enumerate(zip(a, b, strict=True))
+                for d in _all_diffs(x, y, f"{path}[{i}]")]
+    return [] if a == b else [path]
+
+
 def test_ask_parity_against_pre_refactor_golden(tmp_path: Path) -> None:
     current = run_all(tmp_path)
     if os.environ.get("THERMALFEA_REGEN_PARITY") == "1":
@@ -61,9 +93,16 @@ def test_ask_parity_against_pre_refactor_golden(tmp_path: Path) -> None:
         pytest.skip("golden regenerated")
     golden = _golden()
     assert set(golden) == set(SCENARIOS)
+    seen: set[str] = set()
     for name in SCENARIOS:
-        diff = _diff_path(golden[name], current[name], name)
+        # Outbound requests (wire input, tools, history) are compared with no exception.
+        diff = _diff_path(golden[name].get("wire"), current[name].get("wire"), name + "/wire")
         assert diff is None, diff
+        for d in _all_diffs(golden[name], current[name], name):
+            reason = next((r for pat, r in INTENDED_2C2A if pat.search(d)), None)
+            assert reason is not None, f"unintended difference at {d}"
+            seen.add(reason)
+    assert len(seen) == len(INTENDED_2C2A), "an intended deviation is no longer observed"
 
 
 def test_golden_numbers_are_the_engineering_baseline() -> None:

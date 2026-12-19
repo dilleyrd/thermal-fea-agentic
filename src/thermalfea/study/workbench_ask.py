@@ -35,6 +35,7 @@ from .workbench_intent import classify_completed_reply, not_evaluated_intent, pa
 from .workbench_profiles import classify_model_identity
 from .workbench_source import SourceContext
 from .workbench_trace import (
+    arg_rules_from_schemas,
     build_sanitized_tool_attempt,
     estimate_input_context,
     link_rejections_and_recoveries,
@@ -59,6 +60,7 @@ def _build_truncation_notice(
     reasoning_tokens: int | None,
     non_reasoning_tokens: int | None,
     reasoning_effort: str | None,
+    evidence_note: str = "Completed calculations were preserved.",
 ) -> str:
     """Build an actionable diagnostic explanation when ``finish_reason == 'length'``."""
     if completion_tokens is not None:
@@ -91,8 +93,7 @@ def _build_truncation_notice(
         f"Response truncated (finish_reason=length): {used_part}{reason_part}. "
         f"Increase max output tokens (THERMALFEA_OPENROUTER_MAX_OUTPUT_TOKENS or Agent "
         f"Inspector profile){effort_hint} (THERMALFEA_OPENROUTER_REASONING_EFFORT) for "
-        "longer explanations; completed calculations were preserved and no automatic "
-        "retry was attempted."
+        f"longer explanations. {evidence_note} No automatic retry was attempted."
     )
 
 
@@ -189,8 +190,11 @@ class AskRun:
         self.provider_calls_used = 0
         self.actual_model: str | None = None
         self.last_identity_status = "unreported"
-        self.last_failure_sig: str | None = None
-        self.consecutive_same_failures = 0
+        self._arg_rules = arg_rules_from_schemas(source.catalog.wire_schemas)
+        # Repeated-failure guard (2C.2A): in-memory comparison keys, never persisted.
+        self._batch_failures: dict[str, dict[str, Any]] = {}
+        self._streaks: dict[str, dict[str, Any]] = {}
+        self.guard_record: dict[str, Any] | None = None
         # Imported sources (2C.1): data categories queued for the next admitted send.
         self._pending_share: dict[str, int] = {}
         self._pending_ids: set[str] = set()
@@ -477,7 +481,7 @@ class AskRun:
             if exc.code == "provider_rate_limited"
             else (400 if exc.code == "context_overflow" else 502)
         )
-        status_val = "partial" if qrec.calculations else "error"
+        status_val = "partial" if self._has_evidence() else "error"
         return self.finalize(
             http_code,
             status_val=status_val,
@@ -500,7 +504,7 @@ class AskRun:
         with self._lock:
             self.qrec.emit("sharing_blocked", elapsed_ms=self._ms(), invocation_index=inv_idx,
                            payload={"error_code": code, "note": "No provider call was made."})
-        status_val = "partial" if self.qrec.calculations else "error"
+        status_val = "partial" if self._has_evidence() else "error"
         return self.finalize(
             403,
             status_val=status_val,
@@ -725,9 +729,9 @@ class AskRun:
                         "actual_model": self.actual_model,
                     },
                 )
-            status_val = "partial" if qrec.calculations else "error"
+            status_val = "partial" if self._has_evidence() else "error"
             return self.finalize(
-                200 if qrec.calculations else 502,
+                200 if self._has_evidence() else 502,
                 status_val=status_val,
                 termination_val="model_mismatch",
                 terminal_event_type="question_failed",
@@ -820,6 +824,7 @@ class AskRun:
                 reasoning_tokens=u["rt"],
                 non_reasoning_tokens=u["nrt"],
                 reasoning_effort=self.reasoning_effort,
+                evidence_note=self._evidence_note(),
             )
             return self.finalize(
                 200,
@@ -891,13 +896,16 @@ class AskRun:
         """Execute requested tools through the frozen catalog; ``None`` continues the loop."""
         self.turn_messages.append(turn.assistant_message)
         self.inter_asst_msgs.append(turn.assistant_message)
+        self._batch_failures = {}
         for tc in turn.tool_calls:
             if self.cancel_ev.is_set():
                 break
             done = self._dispatch_one(tc, inv_idx)
             if done is not None:
                 return done
-        return None
+        if self.cancel_ev.is_set():
+            return None  # Stop has priority; the loop finalizes as stopped
+        return self._evaluate_repeat_guard(inv_idx)
 
     def _send_tool_message(self, call_id: str, payload: dict[str, Any]) -> None:
         tool_wire_msg = {
@@ -943,6 +951,7 @@ class AskRun:
                 tool_result=err_payload,
                 calculation_id=None,
                 api_key=self.api_key,
+                arg_rules=self._arg_rules,
             )
             with self._lock:
                 qrec.attempts.append(skipped_attempt)
@@ -1033,12 +1042,19 @@ class AskRun:
             tool_result=tool_result,
             calculation_id=calc_id,
             api_key=self.api_key,
+            arg_rules=self._arg_rules,
         )
         if inspection is not None and ok:
             att_record["inspection_id"] = inspection["inspection_id"]
             att_record["resolution"] = copy.deepcopy(inspection.get("resolution"))
         elif not ok and isinstance(tool_result.get("outcome"), str):
             att_record["outcome"] = tool_result["outcome"]
+            for key, src_key in (("candidate_ids", "candidates"),
+                                 ("suggestion_ids", "suggestions")):
+                items = tool_result.get(src_key)
+                if isinstance(items, list):
+                    att_record[key] = [str(x["id"]) for x in items
+                                       if isinstance(x, dict) and "id" in x]
         with self._lock:
             qrec.attempts.append(att_record)
             act = {
@@ -1046,8 +1062,8 @@ class AskRun:
                 "invocation_index": inv_idx,
                 "attempt_index": att_idx,
                 "tool": tc.name,
-                "description": summary,
-                "target": target_desc,
+                "description": att_record["summary"],
+                "target": att_record["target"],
                 "ok": ok,
                 "outcome": "ok" if ok else "rejected",
                 "elapsed_ms": t_tool_ms,
@@ -1068,9 +1084,8 @@ class AskRun:
                     call_id=tc.call_id,
                     payload={
                         "tool": tc.name,
-                        "error": redact_text(
-                            str(tool_result.get("error") or summary), api_key=self.api_key
-                        ),
+                        "error": att_record["result_lines"][0].removeprefix(
+                            "Validation error: ") if att_record["result_lines"] else "",
                         "unknown_keys": att_record["unknown_keys"],
                         "elapsed_ms": t_tool_ms,
                         **(
@@ -1086,7 +1101,9 @@ class AskRun:
             self._queue_share(f"tool_result:{tc.name}")
             if inspection is not None and ok:
                 self._pending_ids.update(str(i) for i in inspection.get("matched_ids", []))
-        return self._repeated_failure_guard(tc, ok, att_record, tool_result)
+        if not ok:
+            self._note_failure(tc, att_record, tool_result)
+        return None
 
     def _record_success(
         self,
@@ -1171,51 +1188,141 @@ class AskRun:
                 },
             )
 
-    def _repeated_failure_guard(
-        self, tc: Any, ok: bool, att_record: dict[str, Any], tool_result: dict[str, Any]
-    ) -> Result | None:
-        """Repeated-identical-failure guard (C11)."""
-        qrec = self.qrec
-        if ok:
-            self.last_failure_sig = None
-            self.consecutive_same_failures = 0
-            return None
-        fail_sig = canonical({
-            "tool": tc.name,
-            "args": att_record["submitted_args"],
-            "unknown": att_record["unknown_keys"],
-            "err": str(tool_result.get("error") or ""),
-        })
-        if fail_sig == self.last_failure_sig:
-            self.consecutive_same_failures += 1
+    @staticmethod
+    def _comparison_key(tc: Any, tool_result: dict[str, Any]) -> str:
+        """In-memory equality key for one failed decision (never stored or displayed).
+
+        Built before any presentation sanitization from the tool name, the complete typed
+        arguments (sorted keys, case and types preserved) and a stable failure category.
+        Call IDs, timing, error prose and display abbreviations are not part of it.
+        Unparseable arguments compare by their exact raw text, in memory only.
+        """
+        if isinstance(tool_result.get("outcome"), str):
+            category = tool_result["outcome"]
+        elif tc.parse_error:
+            category = "unparseable_arguments"
         else:
-            self.last_failure_sig = fail_sig
-            self.consecutive_same_failures = 1
-        if self.consecutive_same_failures < self.repeat_guard:
+            category = "rejected"
+        if tc.parse_error or not isinstance(tc.arguments, dict):
+            args_key: Any = ["raw", str(getattr(tc, "raw_arguments", ""))]
+        else:
+            try:
+                args_key = ["typed", canonical(tc.arguments)]
+            except Exception:  # noqa: BLE001 (non-finite or odd values: compare raw text)
+                args_key = ["raw", str(getattr(tc, "raw_arguments", ""))]
+        return json.dumps([str(tc.name), args_key, category], ensure_ascii=False)
+
+    def _note_failure(
+        self, tc: Any, att_record: dict[str, Any], tool_result: dict[str, Any]
+    ) -> None:
+        """Group this batch's failed attempts by comparison key (identical siblings share)."""
+        key = self._comparison_key(tc, tool_result)
+        entry = self._batch_failures.setdefault(key, {
+            "tool": att_record["tool"],
+            "target": att_record.get("target") or "",
+            "failure_category": (
+                tool_result["outcome"] if isinstance(tool_result.get("outcome"), str)
+                else ("unparseable_arguments" if tc.parse_error else "rejected")
+            ),
+            "attempt_indexes": [],
+        })
+        entry["attempt_indexes"].append(att_record["attempt_index"])
+
+    def _has_evidence(self) -> bool:
+        return bool(self.qrec.calculations or self.qrec.inspections)
+
+    def _evidence_note(self) -> str:
+        """Plain statement of what this question recorded (replaces a blanket notice)."""
+        n_calc, n_insp = len(self.qrec.calculations), len(self.qrec.inspections)
+        parts = []
+        if n_calc:
+            parts.append(f"{n_calc} calculation{'s' if n_calc != 1 else ''}")
+        if n_insp:
+            parts.append(f"{n_insp} inspection{'s' if n_insp != 1 else ''}")
+        if not parts:
+            return "No calculations or inspections were recorded for this question."
+        verb = "were" if (n_calc + n_insp) > 1 else "was"
+        return f"{' and '.join(parts)} from this question {verb} kept."
+
+    def _evaluate_repeat_guard(self, inv_idx: int) -> Result | None:
+        """Repeated-failure guard over model decisions (2C.2A; replaces the C11 rule).
+
+        Each provider invocation is one decision. A failed request signature counts at most
+        once per decision, and only continues a streak when the same signature also failed
+        in the immediately preceding decision, whose rejection was delivered in this
+        decision's request. A signature absent from a decision resets. Signatures are
+        independent, so sibling successes cannot mask a recurring failure and distinct
+        targets never combine. Evaluated after the admitted batch has been accounted.
+        """
+        new_streaks: dict[str, dict[str, Any]] = {}
+        for key, entry in self._batch_failures.items():
+            prev = self._streaks.get(key)
+            if prev is not None and prev["last_invocation"] == inv_idx - 1:
+                streak = {**prev, "count": prev["count"] + 1,
+                          "rounds": prev["rounds"] + [inv_idx],
+                          "attempt_indexes": prev["attempt_indexes"] + entry["attempt_indexes"]}
+            else:
+                streak = {**entry, "count": 1, "rounds": [inv_idx],
+                          "attempt_indexes": list(entry["attempt_indexes"])}
+            streak["last_invocation"] = inv_idx
+            new_streaks[key] = streak
+        self._streaks = new_streaks
+        self._batch_failures = {}
+        tripped = [s for s in new_streaks.values() if s["count"] >= self.repeat_guard]
+        if not tripped:
             return None
+        qrec = self.qrec
+        unsent = [a["attempt_index"] for a in qrec.attempts
+                  if int(a.get("invocation_index") or 0) == inv_idx]
+        first = tripped[0]
+        record = {
+            "schema": "workbench-repeat-guard/1",
+            "threshold": self.repeat_guard,
+            "observed_count": first["count"],
+            "reason": "same_request_failed_in_consecutive_model_calls",
+            "signatures": [
+                {"tool": s["tool"], "target": s["target"],
+                 "failure_category": s["failure_category"], "observed_count": s["count"],
+                 "rounds": s["rounds"], "attempt_indexes": s["attempt_indexes"]}
+                for s in tripped
+            ],
+            "unsent_feedback_attempt_indexes": unsent,
+            "unsent_feedback_note": (
+                "The results of the final model call's tool requests were recorded but not "
+                "sent to the model, because the guard stopped before another model call."
+            ),
+        }
+        self.guard_record = record
+        rounds = ", ".join(f"#{r}" for r in first["rounds"])
+        target = f" ({first['target']})" if first["target"] else ""
+        cat = ("" if first["failure_category"] == "rejected"
+               else f" ({first['failure_category']})")
         guard_note = (
-            f"Stopped by repeated-identical-failure guard after "
-            f"{self.consecutive_same_failures} identical failures on {tc.name!r}. "
-            "Completed calculations were preserved; adjust your question or "
-            "profile settings before retrying."
+            f"Stopped by the repeated-failure guard: the same {first['tool']} request"
+            f"{target} was rejected{cat} in {first['count']} "
+            f"consecutive model calls ({rounds}); the threshold is {self.repeat_guard}. "
+            "The model received the earlier rejections; the last results were not sent. "
+            f"{self._evidence_note()} No automatic retry was made."
         )
-        status_val = "partial" if qrec.calculations else "error"
+        has_ev = self._has_evidence()
+        status_val = "partial" if has_ev else "error"
         return self.finalize(
             200,
             status_val=status_val,
             termination_val="repeated_failure_guard",
-            terminal_event_type="question_partial" if qrec.calculations else "question_failed",
+            terminal_event_type="question_partial" if has_ev else "question_failed",
             err_msg=guard_note,
             incomplete_val=True,
             limit_note=guard_note,
             payload_body={
-                "ok": bool(qrec.calculations),
+                "ok": has_ev,
                 "status": status_val,
                 "termination": "repeated_failure_guard",
                 "error_code": "repeated_failure_guard",
                 "error": guard_note,
                 "limit_notice": guard_note,
                 "text": guard_note,
+                "repeat_guard": copy.deepcopy(record),
                 **self._calc_fields(),
             },
         )
@@ -1227,10 +1334,10 @@ class AskRun:
         limit_note = (
             f"Stopped at the per-question model-call limit "
             f"({self.provider_calls_used} of {self.max_provider_calls} model calls used). "
-            "Completed calculations were preserved. Ask a follow-up or adjust the active "
+            f"{self._evidence_note()} Ask a follow-up or adjust the active "
             "profile's model-call limit in Agent Inspector."
         )
-        if qrec.calculations:
+        if self._has_evidence():
             return self.finalize(
                 200,
                 status_val="partial",
@@ -1280,7 +1387,7 @@ class AskRun:
             "a control marker). No answer or clarification was recorded and nothing from "
             "this reply is reused as conversation history."
         )
-        has_calc = bool(self.qrec.calculations)
+        has_calc = self._has_evidence()
         status_val = "partial" if has_calc else "error"
         return self.finalize(
             200 if has_calc else 502,
@@ -1355,6 +1462,8 @@ class AskRun:
             }
             if qrec.inspections:
                 terminal_payload["inspections_count"] = len(qrec.inspections)
+            if self.guard_record is not None:
+                terminal_payload["repeat_guard"] = copy.deepcopy(self.guard_record)
             qrec.emit(
                 terminal_event_type,
                 elapsed_ms=self._ms(),
@@ -1382,6 +1491,13 @@ class AskRun:
                 events=copy.deepcopy(qrec.events),
             )
             trace.update(_intent_view(qrec))
+            if self.guard_record is not None:
+                trace["repeat_guard"] = copy.deepcopy(self.guard_record)
+            if self.source.kind == "import":
+                # 2C.2A: no wall labels on imported sources.
+                trace["source_kind"] = "import"
+                trace["model_name"] = str(self.source.identity.get("source_kind") or "import")
+                trace["source_revision"] = self.source.revision
             qrec.latest_trace = trace
             out = dict(payload_body)
             out.update(_intent_view(qrec))
