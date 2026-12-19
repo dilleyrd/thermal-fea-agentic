@@ -1,4 +1,4 @@
-﻿"""Offline acceptance checks for 2C.2A.1: Investigations on the loaded source (Checks 1-3).
+"""Offline acceptance checks for 2C.2A.1: Investigations on the loaded source (Checks 1-3).
 
 Everything runs against disposable copies, temporary stores and a recording transport. No
 key is checked and no network is used. The two owner question sets in ``golden/`` are test
@@ -307,7 +307,7 @@ def test_check1_missing_or_wrong_source_blocks_and_walls_still_work(
 # Check 2: manual parity (application fidelity, never model correctness)
 # ---------------------------------------------------------------------------
 
-WRONG = "The casing conductivity is 19.4 W/(mÂ·K)."
+WRONG = "The casing conductivity is 19.4 W/(m·K)."
 
 
 def _parity_script() -> list[Any]:
