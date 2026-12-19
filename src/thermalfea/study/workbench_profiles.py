@@ -58,7 +58,14 @@ _ALLOWED_SETTINGS_KEYS: frozenset[str] = frozenset({
     "repeated_failure_guard",
     "context_capacity_tokens",
     "advisory_cost_warning_usd",
+    # 2C.2A context controls (stored only when not default, so existing profiles keep
+    # their fingerprints and previous effective behaviour).
+    "object_directory",
+    "prior_tool_information",
 })
+VALID_OBJECT_DIRECTORY: tuple[str, ...] = ("off", "referenced", "all")
+VALID_PRIOR_TOOL_INFORMATION: tuple[str, ...] = (
+    "none", "calculation_summaries", "selected", "all_compatible")
 
 _FORBIDDEN_KEY_FRAGMENTS: tuple[str, ...] = (
     "api_key",
@@ -265,7 +272,18 @@ def validate_profile_settings(raw: Any) -> dict[str, Any]:
             )
         advisory_cost_warning_usd = round(wval, 6)
 
-    return {
+    directory = str(raw.get("object_directory", "off") or "off").strip().lower()
+    if directory not in VALID_OBJECT_DIRECTORY:
+        raise ProfileValidationError(
+            f"object_directory must be one of: {', '.join(VALID_OBJECT_DIRECTORY)}.")
+    prior = str(raw.get("prior_tool_information", "calculation_summaries")
+                or "calculation_summaries").strip().lower()
+    if prior not in VALID_PRIOR_TOOL_INFORMATION:
+        raise ProfileValidationError(
+            "prior_tool_information must be one of: "
+            f"{', '.join(VALID_PRIOR_TOOL_INFORMATION)}.")
+
+    out = {
         "gateway": gateway,
         "model": model,
         "reasoning_effort": reasoning_effort,
@@ -279,6 +297,12 @@ def validate_profile_settings(raw: Any) -> dict[str, Any]:
         "context_capacity_tokens": context_capacity_tokens,
         "advisory_cost_warning_usd": advisory_cost_warning_usd,
     }
+    # The legacy retain_prior_tool_payloads flag never maps onto these controls.
+    if directory != "off":
+        out["object_directory"] = directory
+    if prior != "calculation_summaries":
+        out["prior_tool_information"] = prior
+    return out
 
 
 RETAIN_TOOL_PAYLOADS_UNSUPPORTED_MESSAGE = (

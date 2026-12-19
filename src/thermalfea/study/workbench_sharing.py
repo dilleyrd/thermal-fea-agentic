@@ -23,6 +23,8 @@ REVIEW_TTL_S = 600.0
 TRANSMITTED_PER_SEND = (
     "Your question text, exactly as typed.",
     "Permitted conversation history (as set by the profile's history policy).",
+    "If enabled in the profile: an object directory (ID, kind and name only) and earlier "
+    "inspection results (see Context policy below).",
     "Explicit references you attach, as their permitted summaries.",
     "One identity line: source kind, study revision and snapshot ID (no file name, no path).",
     "Results of the four read-only tools the model requests during this conversation.",
@@ -87,6 +89,9 @@ class SharingGrant:
     renewals: list[dict[str, Any]] = field(default_factory=list)
     sent_categories: dict[str, int] = field(default_factory=dict)
     sent_object_ids: set[str] = field(default_factory=set)
+    #: 2C.2A: the context policy approved with this grant (history, directory, prior
+    #: tool information). Narrower policies stay within scope; wider ones need review.
+    context_policy: dict[str, Any] | None = None
 
     def view(self) -> dict[str, Any]:
         """Safe public view (no handle, token or path)."""
@@ -106,6 +111,7 @@ class SharingGrant:
             "renewals": copy.deepcopy(self.renewals),
             "sent_categories": dict(sorted(self.sent_categories.items())),
             "sent_object_count": len(self.sent_object_ids),
+            "context_policy": copy.deepcopy(self.context_policy),
         }
 
 
@@ -167,6 +173,7 @@ def grant_problem(
     source: Any,
     model_id: str,
     snapshot_alive: Callable[[str], bool],
+    current_policy: dict[str, Any] | None = None,
 ) -> tuple[str, str] | None:
     """Why an outbound call for ``source`` must not happen now, or ``None`` if allowed."""
     if grant is None:
@@ -188,4 +195,12 @@ def grant_problem(
     if not snapshot_alive(grant.snapshot_handle):
         return ("sharing_snapshot_expired",
                 "The approved snapshot expired. Reload the source and review sharing again.")
+    if current_policy is not None:
+        from .workbench_context import policy_expansions
+
+        wider = policy_expansions(grant.context_policy, current_policy)
+        if wider:
+            return ("sharing_policy_changed",
+                    "The context policy now includes more than was approved ("
+                    + ", ".join(wider) + "). Review sharing for this policy before sending.")
     return None

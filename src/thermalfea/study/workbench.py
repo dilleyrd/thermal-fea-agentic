@@ -1854,6 +1854,7 @@ def create_workbench_server(
         "/api/live/runner/catalog": runner.catalog,
         "/api/live/inspect": live_controller.inspect_local,
         "/api/live/requests": live_controller.request_records,
+        "/api/live/evidence/select": live_controller.select_evidence,
         "/api/live/share/preview": live_controller.share_preview,
         "/api/live/share/approve": live_controller.share_approve,
         "/api/live/share/decline": live_controller.share_decline,

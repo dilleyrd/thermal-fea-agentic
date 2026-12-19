@@ -83,6 +83,13 @@ export function buildShareReviewHtml(p) {
     ${renewHtml}
     <div class="share-block"><h4>Sent with each question in this conversation</h4>
       <ul>${(p.transmitted_per_send || []).map((t) => `<li>${esc(t)}</li>`).join("")}</ul>
+      ${
+        p.context_disclosure
+          ? `<p data-testid="context-summary"><b>Context policy:</b> ${esc(p.context_disclosure.summary)}</p>
+             <details class="share-cat"><summary>What this policy sends now and later</summary><ul>${(p.context_disclosure.details || []).map((t) => `<li>${esc(t)}</li>`).join("")}</ul></details>
+             ${(p.context_disclosure.issues || []).map((i) => `<p class="form-error">${esc(i.reason)}</p>`).join("")}`
+          : ""
+      }
     </div>
     <div class="share-block"><h4>Eligible for the model's tool calls (scope ${esc(p.scope?.id || "")} v${Number(p.scope?.version || 0)})</h4>
       <p class="sub">Eligible is not the same as sent: only what the questions and tool calls use is transmitted, and the Agent Inspector records it.</p>
@@ -129,7 +136,8 @@ export function importExamples(snapshot) {
 }
 
 /** Inspection evidence cards for one assistant reply (read-only facts, not calculations). */
-export function buildInspectionCardsHtml(inspections, locatable) {
+export function buildInspectionCardsHtml(inspections, locatable, selected = []) {
+  const chosen = new Set(selected);
   if (!Array.isArray(inspections) || !inspections.length) return "";
   const cards = inspections
     .map((ins) => {
@@ -144,8 +152,9 @@ export function buildInspectionCardsHtml(inspections, locatable) {
       return `<div class="insp-card"><div class="row wrap"><span class="pill pill-local">Inspection</span><b class="mono">${esc(ins.inspection_id)}</b><span class="sub">${esc(ins.tool)}${ins.complete === false ? " · partial page" : ""}</span></div>
         <div class="sub">Snapshot ${esc(ins.source?.snapshot_id || "")} · ${esc(ins.units || "")} · ${Number((ins.matched_ids || []).length)} object(s)</div>
         ${links ? `<div class="row wrap">${links}</div>` : ""}
+        <div class="row wrap"><button type="button" class="link" data-live-action="toggle-evidence" data-inspection-id="${esc(ins.inspection_id)}" data-include="${chosen.has(ins.inspection_id) ? "false" : "true"}" aria-pressed="${chosen.has(ins.inspection_id)}">${chosen.has(ins.inspection_id) ? "✓ Included in later questions (remove)" : "Include in later questions"}</button></div>
         ${(ins.limitations || []).length ? `<div class="sub">${esc(ins.limitations.join(" "))}</div>` : ""}</div>`;
     })
     .join("");
-  return `${cards}<div class="calc-basis-note">Inspection records are model facts read by ThermalFEA tools. They are not calculations or solver results; the reply text around them is the assistant's interpretation.</div>`;
+  return `${cards}<div class="calc-basis-note">Inclusion applies only when the profile's Previous tool information is Selected results, under approved sharing. Inspection records are model facts read by ThermalFEA tools. They are not calculations or solver results; the reply text around them is the assistant's interpretation.</div>`;
 }

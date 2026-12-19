@@ -169,7 +169,15 @@ def build_request_record(
                             text, first_seen=first)
             row.update(origin="history", source_question_id=hq,
                        availability="redacted" if text != str(content or "") else "included")
-        elif role == "user" and i == 2 * len(hist_ids) + 1:
+        elif role == "user" and layout.get("context_block") and i == 2 * len(hist_ids) + 1:
+            text = redact_text(str(content or ""), api_key=api_key)
+            eid = store.add("context_block", role, text, first_seen=first)
+            row.update(origin="context_block", source_question_id=qid,
+                       availability="redacted" if text != str(content or "") else "included",
+                       note="Application-supplied directory and retained results for this "
+                            "question only; not part of the stored question text.")
+        elif role == "user" and i == 2 * len(hist_ids) + 1 + int(bool(layout.get(
+                "context_block"))):
             text = redact_text(str(content or ""), api_key=api_key)
             eid = store.add("user_message", role, text, first_seen=first)
             row.update(origin="current_question", source_question_id=qid,

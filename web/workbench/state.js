@@ -351,6 +351,9 @@ export function canonicalizeProfileSettings(raw = {}) {
     repeated_failure_guard: Number(st.repeated_failure_guard),
     context_capacity_tokens: cap,
     advisory_cost_warning_usd: warn,
+    // 2C.2A context controls (absent on older profiles means the defaults).
+    object_directory: String(st.object_directory || "off").trim().toLowerCase(),
+    prior_tool_information: String(st.prior_tool_information || "calculation_summaries").trim().toLowerCase(),
   };
 }
 

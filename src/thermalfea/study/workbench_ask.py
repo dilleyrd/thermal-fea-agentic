@@ -151,6 +151,7 @@ class AskRun:
         eng_header: str,
         attached_json: str,
         api_key: str,
+        context_block: dict[str, Any] | None = None,
     ) -> None:
         self.ctrl = ctrl
         self.conv = conv
@@ -185,6 +186,13 @@ class AskRun:
         for prev_u, prev_a in history_copy:
             self.turn_messages.append(prev_u)
             self.turn_messages.append(prev_a)
+        # 2C.2A: the frozen context block (directory / retained results) is its own
+        # application-labelled message right before the question, never part of the stored
+        # question text, so it cannot accumulate in later history.
+        self.context_block = context_block
+        self.context_text = (context_block or {}).get("text")
+        if self.context_text:
+            self.turn_messages.append({"role": "user", "content": self.context_text})
         self.turn_messages.append({"role": "user", "content": user_prompt})
 
         self.inter_asst_msgs: list[dict[str, Any]] = []
@@ -215,6 +223,13 @@ class AskRun:
                 self._pending_ids.add(str(ref.get("id")))
             if history_copy:
                 self._queue_share("history_exchange", len(history_copy))
+            rep = (context_block or {}).get("report") or {}
+            if self.context_text and rep.get("directory"):
+                self._queue_share("object_directory")
+                self._queue_share("directory_entry", rep["directory"]["count"])
+            ev_inc = (rep.get("evidence") or {}).get("included") or []
+            if self.context_text and ev_inc:
+                self._queue_share("prior_inspection_result", len(ev_inc))
 
     def _queue_share(self, category: str, n: int = 1) -> None:
         self._pending_share[category] = self._pending_share.get(category, 0) + n
@@ -446,7 +461,45 @@ class AskRun:
                     {"question_id": e.get("question_id"), "reason": e.get("reason")}
                     for e in self.history_projection.get("excluded_questions") or []],
             },
+            "context_policy": copy.deepcopy(
+                ((self.context_block or {}).get("report") or {}).get("policy")),
+            "context_block": self._block_summary(),
+            "exclusions": self._exclusions(),
         }
+
+    def _block_summary(self) -> dict[str, Any] | None:
+        rep = (self.context_block or {}).get("report")
+        if not rep:
+            return None
+        d, ev = rep.get("directory"), rep.get("evidence") or {}
+        return {
+            "present": bool(self.context_text),
+            "bytes": rep.get("block_bytes", 0),
+            "directory": ({k: d[k] for k in ("mode", "count", "bytes", "scope")} if d else None),
+            "evidence_mode": ev.get("mode"),
+            "evidence_included": list(ev.get("included") or []),
+            "applicable_calculation_summaries": ev.get("applicable_summaries"),
+        }
+
+    def _exclusions(self) -> list[dict[str, Any]]:
+        """Local exclusion metadata with reason and scope (never the excluded content)."""
+        out = [{"kind": "history_exchange", "id": e.get("question_id"), "reason": e.get("reason"),
+                "scope": "previous conversation"}
+               for e in self.history_projection.get("excluded_questions") or []]
+        rep = (self.context_block or {}).get("report") or {}
+        for x in rep.get("exclusions") or []:
+            out.append({"kind": x.get("kind"), "id": x.get("id"), "reason": x.get("reason"),
+                        "scope": "previous tool information"})
+        pol = rep.get("policy") or {}
+        if self.source.kind == "import" and pol.get("object_directory") == "off":
+            out.append({"kind": "object_directory", "id": None, "reason": "policy_off",
+                        "scope": "object directory"})
+        if self.source.kind == "import" and pol.get("prior_tool_information") in (
+                "none", "calculation_summaries"):
+            out.append({"kind": "prior_inspection_results", "id": None,
+                        "reason": f"policy_{pol.get('prior_tool_information')}",
+                        "scope": "previous tool information"})
+        return out
 
     def _instruction(self) -> dict[str, Any]:
         import hashlib
@@ -475,7 +528,8 @@ class AskRun:
             rec = build_request_record(
                 body, n_bytes, store=self._store(), meta=self.request_meta(inv_idx),
                 layout={"history_question_ids": list(
-                    self.history_projection.get("included_question_ids") or [])},
+                    self.history_projection.get("included_question_ids") or []),
+                    "context_block": bool(self.context_text)},
                 arg_rules=self._arg_rules, api_key=self.api_key,
                 instruction=self._instruction())
             self.qrec.requests.append(rec)

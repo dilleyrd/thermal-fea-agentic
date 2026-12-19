@@ -30,6 +30,7 @@ from thermalfea.study.workbench import export_sample_snapshot
 from thermalfea.study.workbench_export import (
     render_investigation_markdown,
     validate_investigation_export,
+    validate_markdown_correspondence,
 )
 from thermalfea.study.workbench_live import (
     make_offline_fixture_config,
@@ -496,6 +497,9 @@ def test_check5_zip_round_trip_integrity_and_privacy(tmp_path: Path) -> None:
         md = zf.read(f"{rid}/{c['markdown']}").decode("utf-8")
         assert validate_investigation_export(doc) == []
         assert render_investigation_markdown(doc) == md
+        # 2C.2A: the runner record carries the same per-call records and originals.
+        assert validate_markdown_correspondence(doc, md) == []
+        assert all(q.get("requests") for q in doc["questions"])
         assert doc["export"]["export_id"] == c["export_id"] and c["export_id"] in md
         assert doc["export"]["conversation_id"] == c["conversation_id"]
         exports[c["key"]] = doc

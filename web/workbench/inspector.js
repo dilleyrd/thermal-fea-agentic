@@ -896,6 +896,7 @@ function renderContextTab(state, trace) {
           : "Unknown (set on profile to enable pre-send check)"
       }</b></div>
       ${plannedCap?.exceeds_capacity ? `<div class="insp-banner warn">${esc(plannedCap.note)}</div>` : ""}
+      ${renderPlannedContextBlock(preview)}
       ${
         plannedProj?.excluded_questions?.length
           ? `<div class="sub" style="margin-top:6px"><b>Excluded from next send:</b> ${plannedProj.excluded_questions.map((ex) => `Q${ex.order} (${esc(ex.reason)})`).join(", ")}</div>`
@@ -1207,6 +1208,8 @@ function renderProfilesTab(state) {
     repeated_failure_guard: seed.repeated_failure_guard || 3,
     context_capacity_tokens: seed.context_capacity_tokens || "",
     advisory_cost_warning_usd: seed.advisory_cost_warning_usd || "",
+    object_directory: seed.object_directory || "off",
+    prior_tool_information: seed.prior_tool_information || "calculation_summaries",
   };
 
   const corruptBanner = pState.corrupt
@@ -1298,6 +1301,23 @@ function renderProfilesTab(state) {
               <input type="number" name="recent_exchanges" min="1" max="50" value="${esc(String(draft.recent_exchanges ?? 6))}" ${busy ? "disabled" : ""}>
             </label>
           </div>
+          <div class="insp-pair" data-testid="context-controls">
+            <label>Object directory
+              <select name="object_directory" ${busy ? "disabled" : ""}>
+                ${[["off", "Off (default)"], ["referenced", "Previously referenced or discovered"], ["all", "All inspectable objects"]]
+                  .map(([v, l]) => `<option value="${v}" ${(draft.object_directory || "off") === v ? "selected" : ""}>${esc(l)}</option>`)
+                  .join("")}
+              </select>
+            </label>
+            <label>Previous tool information
+              <select name="prior_tool_information" ${busy ? "disabled" : ""}>
+                ${[["calculation_summaries", "Calculation summaries (default)"], ["none", "None"], ["selected", "Selected results"], ["all_compatible", "All compatible results"]]
+                  .map(([v, l]) => `<option value="${v}" ${(draft.prior_tool_information || "calculation_summaries") === v ? "selected" : ""}>${esc(l)}</option>`)
+                  .join("")}
+              </select>
+            </label>
+          </div>
+          <p class="sub" style="margin:2px 0 6px">Directory and earlier inspection results apply to imported models and studies; they are sent as one labelled block with each question and need sharing approval. The sample walls support Off with None or Calculation summaries. Imported sources have no calculation summaries.</p>
           <div class="insp-pair">
             <label>Model calls / question (1–50)
               <input type="number" name="max_provider_calls_per_ask" min="1" max="50" value="${esc(String(draft.max_provider_calls_per_ask ?? 20))}" required ${busy ? "disabled" : ""}>
@@ -1507,4 +1527,24 @@ export function renderAgentInspector(container, state) {
   `;
   restoreExecutionDom(container, tab);
   restoreFocus(container, focusDesc);
+}
+
+/** 2C.2A: planned directory and retained results for the next send (from the assembler). */
+export function renderPlannedContextBlock(preview) {
+  const pol = preview?.context_policy;
+  const blk = preview?.context_block;
+  if (!pol || !blk) return "";
+  const d = blk.directory;
+  const ev = blk.evidence || {};
+  const rows = [
+    `<div class="insp-kv"><span>Object directory</span><b>${esc(pol.object_directory)}${d ? ` · ${Number(d.count)} object(s), ${esc(fmtBytes(d.bytes || 0))}` : ""}</b></div>`,
+    `<div class="insp-kv"><span>Previous tool information</span><b>${esc(pol.prior_tool_information)}${
+      ev.mode === "calculation_summaries" ? ` · ${Number(ev.applicable_summaries || 0)} applicable summar${Number(ev.applicable_summaries || 0) === 1 ? "y" : "ies"}` : ""
+    }${Array.isArray(ev.included) ? ` · ${ev.included.length} result(s) included` : ""}</b></div>`,
+  ];
+  if (blk.block_bytes) rows.push(`<div class="insp-kv"><span>Context block</span><b>${esc(fmtBytes(blk.block_bytes))} of ${esc(fmtBytes(blk.limit_bytes || 0))} limit</b></div>`);
+  const excl = (ev.excluded || []).map((x) => `<li><span class="mono">${esc(x.id)}</span> · ${esc(x.reason)}</li>`).join("");
+  const block = (blk.blocking || []).map((x) => `<li><span class="mono">${esc(x.id)}</span> · ${esc(x.reason)}</li>`).join("");
+  const issues = (blk.support_issues || []).map((i) => `<li>${esc(i.reason)}</li>`).join("");
+  return `<div data-testid="planned-context">${rows.join("")}${excl ? `<div class="sub">Visibly excluded:</div><ul class="req-excl">${excl}</ul>` : ""}${block ? `<div class="insp-banner warn">The next send is blocked until these selections are reconciled:<ul class="req-excl">${block}</ul></div>` : ""}${issues ? `<div class="insp-banner warn">Unsupported for this source (nothing is substituted):<ul>${issues}</ul></div>` : ""}</div>`;
 }

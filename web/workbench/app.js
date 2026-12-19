@@ -698,6 +698,8 @@ function makeDraftFromProfile(prof, seed = {}) {
     repeated_failure_guard: st.repeated_failure_guard ?? 3,
     context_capacity_tokens: st.context_capacity_tokens ?? "",
     advisory_cost_warning_usd: st.advisory_cost_warning_usd ?? "",
+    object_directory: st.object_directory || "off",
+    prior_tool_information: st.prior_tool_information || "calculation_summaries",
   };
 }
 
@@ -779,6 +781,8 @@ function readProfileForm(container) {
       repeated_failure_guard: Number(val("repeated_failure_guard")),
       context_capacity_tokens: parseOptInt(val("context_capacity_tokens")),
       advisory_cost_warning_usd: parseOptNum(val("advisory_cost_warning_usd")),
+      object_directory: String(val("object_directory") || "off"),
+      prior_tool_information: String(val("prior_tool_information") || "calculation_summaries"),
     },
   };
 }
@@ -834,6 +838,7 @@ function openReviewApplyModal(dom, reviewPlan) {
       <ul class="clean-list" style="margin-top:6px">
         <li><b>Reasoning effort:</b> ${esc(st.reasoning_effort || "Provider default (omit)")} · <b>Max output tokens:</b> ${st.max_output_tokens}</li>
         <li><b>History mode:</b> ${esc(st.history_mode)}${st.history_mode === "recent" ? ` (last ${st.recent_exchanges} exchanges)` : ""} · <b>Prior tool payloads:</b> ${st.retain_prior_tool_payloads ? "Retain" : "Omit (text + SI evidence summary)"}</li>
+        <li><b>Object directory:</b> ${esc(st.object_directory || "off")} · <b>Previous tool information:</b> ${esc(st.prior_tool_information || "calculation_summaries")}</li>
         <li><b>Execution guards:</b> ${st.max_provider_calls_per_ask} model calls · ${st.max_tool_calls_per_ask} tool attempts · stop when the same request fails in ${st.repeated_failure_guard} consecutive model calls</li>
         <li><b>Context capacity:</b> ${esc(capText)} · <b>Advisory cost warning:</b> ${esc(warnText)}</li>
       </ul>
@@ -2416,6 +2421,20 @@ function wireEvents(dom) {
       const act = liveActionBtn.getAttribute("data-live-action");
       if (act === "authorize") {
         handleLiveAuthorize(dom);
+      } else if (act === "toggle-evidence") {
+        // 2C.2A: explicit engineer choice; affects future sends only, sends nothing now.
+        const cid = store.getState().liveSession?.conversationId;
+        const iid = liveActionBtn.getAttribute("data-inspection-id");
+        const include = liveActionBtn.getAttribute("data-include") === "true";
+        if (cid && iid) {
+          postLiveApi("/api/live/evidence/select", { conversation_id: cid, inspection_id: iid, include }).then(({ ok, data }) => {
+            if (!ok || !data) return;
+            if (store.getState().liveSession?.conversationId !== cid) return;
+            store.setState((cur) => ({
+              liveStatus: cur.liveStatus ? { ...cur.liveStatus, selected_evidence: data.selected } : cur.liveStatus,
+            }));
+          });
+        }
       } else if (act === "renew") {
         handleShareReview(dom, { renew: true });
       } else if (act === "revoke" && isImportSource(store.getState().snapshot)) {

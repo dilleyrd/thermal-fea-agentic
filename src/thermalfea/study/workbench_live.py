@@ -38,6 +38,13 @@ from .workbench_analytical import (
     wall_tool_catalog,
 )
 from .workbench_ask import AskRun, _intent_view
+from .workbench_context import (
+    MAX_BLOCK_BYTES,
+    build_context_block,
+    context_policy,
+    policy_expansions,
+    policy_support,
+)
 from .workbench_events import (
     ConversationState,
     QuestionRecord,
@@ -364,6 +371,48 @@ def _carry_grant(
             "grant_id": grant.grant_id, "approved_model": grant.model,
             "active_model": transition.get("new_model"),
         })
+    elif transition is not None:
+        wider = policy_expansions(grant.context_policy,
+                                  context_policy(new.active_profile["settings"]))
+        if wider:
+            transition["sharing_scope_outcome"] = "sharing_renewal_required"
+            new.emit_conversation_event("sharing_renewal_required", payload={
+                "grant_id": grant.grant_id, "reason": "context_policy_expanded",
+                "expanded": wider,
+            })
+
+
+_HISTORY_TEXT = {"full": "all eligible earlier exchanges", "recent": "the most recent exchanges",
+                 "current_only": "no earlier exchanges"}
+_DIRECTORY_TEXT = {"off": "no object directory",
+                   "referenced": "a directory of objects already referenced or returned",
+                   "all": "a directory of all inspectable objects (ID, kind, name)"}
+_PRIOR_TEXT = {"none": "no earlier tool information",
+               "calculation_summaries": "existing calculation summaries (none for imports)",
+               "selected": "earlier inspection results you select",
+               "all_compatible": "all compatible earlier inspection results"}
+
+
+def _context_disclosure(policy: dict[str, Any], block: dict[str, Any]) -> dict[str, Any]:
+    """Plain-language summary and details of what the context policy sends (2C.2A)."""
+    hist = _HISTORY_TEXT.get(policy["history_mode"], policy["history_mode"])
+    if policy["history_mode"] == "recent":
+        hist = f"the most recent {policy['recent_exchanges']} exchange(s)"
+    summary = (f"Each question is sent with {hist}, "
+               f"{_DIRECTORY_TEXT[policy['object_directory']]} and "
+               f"{_PRIOR_TEXT[policy['prior_tool_information']]}.")
+    d = block["report"].get("directory")
+    details = [
+        "Now: " + (f"directory of {d['count']} object(s), {d['bytes']:,} bytes ({d['scope']})."
+                   if d else "no directory."),
+        "As the conversation grows, earlier exchanges and the results they returned may be "
+        "included under this same policy without asking again. A wider policy, a new model "
+        "or a new destination needs a new review.",
+    ]
+    ev = block["report"].get("evidence") or {}
+    if ev.get("mode") in ("selected", "all_compatible"):
+        details.append(f"Earlier inspection results included now: {len(ev.get('included') or [])}.")
+    return {"summary": summary, "details": details, "issues": block.get("support_issues", [])}
 
 
 class LiveWorkbenchController:
@@ -679,6 +728,9 @@ class LiveWorkbenchController:
                     if conv is not None and conv.source_context is not None
                     else None
                 ),
+                "selected_evidence": self._selected_view_locked(conv) if conv else [],
+                "context_policy": context_policy(active_prof["settings"])
+                if active_prof else None,
                 "tool_catalog": (
                     conv.source_context.catalog.public_snapshot()
                     if conv is not None and conv.source_context is not None
@@ -1116,6 +1168,49 @@ class LiveWorkbenchController:
         out["local_only"] = True
         return st, out
 
+    def select_evidence(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """2C.2A: include or remove one inspection result for later questions.
+
+        An explicit engineer action. It affects future sends only and never sends anything
+        by itself; whether a selection is used depends on the approved context policy.
+        """
+        cid = str(body.get("conversation_id") or "")
+        iid = str(body.get("inspection_id") or "")
+        include = body.get("include")
+        if not isinstance(include, bool):
+            return 400, {"error_code": "invalid_request", "error": "include must be true/false."}
+        with self._lock:
+            conv = self._conv
+            if conv is None or conv.conversation_id != cid:
+                return 404, {"error_code": "conversation_not_found",
+                             "error": "No such active conversation."}
+            known = {str(i["inspection_id"]): (q, i) for q in conv.questions
+                     for i in q.inspections}
+            if include and iid not in known:
+                return 404, {"error_code": "inspection_not_found",
+                             "error": "That inspection is not part of this conversation."}
+            if include and iid not in conv.selected_evidence:
+                conv.selected_evidence.append(iid)
+            if not include and iid in conv.selected_evidence:
+                conv.selected_evidence.remove(iid)
+            conv.emit_conversation_event("evidence_selection_changed", payload={
+                "inspection_id": iid, "include": include,
+                "selected": list(conv.selected_evidence)})
+            return 200, {"ok": True, "selected": self._selected_view_locked(conv)}
+
+    @staticmethod
+    def _selected_view_locked(conv: ConversationState) -> list[dict[str, Any]]:
+        known = {str(i["inspection_id"]): (q, i) for q in conv.questions for i in q.inspections}
+        out = []
+        for iid in conv.selected_evidence:
+            q, ins = known.get(iid, (None, {}))
+            out.append({"inspection_id": iid,
+                        "source_question_id": q.request_id if q else None,
+                        "source_question_order": q.order if q else None,
+                        "tool": ins.get("tool"), "complete": ins.get("complete"),
+                        "matched_ids": list(ins.get("matched_ids") or [])[:3]})
+        return out
+
     def request_records(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         """2C.2A: the per-call request records and original replies of one question.
 
@@ -1276,6 +1371,10 @@ class LiveWorkbenchController:
                     "history_that_would_follow": proj,
                     "already_sent": conv.grant.view()["sent_categories"],
                 }
+            settings = prof["settings"] if prof else self._env_seed_defaults()
+            plan_conv = conv if renew_conv is not None else None
+            policy, _h, plan_proj, ctx_block = self._plan_context(plan_conv, source, settings)
+            selected = list(plan_conv.selected_evidence) if plan_conv else []
             self._prune_reviews_locked(now_ts)
             review_id = f"rev-{secrets.token_urlsafe(12)}"
             self._share_reviews[review_id] = {
@@ -1285,6 +1384,8 @@ class LiveWorkbenchController:
                 "model": model,
                 "conversation_id": renew_conv,
                 "expires": now_ts + REVIEW_TTL_S,
+                "policy": policy,
+                "fingerprint": self._review_fingerprint(policy, ctx_block, plan_proj, selected),
             }
         return 200, {
             "ok": True,
@@ -1294,6 +1395,8 @@ class LiveWorkbenchController:
                             "model_selected": model is not None},
             "credentials_ready": bool(self._config.credentials_ready and self._config.api_key),
             "renewal": renewal,
+            "context_policy": policy,
+            "context_disclosure": _context_disclosure(policy, ctx_block),
             **preview,
         }
 
@@ -1335,6 +1438,15 @@ class LiveWorkbenchController:
         approved_utc = utc_now_iso()
         with self._lock:
             conv = self._conv
+            settings = prof["settings"]
+            plan_conv = conv if review["conversation_id"] is not None else None
+            policy, _h, plan_proj, ctx_block = self._plan_context(plan_conv, source, settings)
+            selected = list(plan_conv.selected_evidence) if plan_conv else []
+            if self._review_fingerprint(policy, ctx_block, plan_proj, selected) != review.get(
+                    "fingerprint"):
+                return 409, {"error_code": "review_stale",
+                             "error": "The context policy, eligible history or selected results "
+                                      "changed since this review. Review sharing again."}
             if review["conversation_id"] is not None:
                 if self._busy_request_id is not None:
                     return 409, {"error_code": "busy_in_flight",
@@ -1356,6 +1468,7 @@ class LiveWorkbenchController:
                                               "renewed_at_utc": approved_utc}],
                     sent_categories=dict(old.sent_categories),
                     sent_object_ids=set(old.sent_object_ids),
+                    context_policy=copy.deepcopy(policy),
                 )
                 conv.model = model
                 conv.emit_conversation_event("sharing_renewed", payload=conv.grant.view())
@@ -1385,6 +1498,7 @@ class LiveWorkbenchController:
                 snapshot_handle=entry.handle, snapshot_id=entry.snapshot_id,
                 projection_digest=source.index.projection_digest, revision=source.revision,
                 model=model, approved_at_utc=approved_utc,
+                context_policy=copy.deepcopy(policy),
             )
             conv.record_used_profile(prof)
             conv.emit_conversation_event("sharing_approved", payload=conv.grant.view())
@@ -1644,9 +1758,9 @@ class LiveWorkbenchController:
                 else None
             )
             prof = copy.deepcopy(self._active_profile)
-            prior_qs = list(conv.questions) if conv else []
         settings = prof["settings"] if prof else self._env_seed_defaults()
-        hist_exchanges, projection = project_history(prior_qs, settings)
+        policy, hist_exchanges, projection, ctx_block = self._plan_context(
+            conv, source, settings)
         _, eng_header, att_json = source.build_user_prompt(
             question.strip() or "(draft question)", refs_list
         )
@@ -1678,6 +1792,11 @@ class LiveWorkbenchController:
             "history_projection": projection,
             "estimated_context": est,
             "capacity": cap,
+            "context_policy": policy,
+            "context_block": {**ctx_block["report"], "blocking": ctx_block["blocking"],
+                              "support_issues": ctx_block["support_issues"],
+                              "limit_bytes": MAX_BLOCK_BYTES},
+            "selected_evidence": list(conv.selected_evidence) if conv else [],
         }
 
     # ------------------------------------------------------------------
@@ -1789,10 +1908,45 @@ class LiveWorkbenchController:
         if conv is None or self._conv is not conv:
             return ("sharing_not_approved",
                     "This conversation is no longer active. Review sharing to start again.")
+        prof = self._active_profile or conv.active_profile
         return grant_problem(
             conv.grant, source=source, model_id=model_id,
             snapshot_alive=lambda h: self._cache.get(h) is not None,
+            current_policy=context_policy(prof["settings"]) if prof else None,
         )
+
+    @staticmethod
+    def _plan_context(
+        conv: ConversationState | None, source: SourceContext, settings: dict[str, Any]
+    ) -> tuple[dict[str, Any], list[Any], dict[str, Any], dict[str, Any]]:
+        """2C.2A: one assembler for preview, review, admission and recording.
+
+        Returns ``(policy, history_exchanges, history_projection, context_block)``.
+        """
+        prior_qs = list(conv.questions) if conv else []
+        history_copy, projection = project_history(prior_qs, settings)
+        policy = context_policy(settings)
+        inc = set(projection.get("included_question_ids") or [])
+        block = build_context_block(
+            policy=policy, source=source,
+            included_questions=[q for q in prior_qs if q.request_id in inc],
+            excluded_questions=projection.get("excluded_questions") or [],
+            selected_ids=list(conv.selected_evidence) if conv else [],
+            all_questions=prior_qs,
+        )
+        block["support_issues"] = policy_support(policy, source.kind)
+        return policy, history_copy, projection, block
+
+    @staticmethod
+    def _review_fingerprint(policy: dict[str, Any], block: dict[str, Any],
+                            projection: dict[str, Any] | None,
+                            selected: list[str]) -> str:
+        blob = json.dumps({"policy": policy, "selected": selected,
+                           "history": (projection or {}).get("included_question_ids"),
+                           "directory": (block["report"].get("directory") or {}).get("count"),
+                           "evidence": (block["report"].get("evidence") or {}).get("included")},
+                          sort_keys=True, default=str)
+        return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:24]
 
     def _admit_question(
         self,
@@ -1884,8 +2038,33 @@ class LiveWorkbenchController:
                     "error": blocked[1] + " No provider call was made.",
                     "sharing": conv.grant.view() if conv.grant is not None else None,
                 }
-            prior_qs = list(conv.questions)
-            history_copy, history_projection = project_history(prior_qs, settings)
+            policy, history_copy, history_projection, ctx_block = self._plan_context(
+                conv, source, settings)
+            if ctx_block["support_issues"]:
+                return 409, {
+                    "error_code": "policy_unsupported_for_source",
+                    "error": " ".join(i["reason"] for i in ctx_block["support_issues"])
+                    + " No provider call was made.",
+                    "issues": ctx_block["support_issues"],
+                }
+            if ctx_block["blocking"]:
+                return 409, {
+                    "error_code": "selection_unavailable",
+                    "error": "A result selected for later questions cannot be included ("
+                    + ", ".join(f"{b['id']}: {b['reason']}" for b in ctx_block["blocking"])
+                    + "). Remove it or change the history policy, then send again. "
+                    "No provider call was made.",
+                    "blocking": ctx_block["blocking"],
+                }
+            if ctx_block["report"]["block_bytes"] > MAX_BLOCK_BYTES:
+                return 413, {
+                    "error_code": "context_block_too_large",
+                    "error": f"The context block would be {ctx_block['report']['block_bytes']:,}"
+                    f" bytes (limit {MAX_BLOCK_BYTES:,}). Choose Previously referenced instead "
+                    "of All objects, select fewer results, or narrow the history. Nothing was "
+                    "truncated and no provider call was made.",
+                    "context_block": ctx_block["report"],
+                }
 
             user_prompt, eng_header, attached_json = source.build_user_prompt(q_clean, refs_list)
             planned_ctx = estimate_input_context(
@@ -1978,6 +2157,8 @@ class LiveWorkbenchController:
                     "reference_count": len(refs_list),
                     "total_bytes": planned_ctx["total_bytes"],
                     "capacity": cap_check,
+                    **({"context_policy": policy, "context_block": ctx_block["report"]}
+                       if source.kind == "import" else {}),
                 },
             )
 
@@ -2017,6 +2198,7 @@ class LiveWorkbenchController:
             eng_header=eng_header,
             attached_json=attached_json,
             api_key=api_key,
+            context_block=ctx_block if source.kind == "import" else None,
         )
 
     # ------------------------------------------------------------------

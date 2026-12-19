@@ -2036,7 +2036,11 @@ function renderLiveStudyPane(dom, state) {
           const calcs = Array.isArray(m.calculations) ? m.calculations : [];
           const insps = Array.isArray(m.inspections) ? m.inspections : [];
           const calcHtml = calcs.map(buildLiveCalcCardHtml).join("") +
-            buildInspectionCardsHtml(insps, (id) => state.index?.objectsById.get(id)?.name || "");
+            buildInspectionCardsHtml(
+              insps,
+              (id) => state.index?.objectsById.get(id)?.name || "",
+              (liveStatus?.selected_evidence || []).map((x) => x.inspection_id),
+            );
           const basisDisclaimer = calcs.length
             ? '<div class="calc-basis-note">Linked ThermalFEA calculations establish only the literal cases shown above; separate derived estimates or advice remain assistant interpretation.</div>'
             : "";
@@ -2104,7 +2108,7 @@ function renderLiveStudyPane(dom, state) {
             </div>`
           : "";
 
-      const renewNeeded = imported && /^sharing_(model_changed|not_approved|source_changed|snapshot_expired)/.test(liveSession.errorCode || "");
+      const renewNeeded = imported && /^sharing_(model_changed|not_approved|source_changed|snapshot_expired|policy_changed)/.test(liveSession.errorCode || "");
       const revokedNote =
         imported && !liveSession.authorized
           ? `<div class="chat-notice">${esc(liveSession.notice || "Sharing revoked. Nothing more is sent.")} <button type="button" class="link" data-live-action="authorize">Review sharing to start a new conversation…</button></div>`
@@ -2121,7 +2125,8 @@ function renderLiveStudyPane(dom, state) {
           </div>`
         : "";
 
-      dom.chatFeed.innerHTML = `${msgHtml}${liveSession.authorized ? emptyStarters : ""}${revokedNote}${errBanner}`;
+      const selectedHtml = imported ? selectedEvidenceHtml(liveStatus) : "";
+      dom.chatFeed.innerHTML = `${msgHtml}${liveSession.authorized ? emptyStarters : ""}${selectedHtml}${revokedNote}${errBanner}`;
     }
 
     if (state.feedVersion !== _lastScrolledFeedVersion) {
@@ -3381,4 +3386,19 @@ export function buildHelpContent(inDemo = false, assistantMode = "demo") {
       <p><span class="mono">Enter</span> sends · <span class="mono">Shift+Enter</span> adds a newline · <span class="mono">F</span> fits the viewport · <span class="mono">Esc</span> exits Focus, clears selection, or closes dialogs.</p>
     `,
   };
+}
+
+/** 2C.2A: removable list of inspection results chosen for later questions. */
+export function selectedEvidenceHtml(liveStatus) {
+  const sel = liveStatus?.selected_evidence || [];
+  if (!sel.length) return "";
+  const mode = liveStatus?.context_policy?.prior_tool_information || "calculation_summaries";
+  const active = mode === "selected";
+  const chips = sel
+    .map(
+      (x) =>
+        `<span class="ref-chip" data-testid="selected-evidence"><span class="mono">${esc(x.inspection_id)}</span> · ${esc(x.tool || "")} · Q${Number(x.source_question_order || 0)}${x.complete === false ? " · partial" : ""}<button type="button" class="link" data-live-action="toggle-evidence" data-inspection-id="${esc(x.inspection_id)}" data-include="false" aria-label="Remove ${esc(x.inspection_id)} from later questions">×</button></span>`,
+    )
+    .join(" ");
+  return `<div class="chat-notice"><b>Selected for later questions:</b> ${chips}<div class="sub">${active ? "Sent with the next question as labelled earlier evidence (approved policy: Selected results)." : "Not sent: the active profile's Previous tool information is not Selected results."}</div></div>`;
 }

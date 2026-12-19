@@ -245,6 +245,8 @@ class ConversationState:
     grant: Any = None
     #: 2C.2A: conversation-scoped safe content entries referenced by request records.
     content_store: Any = None
+    #: 2C.2A: inspection IDs the engineer chose to include in later questions (ordered).
+    selected_evidence: list[str] = field(default_factory=list)
 
     def record_used_profile(self, profile_snapshot: dict[str, Any]) -> None:
         key = (
@@ -472,10 +474,13 @@ def project_history(
     ]
 
     exchanges: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    calc_notes_on = str(settings.get("prior_tool_information")
+                        or "calculation_summaries") != "none"
     for q in selected:
         asst_content = q.response_text
         # Append concise recorded calculation note if calculations ran so history retains SI facts
-        if q.calculations:
+        # (2C.2A: "Previous tool information: None" omits these notes).
+        if q.calculations and calc_notes_on:
             calc_notes = [
                 f"[ThermalFEA {c.get('id')}: {c.get('executedCase') or c.get('label')}, "
                 f"Q={c['primary']['Q_W']:.2f} W, "
@@ -505,7 +510,8 @@ def project_history(
             "history_content": (
                 "none"
                 if mode == "current_only"
-                else "assistant_replies_and_calculation_summaries"
+                else ("assistant_replies_and_calculation_summaries" if calc_notes_on
+                      else "assistant_replies_only")
             ),
             "active_turn_tool_messages": "sent_within_current_question_only",
         },

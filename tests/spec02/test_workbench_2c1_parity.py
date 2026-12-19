@@ -71,6 +71,9 @@ INTENDED_2C2A = (
                 r"solver_execution|evidence_summary)$"),
      "additive export sections: per-call request records, original replies, shared content, "
      "build identity, solver execution and evidence counts"),
+    (re.compile(r"/preview/(context_policy|context_block|selected_evidence)$"),
+     "additive context-policy report in the pre-send preview (defaults: directory off, "
+     "calculation summaries)"),
 )
 MD_2C2A = "\n## 9. Model Calls"  # Markdown sections 9-11 are new; 1-8 must match exactly.
 
