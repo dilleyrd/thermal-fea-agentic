@@ -23,8 +23,10 @@ from typing import Any
 INTENT_SCHEMA = "workbench-intent/1"
 INTENT_SIGNAL_VERSION = "thermalfea-intent-marker/1"
 #: 2C.2A.2: parser policy that produced a signal record. /1 (implicit, older records) knew
-#: only standalone marker lines; /2 also recognizes one exact inline terminal suffix.
-INTENT_PARSER_POLICY = "thermalfea-intent-parser/2"
+#: only standalone marker lines; /2 also recognizes one exact inline terminal suffix; /3 keeps
+#: that suffix literal when the last line is code (indented block, or a fence left open by
+#: character and length). Standalone-line handling is the same in /2 and /3.
+INTENT_PARSER_POLICY = "thermalfea-intent-parser/3"
 
 INTENT_VALUES: tuple[str, ...] = ("answer", "clarification", "unknown")
 INTENT_BASES: tuple[str, ...] = ("explicit_signal", "inferred", "unknown")
@@ -55,6 +57,10 @@ _INLINE_SUFFIX_RE = re.compile(
     r"[ \t]*)$"
 )
 _ANY_MARKER_RE = re.compile(r"\[\[\s*thermalfea-intent\s*:", re.I)
+#: Fence-like line (any indent, conservatively). Closers need the same character, at least
+#: the opening length and nothing but whitespace after the run.
+_FENCE_RUN_RE = re.compile(r"^[ \t]*(?P<run>`{3,}|~{3,})")
+_ATX_HEADING_RE = re.compile(r"^ {0,3}#{1,6}(?:[ \t]|$)")
 MAX_CLASSIFY_CHARS = 20_000
 
 # --- Conservative fallback vocabulary (general dialogue cues, not sample wording) ----------
@@ -189,14 +195,72 @@ def _absent(basis: str) -> dict[str, Any]:
             "decision_basis": basis, "transformations": []}
 
 
+def _indent_width(line: str) -> int:
+    """Leading indentation in columns (tab stops every four columns)."""
+    width = 0
+    for ch in line:
+        if ch == " ":
+            width += 1
+        elif ch == "\t":
+            width += 4 - width % 4
+        else:
+            break
+    return width
+
+
+def _code_context(lines: list[str], idx: int) -> str | None:
+    """Return ``"fenced"`` or ``"indented"`` when ``lines[idx]`` is code, else ``None``.
+
+    A conservative Markdown reading for the inline-suffix rule (2C.2A.2, parser /3). A fence
+    stays open until a line of the same character, at least as long, with nothing after the
+    run; an unclosed fence runs to the end. A line indented four or more columns is code when
+    it starts the reply or follows a blank line, a heading, a closed fence or other indented
+    code; a paragraph continuation is not. Ambiguous readings (for example a list item
+    continuation) count as code so the text is preserved.
+    """
+    fence: tuple[str, int] | None = None
+    can_start_indented = True  # start of reply: not inside a paragraph
+    in_indented = False
+    for i, line in enumerate(lines[: idx + 1]):
+        last = i == idx
+        if fence is not None:
+            if last:
+                return "fenced"
+            m = _FENCE_RUN_RE.match(line)
+            run = m.group("run") if m else ""
+            if run and run[0] == fence[0] and len(run) >= fence[1] and not line[m.end():].strip():
+                fence = None
+                can_start_indented = True
+            continue
+        if not line.strip():
+            can_start_indented = True  # an indented block also continues over blank lines
+            continue
+        if _indent_width(line) >= 4 and (can_start_indented or in_indented):
+            if last:
+                return "indented"
+            in_indented = True
+            can_start_indented = False
+            continue
+        in_indented = False
+        m = _FENCE_RUN_RE.match(line)
+        if m:
+            if last:
+                return "fenced"
+            fence = (m.group("run")[0], len(m.group("run")))
+            continue
+        can_start_indented = bool(_ATX_HEADING_RE.match(line))
+    return None
+
+
 def _parse_inline_suffix(src: str, lines: list[str], end: int) -> tuple[str, dict[str, Any]]:
     """2C.2A.2: recognize one exact terminal suffix such as ``Result. [[thermalfea-intent:
     answer]]`` (explicit but noncanonical). Anything ambiguous stays literal text.
 
-    Not a signal: marker text in the middle of a line, inside inline code or an open code
-    fence, in a block quotation, adjacent to prose without whitespace, after another marker,
-    or with a value outside the supported vocabulary. The original reply is never edited;
-    only the returned display/history body omits a recognized suffix.
+    Not a signal: marker text in the middle of a line, inside inline code, an open code
+    fence or an indented code block, in a block quotation, adjacent to prose without
+    whitespace, after another marker, or with a value outside the supported vocabulary.
+    The original reply is never edited; only the returned display/history body omits a
+    recognized suffix.
     """
     if end == 0:
         return src, _absent("no_marker")
@@ -213,8 +277,11 @@ def _parse_inline_suffix(src: str, lines: list[str], end: int) -> tuple[str, dic
         return src, _absent("marker_text_not_a_terminal_signal")
     if prose.count("`") % 2 == 1:
         return src, _absent("marker_text_inside_inline_code")
-    if _FENCE_RE.match(last) or sum(1 for ln in lines[:end - 1] if _FENCE_RE.match(ln)) % 2:
+    code = _code_context(lines, end - 1)
+    if code == "fenced":
         return src, _absent("marker_text_inside_open_code_fence")
+    if code == "indented":
+        return src, _absent("marker_text_inside_indented_code")
     val = m.group("val")
     body = "\n".join([*lines[:end - 1], prose]).rstrip()
     return body, {"status": "valid", "value": val, "raw": [f"[[thermalfea-intent: {val}]]"],

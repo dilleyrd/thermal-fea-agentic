@@ -27,7 +27,7 @@ Unchanged: system instructions, tool names, argument schemas and descriptions (c
 ## Telling pre- and post-change investigations apart
 
 - Export header: `export.mode` is the execution path (`simulated_test_provider`, `unknown_transport`, …) instead of always `live_openrouter`.
-- `questions[].intent_signal.parser_policy` is `thermalfea-intent-parser/2` (absent before).
+- `questions[].intent_signal.parser_policy` is `thermalfea-intent-parser/2` (absent before), or `/3` after the code-literal follow-up: /3 keeps an inline suffix literal when the last line is code (indented block, or a fence left open by character and length; decision basis `marker_text_inside_indented_code` or `marker_text_inside_open_code_fence`). Standalone lines behave the same in /2 and /3. Records are read as stored, never re-parsed.
 - Inspection records and tool results carry `result_version: workbench-inspect-results/3`; facts `workbench-inspection/3`; sharing scope version 2.
 - Request records of imported sources carry `evidence_visibility`; Markdown section 9 lists "Evidence in this call".
 - Runner manifests carry `execution_path`; summaries report valid markers as canonical line / inline suffix / placement not recorded.
@@ -60,5 +60,6 @@ Open the printed URL. This uses temporary storage and a scripted provider whose 
 - Runs, plans and status live in server memory; restart recovery from disk remains out of scope (the run folder is the local recovery route).
 - The context capacity check uses the existing byte/4 estimate; it is not a tokenizer.
 - The inline-suffix rule accepts only the exact canonical token; spacing or case variants stay literal and fall back to inference.
+- The /3 code check is a conservative line reading, not a full Markdown parser: an indented last line after a list item and a blank line is kept literal (it may be a list continuation), and fence-like lines at any indent count as fences. Standalone marker lines still use the /2 fence-parity check.
 - The input-temperature range compares constant inputs only; tabulated or formula boundary values are not included.
 - Evidence visibility is recorded for imported sources (wall sources have no inspection records).

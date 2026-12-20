@@ -291,6 +291,7 @@ test("intent signals are distinguishable in the Inspector", () => {
   assert.match(describeIntentSignal({ status: "valid", value: "answer", placement: "inline_suffix", parser_policy: p }), /inline suffix, noncanonical/);
   assert.match(describeIntentSignal({ status: "absent", decision_basis: "no_marker", parser_policy: p }), /^signal missing$/);
   assert.match(describeIntentSignal({ status: "absent", decision_basis: "marker_text_in_block_quotation", parser_policy: p }), /left literal/);
+  assert.match(describeIntentSignal({ status: "absent", decision_basis: "marker_text_inside_indented_code", parser_policy: "thermalfea-intent-parser/3" }), /left literal \(marker text inside indented code\)/);
   assert.match(describeIntentSignal({ status: "malformed", parser_policy: p }), /malformed/);
   assert.match(describeIntentSignal({ status: "valid", value: "answer", raw: ["x"] }), /parser policy not recorded/);
   assert.equal(describeIntentSignal(null), "signal not recorded");
