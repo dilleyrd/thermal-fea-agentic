@@ -107,10 +107,13 @@ def validate_definition(raw: Any) -> tuple[dict[str, Any] | None, list[dict[str,
         for key in sorted(set(mat) - {"name", "k"}):
             issues.append(_issue(f"material.{key}", "unknown_field",
                                  f"'{key}' is not a material input in this study."))
-        try:
-            mat_name = build.check_name(mat.get("name"), "material name")
-        except ModelError as exc:
-            issues.append(_issue("material.name", "name", str(exc)))
+        if mat.get("name") in (None, ""):
+            issues.append(_issue("material.name", "missing", "Enter the material name."))
+        else:
+            try:
+                mat_name = build.check_name(mat.get("name"), "material name")
+            except ModelError as exc:
+                issues.append(_issue("material.name", "name", str(exc)))
         k_si = _quantity(mat.get("k"), "material.k", "conductivity", "thermal conductivity k",
                          issues)
     edges: dict[str, dict[str, Any]] = {}

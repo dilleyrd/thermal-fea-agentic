@@ -314,3 +314,25 @@ def test_conductivity_only_revision_preserves_identity_and_reopens(tmp_path: Pat
     assert m1["materials"]["Plate material"]["k"]["value"] == 50.0
     assert m2["materials"]["Plate material"]["k"]["value"] == 25.0
     assert r2["runs"] == {}  # no implicit solve on Apply or reopen
+
+
+def test_a6_foreign_or_imported_study_is_never_writable(tmp_path: Path) -> None:
+    """A .tfstudy not created by this editor (e.g. an import copied into the folder) is not
+    listed or reopened for writing, and is left byte-identical."""
+    from thermalfea.study import open_study
+
+    root = tmp_path / "studies"
+    root.mkdir()
+    st = open_study(root / "imported.tfstudy", create=True, title="Imported")
+    st.close()
+    before = (root / "imported.tfstudy" / "study.json").read_bytes()
+    svc = make_service(root)
+    assert ok(call(svc, "list", {}))["studies"] == []
+    key = StudyRecord.open(root / "imported.tfstudy").data["study_id"]
+    status, body = call(svc, "reopen", {"study_key": key})
+    assert status == 404 and body["error_code"] == "unknown_study"
+    status, body = call(svc, "preview", {"study_handle": "guess", "lease": "x",
+                                         "definition": PLATE})
+    assert status == 404
+    assert (root / "imported.tfstudy" / "study.json").read_bytes() == before
+    assert not (root / "imported.tfstudy" / "writer.lock").exists()
