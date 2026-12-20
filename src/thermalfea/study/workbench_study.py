@@ -61,6 +61,19 @@ ORIGIN_FIELDS: tuple[str, ...] = (
 _TITLE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _\-\.\(\)]{0,59}$")
 
 
+def default_studies_root() -> Path:
+    """``%APPDATA%\\ThermalFEA\\workbench-studies`` (or XDG config) for editor studies."""
+    import os
+
+    if os.name == "nt":
+        base = os.environ.get("APPDATA") or os.environ.get("LOCALAPPDATA")
+        root = Path(base) if base else (Path.home() / "AppData" / "Roaming")
+        return root / "ThermalFEA" / "workbench-studies"
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    root = Path(xdg) if xdg else (Path.home() / ".config")
+    return root / "thermalfea" / "workbench-studies"
+
+
 class StudyRouteError(Exception):
     """A refused study request (HTTP status, error code, safe message, details)."""
 
@@ -226,18 +239,21 @@ class WritableStudyService:
     decision_sink : callable, optional
         ``(conversation_id, proposal_id, decision) -> None``: links owner decisions back to
         the assistant proposal record for the Inspector and its export.
+    source_factory : callable, optional
+        ``identity -> snapshot_handle``: registers the proposal-only assistant source.
     """
 
     def __init__(self, root: Path, *, build_lock: Any,
                  snapshot_builder: Callable[..., dict[str, Any]],
                  proposal_lookup: Callable[[str, str], dict[str, Any] | None] | None = None,
-                 decision_sink: Callable[[str, str, dict[str, Any]], None] | None = None
-                 ) -> None:
+                 decision_sink: Callable[[str, str, dict[str, Any]], None] | None = None,
+                 source_factory: Callable[[dict[str, Any]], str] | None = None) -> None:
         self.root = Path(root)
         self._build_lock = build_lock
         self._snapshot = snapshot_builder
         self._lookup = proposal_lookup
         self._decide = decision_sink
+        self._source_factory = source_factory
         self._lock = threading.RLock()
         self._open: dict[str, OpenStudy] = {}
         self.server_id = secrets.token_hex(4)
@@ -877,6 +893,17 @@ class WritableStudyService:
             return None
         return {"study_key": ost.study_id, "saved_revision": ost.study.session.revision()}
 
+    def assistant_source(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """A proposal-only assistant source for this study (needs the editing lease)."""
+        ost = self._get(body, lease=True)
+        if self._source_factory is None:
+            raise StudyRouteError(503, "assistant_unavailable",
+                                  "The assistant is not available on this server.")
+        ident = self.study_identity(ost.handle)
+        assert ident is not None
+        return 200, {"snapshot_handle": self._source_factory(ident), **ident,
+                     "mode": "proposal_only"}
+
     # ------------------------------------------------------------------ routing
     def routes(self) -> dict[str, Callable[[dict[str, Any]], tuple[int, dict[str, Any]]]]:
         def wrap(fn: Callable[[dict[str, Any]], tuple[int, dict[str, Any]]]
@@ -895,5 +922,6 @@ class WritableStudyService:
             ("list", self.list_studies), ("create", self.create), ("reopen", self.reopen),
             ("close", self.close), ("state", self.state), ("check", self.check),
             ("preview", self.preview), ("discard", self.discard), ("apply", self.apply),
-            ("reconcile", self.reconcile), ("adopt", self.adopt))}
+            ("reconcile", self.reconcile), ("adopt", self.adopt),
+            ("assistant", self.assistant_source))}
 

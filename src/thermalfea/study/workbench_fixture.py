@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import re
 import time
@@ -79,6 +80,21 @@ def make_offline_fixture_config() -> OpenRouterConfig:
         max_usd=5.0,
         is_fixture=True,
     )
+
+
+#: 3A: the single scripted ``propose_plate`` call (the owner walkthrough's request values).
+FIXTURE_PLATE_PROPOSAL: dict[str, Any] = {
+    "width": {"value": 100, "unit": "mm"}, "height": {"value": 40, "unit": "mm"},
+    "depth": {"value": 10, "unit": "mm"},
+    "material": {"name": "Plate material", "k": {"value": 50, "unit": "W/(m K)"}},
+    "edges": [
+        {"edge": "left", "kind": "fixed_temperature", "temperature": {"value": 400, "unit": "K"}},
+        {"edge": "right", "kind": "fixed_temperature",
+         "temperature": {"value": 300, "unit": "K"}},
+        {"edge": "top", "kind": "adiabatic"}, {"edge": "bottom", "kind": "adiabatic"},
+    ],
+    "mesh_size": {"value": 5, "unit": "mm"},
+}
 
 
 def make_offline_fixture_transport(*, delay_s: float = 0.0) -> HttpTransport:
@@ -214,6 +230,41 @@ def make_offline_fixture_transport(*, delay_s: float = 0.0) -> HttpTransport:
                 t_right = float(prof[-1])
                 return t_left, t_right, abs(t_left - t_right)
             return 400.0, 300.0, 100.0
+
+        # 3A: proposal-only engineering source. The fixture supplies one scripted tool call
+        # (the owner walkthrough's plate) and composes its reply from the real tool result.
+        # It never approves, applies, saves or reports numerical results.
+        tool_names = {((t or {}).get("function") or {}).get("name") for t in req.get("tools") or []}
+        if "propose_plate" in tool_names:
+            if not tool_results:
+                return _reply_tools([("propose_plate", copy.deepcopy(FIXTURE_PLATE_PROPOSAL))])
+            last = tool_results[-1]
+            if last.get("outcome") == "proposed_for_review":
+                si = last.get("normalized_si") or {}
+                mat = si.get("material") or {}
+                edges = si.get("edges") or {}
+
+                def _edge(e: str) -> str:
+                    s = edges.get(e) or {}
+                    return (f"{s.get('temperature_K'):g} K" if s.get("kind") ==
+                            "fixed_temperature" else "insulated")
+
+                return _reply_text(
+                    "I proposed this plate for your review (offline scripted fixture). Nothing "
+                    "was applied, saved or solved.\n\n"
+                    f"- Width x height: {si.get('width_m', 0) * 1000:g} mm x "
+                    f"{si.get('height_m', 0) * 1000:g} mm; depth {si.get('depth_m', 0) * 1000:g}"
+                    " mm\n"
+                    f"- Material: {mat.get('name')}, k = {mat.get('k_W_per_m_K'):g} W/(m K)\n"
+                    f"- Edges: left {_edge('left')}, right {_edge('right')}, top "
+                    f"{_edge('top')}, bottom {_edge('bottom')}\n"
+                    f"- Mesh target: {si.get('mesh_size_m', 0) * 1000:g} mm\n\n"
+                    "Review the highlighted edges and values in ThermalFEA before deciding."
+                    "\n[[thermalfea-intent: answer]]")
+            fields = ", ".join(str(i.get("field")) for i in last.get("issues") or []) or "?"
+            return _reply_text(
+                f"The proposal needs values I do not have ({fields}). Please supply them."
+                "\n[[thermalfea-intent: clarification]]")
 
         is_asymmetric_ctx = "sample=wall_asymmetric" in user_content or (
             "wall_asymmetric" in user_content

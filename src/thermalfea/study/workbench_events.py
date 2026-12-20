@@ -170,6 +170,8 @@ class QuestionRecord:
     #: 2C.2A: sanitized per-call request records and original reply records.
     requests: list[dict[str, Any]] = field(default_factory=list)
     responses: list[dict[str, Any]] = field(default_factory=list)
+    #: 3A: proposals recorded by proposal-only engineering tools (never applied here).
+    proposals: list[dict[str, Any]] = field(default_factory=list)
 
     def emit(
         self,
@@ -232,6 +234,8 @@ class ConversationState:
     transitions: list[dict[str, Any]] = field(default_factory=list)
     conversation_events: list[dict[str, Any]] = field(default_factory=list)
     evidence_by_id: dict[str, dict[str, Any]] = field(default_factory=dict)
+    #: 3A: proposal records by ID, with the owner decisions linked to each.
+    proposals_by_id: dict[str, dict[str, Any]] = field(default_factory=dict)
     used_profiles: dict[str, dict[str, Any]] = field(default_factory=dict)
     denied_actions: list[dict[str, Any]] = field(default_factory=list)
     interventions: list[dict[str, Any]] = field(default_factory=list)

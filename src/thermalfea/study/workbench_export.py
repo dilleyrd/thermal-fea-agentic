@@ -401,7 +401,10 @@ def build_investigation_export(
     if is_import:
         doc["source"] = copy.deepcopy(source_override)
         # An imported inspection never claims the wall solver or series-resistance model.
-        doc["environment"]["solver_backend"] = "none (read-only inspection; no solver executed)"
+        doc["environment"]["solver_backend"] = (
+            "none (proposal-only assistant; no solver executed in this conversation)"
+            if source_override.get("source_kind") == "engineering_study"
+            else "none (read-only inspection; no solver executed)")
         doc["environment"]["numerical_settings"] = None
         doc["limitations"] = [x for x in doc["limitations"]
                               if not x.startswith("ThermalFEA Workbench 2C.0 analytical")]
@@ -553,6 +556,10 @@ def _is_finite_nonneg_num(val: Any) -> bool:
         and math.isfinite(float(val))
         and float(val) >= 0.0
     )
+
+
+#: 3A owner decisions that may be linked to an assistant proposal (application actions).
+_PROPOSAL_DECISIONS = frozenset({"adopted_for_review", "previewed", "applied", "discarded"})
 
 
 def validate_investigation_export(doc: Any) -> list[str]:
@@ -751,6 +758,41 @@ def validate_investigation_export(doc: Any) -> list[str]:
                 for a in q.get("attempts") or [] if isinstance(a, dict)
             ):
                 errors.append(f"Question {qid}: inspection {iid!r} has no matching ok attempt.")
+    # 6d. 3A assistant proposals (optional and additive; never applied by the assistant)
+    prop_by_id: dict[str, dict[str, Any]] = {}
+    raw_props = doc.get("proposals")
+    if raw_props is not None:
+        if not isinstance(raw_props, list):
+            errors.append("Section 'proposals' must be a list when present.")
+            raw_props = []
+        for i, pr in enumerate(raw_props):
+            pid = str((pr or {}).get("proposal_id") or "").strip() if isinstance(
+                pr, dict) else ""
+            if not pid:
+                errors.append(f"proposals[{i}] is missing proposal_id.")
+            elif pid in prop_by_id:
+                errors.append(f"Duplicate proposal_id {pid!r} in proposals[].")
+            else:
+                prop_by_id[pid] = pr
+                for d in pr.get("decisions") or []:
+                    if not isinstance(d, dict) or d.get("decision") not in _PROPOSAL_DECISIONS:
+                        errors.append(f"proposals[{i}] has an unknown decision.")
+    for q in questions if isinstance(questions, list) else []:
+        if not isinstance(q, dict) or "proposal_ids" not in q:
+            continue
+        qid = str(q.get("question_id") or "")
+        for pid in q.get("proposal_ids") or []:
+            pr = prop_by_id.get(str(pid))
+            if pr is None:
+                errors.append(f"Question {qid}: proposal_ids references missing {pid!r}.")
+            elif pr.get("source_question_id") != qid:
+                errors.append(f"Question {qid}: proposal {pid!r} belongs to another question.")
+            elif not any(
+                a.get("attempt_index") == pr.get("source_attempt_index")
+                and a.get("status") == "ok" and a.get("tool") == pr.get("tool")
+                for a in q.get("attempts") or [] if isinstance(a, dict)
+            ):
+                errors.append(f"Question {qid}: proposal {pid!r} has no matching ok attempt.")
     # 6c. 2C.2A.2 evidence visibility links (optional; older records have none).
     for q in questions if isinstance(questions, list) else []:
         if not isinstance(q, dict):
@@ -1598,6 +1640,26 @@ def render_investigation_markdown(doc: dict[str, Any]) -> str:
         else:
             lines.append("_No inspection evidence recorded._")
         lines.append("")
+    props = doc.get("proposals")
+    if props is not None:
+        lines.append("### Assistant proposals (owner review and decisions)")
+        lines.append("")
+        if props:
+            lines.append("| Proposal ID | Question | Attempt | Tool | Study | Owner decisions |")
+            lines.append("| --- | --- | ---: | --- | --- | --- |")
+            for pr in props:
+                decs = "; ".join(_md_decision(d) for d in pr.get("decisions") or []) or (
+                    "none recorded")
+                lines.append(
+                    f"| `{_md_escape_cell(pr.get('proposal_id'))}` "
+                    f"| `{_md_escape_cell(pr.get('source_question_id'))}` "
+                    f"| {pr.get('source_attempt_index')} "
+                    f"| `{_md_escape_cell(pr.get('tool'))}` "
+                    f"| `{_md_escape_cell(pr.get('study_key'))}` "
+                    f"| {_md_escape_cell(decs)} |")
+        else:
+            lines.append("_No assistant proposals recorded._")
+        lines.append("")
     sharing = doc.get("sharing")
     if sharing is not None:
         lines.append("### Sharing scope (imported source)")
@@ -1677,9 +1739,25 @@ def render_investigation_markdown(doc: dict[str, Any]) -> str:
         lines.append(
             f"| Inspection | `{_md_escape_cell(ins.get('inspection_id'))}` | `inspections[]` |"
         )
+    for pr in doc.get("proposals") or []:
+        lines.append(
+            f"| Proposal | `{_md_escape_cell(pr.get('proposal_id'))}` | `proposals[]` |"
+        )
     lines.append("")
     lines.extend(_md_requests_sections(doc))
     return "\n".join(lines)
+
+
+def _md_decision(d: dict[str, Any]) -> str:
+    """One owner decision on an assistant proposal, with its native links."""
+    parts = [str(d.get("decision"))]
+    for key, label in (("native_proposal_id", "review"), ("revision", "r"),
+                       ("approval_id", "approval"), ("journal_seq", "journal")):
+        if d.get(key) is not None:
+            parts.append(f"{label} {d[key]}" if label != "r" else f"r{d[key]}")
+    if d.get("owner_corrections"):
+        parts.append("owner corrected " + ", ".join(d["owner_corrections"]))
+    return " ".join(parts)
 
 
 def _md_ids(xs: Any) -> str:

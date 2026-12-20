@@ -1249,6 +1249,7 @@ class AskRun:
         spec = catalog.get(tc.name)
         evidence: dict[str, Any] | None = None
         inspection: dict[str, Any] | None = None
+        proposal: dict[str, Any] | None = None
         if tc.parse_error:
             ok = False
             tool_result: dict[str, Any] = {"error": tc.parse_error}
@@ -1279,10 +1280,15 @@ class AskRun:
             res = spec.execute(self.source, tc.arguments, self._next_calc_id)
             ok, tool_result, summary = res.ok, res.payload, res.summary
             evidence, inspection = res.evidence, res.inspection
+            proposal = res.proposal if ok else None
             if inspection is not None and ok:
                 iid = self._next_inspection_id()
                 inspection = {"inspection_id": iid, **inspection}
                 tool_result = {**tool_result, "inspection_id": iid}
+            if proposal is not None:
+                apid = f"aprop-{secrets.token_hex(5)}"
+                proposal = {"proposal_id": apid, **proposal}
+                tool_result = {**tool_result, "proposal_id": apid}
         t_tool_ms = round((time.perf_counter() - t_tool0) * 1000.0, 2)
 
         target_desc = ""
@@ -1306,6 +1312,8 @@ class AskRun:
             api_key=self.api_key,
             arg_rules=self._arg_rules,
         )
+        if proposal is not None:
+            att_record["proposal_id"] = proposal["proposal_id"]
         if inspection is not None and ok:
             att_record["inspection_id"] = inspection["inspection_id"]
             att_record["resolution"] = copy.deepcopy(inspection.get("resolution"))
@@ -1334,9 +1342,13 @@ class AskRun:
             if inspection is not None and ok:
                 act["inspection_id"] = inspection["inspection_id"]
             qrec.activity.append(act)
+            if proposal is not None:
+                act["proposal_id"] = proposal["proposal_id"]
             if ok:
                 self._record_success(tc, inv_idx, att_idx, att_record, summary, t_tool_ms,
                                      calc_id, evidence, inspection)
+                if proposal is not None:
+                    self._record_proposal(tc, inv_idx, att_idx, proposal)
             else:
                 qrec.emit(
                     "tool_rejected",
@@ -1453,6 +1465,28 @@ class AskRun:
                     "source_revision": (rec.get("source") or {}).get("revision"),
                 },
             )
+
+    def _record_proposal(self, tc: Any, inv_idx: int, att_idx: int,
+                         proposal: dict[str, Any]) -> None:
+        """Keep one proposal record (caller holds the lock). Nothing is applied here."""
+        rec = copy.deepcopy(proposal)
+        rec["source_question_id"] = self.req_id
+        rec["source_question_order"] = self.qrec.order
+        rec["source_attempt_index"] = att_idx
+        rec["source_invocation_index"] = inv_idx
+        rec["call_id"] = tc.call_id
+        self.qrec.proposals.append(rec)
+        if self.ctrl._conv is not None:
+            self.ctrl._conv.proposals_by_id[rec["proposal_id"]] = rec
+        self.qrec.emit(
+            "proposal_recorded",
+            elapsed_ms=self._ms(),
+            invocation_index=inv_idx,
+            attempt_index=att_idx,
+            call_id=tc.call_id,
+            payload={"proposal_id": rec["proposal_id"], "tool": rec.get("tool"),
+                     "study_key": rec.get("study_key"), "applied": False},
+        )
 
     @staticmethod
     def _comparison_key(tc: Any, tool_result: dict[str, Any]) -> str:
@@ -1816,6 +1850,9 @@ class AskRun:
             if self.source.kind == "import":
                 out["inspections"] = copy.deepcopy(qrec.inspections)
                 out["source_kind"] = "import"
+            if self.source.kind == "engineering":
+                out["proposals"] = copy.deepcopy(qrec.proposals)
+                out["source_kind"] = "engineering"
             out["trace"] = trace
             out["usage_totals"] = ctrl._usage_summary_locked()
             out["spending"] = ctrl._spending_dict_locked()

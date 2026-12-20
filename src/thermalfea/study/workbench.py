@@ -68,6 +68,7 @@ from .workbench_live import (
     make_offline_fixture_transport,
 )
 from .workbench_runner import RunnerService, default_runner_output_root
+from .workbench_study import WritableStudyService, default_studies_root
 from .workbench_suites import SuiteStore
 
 log = logging.getLogger(__name__)
@@ -1767,13 +1768,15 @@ def create_workbench_server(
     runner_output_root: Path | None = None,
     suite_store_path: Path | None = None,
     catalog_fetcher: Callable[[], list[dict[str, str]]] | None | str = "default",
+    studies_root: Path | None = None,
 ) -> _ReusableTCPServer:
     """Create a localhost-only stdlib HTTP server for ``web/workbench`` and Workbench APIs.
 
     ``runner_output_root`` (default: the user config folder) holds Investigation Runner
     folders; it must lie outside the static web directory. ``catalog_fetcher`` defaults to
     the real OpenRouter catalog lookup for live configurations and to none (offline) for the
-    simulated fixture; pass a callable or None to override.
+    simulated fixture; pass a callable or None to override. ``studies_root`` (default: the
+    user config folder) is the only place where the 3A editor creates writable studies.
     """
     static_root = (web_dir or _repo_web_dir()).resolve()
     samples_payload = available_samples or []
@@ -1859,6 +1862,15 @@ def create_workbench_server(
         "/api/live/share/approve": live_controller.share_approve,
         "/api/live/share/decline": live_controller.share_decline,
     }
+    # 3A: writable local studies created by the editor (the one exception to read-only).
+    study_service = WritableStudyService(
+        studies_root or default_studies_root(), build_lock=build_lock,
+        snapshot_builder=lambda m, b, src: build_workbench_snapshot(m, b, source=src),
+        proposal_lookup=live_controller.proposal_record,
+        decision_sink=live_controller.record_proposal_decision,
+        source_factory=live_controller.engineering_handle,
+    )
+    runner_routes.update(study_service.routes())
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
@@ -2006,7 +2018,7 @@ def create_workbench_server(
         def do_POST(self) -> None:  # noqa: N802
             parsed = urllib.parse.urlparse(self.path)
             route = parsed.path
-            if not route.startswith("/api/live/"):
+            if not (route.startswith("/api/live/") or route.startswith("/api/study/")):
                 self._drain_small_body()
                 self._send_json(404, {"error": f"not found: {route}"})
                 return
@@ -2196,6 +2208,7 @@ def create_workbench_server(
     server.csrf_token = csrf_token  # type: ignore[attr-defined]
     server.live_controller = live_controller  # type: ignore[attr-defined]
     server.runner = runner  # type: ignore[attr-defined]  # test seam (WB-46 browser checks)
+    server.study_service = study_service  # type: ignore[attr-defined]  # 3A seam
     return server
 
 
@@ -2226,6 +2239,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--runner-output-root",
         help="Folder for Investigation Runner output (default: user config folder).",
+    )
+    parser.add_argument(
+        "--studies-root",
+        help="Folder where the 3A editor creates writable local studies (default: user "
+             "config folder). Imported models and studies always stay read-only.",
     )
     args = parser.parse_args(argv)
 
@@ -2266,6 +2284,7 @@ def main(argv: list[str] | None = None) -> int:
             live_config=live_cfg,
             live_transport=live_tr,
             runner_output_root=Path(args.runner_output_root) if args.runner_output_root else None,
+            studies_root=Path(args.studies_root) if args.studies_root else None,
         )
         host, port = server.server_address[:2]
         url = (
@@ -2279,6 +2298,8 @@ def main(argv: list[str] | None = None) -> int:
             else "read-only"
         )
         sys.stdout.write(f"ThermalFEA Workbench ({mode_note}) serving at {url}\n")
+        sys.stdout.write("New local studies (3A editor) are created in: "
+                         f"{server.study_service.root}\n")
         sys.stdout.write("Press Ctrl+C to stop.\n")
         sys.stdout.flush()
         if not args.no_open:
@@ -2288,6 +2309,7 @@ def main(argv: list[str] | None = None) -> int:
         except KeyboardInterrupt:
             pass
         finally:
+            server.study_service.shutdown()  # release every study writer lock
             server.server_close()
     return 0
 

@@ -111,8 +111,18 @@ def safe_arg_value(val: Any, prop: dict[str, Any], *, api_key: str | None = None
 
     Values outside a declared enum and non-scalar values are replaced by a marker.
     Scalars are redacted and bounded; opaque cursors are shown as bounded text and are
-    never decoded.
+    never decoded. 3A: an object or array is shown only where the tool schema declares its
+    structure (``properties`` / ``items``); its leaves follow the same scalar rules and
+    undeclared keys are omitted. No earlier tool declares nested arguments.
     """
+    ptype0 = prop.get("type") if isinstance(prop, dict) else None
+    if isinstance(val, dict) and ptype0 == "object" and isinstance(prop.get("properties"), dict):
+        sub = prop["properties"]
+        return {k: safe_arg_value(val[k], sub[k], api_key=api_key) for k in sub if k in val}
+    if isinstance(val, (list, tuple)) and ptype0 == "array" and isinstance(prop.get("items"),
+                                                                           dict):
+        limit = int(prop.get("maxItems") or 16)
+        return [safe_arg_value(v, prop["items"], api_key=api_key) for v in list(val)[:limit]]
     if isinstance(val, (dict, list, tuple)):
         return NON_SCALAR_VALUE
     enum = prop.get("enum") if isinstance(prop, dict) else None

@@ -280,6 +280,19 @@ class SnapshotCache:
             self._entries[handle] = adopted
         return handle
 
+    def put_source(self, snapshot: dict[str, Any], source: SourceContext) -> str:
+        """Store a ready source context (3A proposal-only engineering source) under a handle."""
+        now_ts = self._clock()
+        handle = secrets.token_urlsafe(18)
+        entry = CachedSnapshot(handle=handle, snapshot=snapshot, wall=None, eligible=False,
+                               sample_key="", build_id="", revision=source.revision,
+                               created_at=now_ts, source=source,
+                               snapshot_id=f"snap-{secrets.token_hex(6)}")
+        with self._lock:
+            self._prune_locked(now_ts)
+            self._entries[handle] = entry
+        return handle
+
     def latest_import(self) -> CachedSnapshot | None:
         """Most recently loaded imported model or study (2C.2A.1), or None.
 
@@ -1220,6 +1233,34 @@ class LiveWorkbenchController:
     # Local read-only inspection (2C.1): no provider, no credentials, no conversation
     # ------------------------------------------------------------------
 
+    # ------------------------------------------------------------------ 3A proposals
+    def engineering_handle(self, identity: dict[str, Any]) -> str:
+        """Register a proposal-only source for one writable study; return its handle."""
+        from .workbench_engineering import make_engineering_source
+
+        source = make_engineering_source(identity)
+        return self._cache.put_source(copy.deepcopy(source.snapshot), source)
+
+    def proposal_record(self, conversation_id: str, proposal_id: str) -> dict[str, Any] | None:
+        """A recorded assistant proposal of the active conversation (server-side copy)."""
+        with self._lock:
+            conv = self._conv
+            if conv is None or conv.conversation_id != conversation_id:
+                return None
+            rec = conv.proposals_by_id.get(proposal_id)
+            return copy.deepcopy(rec) if rec is not None else None
+
+    def record_proposal_decision(self, conversation_id: str, proposal_id: str,
+                                 decision: dict[str, Any]) -> None:
+        """Link an owner decision (application action) to an assistant proposal record."""
+        with self._lock:
+            conv = self._conv
+            if conv is None or conv.conversation_id != conversation_id:
+                return
+            rec = conv.proposals_by_id.get(proposal_id)
+            if rec is not None:
+                rec.setdefault("decisions", []).append(copy.deepcopy(decision))
+
     def inspect_local(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         """Run one inspection tool on the loaded snapshot locally (never sent anywhere)."""
         entry = self._cache.get(str(body.get("snapshot_handle") or ""))
@@ -1963,6 +2004,8 @@ class LiveWorkbenchController:
         """
         if entry.eligible:
             return entry.source
+        if entry.source is not None and entry.source.kind == "engineering":
+            return entry.source  # 3A: proposal-only; no model values are shared
         if entry.inspection is not None and entry.inspection.kind == "import":
             return entry.inspection
         return None
@@ -2320,6 +2363,7 @@ class LiveWorkbenchController:
             questions_out: list[dict[str, Any]] = []
             evidence_out: list[dict[str, Any]] = []
             inspections_out: list[dict[str, Any]] = []
+            proposals_out: list[dict[str, Any]] = []
             per_inv_usage: list[dict[str, Any]] = []
             per_q_usage: list[dict[str, Any]] = []
 
@@ -2521,9 +2565,17 @@ class LiveWorkbenchController:
                         if src_ctx.kind == "import"
                         else {}
                     ),
+                    **(
+                        {"proposal_ids": [p["proposal_id"] for p in q.proposals]}
+                        if src_ctx.kind == "engineering"
+                        else {}
+                    ),
                 })
                 for ins in q.inspections:
                     inspections_out.append(copy.deepcopy(ins))
+                for prop in q.proposals:
+                    proposals_out.append(copy.deepcopy(
+                        conv.proposals_by_id.get(prop["proposal_id"], prop)))
 
             usage_data = {
                 "per_invocation": per_inv_usage,
@@ -2554,7 +2606,7 @@ class LiveWorkbenchController:
 
             active_st = (self._active_profile or conv.active_profile)["settings"]
             authority_data = {
-                "powers": ["read_only"],
+                "powers": ["proposal_only"] if src_ctx.kind == "engineering" else ["read_only"],
                 "tool_allowlist": sorted(src_ctx.catalog.names),
                 "consent_scope": (
                     {
@@ -2635,6 +2687,35 @@ class LiveWorkbenchController:
                     "is not a calculation or a finite-element result.",
                     "Even this sanitized export contains engineering names and values from "
                     "the imported model. Review it before sharing.",
+                ],
+            }
+        if src_ctx.kind == "engineering":
+            from .workbench_engineering import ENGINEERING_INSTRUCTION_VERSION
+
+            ident = dict(src_ctx.identity)
+            import_export = {
+                "tool_catalog": src_ctx.catalog.public_snapshot(),
+                "instruction_template_id": (
+                    "thermalfea.study.workbench_engineering.ENGINEERING_SYSTEM_PROMPT"),
+                "instruction_version": ENGINEERING_INSTRUCTION_VERSION,
+                "source_override": {
+                    "source_kind": "engineering_study",
+                    "sample_key": None,
+                    "source_identity": f"engineering:{ident.get('study_key')}",
+                    "study_key": ident.get("study_key"),
+                    "revision": ident.get("revision"),
+                    "withheld": ["study folder and path", "study title", "model values",
+                                 "writer, lease and operation identifiers"],
+                    "reconstruction_instructions": (
+                        "Each proposal's decisions name the native review (prop-...), approval, "
+                        "journal entry and saved revision in the study record "
+                        "(study.json); the study record holds no transcript."),
+                },
+                "extra_sections": {"proposals": proposals_out},
+                "extra_limitations": [
+                    "Assistant proposals are typed definitions for owner review. The "
+                    "assistant cannot apply, approve, save or solve; every saved revision is "
+                    "an owner decision recorded in the study.",
                 ],
             }
         # 2C.2A: the safe content entries referenced by the exported request records.
