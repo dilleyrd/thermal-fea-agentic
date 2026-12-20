@@ -123,6 +123,7 @@ export const store = createStore({
   attachedName: null,
   attachedObjects: [],
   connections: {},
+  objectDetails: {}, // 2C.2A.2: local inspect_object results per handle|object
   evidenceCollapsed: false,
   focusMode: false,
   focusSaved: null,

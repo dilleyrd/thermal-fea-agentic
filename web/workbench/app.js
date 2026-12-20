@@ -280,6 +280,21 @@ function ensureConnections(state) {
       put(ok ? { status: "ok", result: data.result } : { status: "error", error: data?.error }),
     )
     .catch(() => put({ status: "error", error: "Connections are unavailable." }));
+  // 2C.2A.2: engineering details from the same local tool (inspect_object); nothing is sent.
+  const dkey = `details|${key}`;
+  connectionsInFlight.add(dkey);
+  postLiveApi("/api/live/inspect", {
+    snapshot_handle: handle,
+    tool: "inspect_object",
+    arguments: { object_id: id },
+  })
+    .then(({ ok, data }) => {
+      connectionsInFlight.delete(dkey);
+      const cur = store.getState();
+      if (cur.snapshot?.meta?.snapshot_handle !== handle) return;
+      store.setState({ objectDetails: { ...(cur.objectDetails || {}), [key]: ok ? { status: "ok", result: data.result } : { status: "error" } } });
+    })
+    .catch(() => connectionsInFlight.delete(dkey));
 }
 
 function revokeLiveOnServer(conversationId = null) {

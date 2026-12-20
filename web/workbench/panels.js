@@ -25,7 +25,7 @@ import {
   resolveLiveCalculation,
   shortBuildId,
 } from "./state.js";
-import { connectionsHtml, connectionsKey, constructionStagesHtml } from "./connections.js";
+import { connectionsHtml, connectionsKey, constructionStagesHtml, diagnosticsHtml } from "./connections.js";
 import { responseViewHtml } from "./response_view.js";
 import {
   buildImportStartCardHtml,
@@ -629,6 +629,7 @@ export function renderInspector(dom, state) {
       ${askButton}
       <button type="button" class="${locateCls}" data-action="locate" ${hasGeo ? "" : 'disabled title="This object has no spatial geometry tags"'}>Locate</button>
     </div>
+    ${diagnosticsHtml(state.objectDetails?.[connectionsKey(state.snapshot?.meta?.snapshot_handle, obj.id)])}
     ${connectionsHtml(
       state.connections?.[connectionsKey(state.snapshot?.meta?.snapshot_handle, obj.id)],
       (id) => Boolean(index.objectsById.get(id)),

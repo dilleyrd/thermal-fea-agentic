@@ -35,11 +35,16 @@ from typing import Any
 from .record import canonical
 from .workbench_tools import ToolCatalog, ToolResult, ToolSpec, build_catalog
 
-FACTS_SCHEMA = "workbench-inspection/2"
+# 2C.2A.2: /3 adds contact length, exterior area basis, table input domains, the model's
+# input temperature range and condition coverage counts (all from the same build).
+FACTS_SCHEMA = "workbench-inspection/3"
 RECONCILIATION_SCHEMA = "workbench-geometry-reconciliation/1"
 # 2C.2A: result content changed (lookup suggestions, geometry stages, owner counts);
 # the wire definitions, and so the catalog ID, are unchanged.
 TOOL_SCHEMA_VERSION = "workbench-inspect-tools/2"
+#: 2C.2A.2: result contract (scope metadata and diagnostics). Tool names, argument schemas
+#: and descriptions are unchanged, so TOOL_SCHEMA_VERSION and the catalog stay as they are.
+RESULT_SCHEMA_VERSION = "workbench-inspect-results/3"
 DEFAULT_LIMIT = 20
 MAX_LIMIT = 100
 MAX_QUERY_CHARS = 120
@@ -132,6 +137,7 @@ def function_fact(fn: Any, unit: str) -> dict[str, Any]:
     if isinstance(fn, Constant):
         return {"representation": "constant", "value": float(fn.value), "unit": unit}
     if isinstance(fn, Table):
+        xs = [float(x) for x in fn.xs]
         return {
             "representation": "table",
             "variable": "temperature" if fn.variable == "T" else "time",
@@ -139,6 +145,13 @@ def function_fact(fn: Any, unit: str) -> dict[str, Any]:
             "value": None,
             "unit": unit,
             "note": "Tabulated; no single constant value applies.",
+            # 2C.2A.2: the input domain of the table points (data, not a solved field).
+            "domain": {"min": min(xs), "max": max(xs),
+                       "unit": "K" if fn.variable == "T" else "s",
+                       "describes": "range of the table's independent-variable points "
+                                    "(input data)"} if xs else None,
+            "beyond_domain": "end values held" if getattr(fn, "extrapolate", "hold") == "hold"
+            else "linear extrapolation",
         }
     if isinstance(fn, Expression):
         deps = [
@@ -156,6 +169,30 @@ def function_fact(fn: Any, unit: str) -> dict[str, Any]:
             "note": "Formula; its text is not reproduced or evaluated here.",
         }
     return {"representation": "unsupported", "value": None, "unit": unit}
+
+
+def _range_check(k: dict[str, Any], inputs: dict[str, Any] | None) -> dict[str, Any]:
+    """2C.2A.2: compare a k(T) table's input domain with the model's input temperatures.
+
+    Both are model inputs. The solved temperature field is never implied.
+    """
+    dom = k.get("domain") or None
+    if dom is None:
+        return {"result": "unavailable", "reason": "the table has no points"}
+    if inputs is None:
+        return {"result": "unavailable",
+                "reason": "no active condition states a constant temperature or ambient value",
+                "table_domain_K": [dom["min"], dom["max"]]}
+    lo, hi = inputs["min_K"], inputs["max_K"]
+    inside = dom["min"] <= lo and hi <= dom["max"]
+    return {
+        "result": "inputs_within_table_domain" if inside else "inputs_extend_beyond_table_domain",
+        "table_domain_K": [dom["min"], dom["max"]],
+        "input_temperature_range_K": [lo, hi],
+        "beyond_domain": k.get("beyond_domain"),
+        "note": "Compares input boundary temperatures with the table's points. The solved "
+                "temperatures are not known here and may lie outside both ranges.",
+    }
 
 
 def _bc_values(bc: Any) -> dict[str, Any]:
@@ -316,6 +353,8 @@ def build_inspection_facts(
             "shared_curve_tags": sorted(contact_curves.get(c.uid, [])),
             "legacy_without_declared_sides": not c.sides,
             "conductance": function_fact(c.conductance, _UNITS["conductance"]),
+            "length_m": round(sum(curve_len.get(int(t), 0.0) for t in prev.get("tags", [])), 12)
+            if prev.get("tags") else None,
             "area_m2": _finite(area),
             "area_basis": (prev.get("physical_area") or {}).get("basis")
             if isinstance(prev.get("physical_area"), dict) else None,
@@ -367,6 +406,8 @@ def build_inspection_facts(
             "owner_part_id": str(ext.get("part_id")) if ext.get("part_id") else None,
             "length_m": curve_len.get(tag),
             "area_m2": _finite(ext.get("area")),
+            "area_basis": "geometry_axisymmetric_revolution" if axisym
+            else "geometry_planar_thickness",
             "coverage": {
                 "loaded": "active_condition",
                 "explicit_insulation": "explicit_insulation",
@@ -405,6 +446,29 @@ def build_inspection_facts(
             "member_part_ids": members,
             "used_by_ids": sorted(set(uses.get(name, []))),
         })
+
+    # 2C.2A.2: constant input temperatures of ACTIVE conditions (inputs, not a solved field).
+    temps = []
+    for c in conditions:
+        if not c["active"]:
+            continue
+        for key in ("T", "T_inf"):
+            v = c["values"].get(key) or {}
+            if v.get("representation") == "constant" and _finite(v.get("value")) is not None:
+                temps.append(float(v["value"]))
+    input_range = (
+        {"min_K": min(temps), "max_K": max(temps), "values_used": len(temps),
+         "describes": "constant fixed-temperature and ambient values of active conditions "
+                      "(model inputs). It is not the solved temperature range; no solution "
+                      "is loaded."}
+        if temps else None
+    )
+    seg_cover: dict[str, int] = {}
+    for seg in segments:
+        for cid in seg["active_condition_ids"]:
+            seg_cover[cid] = seg_cover.get(cid, 0) + 1
+    for c in conditions:
+        c["covered_segment_count"] = seg_cover.get(c["id"], 0) if c["active"] else 0
 
     sol = model.solution
     transient = str(sol.kind).lower() == "transient"
@@ -467,6 +531,7 @@ def build_inspection_facts(
             ),
             "section_plane": "r–z (axisymmetric)" if axisym else "x–y (planar)",
             "units": "SI (m, K, W)",
+            "input_temperature_range": input_range,
         },
         "parts": parts,
         "materials": materials,
@@ -739,6 +804,16 @@ class InspectionIndex:
                         f"2D area of the part in the {f['analysis']['section_plane']} section; "
                         "not a heat-flow or contact area"
                     ),
+                    "section_area_is_heat_flow_area": False,
+                    "thickness_basis": (
+                        "not applicable: axisymmetric section (no out-of-plane thickness); an "
+                        "empty list is not a zero thickness"
+                        if f["analysis"]["axisymmetric"] else
+                        "out-of-plane depth from the region assignment(s)"
+                        if any(r["thickness_m"] is not None for r in p["regions"]) else
+                        "not recorded on the region assignment; an empty list is not a zero "
+                        "thickness"
+                    ),
                 },
                 tuple(missing),
             ))
@@ -748,7 +823,13 @@ class InspectionIndex:
             self._add(IndexObject(
                 m["id"], "material", m["name"], "resolved", _ID_SCOPES["material"],
                 {k: m[k] for k in ("k", "k_cross", "orthotropic", "rho", "cp", "phase_change")}
-                | {"user_count": len(m["user_part_ids"])},
+                | {"user_count": len(m["user_part_ids"]),
+                   "value_kinds": {k: (m[k] or {}).get("representation", "absent")
+                                   for k in ("k", "rho", "cp")},
+                   **({"input_range_check": _range_check(
+                       m["k"], f["analysis"].get("input_temperature_range"))}
+                      if m["k"].get("representation") == "table"
+                      and m["k"].get("variable") == "temperature" else {})},
                 tuple(missing),
                 ("ρ and c_p do not affect a steady solution.",)
                 if f["analysis"]["solution_kind"] == "steady" else (),
@@ -762,6 +843,10 @@ class InspectionIndex:
             h = c["conductance"].get("value")
             props = {
                 "conductance": c["conductance"],
+                "conductance_basis": "prescribed model input"
+                if c["conductance"]["representation"] == "constant"
+                else f"model input ({c['conductance']['representation']})",
+                "length_m": c.get("length_m"),
                 "area_m2": c["area_m2"],
                 "area_basis": c["area_basis"],
                 "selection_resolution": c["status"],
@@ -772,6 +857,11 @@ class InspectionIndex:
             if isinstance(h, float) and c["area_m2"]:
                 props["resistance_K_W"] = 1.0 / (h * c["area_m2"])
                 props["resistance_basis"] = "derived: 1/(h·A) with the contact area above"
+                props["resistance_derivation"] = {
+                    "formula": "R = 1/(h·A)", "h": "prescribed conductance (input)",
+                    "A": c["area_basis"], "solved_result": False,
+                    "note": "Derived from inputs and geometry; not a solved result and not a "
+                            "statement about heat-flow direction or magnitude."}
             self._add(IndexObject(c["id"], "contact", c["name"], c["status"],
                                   _ID_SCOPES["contact"], props, tuple(missing)))
         for s in f["shared_boundaries"]:
@@ -808,6 +898,12 @@ class InspectionIndex:
                     "target_count": len(c["target_tags"]),
                     "values": c["values"],
                     "area_m2": c["area_m2"],
+                    "affected_part_count": len(c["owner_part_ids"]),
+                    "covered_exterior_segment_count": c.get("covered_segment_count", 0),
+                    **({"coverage_note": "A suppressed condition covers no segment; segments "
+                        "it targets are covered only by another active condition, explicit "
+                        "insulation or the solver's zero-flux default."}
+                       if not c["active"] else {}),
                 },
                 tuple(f"constant {k}" for k in missing),
                 ("Suppressed: not applied to the model.",) if not c["active"] else (),
@@ -825,7 +921,8 @@ class InspectionIndex:
                 "uncovered" if seg["coverage"] == "uncovered" else "covered",
                 _ID_SCOPES["exterior_segment"],
                 {k: seg[k] for k in ("curve_tag", "length_m", "area_m2", "coverage")}
-                | {"active_condition_count": len(seg["active_condition_ids"]),
+                | {"area_basis": seg.get("area_basis"), "owner_part_id": seg["owner_part_id"],
+                   "active_condition_count": len(seg["active_condition_ids"]),
                    "suppressed_condition_count": len(seg["suppressed_condition_ids"])},
                 (), tuple(lim),
             ))
@@ -1130,6 +1227,7 @@ def _inspection(index: InspectionIndex, tool: str, args: dict[str, Any], payload
         "evidence_type": "inspection",
         "tool": tool,
         "tool_version": TOOL_SCHEMA_VERSION,
+        "result_version": RESULT_SCHEMA_VERSION,
         "source": index.identity(),
         "arguments": json.loads(canonical(args)),
         "matched_ids": matched,
@@ -1141,11 +1239,48 @@ def _inspection(index: InspectionIndex, tool: str, args: dict[str, Any], payload
     }
 
 
+MISSING_MEANING = (
+    "'missing' lists properties of the returned object that the source does not state as a "
+    "single constant. An empty list means none of those; it does not mean every engineering "
+    "quantity of the model, or of related objects, is known."
+)
+REFERENCE_NOTE = (
+    "Related objects appear as references only (to_id, to_kind, to_label, state). Their "
+    "properties are not included here; inspect_object with object_id=to_id returns them."
+)
+
+
+def _scope(view: str, complete: bool, **extra: Any) -> dict[str, Any]:
+    """2C.2A.2: what this result covers, so an omission is never read as an absence."""
+    base: dict[str, dict[str, Any]] = {
+        "model_overview": {
+            "complete_for": "counts, coverage totals and gaps of this snapshot",
+            "not_included": ["object properties (inspect_object)",
+                             "relationships (trace_connections)"]},
+        "summary_list": {
+            "complete_for": "all objects matching this query" if complete
+            else "this page of the query only",
+            "not_included": ["object properties (inspect_object)",
+                             "relationships (trace_connections)"]},
+        "detailed_object": {
+            "complete_for": "the returned object's own properties and its direct "
+                            "relationships" + ("" if complete else " (relationships paged)"),
+            "not_included": ["properties of related objects (inspect_object on each to_id)"],
+            "missing_meaning": MISSING_MEANING},
+        "relationships": {
+            "complete_for": "the selected relationships of this object" if complete
+            else "this page of the selected relationships only",
+            "not_included": ["properties of related objects (inspect_object on each to_id)"]},
+    }
+    return {"view": view, **base[view], "references": REFERENCE_NOTE, **extra}
+
+
 def _wrap(index: InspectionIndex, tool: str, args: dict[str, Any], payload: dict[str, Any],
           matched: list[str], resolution: dict[str, Any] | None, complete: bool,
           summary: str, limitations: list[str] | None = None) -> ToolResult:
     lims = list(limitations or [])
     body = {"outcome": "ok", "tool_version": TOOL_SCHEMA_VERSION,
+            "result_version": RESULT_SCHEMA_VERSION,
             "snapshot_id": index.snapshot_id, **payload, "complete": complete}
     if lims:
         body["limitations"] = lims
@@ -1171,6 +1306,20 @@ def _uncovered_by_owner(index: InspectionIndex, segs: list[dict[str, Any]]) -> l
     return sorted(rows, key=lambda r: (r["part"].casefold(), str(r["part_id"])))
 
 
+def _segments_by_owner(index: InspectionIndex, segs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Exterior segments of each owning part, by coverage class (from the coverage audit)."""
+    by: dict[str | None, dict[str, int]] = {}
+    for seg in segs:
+        row = by.setdefault(seg["owner_part_id"], {})
+        row[seg["coverage"]] = row.get(seg["coverage"], 0) + 1
+    rows = []
+    for pid, cov in by.items():
+        o = index.get(pid) if pid else None
+        rows.append({"part_id": pid, "part": o.label if o else "unowned",
+                     "segments": sum(cov.values()), "by_coverage": dict(sorted(cov.items()))})
+    return sorted(rows, key=lambda r: (r["part"].casefold(), str(r["part_id"])))
+
+
 def tool_inspect_model(ctx: Any, args: Any, _ids: Callable[[], str]) -> ToolResult:
     index: InspectionIndex = ctx.index
     bad = _check_keys(args, set(), "inspect_model")
@@ -1191,6 +1340,9 @@ def tool_inspect_model(ctx: Any, args: Any, _ids: Callable[[], str]) -> ToolResu
             1 for s in segs if s["coverage"] == "uncovered" and s["suppressed_condition_ids"]),
         "symmetry_axis": sum(1 for s in segs if s["coverage"] == "symmetry_axis"),
         "uncovered_by_owner": _uncovered_by_owner(index, segs),
+        # 2C.2A.2: parts and segments are different counts.
+        "parts_with_uncovered_segments": len(_uncovered_by_owner(index, segs)),
+        "segments_by_owner": _segments_by_owner(index, segs),
         "solver_default": SOLVER_DEFAULT_NOTE,
     }
     payload = {
@@ -1207,6 +1359,7 @@ def tool_inspect_model(ctx: Any, args: Any, _ids: Callable[[], str]) -> ToolResu
             "Mesh",
         ],
         "next_step": "Use list_objects to discover objects by kind or name.",
+        "scope": _scope("model_overview", True),
     }
     n_parts = sum(counts.get("part", {}).values())
     return _wrap(index, "inspect_model", {}, payload, [], None, True,
@@ -1250,6 +1403,7 @@ def tool_list_objects(ctx: Any, args: Any, _ids: Callable[[], str]) -> ToolResul
         "returned": len(page),
         "total_matching": len(pool),
         "next_cursor": None if complete else index.make_cursor("list_objects", qkey, nxt),
+        "scope": _scope("summary_list", complete),
     }
     if not pool:
         payload["note"] = (
@@ -1282,6 +1436,7 @@ def tool_inspect_object(ctx: Any, args: Any, _ids: Callable[[], str]) -> ToolRes
         "attached_total": len(attached),
     }
     complete = len(attached) <= MAX_LIMIT
+    payload["scope"] = _scope("detailed_object", complete)
     lims = list(o.limitations)
     if not complete:
         lims.append("More than 100 direct relationships; use trace_connections to page.")
@@ -1335,6 +1490,7 @@ def tool_trace_connections(ctx: Any, args: Any, _ids: Callable[[], str]) -> Tool
         "next_cursor": None if complete else index.make_cursor("trace_connections", qkey, nxt),
         "direction_note": "Relationships are topological and assignment links; they do not "
                           "state a heat-flow direction or magnitude.",
+        "scope": _scope("relationships", complete),
     }
     lims = [] if complete else ["This page is partial; use next_cursor."]
     return _wrap(index, "trace_connections", args, payload, [oid] + [r.to_id for r in page],

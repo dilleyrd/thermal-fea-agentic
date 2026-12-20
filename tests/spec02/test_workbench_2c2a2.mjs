@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { describeIntentSignal, previewStatusBanner } from "../../web/workbench/inspector.js";
+import { diagnosticsRows } from "../../web/workbench/connections.js";
 import { createPollManager } from "../../web/workbench/live_poll.js";
 import {
   attributedModel,
@@ -288,4 +289,45 @@ test("intent signals are distinguishable in the Inspector", () => {
   assert.match(describeIntentSignal({ status: "malformed", parser_policy: p }), /malformed/);
   assert.match(describeIntentSignal({ status: "valid", value: "answer", raw: ["x"] }), /parser policy not recorded/);
   assert.equal(describeIntentSignal(null), "signal not recorded");
+});
+
+// ---------------------------------------------------------------------------
+// Object Inspector engineering details (same facts as inspect_object)
+// ---------------------------------------------------------------------------
+
+test("Object Inspector details: contact area basis and derived resistance", () => {
+  const rows = Object.fromEntries(
+    diagnosticsRows({
+      kind: "contact",
+      properties: {
+        conductance: { representation: "constant", value: 5000, unit: "W/(m²·K)" },
+        length_m: 0.006486486486,
+        area_m2: 0.030159289474461705,
+        area_basis: "geometry_axisymmetric_revolution",
+        resistance_K_W: 0.006631455962162374,
+        sides_from: "built topology",
+      },
+    }),
+  );
+  assert.match(rows["Contact area"], /0\.0301593 m² \(full 360° revolution/);
+  assert.match(rows.Resistance, /0\.00663146 K\/W, derived 1\/\(h·A\) from inputs; not a solved result/);
+  assert.match(rows["Conductance h"], /5000 W\/\(m²·K\) \(constant input\)/);
+});
+
+test("Object Inspector details: section area is not a heat-flow area; tables show their domain", () => {
+  const part = Object.fromEntries(diagnosticsRows({ kind: "part", properties: { section_area_m2: 0.037378, thickness_m: [], thickness_basis: "not applicable: axisymmetric section" } }));
+  assert.match(part["Section area"], /not a heat-flow area/);
+  assert.match(part.Thickness, /not applicable/);
+  const mat = Object.fromEntries(
+    diagnosticsRows({
+      kind: "material",
+      properties: {
+        k: { representation: "table", variable: "temperature", points: 2, domain: { min: 300, max: 400, unit: "K" }, beyond_domain: "end values held" },
+        input_range_check: { result: "inputs_extend_beyond_table_domain", input_temperature_range_K: [298.15, 313.15] },
+        user_count: 1,
+      },
+    }),
+  );
+  assert.match(mat.k, /points 300–400 K; beyond: end values held/);
+  assert.match(mat["Input temperatures vs table"], /not the solved range/);
 });

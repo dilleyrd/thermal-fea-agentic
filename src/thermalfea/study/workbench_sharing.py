@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 SHARE_SCOPE_ID = "workbench-share/read-only-inspection"
-SHARE_SCOPE_VERSION = 1
+SHARE_SCOPE_VERSION = 2  # 2C.2A.2: inspection facts /3 and result scope metadata
 REVIEW_TTL_S = 600.0
 
 TRANSMITTED_PER_SEND = (
@@ -50,12 +50,16 @@ DESTINATION_NOTE = (
     "after it has been sent."
 )
 _KIND_FIELDS = {
-    "part": ["name", "material assignment", "section area (m²)", "region thickness (m)"],
-    "material": ["name", "conductivity k (value or representation)", "ρ, c_p", "users"],
-    "contact": ["name", "conductance h", "contact area (m²)", "sides"],
+    "part": ["name", "material assignment", "section area (m²)", "region thickness (m)",
+             "thickness basis"],
+    "material": ["name", "conductivity k (value or representation)", "ρ, c_p", "users",
+                 "table input domain and comparison with input temperatures"],
+    "contact": ["name", "conductance h", "contact length (m)", "contact area (m²)", "sides",
+                "derived resistance 1/(h·A) with its basis"],
     "shared_boundary": ["the two parts", "treatment", "length (m)", "area (m²)"],
-    "condition": ["name", "type", "active or suppressed", "values with units", "owner parts"],
-    "exterior_segment": ["owner part", "length (m)", "area (m²)", "coverage"],
+    "condition": ["name", "type", "active or suppressed", "values with units", "owner parts",
+                  "covered exterior segment count"],
+    "exterior_segment": ["owner part", "length (m)", "area (m²) and basis", "coverage"],
     "named_region": ["name", "dimension", "member count", "used by"],
 }
 _KIND_TITLES = {
