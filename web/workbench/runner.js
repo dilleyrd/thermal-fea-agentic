@@ -33,6 +33,28 @@ export function suiteSourceKey(s) {
 }
 
 /** Plain label of a plan or run source (no path; the local file label only if given). */
+/**
+ * WB-45: the engineering source of a new configuration: the displayed import when one is
+ * loaded, otherwise the displayed supported sample, otherwise the reference wall.
+ */
+export function defaultSource({ loaded = false, sample = null } = {}) {
+  if (loaded) return "loaded";
+  return sample && Object.hasOwn(WALLS, sample) ? sample : "wall";
+}
+
+/** WB-45: question sets usable with a source ("loaded" or a wall key). */
+export function compatibleSuites(suites, sourceKey) {
+  return (suites || []).filter((s) =>
+    sourceKey === "loaded" ? s?.source?.kind === "loaded" : s?.source?.kind === "sample",
+  );
+}
+
+/** WB-45: keep the current set when it fits the source, else the first one that does. */
+export function pickSuite(suites, sourceKey, currentId) {
+  const ok = compatibleSuites(suites, sourceKey);
+  return ok.find((s) => s.suite_id === currentId)?.suite_id || ok[0]?.suite_id || null;
+}
+
 export function sourceText(src, localLabel = null) {
   if (!src) return "—";
   if (src.kind === "loaded") {
@@ -177,6 +199,31 @@ export function portableSuite(s) {
 }
 
 /** Readable duration: "0.8 s", "42 s", "3 min 05 s". */
+/**
+ * WB-44: the execution path of a plan or run (server classification). Older plans without
+ * `execution_path` fall back to their execution mode, and never to "live" for a non-fixture.
+ */
+export function runPath(entity, fallbackStatus = null) {
+  const key = entity?.execution_path?.key
+    || (entity?.execution_mode === "simulated" ? "offline_fixture"
+      : entity?.execution_mode === "live" ? "live_openrouter"
+        : fallbackStatus?.config?.execution_path?.key
+          || (fallbackStatus?.config?.is_fixture ? "offline_fixture" : "unknown"));
+  const by = {
+    live_openrouter: { label: "Live via OpenRouter", by: "" },
+    offline_fixture: { label: "Offline fixture", by: "simulated by the offline fixture" },
+    simulated_test_provider: { label: "Simulated test provider", by: "simulated by the test provider" },
+    unknown: { label: "Unknown transport", by: "unknown transport (not verified)" },
+  };
+  const info = by[key] || by.unknown;
+  return { key: by[key] ? key : "unknown", ...info, simulated: key === "offline_fixture" || key === "simulated_test_provider", live: key === "live_openrouter" };
+}
+
+/** WB-44: a selected model is never credited for simulated or unverified output. */
+export function attributedModel(model, path) {
+  return path.live ? model : `${model} · ${path.by}`;
+}
+
 /** WB-46 package states after which status polling ends. */
 export const PACKAGE_SETTLED = ["complete", "partial", "failed"];
 
@@ -257,6 +304,7 @@ export function initRunner({ button, dialog, body, pop, getState, api }) {
     loaded: false,
     approveSharing: false,
     statusError: false,
+    sourceChosen: false, // WB-45: an explicit source choice survives later reloads
   };
   const popBody = pop.querySelector("[data-pop-body]");
   const popTitle = pop.querySelector("[data-pop-title]");
@@ -270,7 +318,6 @@ export function initRunner({ button, dialog, body, pop, getState, api }) {
   };
   const suite = () => S.suites.find((s) => s.suite_id === S.suiteId) || null;
   const activeProfile = () => getState().liveStatus?.active_profile || null;
-  const isFixture = () => Boolean(getState().liveStatus?.config?.is_fixture);
   const pageSnapshot = () => getState().snapshot || null;
   const pageSample = () => pageSnapshot()?.meta?.source?.sample_key || null;
   // 2C.2A.1: a run uses the loaded import only when "Loaded model/study" is chosen with a
@@ -295,16 +342,12 @@ export function initRunner({ button, dialog, body, pop, getState, api }) {
       : "";
   const NO_IMPORT_HELP =
     "No imported model or study is loaded. Start the Workbench with --model <file>.tfea or --study <folder>.tfstudy, then reopen Investigations. A built-in wall is never used instead.";
-  const simulated = () =>
-    S.run
-      ? S.run.execution_mode === "simulated"
-      : S.plan
-        ? S.plan.execution_mode === "simulated"
-        : isFixture();
+  const currentPath = () => runPath(S.run || S.plan || null, getState().liveStatus);
+  const simulated = () => currentPath().simulated;
 
-  /** Honest model attribution: fixture replies are never shown as a live model's. */
-  function modelLabel(model, sim = simulated()) {
-    return sim ? `${model} · simulated by the offline fixture` : model;
+  /** Honest model attribution: simulated or unverified replies never credit a model. */
+  function modelLabel(model, path = currentPath()) {
+    return attributedModel(model, path);
   }
 
   function agentCards() {
@@ -331,9 +374,9 @@ export function initRunner({ button, dialog, body, pop, getState, api }) {
     const { ok, data } = await api("/api/live/runner/suites", {});
     if (!ok) return say(data?.error || "Could not load question sets.", true);
     S.suites = data.suites || [];
-    if (selectId) S.suiteId = selectId;
-    if (!suite() && S.suites.length) S.suiteId = S.suites[0].suite_id;
-    if (!S.sampleKey && suite()) S.sampleKey = suiteSourceKey(suite());
+    // WB-45: the source is chosen first; only sets compatible with it are offered.
+    if (!S.sampleKey) S.sampleKey = defaultSource({ loaded: Boolean(pageLoaded()), sample: pageSample() });
+    S.suiteId = pickSuite(S.suites, S.sampleKey, selectId || S.suiteId);
     return null;
   }
 
@@ -453,9 +496,17 @@ export function initRunner({ button, dialog, body, pop, getState, api }) {
   }
 
   function notice() {
-    return simulated()
-      ? '<div class="inv-note" role="status"><b>Offline simulation</b> The offline fixture answers locally. No questions are sent to a provider and no API charges apply. Replies are not live model evidence.</div>'
-      : '<div class="inv-note live" role="status"><b>Live investigation</b> Questions are sent to the selected OpenRouter models and billed to your OpenRouter account.</div>';
+    const xp = currentPath();
+    if (xp.key === "offline_fixture") {
+      return '<div class="inv-note" role="status" data-testid="runner-path"><b>Offline simulation</b> The offline fixture answers locally. No questions are sent to OpenRouter and no API charges apply. Replies are not live model evidence.</div>';
+    }
+    if (xp.key === "simulated_test_provider") {
+      return '<div class="inv-note" role="status" data-testid="runner-path"><b>Simulated test provider</b> A scripted test double answers locally. No questions are sent to OpenRouter; selected models are not credited for its replies and its usage is synthetic.</div>';
+    }
+    if (xp.key === "unknown") {
+      return '<div class="inv-warn" role="status" data-testid="runner-path"><b>Unknown transport</b> Replies are not verified as coming from OpenRouter or the listed models. Treat them as test output.</div>';
+    }
+    return '<div class="inv-note live" role="status" data-testid="runner-path"><b>Live investigation</b> Questions are sent to the selected OpenRouter models and billed to your OpenRouter account.</div>';
   }
 
   function refName(id) {
@@ -508,18 +559,26 @@ export function initRunner({ button, dialog, body, pop, getState, api }) {
           ? `${cs.map((c) => esc(c.name)).join(" and ")} have identical settings for ${esc(cs[0].settings.model)}; their results repeat the same configuration.`
           : `${cs.map((c) => esc(c.name)).join(" and ")} use the same model with different settings.`;
       });
-    return `<div class="inv-grid"><div class="inv-main">
-      <section><div class="inv-line"><h2>Question set</h2>${s ? tag(s.builtin ? "Built-in" : `Saved copy · r${s.revision}`) : ""}</div>
-        <div class="inv-row inv-block"><label class="sr-only" for="inv-suite">Question set</label>
-          <select id="inv-suite" data-act="suite">${S.suites.map((x) => `<option value="${esc(x.suite_id)}" ${x.suite_id === S.suiteId ? "selected" : ""}>${esc(x.name)} · ${plural(x.prompts.length, "question")}</option>`).join("")}</select>
+    const compat = compatibleSuites(S.suites, S.sampleKey);
+    const other = S.suites.length - compat.length;
+    const forImport = S.sampleKey === "loaded";
+    const fileActions = `${btn("Create from lines", "lines", "inv-link")}<label class="inv-link inv-file">Import JSON<input type="file" accept="application/json,.json" data-act="import" class="sr-only"></label>`;
+    const suiteBody = compat.length
+      ? `<div class="inv-row inv-block"><label class="sr-only" for="inv-suite">Question set</label>
+          <select id="inv-suite" data-act="suite">${compat.map((x) => `<option value="${esc(x.suite_id)}" ${x.suite_id === S.suiteId ? "selected" : ""}>${esc(x.name)} · ${plural(x.prompts.length, "question")}</option>`).join("")}</select>
           ${btn("Preview questions", "preview")}</div>
-        <div class="inv-row">${btn(s?.builtin ? "Edit a copy" : "Edit", "edit", "inv-link")}${btn("Create from lines", "lines", "inv-link")}<label class="inv-link inv-file">Import JSON<input type="file" accept="application/json,.json" data-act="import" class="sr-only"></label>${btn("Export JSON", "export", "inv-link")}</div>
-        ${refCount && unresolved === null ? `<p class="inv-warn">${plural(refCount, "attached reference")} cannot be checked until the ${esc(WALLS[S.sampleKey]?.label || S.sampleKey)} is loaded in the Workbench. Review refuses references that do not resolve.</p>` : ""}
-        ${unresolved ? `<p class="inv-warn">${unresolved === 1 ? "1 reference no longer resolves" : `${unresolved} references no longer resolve`} on this wall. Open ${s?.builtin ? "a copy" : "Edit"} to rebind ${unresolved === 1 ? "it" : "them"}.</p>` : ""}
-      </section>
+        <div class="inv-row">${btn(s?.builtin ? "Edit a copy" : "Edit", "edit", "inv-link")}${fileActions}${btn("Export JSON", "export", "inv-link")}</div>`
+      : `<p class="inv-block" data-testid="runner-no-sets">${forImport ? "No question sets are written for a loaded model or study yet. Create one from lines (one question per line) or import a question-set JSON whose source is “loaded”." : "No question sets are written for the built-in walls."} The built-in wall sets are not used for an import.</p><div class="inv-row">${fileActions}</div>`;
+    return `<div class="inv-grid"><div class="inv-main">
       <section><h2>Engineering model</h2>${modelChoices(s)}
         ${s && !forLoaded(s) && S.sampleKey !== s.source.sample_key ? `<p class="inv-warn">This question set was written for the ${esc(WALLS[s.source.sample_key]?.label)}. Your choice is recorded in the plan.</p>` : ""}
         ${importWarning()}
+      </section>
+      <section><div class="inv-line"><h2>Question set</h2>${s ? tag(s.builtin ? "Built-in" : `Saved copy · r${s.revision}`) : ""}</div>
+        ${suiteBody}
+        ${other > 0 ? `<p class="inv-block"><small data-testid="runner-other-sets">${plural(other, "other question set")} ${other === 1 ? "is" : "are"} written for ${forImport ? "the built-in walls" : "a loaded model or study"}. Choose that engineering model above to use ${other === 1 ? "it" : "them"}.</small></p>` : ""}
+        ${refCount && unresolved === null ? `<p class="inv-warn">${plural(refCount, "attached reference")} cannot be checked until the ${esc(WALLS[S.sampleKey]?.label || S.sampleKey)} is loaded in the Workbench. Review refuses references that do not resolve.</p>` : ""}
+        ${unresolved ? `<p class="inv-warn">${unresolved === 1 ? "1 reference no longer resolves" : `${unresolved} references no longer resolve`} on this wall. Open ${s?.builtin ? "a copy" : "Edit"} to rebind ${unresolved === 1 ? "it" : "them"}.</p>` : ""}
       </section>
       <section><div class="inv-line"><h2>AI agents</h2><span class="inv-row">${btn("＋ Add model", "add-model", "inv-link")}${btn("Manage list", "manage")}</span></div>
         <div class="inv-pair inv-block">${
@@ -543,25 +602,24 @@ export function initRunner({ button, dialog, body, pop, getState, api }) {
 
   const forLoaded = (s) => s?.source?.kind === "loaded";
 
-  /** Walls for wall question sets; the loaded import for loaded-source sets (2C.2A.1). */
+  /** WB-45: the engineering source is chosen first; the loaded import is listed first. */
   function modelChoices(s) {
-    const loadedSet = forLoaded(s);
     const walls = Object.entries(WALLS)
       .map(
         ([key, w]) =>
-          `<label class="inv-choice ${loadedSet ? "disabled" : ""}"><input type="radio" name="inv-wall" value="${key}" data-act="wall" ${S.sampleKey === key ? "checked" : ""} ${loadedSet ? "disabled" : ""}><div><b>${esc(w.label)}</b><small>${esc(w.desc)}</small>${s && s.source.sample_key === key ? "<small>Designed for this question set</small>" : ""}</div>${wallDiagram(key)}</label>`,
+          `<label class="inv-choice"><input type="radio" name="inv-wall" value="${key}" data-act="wall" ${S.sampleKey === key ? "checked" : ""}><div><b>${esc(w.label)}</b><small>${esc(w.desc)}</small>${s && !forLoaded(s) && s.source.sample_key === key ? "<small>Designed for this question set</small>" : ""}</div>${wallDiagram(key)}</label>`,
       )
       .join("");
     const l = pageLoaded();
     const loadedCard = l
-      ? `<label class="inv-choice ${loadedSet ? "" : "disabled"}" data-testid="runner-loaded-choice"><input type="radio" name="inv-wall" value="loaded" data-act="wall" ${S.sampleKey === "loaded" ? "checked" : ""} ${loadedSet ? "" : "disabled"}><div><b>${loadedTitle(l)}</b><small class="inv-mono">${esc(l.label)}</small><small>${l.revision != null ? `Study revision r${l.revision}` : "No study revision"} · read-only inspection tools</small>${loadedSet ? "<small>Designed for this question set</small>" : "<small>Choose a question set written for the loaded source</small>"}</div></label>`
-      : "";
-    const help = loadedSet
+      ? `<label class="inv-choice" data-testid="runner-loaded-choice"><input type="radio" name="inv-wall" value="loaded" data-act="wall" ${S.sampleKey === "loaded" ? "checked" : ""}><div><b>${loadedTitle(l)}</b><small class="inv-mono">${esc(l.label)}</small><small>${l.revision != null ? `Study revision r${l.revision}` : "No study revision"} · read-only inspection tools</small><small>The model or study open in the Workbench</small></div></label>`
+      : `<label class="inv-choice disabled" data-testid="runner-loaded-choice"><input type="radio" name="inv-wall" value="loaded" data-act="wall" disabled><div><b>Loaded model or study</b><small>None is open in the Workbench.</small></div></label>`;
+    const help = S.sampleKey === "loaded"
       ? l
-        ? '<p class="inv-block"><small>The question set is portable text. Confirm this is the model or study you mean; the file name is shown here only and is never sent.</small></p>'
+        ? '<p class="inv-block"><small>Question sets are portable text; a set’s name does not show which model it was written for. Confirm this is the model or study you mean. The file name is shown here only and is never sent.</small></p>'
         : `<p class="inv-warn" data-testid="runner-no-import">${esc(NO_IMPORT_HELP)}</p>`
       : "";
-    return `<div class="inv-pair inv-block">${walls}${loadedCard}</div>${help}`;
+    return `<div class="inv-pair inv-block">${loadedCard}${walls}</div>${help}`;
   }
 
   function agentOrder(editable) {
@@ -621,11 +679,12 @@ export function initRunner({ button, dialog, body, pop, getState, api }) {
   // --------------------------------------------------------------- Review
   function review() {
     const p = S.plan;
-    const sim = p.execution_mode === "simulated";
+    const xp = runPath(p, getState().liveStatus);
+    const sim = xp.simulated;
     const order = p.profiles
       .map(
         (x) =>
-          `<div class="inv-line inv-q"><div><b>${x.index} · ${esc(x.name)}${x.ad_hoc ? " (current settings snapshot)" : ` · v${x.revision}`}</b><small class="inv-mono">${esc(modelLabel(x.settings.model, sim))}</small><small>${settingsLine(x.settings)} · up to ${x.settings.max_provider_calls_per_ask} model requests and ${x.settings.max_tool_calls_per_ask} tool calls per question</small></div></div>`,
+          `<div class="inv-line inv-q"><div><b>${x.index} · ${esc(x.name)}${x.ad_hoc ? " (current settings snapshot)" : ` · v${x.revision}`}</b><small class="inv-mono">${esc(modelLabel(x.settings.model, xp))}</small><small>${settingsLine(x.settings)} · up to ${x.settings.max_provider_calls_per_ask} model requests and ${x.settings.max_tool_calls_per_ask} tool calls per question</small></div></div>`,
       )
       .join("");
     const tech = {
@@ -648,7 +707,7 @@ export function initRunner({ button, dialog, body, pop, getState, api }) {
         <p class="inv-block">${esc(sourceText(p.source, localLabel))}. ${esc(sr?.source?.local_label_note || "")}</p>
         <h3 class="inv-block">Sent with each question</h3><ul>${(sr?.transmitted_per_send || []).map((t) => `<li>${esc(t)}</li>`).join("")}</ul>
         <h3 class="inv-block">Each agent's destination and context policy</h3>${p.profiles
-          .map((x) => `<div class="inv-q"><div><b>${x.index} · ${esc(x.name)}</b><small class="inv-mono">OpenRouter → ${esc(modelLabel(x.settings.model, sim))}</small><small>${esc(x.sharing_disclosure?.summary || "")}</small></div></div>`)
+          .map((x) => `<div class="inv-q"><div><b>${x.index} · ${esc(x.name)}</b><small class="inv-mono">${xp.live ? "OpenRouter → " : ""}${esc(modelLabel(x.settings.model, xp))}</small><small>${esc(x.sharing_disclosure?.summary || "")}</small></div></div>`)
           .join("")}
         ${fold("rv-excluded", "Never sent", `<ul>${(sr?.excluded || []).map((t) => `<li>${esc(t)}</li>`).join("")}</ul>`)}
         <p class="inv-warn">${esc(sr?.sensitivity_note || "")} ${esc(sr?.destination_note || "")}</p>
@@ -662,7 +721,7 @@ export function initRunner({ button, dialog, body, pop, getState, api }) {
       ${p.warnings.map((w) => `<p class="inv-warn">${esc(w)}</p>`).join("")}
       ${importWarning()}
       ${fold("rv-questions", `Questions and references (${p.prompts.length})`, questionList(p.prompts, p.prompt_references))}
-      ${fold("rv-data", "What information is used?", `<p>${esc(p.disclosure)}</p><p>${sim ? "This is a local simulation: the offline fixture answers on this computer and nothing is sent to OpenRouter." : "Each question goes to OpenRouter for the model shown, under your OpenRouter account. Starting authorizes this plan only; a new investigation needs a new review."}</p>`)}
+      ${fold("rv-data", "What information is used?", `<p>${esc(p.disclosure)}</p><p>${sim ? `This is a local simulation (${esc(xp.label)}): replies are produced on this computer and no question is sent to OpenRouter.` : !xp.live ? "The transport is not verified as OpenRouter; replies are test output." : "Each question goes to OpenRouter for the model shown, under your OpenRouter account. Starting authorizes this plan only; a new investigation needs a new review."}</p>`)}
       ${fold("rv-tech", "Technical details", jsonBlock(tech))}
       </section>${sharing}<section><h2>What to expect</h2><p class="inv-block">You can open the Agent Inspector for the current question or stop early. Closing this window does not stop the investigation. Completed answers stay available after a stop, and every result can be downloaded as a ZIP.</p></section></div>
       <aside class="inv-aside"><div class="inv-label">Investigation summary</div><h2 class="inv-block">${esc(p.suite.name)}</h2>
@@ -775,7 +834,8 @@ export function initRunner({ button, dialog, body, pop, getState, api }) {
 
   function results() {
     const r = S.run;
-    const sim = r.execution_mode === "simulated";
+    const xp = runPath(r, getState().liveStatus);
+    const sim = xp.simulated;
     const k = resultCategories(r.counts);
     const title =
       r.state === "completed"
@@ -810,7 +870,7 @@ export function initRunner({ button, dialog, body, pop, getState, api }) {
         : "Unknown";
     const stats = `${kv("Model requests", tot.provider_calls ?? "—")}${kv("Tool calls", tot.tool_attempts ?? "—")}${kv("Prompt / completion tokens", tot.prompt_tokens != null ? `${tot.prompt_tokens.toLocaleString()} / ${tot.completion_tokens.toLocaleString()}` : "—")}${kv(sim ? "Simulated cost" : "Reported cost", cost)}${kv("Provider time", fmtDuration(tot.provider_ms))}${kv("Total time", fmtDuration(r.wall_ms))}<small>Investigation totals from its own records.${sim ? " Simulated usage, not money spent." : " Unknown costs are not counted as zero."}</small>`;
     return `<div class="inv-grid"><div class="inv-main"><section>
-      <h2>${title}</h2><p>${esc(r.suite?.name || "")} · ${esc(sourceText(r.source))}${sim ? " · Offline simulation" : ""}</p>
+      <h2>${title}</h2><p>${esc(r.suite?.name || "")} · ${esc(sourceText(r.source))} · <span data-testid="runner-path-label">${esc(xp.live ? "Live via OpenRouter" : sim ? `Simulated (${xp.label})` : xp.label)}</span></p>
       <div class="inv-metrics">${metrics.map(([n, t]) => `<div><b>${n}</b><small>${t}</small></div>`).join("")}</div>
       ${r.reason && r.state !== "completed" ? `<p>${esc(r.message || r.reason)}</p>` : ""}
       <div class="inv-line inv-block"><h2>Questions and responses</h2>${
@@ -1071,9 +1131,11 @@ export function initRunner({ button, dialog, body, pop, getState, api }) {
       : "";
     const exe = rec?.execution || null;
     const simNote = exe?.simulated
-      ? `<p class="inv-note" role="note"><b>Simulated invocation</b> Selected profile ${esc(exe.selected_profile?.name || "")} (<span class="inv-mono">${esc(exe.selected_profile?.model || "")}</span>). Executed by the offline fixture; usage is synthetic. Not live model evidence.</p>`
+      ? `<p class="inv-note" role="note"><b>Simulated invocation</b> Selected profile ${esc(exe.selected_profile?.name || "")} (<span class="inv-mono">${esc(exe.selected_profile?.model || "")}</span>). Executed by: ${esc(exe.execution_label || "offline fixture")}; usage is synthetic. Not live model evidence.</p>`
+      : exe && exe.execution_path === "unknown"
+        ? `<p class="inv-warn" role="note"><b>Unknown transport</b> This reply is not verified as coming from ${esc(exe.selected_profile?.model || "the selected model")}.</p>`
       : "";
-    const html = `<div class="inv-line">${tag(outcomeLabel(slot), warn)}<small>${esc(prof?.name || "")} · <span class="inv-mono">${esc(modelLabel(rec?.provider_reported_model || prof?.model || ""))}</span> · Repeat ${slot.repetition}</small></div>${simNote}
+    const html = `<div class="inv-line">${tag(outcomeLabel(slot), warn)}<small>${esc(prof?.name || "")} · <span class="inv-mono">${esc(modelLabel(rec?.provider_reported_model || prof?.model || "", exe?.execution_path ? runPath({ execution_path: { key: exe.execution_path } }) : currentPath()))}</span> · Repeat ${slot.repetition}</small></div>${simNote}
       <h2 class="inv-hero inv-text">${esc(promptText)}</h2>${refs}${reply}${evidenceHtml}
       ${q ? fold(`insp-${index}`, "Agent Inspector · execution", '<div data-trace class="inv-trace"></div>') : ""}
       ${q ? fold(`raw-${index}`, "Structured record", jsonBlock(q)) : ""}
@@ -1180,10 +1242,15 @@ export function initRunner({ button, dialog, body, pop, getState, api }) {
   async function saveSuiteDoc(doc, expectedRevision) {
     const { ok, data } = await api("/api/live/runner/suites/save", { suite: portableSuite(doc), expected_revision: expectedRevision });
     if (!ok) return data?.error || "Save failed.";
-    await loadSuites(data.suite.suite_id);
-    S.sampleKey = suiteSourceKey(data.suite);
+    // WB-45: saving or importing never switches the engineering source.
+    const fits = compatibleSuites([data.suite], S.sampleKey).length > 0;
+    await loadSuites(fits ? data.suite.suite_id : null);
     invalidatePlan();
-    say(`Saved "${data.suite.name}" (revision ${data.suite.revision}).`);
+    say(
+      fits
+        ? `Saved "${data.suite.name}" (revision ${data.suite.revision}).`
+        : `Saved "${data.suite.name}" (revision ${data.suite.revision}). It is written for ${suiteSourceKey(data.suite) === "loaded" ? "a loaded model or study" : "a built-in wall"}, so it is not offered for the engineering model chosen above. Choose that model to use it.`,
+    );
     return null;
   }
 
@@ -1212,7 +1279,7 @@ export function initRunner({ button, dialog, body, pop, getState, api }) {
       case "lines":
         openPop(
           "Create from lines",
-          `<label>Name<input class="inv-full" data-edit="lines-name" value="Pasted questions"></label><label class="inv-block">Written for<select class="inv-full" data-edit="lines-source">${pageLoaded() ? `<option value="loaded" ${pageIsImport() ? "selected" : ""}>${loadedTitle(pageLoaded())} (no references)</option>` : ""}${Object.entries(WALLS).map(([k, w]) => `<option value="${k}" ${!pageIsImport() && (S.sampleKey || "wall") === k ? "selected" : ""}>${esc(w.label)}</option>`).join("")}</select></label><label class="inv-block">One question per line<textarea rows="8" class="inv-full" data-edit="lines-text"></textarea></label><p class="inv-danger" role="alert" data-lines-err></p>${btn("Save question set", "lines-save", "inv-primary inv-block")}`,
+          `<label>Name<input class="inv-full" data-edit="lines-name" value="Pasted questions"></label><label class="inv-block">Written for<select class="inv-full" data-edit="lines-source">${pageLoaded() ? `<option value="loaded" ${S.sampleKey === "loaded" ? "selected" : ""}>${loadedTitle(pageLoaded())} (no references)</option>` : ""}${Object.entries(WALLS).map(([k, w]) => `<option value="${k}" ${(S.sampleKey || "wall") === k ? "selected" : ""}>${esc(w.label)}</option>`).join("")}</select></label><label class="inv-block">One question per line<textarea rows="8" class="inv-full" data-edit="lines-text"></textarea></label><p class="inv-danger" role="alert" data-lines-err></p>${btn("Save question set", "lines-save", "inv-primary inv-block")}`,
           { kind: "lines" },
         );
         break;
@@ -1390,6 +1457,9 @@ export function initRunner({ button, dialog, body, pop, getState, api }) {
         S.filter = "all";
         S.stage = 0;
         say("");
+        // WB-45: a new configuration starts from the engineering model on display.
+        S.sourceChosen = false;
+        S.sampleKey = defaultSource({ loaded: Boolean(pageLoaded()), sample: pageSample() });
         await Promise.all([loadSuites(S.suiteId), loadAgents()]);
         render();
         break;
@@ -1421,11 +1491,12 @@ export function initRunner({ button, dialog, body, pop, getState, api }) {
   body.addEventListener("change", async (e) => {
     const act = e.target.getAttribute?.("data-act");
     if (act === "suite") {
-      S.suiteId = e.target.value;
-      S.sampleKey = suiteSourceKey(suite()) || S.sampleKey;
+      S.suiteId = e.target.value; // WB-45: the set never changes the chosen source
       invalidatePlan();
     } else if (act === "wall") {
       S.sampleKey = e.target.value;
+      S.sourceChosen = true;
+      S.suiteId = pickSuite(S.suites, S.sampleKey, S.suiteId);
       invalidatePlan();
     } else if (act === "approve-sharing") {
       S.approveSharing = e.target.checked;

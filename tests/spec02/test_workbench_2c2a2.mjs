@@ -4,8 +4,16 @@ import test from "node:test";
 
 import { previewStatusBanner } from "../../web/workbench/inspector.js";
 import { createPollManager } from "../../web/workbench/live_poll.js";
-import { packageView, runFinished } from "../../web/workbench/runner.js";
-import { isPreviewReplyCurrent, previewInvalidationKey } from "../../web/workbench/state.js";
+import {
+  attributedModel,
+  compatibleSuites,
+  defaultSource,
+  packageView,
+  pickSuite,
+  runFinished,
+  runPath,
+} from "../../web/workbench/runner.js";
+import { executionPathInfo, isPreviewReplyCurrent, previewInvalidationKey } from "../../web/workbench/state.js";
 
 /** Manual scheduler: ticks run only when the test flushes them. */
 function manualClock() {
@@ -211,4 +219,58 @@ test("WB-43: stale, updating and failed previews are labelled, never shown as cu
   assert.match(previewStatusBanner("updating", true), /may be out of date/);
   assert.match(previewStatusBanner("error", true), /Preview unavailable/);
   assert.match(previewStatusBanner("error", false), /Preview unavailable/);
+});
+
+// ---------------------------------------------------------------------------
+// WB-44: execution path labels
+// ---------------------------------------------------------------------------
+
+test("WB-44: execution path info from the server, with honest fallbacks", () => {
+  const view = (key, label) => ({ config: { execution_path: { key, label } } });
+  assert.equal(executionPathInfo(view("live_openrouter", "Live via OpenRouter")).live, true);
+  const sim = executionPathInfo(view("simulated_test_provider", "Simulated test provider"));
+  assert.equal(sim.simulated, true);
+  assert.equal(sim.live, false);
+  // Older servers: an injected transport is never shown as live.
+  assert.equal(executionPathInfo({ config: { transport_kind: "injected_test_transport" } }).key, "unknown");
+  assert.equal(executionPathInfo({ config: { is_fixture: true } }).key, "offline_fixture");
+  assert.equal(executionPathInfo({ config: {} }).live, false);
+});
+
+test("WB-44: a selected model is never credited for synthetic or unverified output", () => {
+  const plan = (key) => ({ execution_path: { key } });
+  assert.equal(attributedModel("v/m", runPath(plan("live_openrouter"))), "v/m");
+  assert.match(attributedModel("v/m", runPath(plan("offline_fixture"))), /simulated by the offline fixture/);
+  assert.match(attributedModel("v/m", runPath(plan("simulated_test_provider"))), /simulated by the test provider/);
+  assert.match(attributedModel("v/m", runPath(plan("unknown"))), /unknown transport/);
+  // Older plans without the field: mode only.
+  assert.equal(runPath({ execution_mode: "simulated" }).key, "offline_fixture");
+  assert.equal(runPath({}, { config: {} }).key, "unknown");
+});
+
+// ---------------------------------------------------------------------------
+// WB-45: engineering source first
+// ---------------------------------------------------------------------------
+
+const SUITES = [
+  { suite_id: "historical", source: { kind: "sample", sample_key: "wall" } },
+  { suite_id: "screening", source: { kind: "sample", sample_key: "wall_asymmetric" } },
+  { suite_id: "pump", source: { kind: "loaded" } },
+];
+
+test("WB-45: a new configuration defaults to the displayed import, else the displayed sample", () => {
+  assert.equal(defaultSource({ loaded: true, sample: null }), "loaded");
+  assert.equal(defaultSource({ loaded: false, sample: "wall_asymmetric" }), "wall_asymmetric");
+  assert.equal(defaultSource({ loaded: false, sample: "unknown-sample" }), "wall");
+  assert.equal(defaultSource(), "wall");
+});
+
+test("WB-45: only compatible sets are offered; both walls accept sample sets", () => {
+  assert.deepEqual(compatibleSuites(SUITES, "loaded").map((s) => s.suite_id), ["pump"]);
+  assert.deepEqual(compatibleSuites(SUITES, "wall").map((s) => s.suite_id), ["historical", "screening"]);
+  assert.deepEqual(compatibleSuites(SUITES, "wall_asymmetric").map((s) => s.suite_id), ["historical", "screening"]);
+  // The prior compatible choice is kept; an incompatible one is replaced; none is null.
+  assert.equal(pickSuite(SUITES, "wall_asymmetric", "screening"), "screening");
+  assert.equal(pickSuite(SUITES, "loaded", "historical"), "pump");
+  assert.equal(pickSuite(SUITES.slice(0, 2), "loaded", "historical"), null);
 });

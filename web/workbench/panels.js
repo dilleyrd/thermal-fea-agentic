@@ -21,6 +21,7 @@ import {
   formatNumber,
   formatTemp,
   normalizeUnits,
+  executionPathInfo,
   resolveLiveCalculation,
   shortBuildId,
 } from "./state.js";
@@ -218,29 +219,27 @@ export function renderHeader(dom, state) {
   const imported = isImportSource(snapshot);
   const inLive = (sampleEligible || imported) && assistantMode === "live";
   const inDemo = sampleEligible && !inLive && Boolean(demo);
-  const isFixture = Boolean(liveStatus?.config?.is_fixture || liveSession?.isFixture);
-
   if (dom.demoBadge && imported) {
     // 2C.1: compact source/sharing indicator, visible even with the Inspector closed.
     const st = sharingState(liveStatus, liveSession);
     dom.demoBadge.hidden = false;
-    dom.demoBadge.classList.toggle("live-badge", st.state === "shared" && !isFixture);
-    dom.demoBadge.classList.toggle("fixture-badge", st.state === "shared" && isFixture);
+    const live = executionPathInfo(liveStatus).live;
+    dom.demoBadge.classList.toggle("live-badge", st.state === "shared" && live);
+    dom.demoBadge.classList.toggle("fixture-badge", st.state === "shared" && !live);
     dom.demoBadge.classList.toggle("local-badge", st.state !== "shared");
     dom.demoBadge.textContent = st.label;
     dom.demoBadge.title = `${st.detail} Imported source; local inspection never sends anything.`;
   } else if (dom.demoBadge) {
     dom.demoBadge.classList.remove("local-badge");
     dom.demoBadge.hidden = !sampleEligible;
-    dom.demoBadge.classList.toggle("live-badge", inLive && !isFixture);
-    dom.demoBadge.classList.toggle("fixture-badge", inLive && isFixture);
+    const xp = executionPathInfo(liveStatus);
+    dom.demoBadge.classList.toggle("live-badge", inLive && xp.live);
+    dom.demoBadge.classList.toggle("fixture-badge", inLive && !xp.live);
     if (inLive) {
-      dom.demoBadge.textContent = isFixture
-        ? "Offline fixture · simulated OpenRouter"
-        : "Live · OpenRouter (read-only)";
-      dom.demoBadge.title = isFixture
-        ? "Offline test fixture using simulated OpenRouter responses — no remote network calls"
-        : "Read-only Live OpenRouter conversation — source model cannot be modified";
+      dom.demoBadge.textContent = xp.live ? "Live · OpenRouter (read-only)" : `${xp.short} · read-only`;
+      dom.demoBadge.title = xp.live
+        ? "Read-only Live OpenRouter conversation — source model cannot be modified"
+        : `${xp.label}. Replies are not live model evidence.`;
     } else if (inDemo) {
       dom.demoBadge.textContent = "Guided demo · no live AI";
       dom.demoBadge.title = "Scripted local walkthrough — no live AI model";
@@ -272,11 +271,14 @@ export function renderHeader(dom, state) {
     if (liveBtn) {
       liveBtn.classList.toggle("sel", inLive);
       liveBtn.setAttribute("aria-selected", String(inLive));
+      const xpk = executionPathInfo(liveStatus).key;
       liveBtn.textContent = imported
         ? "Assistant"
-        : isFixture
-          ? "Live · Fixture"
-          : "Live · OpenRouter";
+        : xpk === "live_openrouter"
+          ? "Live · OpenRouter"
+          : xpk === "offline_fixture"
+            ? "Live · Fixture"
+            : `Live · ${executionPathInfo(liveStatus).short}`;
     }
   }
 
@@ -1854,6 +1856,21 @@ export function buildLiveIntentNoteHtml(m, calcCount = 0) {
   return `<div class="chat-intent-note" data-intent="${esc(intent)}">${lead} <span class="sub">Basis: ${esc(basisText)} · ${esc(evText)}</span></div>`;
 }
 
+/** WB-44: one pill naming the server-classified execution path. */
+function execPathPill(liveStatus) {
+  const xp = executionPathInfo(liveStatus);
+  const suffix = xp.simulated ? " · simulated" : xp.live ? " (read-only)" : " · not verified";
+  return `<span class="pill ${xp.live ? "pill-live" : "pill-fixture"}" data-testid="exec-path-pill" title="${esc(xp.label)}">${esc(xp.short)}${suffix}</span>`;
+}
+
+/** WB-44: who answered a recorded message, from its own invocation record when present. */
+const AUTHOR_LABELS = {
+  live_openrouter: "✧ Live assistant",
+  offline_fixture: "✧ Offline fixture assistant",
+  simulated_test_provider: "✧ Simulated test provider (not a model)",
+  unknown: "✧ Assistant · unknown transport",
+};
+
 function renderLiveStudyPane(dom, state) {
   const { snapshot, liveStatus, liveSession } = state;
   const study = snapshot.study || {};
@@ -1871,8 +1888,9 @@ function renderLiveStudyPane(dom, state) {
   if (dom.rightTitle) dom.rightTitle.textContent = "✧ Study assistant";
   if (dom.rightDemoPill) {
     dom.rightDemoPill.hidden = false;
-    dom.rightDemoPill.textContent = isFixture ? "Offline fixture" : "Live · Read-only";
-    dom.rightDemoPill.className = isFixture ? "pill pill-fixture" : "pill pill-live";
+    const xp = executionPathInfo(liveStatus);
+    dom.rightDemoPill.textContent = xp.live ? "Live · Read-only" : xp.short;
+    dom.rightDemoPill.className = xp.live ? "pill pill-live" : "pill pill-fixture";
   }
   if (dom.clearConvBtn) {
     dom.clearConvBtn.hidden = !liveSession?.authorized;
@@ -1890,12 +1908,8 @@ function renderLiveStudyPane(dom, state) {
       <div class="row wrap">
         ${
           imported
-            ? `${sharingPillHtml(share)}${isFixture ? '<span class="pill pill-fixture">Offline fixture</span>' : liveStatus?.config?.transport_kind === "injected_test_transport" ? '<span class="pill pill-fixture" data-testid="sim-transport">Simulated transport · not OpenRouter</span>' : ""}`
-            : `<span class="pill ${isFixture ? "pill-fixture" : "pill-live"}">${
-                isFixture
-                  ? "Offline test fixture · simulated OpenRouter"
-                  : "Live · OpenRouter (read-only)"
-              }</span>`
+            ? `${sharingPillHtml(share)}${execPathPill(liveStatus)}`
+            : execPathPill(liveStatus)
         }
         <span class="sub right">${imported && study.revision == null ? "Source file unchanged" : `Source ${esc(revLabel)} unchanged`}</span>
         ${imported && share?.state === "shared" ? '<button type="button" class="link" data-live-action="revoke">Revoke sharing</button>' : ""}
@@ -1956,7 +1970,9 @@ function renderLiveStudyPane(dom, state) {
           <div class="kicker">${
             isFixture
               ? "Offline test fixture · simulated OpenRouter"
-              : "Explicit consent required · Live OpenRouter"
+              : executionPathInfo(liveStatus).live
+                ? "Explicit consent required · Live OpenRouter"
+                : `Explicit consent required · ${esc(executionPathInfo(liveStatus).label)}`
           }</div>
           <h3>Authorize read-only conversation</h3>
           <p class="card-copy">
@@ -2065,9 +2081,8 @@ function renderLiveStudyPane(dom, state) {
                   <button type="button" class="link right" data-action="open-question-activity" data-request-id="${esc(m.trace.request_id)}">Inspect Activity ↗</button>
                 </div>`
               : "";
-          const authorLabel = isFixture
-            ? "✧ Offline fixture assistant"
-            : "✧ Live assistant";
+          const msgPath = (m.trace?.invocations || []).find((i) => i.execution_path)?.execution_path;
+          const authorLabel = AUTHOR_LABELS[msgPath || executionPathInfo(liveStatus).key] || AUTHOR_LABELS.unknown;
           const bodyMarkup = renderSafeMarkdown(m.text);
           const intentHtml = buildLiveIntentNoteHtml(m, calcs.length);
           const rv = responseViewHtml(m);
@@ -2337,7 +2352,6 @@ export function renderComposerDock(dom, state) {
     const ls = state.liveSession || {};
     const cfg = state.liveStatus?.config || {};
     const spending = state.liveStatus?.spending || {};
-    const isFixture = Boolean(cfg.is_fixture || ls.isFixture);
     let text;
     let wait = false;
     if (!ls.authorized) {
@@ -2346,7 +2360,7 @@ export function renderComposerDock(dom, state) {
         : "Authorize live session above before sending a question";
       wait = true;
     } else if (ls.busy) {
-      text = isFixture ? "Waiting for offline fixture…" : "Waiting for OpenRouter…";
+      text = `Waiting for ${executionPathInfo(state.liveStatus).live ? "OpenRouter" : executionPathInfo(state.liveStatus).short.toLowerCase()}…`;
       wait = true;
     } else if (ls.status === "clarification_needed") {
       text = "Your clarification needed · reply below";
@@ -2530,14 +2544,8 @@ export function renderFooter(dom, state) {
   const meta = snapshot.meta || {};
   const buildShort = shortBuildId(snapshot.geometry?.build_id);
   const inLive = isLiveSource(snapshot) && assistantMode === "live";
-  const isFixture = Boolean(liveStatus?.config?.is_fixture || liveSession?.isFixture);
-  const injected = liveStatus?.config?.transport_kind === "injected_test_transport";
   dom.status.textContent = inLive
-    ? isFixture
-      ? `● Offline fixture · build ${buildShort}`
-      : injected
-        ? `● Simulated transport (not OpenRouter) · build ${buildShort}`
-        : `● Live OpenRouter · build ${buildShort}`
+    ? `● ${executionPathInfo(liveStatus).short} · build ${buildShort}`
     : demo
       ? `● Guided demo · build ${buildShort}`
       : `● Live snapshot · build ${buildShort}`;
@@ -3004,7 +3012,6 @@ export function buildActivityModalContent(
     const revLabel = snapshot?.study?.revision != null ? `r${snapshot.study.revision}` : "baseline";
     const spending = liveStatus?.spending || {};
     const cfg = liveStatus?.config || {};
-    const isFixture = Boolean(cfg.is_fixture || liveSession?.isFixture);
     const traces = Array.isArray(liveSession?.traces) ? liveSession.traces : [];
     const spendText = spending.unknown_charge
       ? "Unknown — reconcile required"
@@ -3042,7 +3049,7 @@ export function buildActivityModalContent(
         .join("");
 
       return {
-        title: isFixture ? "Offline fixture activity" : "Live OpenRouter activity",
+        title: `${executionPathInfo(liveStatus).short} activity`,
         html: `
           <p>Retrospective per-question execution log (source <b>${esc(revLabel)}</b> unchanged). Private reasoning content, hidden system prompts, and credentials are never recorded or displayed. Inspecting details never re-executes calls.</p>
           <div class="act-scope-bar">
@@ -3100,7 +3107,7 @@ export function buildActivityModalContent(
               : "Reasoning: Unavailable · Non-reasoning: Unavailable";
             return `<tr>
               <td>${idx + 1}</td>
-              <td><span class="pill ${isFixture ? "pill-fixture" : "pill-live"}">Provider</span></td>
+              <td><span class="pill ${executionPathInfo(liveStatus).live ? "pill-live" : "pill-fixture"}">Provider</span></td>
               <td>${esc(item.description || "Model call")}<br><small class="mono">${esc(item.model || cfg.model || "")}</small></td>
               <td><span class="pill ${finishCls}">${esc(finishReason)}</span></td>
               <td>
@@ -3113,7 +3120,7 @@ export function buildActivityModalContent(
           .join("")
       : '<tr><td colspan="5" class="sub">No provider or tool calls recorded in this live conversation yet.</td></tr>';
     return {
-      title: isFixture ? "Offline fixture activity" : "Live OpenRouter activity",
+      title: `${executionPathInfo(liveStatus).short} activity`,
       html: `
         <p>Retrospective tool and provider operations recorded for this conversation (source <b>${esc(revLabel)}</b> unchanged). Private reasoning content, hidden prompts, and credentials are never recorded or displayed.</p>
         <p class="sub">Server totals: <b>${Number(spending.provider_calls || 0)}</b> provider call(s) · ${esc(serverTokSummary)} · Reported spend: <b>${esc(spendText)}</b>.</p>

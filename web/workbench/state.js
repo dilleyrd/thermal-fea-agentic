@@ -596,6 +596,41 @@ export function buildConversationResetPatch(
 }
 
 /**
+ * WB-44: the server's classified execution path, with a fallback for older servers.
+ * `simulated` is true only for the offline fixture or a known test double; an unknown
+ * injected transport is never shown as live OpenRouter.
+ * @returns {{key: string, label: string, simulated: boolean, live: boolean, short: string}}
+ */
+export function executionPathInfo(liveStatus) {
+  const cfg = liveStatus?.config || {};
+  let p = cfg.execution_path || null;
+  if (!p || !p.key) {
+    const key = cfg.is_fixture
+      ? "offline_fixture"
+      : cfg.transport_kind === "injected_test_transport"
+        ? "unknown"
+        : cfg.transport_kind === "openrouter_https"
+          ? "live_openrouter"
+          : "unknown";
+    p = { key };
+  }
+  const LABELS = {
+    live_openrouter: ["Live via OpenRouter", "Live · OpenRouter"],
+    offline_fixture: ["Offline fixture", "Offline fixture"],
+    simulated_test_provider: ["Simulated test provider", "Simulated test provider"],
+    unknown: ["Unknown transport (not verified as OpenRouter)", "Unknown transport"],
+  };
+  const [label, short] = LABELS[p.key] || LABELS.unknown;
+  return {
+    key: LABELS[p.key] ? p.key : "unknown",
+    label: p.label || label,
+    short,
+    simulated: p.key === "offline_fixture" || p.key === "simulated_test_provider",
+    live: p.key === "live_openrouter",
+  };
+}
+
+/**
  * WB-43: a key over every input of the next-send preview except the draft text (which is
  * debounced separately): source, conversation, admission and terminal outcomes, staged
  * references, active profile, selected evidence and the sharing grant. A change marks the

@@ -485,7 +485,9 @@ def test_check5_zip_round_trip_integrity_and_privacy(tmp_path: Path) -> None:
     assert prompts["prompts"][0]["text"] == math_text  # exact, incl. trailing spaces
     man = json.loads(zf.read(f"{rid}/manifest.json"))
     assert man["schema"] == "thermalfea-investigation-batch/1" and man["batch_id"] == rid
-    assert man["execution_mode"] == "live" and man["package"]["status"] == "complete"
+    # 2C.2A.2 (WB-44): an unmarked injected recording transport is "unknown", not live.
+    assert man["execution_mode"] == "unknown" and man["package"]["status"] == "complete"
+    assert man["execution_path"]["key"] == "unknown"
     for art in man["artifacts"]:
         data = zf.read(f"{rid}/{art['path']}")
         import hashlib

@@ -16,7 +16,7 @@ import {
   neighborSeq,
   reconcileExecutionView,
 } from "./exec_nav.js";
-import { HISTORY_TOOL_PAYLOAD_NOTE, formatNumber } from "./state.js";
+import { HISTORY_TOOL_PAYLOAD_NOTE, executionPathInfo, formatNumber } from "./state.js";
 import { esc } from "./viewport.js";
 
 export const INSPECTOR_TABS = [
@@ -122,7 +122,6 @@ function renderOverviewTab(state, trace) {
   const activeSt = activeProf?.settings || {};
   const snap = state.snapshot || {};
   const rev = snap.study?.revision != null ? `r${snap.study.revision}` : "baseline";
-  const isFixture = Boolean(cfg.is_fixture || ls.isFixture);
   const pinnedRefs = Array.isArray(state.attachedObjects) ? state.attachedObjects : [];
   // 2C.1: imported sources show their own catalog, sharing scope and what was actually sent.
   const imported = Boolean(snap.inspection) && ["tfea", "tfstudy"].includes(snap.meta?.source?.kind);
@@ -226,7 +225,8 @@ function renderOverviewTab(state, trace) {
         <div class="insp-caps">Active configuration for next send</div>
         ${activeCard}
         <div class="insp-line"></div>
-        <div class="insp-kv"><span>Mode &amp; sharing</span><b>${isFixture ? "Offline test fixture (no network)" : cfg.transport_kind === "injected_test_transport" ? "Simulated transport (injected; not OpenRouter)" : ls.authorized ? "Live OpenRouter · Authorized (read-only)" : "Not authorized (zero outbound traffic)"}</b></div>
+        <div class="insp-kv"><span>Execution path</span><b data-testid="exec-path">${esc(executionPathInfo(liveStatus).label)}${executionPathInfo(liveStatus).simulated ? " · replies are synthetic, not model evidence" : ""}</b></div>
+        <div class="insp-kv"><span>Mode &amp; sharing</span><b>${ls.authorized ? "Authorized (read-only)" : "Not authorized (zero outbound traffic)"}</b></div>
         <div class="insp-kv"><span>Active source</span><b>${imported ? `${esc(snap.meta?.source?.label || "Imported source")} (local name, never sent)` : esc(snap.meta?.model_name || "Wall")} · ${esc(rev)} (unchanged)</b></div>
         ${sharingRows}
         <div class="insp-kv"><span>Allowed tools</span><b class="mono">${esc(toolNames)} (read-only)</b></div>
@@ -1485,7 +1485,6 @@ export function renderAgentInspector(container, state) {
   const ls = state.liveSession || {};
   const liveStatus = state.liveStatus || {};
   const cfg = liveStatus.config || {};
-  const isFixture = Boolean(cfg.is_fixture || ls.isFixture);
   const traces = Array.isArray(ls.traces) ? ls.traces : [];
   const activeTrace = selectActiveTrace(traces, insp.selectedRequestId);
   const tab = insp.tab || "Execution";
@@ -1534,7 +1533,7 @@ export function renderAgentInspector(container, state) {
     <div class="insp-bar row wrap">
       <strong style="font-size:16px">Agent Inspector</strong>
       ${pill("Read-only", "pill-resolved")}
-      ${pill(isFixture ? "Offline fixture" : cfg.transport_kind === "injected_test_transport" ? "Simulated transport" : "OpenRouter", isFixture || cfg.transport_kind === "injected_test_transport" ? "pill-fixture" : "pill-live")}
+      ${pill(executionPathInfo(state.liveStatus).short, executionPathInfo(state.liveStatus).live ? "pill-live" : "pill-fixture")}
       ${modelPill}
       <div class="grow"></div>
       ${qSelect}

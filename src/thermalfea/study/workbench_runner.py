@@ -51,6 +51,7 @@ from .workbench_export import (
     render_investigation_markdown,
     validate_investigation_export,
 )
+from .workbench_fixture import execution_path_view
 from .workbench_inspection import INSPECTION_INSTRUCTION_VERSION
 from .workbench_live import (
     _PROMPT_SHA256,
@@ -120,6 +121,17 @@ def _same_loaded_source(a: CachedSnapshot, b: CachedSnapshot) -> bool:
         return False
     return (a.inspection.index.physical_digest == b.inspection.index.physical_digest
             and a.revision == b.revision)
+
+
+def _simulated_prefix(view: dict[str, Any]) -> str:
+    """WB-44 disclosure prefix; never claims network isolation from the transport alone."""
+    if view["key"] == "offline_fixture":
+        return ("SIMULATED: the offline fixture answers on this computer; no request is sent "
+                "to OpenRouter. ")
+    if view["key"] == "simulated_test_provider":
+        return ("SIMULATED: a scripted test provider answers on this computer; no request is "
+                "sent to OpenRouter. Selected models are not credited for its replies. ")
+    return ""
 
 
 def source_label(source: dict[str, Any]) -> str:
@@ -278,19 +290,37 @@ def _record_execution(run: Run, slot: dict[str, Any], q: dict[str, Any]) -> dict
     Invocation-level ``execution_mode`` wins when present; legacy records without it fall
     back to the run's plan mode and say so.
     """
-    modes = {i.get("execution_mode") for i in (q.get("invocations") or [])} - {None}
-    plan_sim = run.plan.get("execution_mode") == "simulated"
-    if modes:
-        sim = "simulated" in modes
+    invs = q.get("invocations") or []
+    paths = {i.get("execution_path") for i in invs} - {None}
+    modes = {i.get("execution_mode") for i in invs} - {None}
+    plan_path = (run.plan.get("execution_path") or {}).get("key")
+    if len(paths) == 1:
+        path = next(iter(paths))
         basis = "invocation_records"
+    elif paths:
+        path = "unknown"  # mixed paths inside one question are never merged into one label
+        basis = "invocation_records (mixed execution paths)"
+    elif modes:  # 2C.0.4-2C.2A.1 records: "live" was also written for injected transports
+        transports = {i.get("transport") for i in invs} - {None}
+        if "simulated" in modes:
+            path = "offline_fixture"
+        elif transports == {"openrouter_https"}:  # 2C.2A transport field: real HTTPS
+            path = "live_openrouter"
+        else:
+            path = "unknown"
+        basis = "invocation_records (legacy, execution mode and transport only)"
     else:
-        sim = plan_sim
+        path = plan_path or ("offline_fixture" if run.plan.get("execution_mode") == "simulated"
+                             else "unknown")
         basis = "run_plan (legacy record without invocation execution fields)"
+    view = execution_path_view(path)
     prof = run.plan["profiles"][int(slot["profile_index"]) - 1]
     return {
-        "simulated": sim,
-        "executor": "offline_fixture" if sim else "openrouter",
-        "usage_basis": "synthetic" if sim else "provider_reported",
+        "simulated": view["simulated"] is True,
+        "execution_path": view["key"],
+        "execution_label": view["label"],
+        "executor": view["executor"],
+        "usage_basis": view["usage_basis"],
         "selected_profile": {"name": prof["name"], "revision": prof["revision"],
                              "model": prof["settings"]["model"]},
         "basis": basis,
@@ -807,8 +837,8 @@ class RunnerService:
                 for s in summaries
             ])
 
-        cfg = self._manual.config
-        simulated = bool(cfg.is_fixture)
+        path = self._manual.execution_path  # WB-44: one server classification
+        path_view = execution_path_view(path)
         convs = len(profiles) * reps * (n_prompts if mode == "independent" else 1)
         prof_rows = []
         warnings: list[str] = []
@@ -845,10 +875,14 @@ class RunnerService:
                                 f"sees {lim} of its run.")
         if entry is not None:
             warnings.append(FRESH_WORKER_NOTE)
-        if not simulated:
+        if path == "live_openrouter":
             warnings.append("Live mode: every question is sent to the listed provider models "
                             "and billed by OpenRouter. Ceilings are upper bounds, not "
                             "estimates. There is no local spending cap (AD-01).")
+        elif path == "unknown":
+            warnings.append("Unknown transport: replies are not verified as coming from "
+                            "OpenRouter or the listed models. Treat them as test output; "
+                            "sharing review still applies.")
         if total > 100:
             warnings.append(f"Large plan: {total} sequential questions.")
 
@@ -874,8 +908,7 @@ class RunnerService:
                             "instruction_id": insp.instruction_id}
             catalog_sha = insp.catalog.snapshot["sha256"]
             disclosure = (
-                ("SIMULATED: the offline fixture answers locally; nothing leaves this "
-                 "computer. " if simulated else "")
+                _simulated_prefix(path_view)
                 + "Each question sends its literal text, one identity line (source kind, "
                 "revision and snapshot ID; no file name or path), the results of the four "
                 "read-only inspection tools the model requests, and the history and context "
@@ -895,8 +928,7 @@ class RunnerService:
             instructions = {"version": INSTRUCTION_VERSION, "sha256": _PROMPT_SHA256}
             catalog_sha = build_tool_catalog_snapshot()["sha256"]
             disclosure = (
-                ("SIMULATED: the offline fixture answers locally; nothing leaves this computer. "
-                 if simulated else "")
+                _simulated_prefix(path_view)
                 + f"Each question sends its literal prompt, the {meta.get('model_name') or 'wall'}"
                 f" sample summary, listed references and history allowed by its profile to the "
                 "listed model via the configured gateway. Nothing else is shared. The plan "
@@ -913,7 +945,8 @@ class RunnerService:
             "profiles": prof_rows,
             "mode": mode,
             "repetitions": reps,
-            "execution_mode": "simulated" if simulated else "live",
+            "execution_mode": path_view["execution_mode"],
+            "execution_path": path_view,
             "gateway": "openrouter",
             "instructions": instructions,
             "tool_catalog_sha256": catalog_sha,
@@ -1024,8 +1057,9 @@ class RunnerService:
         if not cfg.credentials_ready or not cfg.api_key:
             return 400, {"error_code": "not_configured",
                          "error": "Live OpenRouter credentials are not configured."}
-        if bool(cfg.is_fixture) != (plan["execution_mode"] == "simulated"):
-            return 409, {"error_code": "stale_plan", "error": "Execution mode changed."}
+        if self._manual.execution_path != plan["execution_path"]["key"]:
+            return 409, {"error_code": "stale_plan",
+                         "error": "The execution path changed after review. Review again."}
         if plan["source"]["kind"] == "loaded":
             if body.get("approve_sharing") is not True:
                 return 403, {"error_code": "sharing_approval_required",
@@ -1178,6 +1212,7 @@ class RunnerService:
                 "plan_id": run.plan["plan_id"],
                 "plan_fingerprint": run.plan["plan_fingerprint"],
                 "execution_mode": run.plan["execution_mode"],
+                "execution_path": run.plan.get("execution_path"),
                 "mode": run.plan["mode"],
                 "repetitions": run.plan["repetitions"],
                 "suite": run.plan["suite"],
@@ -1550,6 +1585,7 @@ class RunnerService:
                 "app": {"git_sha": export_git,
                         "git_sha_availability": "recorded" if export_git else "unavailable"},
                 "execution_mode": plan["execution_mode"],
+                "execution_path": plan.get("execution_path"),
                 "outcome": {"state": run.state, "reason": run.reason, "message": run.message},
                 "package": {"status": final_status or "in_progress",
                             "validation_errors": list(final_errors or [])},
@@ -1780,11 +1816,15 @@ def render_execution_summary(
     outcome: dict[str, Any],
 ) -> str:
     """Plain factual summary: coverage, outcomes, timing, usage and intent-signal counts."""
-    sim = plan["execution_mode"] == "simulated"
+    pv = plan.get("execution_path") or execution_path_view(
+        "offline_fixture" if plan["execution_mode"] == "simulated" else "unknown")
+    head = (f"SIMULATED ({pv['label']}) — not live model evidence" if pv["simulated"] is True
+            else "LIVE via OpenRouter" if pv["key"] == "live_openrouter"
+            else f"UNKNOWN TRANSPORT ({pv['label']}) — not verified live model evidence")
     lines = [
         "# Execution summary",
         "",
-        f"**{'SIMULATED (offline fixture) — not live model evidence' if sim else 'LIVE'}** · "
+        f"**{head}** · "
         f"Plan `{plan['plan_id']}` · suite `{plan['suite']['suite_id']}` "
         f"r{plan['suite']['revision']} · {source_label(plan['source'])} · "
         f"mode `{plan['mode']}` · repetitions {plan['repetitions']}",

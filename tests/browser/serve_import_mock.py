@@ -148,6 +148,10 @@ def main() -> int:
             "usage": {"prompt_tokens": 400, "completion_tokens": 60, "cost": 0.0}}
         return 200, {"content-type": "application/json"}, json.dumps(out).encode("utf-8")
 
+    # WB-44: a known isolated scripted double, labelled "Simulated test provider" everywhere.
+    from thermalfea.study.workbench_fixture import mark_test_double
+
+    mark_test_double(transport)
     server = create_workbench_server(
         lambda _s: loader(src),
         live_config=OpenRouterConfig(api_key="sk-or-v1-fake-browser-mock-not-a-key",

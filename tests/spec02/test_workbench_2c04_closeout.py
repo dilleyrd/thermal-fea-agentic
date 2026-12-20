@@ -101,11 +101,15 @@ def test_wb38_simulated_invocations_identified_at_record_level(tmp_path: Path) -
 
 
 def test_wb38_live_controller_marks_live_invocations(tmp_path: Path) -> None:
+    # 2C.2A.2 (WB-44): an unmarked injected recording transport is no longer credited as
+    # live OpenRouter; it is classified "unknown" (not simulated, not verified live).
     env, run = _finished_run(tmp_path)
     _st, rec = env.svc.record({"run_id": run["run_id"], "slot": 1})
     invs = rec["record"]["question"]["invocations"]
-    assert all(i["execution_mode"] == "live" and i["executor"] == "openrouter" for i in invs)
+    assert all(i["execution_mode"] == "unknown" and i["executor"] == "unknown"
+               and i["execution_path"] == "unknown" for i in invs)
     assert rec["record"]["execution"]["simulated"] is False
+    assert rec["record"]["execution"]["execution_path"] == "unknown"
 
 
 def test_wb39_revision_from_checkout_not_launch_directory(

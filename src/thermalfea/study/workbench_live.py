@@ -59,6 +59,9 @@ from .workbench_export import (
     render_investigation_markdown,
 )
 from .workbench_fixture import (
+    EXECUTION_PATHS,
+    classify_execution_path,
+    execution_path_view,
     make_offline_fixture_config,
     make_offline_fixture_transport,
 )
@@ -607,18 +610,26 @@ class LiveWorkbenchController:
             return copy.deepcopy(self._active_profile)
 
     def _executor_fields(self) -> dict[str, Any]:
-        """WB-38: per-invocation execution identity, so a detached record stays unambiguous.
+        """WB-38/WB-44: per-invocation execution identity from the server classification.
 
-        The selected profile names a model; in fixture mode the call was executed by the
-        offline stand-in transport and its usage numbers are synthetic.
+        The selected profile names a model; the execution path says what actually answered.
+        A fixture or a marked test double is simulated with synthetic usage; an arbitrary
+        injected callable is ``unknown`` (never credited as live OpenRouter evidence).
         """
-        sim = bool(self._config.is_fixture)
+        p = EXECUTION_PATHS[self.execution_path]
         return {
-            "execution_mode": "simulated" if sim else "live",
-            "executor": "offline_fixture" if sim else "openrouter",
-            "usage_basis": "synthetic" if sim else "provider_reported",
-            "transport": self.transport_kind,
+            "execution_mode": p["execution_mode"],
+            "executor": p["executor"],
+            "usage_basis": p["usage_basis"],
+            "transport": p["transport"],
+            "execution_path": self.execution_path,
         }
+
+    @property
+    def execution_path(self) -> str:
+        """WB-44: ``live_openrouter``, ``offline_fixture``, ``simulated_test_provider`` or
+        ``unknown`` (see :func:`classify_execution_path`)."""
+        return classify_execution_path(self._config, self._transport, stdlib_https_transport)
 
     @property
     def transport_kind(self) -> str:
@@ -628,19 +639,20 @@ class LiveWorkbenchController:
         built-in stand-in; ``injected_test_transport`` any other injected callable (tests
         and scripted browser doubles), whose replies are not from OpenRouter.
         """
-        if self._config.is_fixture:
-            return "offline_fixture"
-        if self._transport is stdlib_https_transport:
-            return "openrouter_https"
-        return "injected_test_transport"
+        return str(EXECUTION_PATHS[self.execution_path]["transport"])
+
+    def _simulated_path(self) -> bool:
+        return EXECUTION_PATHS[self.execution_path]["simulated"] is True
 
     def _active_ledger_locked(self) -> UsageLedger:
-        return self._simulated_usage if self._config.is_fixture else self._real_usage
+        # WB-44: a marked test double's synthetic usage is kept with the fixture's, apart from
+        # real usage. An unknown transport stays on the real ledger (never assumed free).
+        return self._simulated_usage if self._simulated_path() else self._real_usage
 
     def _usage_summary_locked(self) -> dict[str, Any]:
         active = self._active_ledger_locked().to_dict()
         return {
-            "active_mode": "simulated" if self._config.is_fixture else "real",
+            "active_mode": "simulated" if self._simulated_path() else "real",
             "real": self._real_usage.to_dict(),
             "simulated": self._simulated_usage.to_dict(),
             "active": active,
@@ -690,6 +702,7 @@ class LiveWorkbenchController:
     def _effective_config_summary_locked(self) -> dict[str, Any]:
         base = self._config.public_summary()
         base["transport_kind"] = self.transport_kind
+        base["execution_path"] = execution_path_view(self.execution_path)
         prof = self._active_profile
         if prof is not None:
             st = prof["settings"]
@@ -2636,8 +2649,9 @@ class LiveWorkbenchController:
         doc = build_investigation_export(
             export_id=new_id("exp"),
             conversation_id=conv_id,
-            mode="offline_fixture" if self._config.is_fixture else "live_openrouter",
-            is_simulated=self._config.is_fixture,
+            mode=("unknown_transport" if self.execution_path == "unknown"
+                  else self.execution_path),  # WB-44: the classified path, not a flag
+            is_simulated=self._simulated_path(),
             source_snapshot=source_snap,
             used_profiles=used_profiles,
             transitions=transitions,

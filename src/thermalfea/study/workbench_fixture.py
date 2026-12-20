@@ -9,6 +9,67 @@ from typing import Any
 
 from .openrouter_adapter import OPENROUTER_API_BASE, HttpTransport, OpenRouterConfig
 
+# ---------------------------------------------------------------------------
+# WB-44: the effective execution path, classified once on the server
+# ---------------------------------------------------------------------------
+
+#: Attribute that marks a known, isolated test double (never set on a real transport).
+TEST_DOUBLE_ATTR = "thermalfea_test_double"
+
+EXECUTION_PATHS: dict[str, dict[str, Any]] = {
+    "live_openrouter": {
+        "label": "Live via OpenRouter", "simulated": False, "execution_mode": "live",
+        "executor": "openrouter", "usage_basis": "provider_reported",
+        "transport": "openrouter_https"},
+    "offline_fixture": {
+        "label": "Offline fixture", "simulated": True, "execution_mode": "simulated",
+        "executor": "offline_fixture", "usage_basis": "synthetic",
+        "transport": "offline_fixture"},
+    "simulated_test_provider": {
+        "label": "Simulated test provider", "simulated": True, "execution_mode": "simulated",
+        "executor": "test_double", "usage_basis": "synthetic",
+        "transport": "injected_test_transport"},
+    "unknown": {
+        "label": "Unknown transport (injected; not verified as OpenRouter)", "simulated": None,
+        "execution_mode": "unknown", "executor": "unknown", "usage_basis": "unverified",
+        "transport": "injected_test_transport"},
+}
+
+EXECUTION_PATH_NOTE = (
+    "Describes the inference transport only. It does not establish that the process made no "
+    "other network access."
+)
+
+
+def mark_test_double(transport: Any) -> Any:
+    """Mark a known, isolated scripted transport as a simulated test provider (tests only)."""
+    setattr(transport, TEST_DOUBLE_ATTR, True)
+    return transport
+
+
+def classify_execution_path(config: OpenRouterConfig, transport: Any,
+                            https_transport: Any) -> str:
+    """Key of :data:`EXECUTION_PATHS` for this configuration and transport.
+
+    The fixture flag, the standard HTTPS transport and an explicit test-double mark are the
+    only positive evidence. Any other injected callable is ``unknown``: it cannot establish
+    by itself that nothing left the machine, nor that OpenRouter answered.
+    """
+    if config.is_fixture:
+        return "offline_fixture"
+    if transport is https_transport:
+        return "live_openrouter"
+    if getattr(transport, TEST_DOUBLE_ATTR, False) is True:
+        return "simulated_test_provider"
+    return "unknown"
+
+
+def execution_path_view(key: str) -> dict[str, Any]:
+    """Public description of an execution path key (labels for every surface)."""
+    info = EXECUTION_PATHS.get(key) or EXECUTION_PATHS["unknown"]
+    return {"key": key if key in EXECUTION_PATHS else "unknown", **info,
+            "note": EXECUTION_PATH_NOTE}
+
 
 def make_offline_fixture_config() -> OpenRouterConfig:
     """Create disposable fake credentials for the isolated ``--live-fixture`` test harness."""

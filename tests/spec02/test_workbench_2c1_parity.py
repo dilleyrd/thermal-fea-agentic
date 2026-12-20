@@ -74,7 +74,14 @@ INTENDED_2C2A = (
     (re.compile(r"/preview/(context_policy|context_block|selected_evidence)$"),
      "additive context-policy report in the pre-send preview (defaults: directory off, "
      "calculation summaries)"),
+    # 2C.2A.2 (WB-44): the recording transport of these scenarios is an unmarked injected
+    # callable. It was labelled live/openrouter/provider_reported; it is now honestly
+    # "unknown" (execution path, executor and usage basis) and the export mode says so.
+    (re.compile(r"/(invocations|activity)\[\d+\]/(execution_mode|executor|usage_basis|"
+                r"execution_path)$|/export/export/mode$"),
+     "WB-44 execution path classification of an unmarked injected transport (unknown)"),
 )
+_MODE_LINE = re.compile(r"- \*\*Mode:\*\* `[^`]+`")
 MD_2C2A = "\n## 9. Model Calls"  # Markdown sections 9-11 are new; 1-8 must match exactly.
 
 
@@ -114,6 +121,14 @@ def test_ask_parity_against_pre_refactor_golden(tmp_path: Path) -> None:
         if isinstance(cur.get("markdown"), str):
             assert MD_2C2A in cur["markdown"]
             cur["markdown"] = cur["markdown"].split(MD_2C2A)[0]
+            # WB-44: only the Mode value of the header line may differ (live_openrouter ->
+            # unknown_transport); every other Markdown character must still match.
+            assert "- **Mode:** `unknown_transport`" in cur["markdown"]
+            gold_md = golden[name].get("markdown")
+            if isinstance(gold_md, str):
+                cur["markdown"] = _MODE_LINE.sub("- **Mode:** `<mode>`", cur["markdown"])
+                golden[name] = dict(golden[name])
+                golden[name]["markdown"] = _MODE_LINE.sub("- **Mode:** `<mode>`", gold_md)
         for d in _all_diffs(golden[name], cur, name):
             reason = next((r for pat, r in INTENDED_2C2A if pat.search(d)), None)
             assert reason is not None, f"unintended difference at {d}"
