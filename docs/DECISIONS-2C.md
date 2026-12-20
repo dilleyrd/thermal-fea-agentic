@@ -16,7 +16,7 @@ Priorities, in order:
 
 When screen space is scarce, move detail into an accessible secondary view while preserving the underlying observation and keeping qualifications that affect interpretation beside the number.
 
-## Decision Register (AD-01 – AD-22)
+## Decision Register (AD-01 – AD-26)
 
 | ID | Decision | Observable consequence |
 |---|---|---|
@@ -42,6 +42,10 @@ When screen space is scarce, move detail into an accessible secondary view while
 | AD-20 | The server names the execution path. | Live via OpenRouter, Offline fixture, Simulated test provider (an explicitly marked double) or Unknown transport, classified once and carried by status, plan, start recheck, each invocation, records and exports. A selected model is never credited for simulated or unverified output. Configure chooses the engineering source first. (2C.2A.2, WB-44/45) |
 | AD-21 | Separate protocol formatting from omitted intent. | Parser `thermalfea-intent-parser/2` also recognizes one exact terminal inline suffix, removes it from display and eligible history only, keeps the original reply, and records placement, format, basis and transformations. Instructions are unchanged; older records are never re-parsed. (2C.2A.2) Follow-up `thermalfea-intent-parser/3`: an inline suffix on a code line (indented block, or a fence still open by character and length) stays literal; ambiguity preserves the text; standalone handling unchanged. |
 | AD-22 | An omission is not an absence; a record is not a payload. | Inspection results state their scope (`workbench-inspect-results/3`) and diagnostics carry their basis (facts `/3`). Each imported-source request records which inspection payloads it carries and which exist only locally, with reasons; the Inspector follows IDs within the selected conversation only. (2C.2A.2) |
+| AD-23 | One narrow writable exception: new local studies created by the editor. | Only studies the editor created (origin `workbench-writable/1`) in the server-configured folder are listed, edited and reopened, through server-issued keys, handles and leases (never paths). The server holds the study writer lock while it is open; another tab must take over and a stale tab is refused. Imports stay read-only. Owner Apply and save is the analyst channel `workbench`. (3A) |
+| AD-24 | The assistant proposes; the owner decides. | The engineering source has one tool, `propose_plate`, validated by the same function as direct entry. Proposal records (`aprop-…`) carry owner decisions (adopted, previewed with corrections, applied with review, approval, journal and revision, discarded) into the Inspector and export. The study record holds IDs only, never transcripts. No apply, approval, save, solve or permission is reachable by the model. (3A) |
+| AD-25 | The durable manifest is authoritative. | A failed manifest write leaves memory and disk on the prior revision (`record.update` restores, `HeadlessStore.rollback`). The editor reloads, invalidates the failed review and approval and refuses writes until reconciled if cleanup fails. Apply runs in the operation ledger, bound to lease, revision, base digest, proposal and exact candidate hash, so a retry never commits twice. (3A) |
+| AD-26 | Solving is a separate, explicit authorization. | Apply, reopen and reload never solve. In 3A a job comes only from `workbench_verify solve --authorize` on the current saved revision (writer lock, confirmation, `cli` authorization, basis recheck, JobQueue → worker); `read` reopens stored results without solving. Browser Run authorization is 3B. (3A) |
 
 **Review-label crosswalk (2C.2A.2).** WB-42 to WB-46 were unused before this increment and keep their meaning: WB-42 context measurement (AD-19), WB-43 preview freshness (AD-19), WB-44 execution path (AD-20), WB-45 source first (AD-20), WB-46 package lifecycle (AD-18). Pre-change experiment baseline: `0234ad0`.
 
