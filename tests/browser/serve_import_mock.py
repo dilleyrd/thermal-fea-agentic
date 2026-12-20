@@ -174,6 +174,9 @@ def main() -> int:
             "name": "Long trace (test)", "source": {"kind": "sample", "sample_key": "wall"},
             "prompts": [{"id": "L1", "text": "Run a long trace of joint trials.",
                          "references": []}]}, expected_revision=None)
+    pkg_delay = float(os.environ.get("MOCK_PACKAGE_DELAY") or 0)
+    if pkg_delay > 0:  # WB-46 browser check: hold packaging so "Preparing" is observable
+        server.runner.finalize_hook = lambda _run: time.sleep(pkg_delay)
     port = server.server_address[1]
     threading.Thread(target=server.serve_forever, daemon=True).start()
     sys.stdout.write(f"READY http://127.0.0.1:{port}/\n")

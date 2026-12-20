@@ -16,7 +16,7 @@ Priorities, in order:
 
 When screen space is scarce, move detail into an accessible secondary view while preserving the underlying observation and keeping qualifications that affect interpretation beside the number.
 
-## Decision Register (AD-01 – AD-16)
+## Decision Register (AD-01 – AD-22)
 
 | ID | Decision | Observable consequence |
 |---|---|---|
@@ -37,6 +37,13 @@ When screen space is scarce, move detail into an accessible secondary view while
 | AD-15 | Freeze sample-specific demonstration development. | Keep Guided demo and existing scripts as regressions. Extend reusable transport tests for infrastructure. No new scripted conversational intelligence or feature parity requirement. |
 | AD-16 | Implement saved Agent Profiles. | Users create, revise, clone, select, and explicitly apply named configurations in Inspector. Exports embed every profile revision used. Profiles contain no secrets, permissions, or chat content. |
 | AD-17 | Preserve experimental fidelity of model output and requests. | Keep the decoded visible text each model call returned, before trimming, intent-marker removal, math or Markdown processing, separately from the displayed text and the text that enters history, and name every transformation. Record each call's request from the exact serialized body (ordered messages, tools, settings, byte counts, exclusions), never from a display approximation. Mandatory redaction wins and is marked; removed values, credentials, private reasoning and signature blobs are never stored. Switching views never rewrites an answer or sends a request. (2C.2A) |
+| AD-18 | Execution and packaging are separate states. | A run's status is terminal only when execution has ended **and** its package is complete, partial or failed. Results appear while records are prepared; the original tab enables Download on its own; a pending archive is never served; failures settle with an explicit state and no raw paths. (2C.2A.2, WB-46) |
+| AD-19 | Measure what is sent, once. | The optional context block is one UTF-8 content category in preview, admission, every call record and exports, and the configured capacity check runs before every dispatch on the input that call would carry. No truncation, retry or policy change; a call that cannot fit is not sent. The next-send preview is regenerated on any input change and stale values are labelled. (2C.2A.2, WB-42/43) |
+| AD-20 | The server names the execution path. | Live via OpenRouter, Offline fixture, Simulated test provider (an explicitly marked double) or Unknown transport, classified once and carried by status, plan, start recheck, each invocation, records and exports. A selected model is never credited for simulated or unverified output. Configure chooses the engineering source first. (2C.2A.2, WB-44/45) |
+| AD-21 | Separate protocol formatting from omitted intent. | Parser `thermalfea-intent-parser/2` also recognizes one exact terminal inline suffix, removes it from display and eligible history only, keeps the original reply, and records placement, format, basis and transformations. Instructions are unchanged; older records are never re-parsed. (2C.2A.2) |
+| AD-22 | An omission is not an absence; a record is not a payload. | Inspection results state their scope (`workbench-inspect-results/3`) and diagnostics carry their basis (facts `/3`). Each imported-source request records which inspection payloads it carries and which exist only locally, with reasons; the Inspector follows IDs within the selected conversation only. (2C.2A.2) |
+
+**Review-label crosswalk (2C.2A.2).** WB-42 to WB-46 were unused before this increment and keep their meaning: WB-42 context measurement (AD-19), WB-43 preview freshness (AD-19), WB-44 execution path (AD-20), WB-45 source first (AD-20), WB-46 package lifecycle (AD-18). Pre-change experiment baseline: `0234ad0`.
 
 ## Delivery Sequence
 

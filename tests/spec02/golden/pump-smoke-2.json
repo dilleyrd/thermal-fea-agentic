@@ -1,0 +1,11 @@
+{
+  "schema": "thermalfea-prompt-suite/1",
+  "suite_id": "pump-2c2a2-smoke",
+  "revision": 1,
+  "name": "Pump inspection 2C.2A.2 - Shared",
+  "source": {"kind": "loaded"},
+  "prompts": [
+    {"id":"SM01","text":"What distinct routes for heat transfer exist between the casing and flange?","references":[]},
+    {"id":"SM02","text":"Which earlier inspections support your answer, and what remains uncertain?","references":[]}
+  ]
+}

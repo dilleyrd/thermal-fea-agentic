@@ -2195,6 +2195,7 @@ def create_workbench_server(
     server = _ReusableTCPServer((host, port), Handler)
     server.csrf_token = csrf_token  # type: ignore[attr-defined]
     server.live_controller = live_controller  # type: ignore[attr-defined]
+    server.runner = runner  # type: ignore[attr-defined]  # test seam (WB-46 browser checks)
     return server
 
 

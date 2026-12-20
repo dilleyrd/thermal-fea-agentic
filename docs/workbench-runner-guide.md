@@ -8,6 +8,8 @@ The panel follows four steps: **Configure → Review → Run → Results**. Clos
 
 ## 1. Configure
 
+(2C.2A.2) **Engineering model** comes first: a new configuration starts on the model or study open in the Workbench (or the open sample wall), and **Question set** then lists only sets written for that source. With none, use **Create from lines** or **Import JSON**; a wall is never substituted. Importing or saving a set never changes the chosen source. The execution path (Live via OpenRouter, Offline fixture, Simulated test provider or Unknown transport) is shown at Review, Run and Results; see [2C.2A.2](workbench-2c2a2-guide.md).
+
 - **Question set.** Two built-in sets are included:
   - **Historical comparison v1:** the seven literal questions from the earlier four-model comparison.
   - **Standard screening v1:** ten questions, including the read-only boundary question E09 and the geometry question E10.
@@ -70,7 +72,7 @@ Results show counts for answered questions, clarifications, incomplete or failed
 - ThermalFEA's own calculation evidence, shown separately from the model's interpretation;
 - the **Agent Inspector · execution** record and the **Structured record**.
 
-**Previous / Next** step through the questions in plan order. **Execution details** gives the investigation's own totals; unknown costs are never counted as zero. **Download ZIP** returns the validated package. A partial package lists its limitations in `manifest.json`. **New investigation** keeps your choices and needs a fresh review.
+**Previous / Next** step through the questions in plan order. **Execution details** gives the investigation's own totals; unknown costs are never counted as zero. Results appear as soon as the questions end, with *Preparing investigation records…*; **Download ZIP** turns on in the same tab when the validated package is ready (2C.2A.2). A partial package downloads as `…-partial.zip` and lists its limitations in `manifest.json`; a failed package explains that the committed records remain in the run folder. If status cannot be read, **Refresh status** retries. **New investigation** keeps your choices and needs a fresh review.
 
 ## What happens on problems
 
