@@ -2,7 +2,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { describeIntentSignal, previewStatusBanner } from "../../web/workbench/inspector.js";
+import {
+  describeIntentSignal,
+  evidenceVisibilityHtml,
+  findInspectionOrigin,
+  previewStatusBanner,
+} from "../../web/workbench/inspector.js";
 import { diagnosticsRows } from "../../web/workbench/connections.js";
 import { createPollManager } from "../../web/workbench/live_poll.js";
 import {
@@ -330,4 +335,39 @@ test("Object Inspector details: section area is not a heat-flow area; tables sho
   );
   assert.match(mat.k, /points 300–400 K; beyond: end values held/);
   assert.match(mat["Input temperatures vs table"], /not the solved range/);
+});
+
+// ---------------------------------------------------------------------------
+// Evidence traceability (local only, selected conversation only)
+// ---------------------------------------------------------------------------
+
+const ev = (seq, id, inv, snap = "snap-a") => ({ seq, type: "evidence_recorded", invocation_index: inv, attempt_index: 1, payload: { inspection_id: id, tool: "inspect_object", source_snapshot_id: snap, source_revision: null } });
+
+test("an inspection ID resolves only within the given conversation, never rebound", () => {
+  const convA = [{ request_id: "q1", order: 1, events: [ev(4, "inspection-1", 1)] }, { request_id: "q2", order: 2, events: [ev(9, "inspection-2", 2)] }];
+  const convB = [{ request_id: "b1", order: 1, events: [ev(3, "inspection-1", 1, "snap-b")] }];
+  const a = findInspectionOrigin(convA, "inspection-1");
+  assert.deepEqual([a.requestId, a.invocationIndex, a.seq, a.snapshotId], ["q1", 1, 4, "snap-a"]);
+  assert.equal(findInspectionOrigin(convB, "inspection-1").requestId, "b1");
+  assert.equal(findInspectionOrigin(convA, "inspection-7"), null);
+});
+
+test("a call distinguishes current, supplied and locally excluded evidence", () => {
+  const cur = {
+    source: { kind: "import", snapshot_id: "snap-b" },
+    evidence_visibility: {
+      current_turn: ["inspection-3"],
+      supplied_prior: [],
+      excluded_prior: [{ reason: "policy_calculation_summaries", ids: ["inspection-1"] }, { reason: "unknown", ids: ["inspection-2"] }],
+      note: "Local records only.",
+    },
+  };
+  const html = evidenceVisibilityHtml(cur, "snap-b", { "inspection-1": { snapshotId: "snap-a", revision: 3 } });
+  assert.match(html, /data-testid="ev-current"[\s\S]*inspection-3/);
+  assert.match(html, /data-testid="ev-supplied"[\s\S]*none/);
+  assert.match(html, /policy sends calculation summaries only[\s\S]*inspection-1/);
+  assert.match(html, /snapshot snap-a r3/); // older evidence keeps its original snapshot label
+  assert.match(html, /reason not recorded[\s\S]*inspection-2/);
+  assert.match(evidenceVisibilityHtml({ source: { kind: "import" } }), /unknown/); // older record
+  assert.equal(evidenceVisibilityHtml({ source: { kind: "sample" } }), "");
 });

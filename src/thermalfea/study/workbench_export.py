@@ -751,6 +751,36 @@ def validate_investigation_export(doc: Any) -> list[str]:
                 for a in q.get("attempts") or [] if isinstance(a, dict)
             ):
                 errors.append(f"Question {qid}: inspection {iid!r} has no matching ok attempt.")
+    # 6c. 2C.2A.2 evidence visibility links (optional; older records have none).
+    for q in questions if isinstance(questions, list) else []:
+        if not isinstance(q, dict):
+            continue
+        qid = str(q.get("question_id") or "")
+        for rq in q.get("requests") or []:
+            vis = rq.get("evidence_visibility") if isinstance(rq, dict) else None
+            if vis is None:
+                continue
+            if not isinstance(vis, dict):
+                errors.append(f"Question {qid}: evidence_visibility must be an object.")
+                continue
+            linked = list(vis.get("current_turn") or []) + list(vis.get("supplied_prior") or [])
+            for g in vis.get("excluded_prior") or []:
+                linked.extend((g or {}).get("ids") or [])
+            for iid in linked:
+                ins = ins_by_id.get(str(iid))
+                if ins is None:
+                    errors.append(f"Question {qid}: evidence_visibility references missing "
+                                  f"inspection {iid!r}.")
+            for iid in vis.get("current_turn") or []:
+                ins = ins_by_id.get(str(iid))
+                if ins is not None and ins.get("source_question_id") != qid:
+                    errors.append(f"Question {qid}: current-turn evidence {iid!r} belongs to "
+                                  "another question.")
+            for iid in vis.get("supplied_prior") or []:
+                ins = ins_by_id.get(str(iid))
+                if ins is not None and ins.get("source_question_id") == qid:
+                    errors.append(f"Question {qid}: supplied prior evidence {iid!r} is from "
+                                  "the same question.")
 
     # 7. Per-question validation & cross-record tracking
     seen_qids: set[str] = set()
@@ -1652,6 +1682,10 @@ def render_investigation_markdown(doc: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _md_ids(xs: Any) -> str:
+    return ", ".join(f"`{_md_escape_cell(x)}`" for x in xs or []) or "none"
+
+
 def _md_requests_sections(doc: dict[str, Any]) -> list[str]:
     """2C.2A sections: ordered model calls, original replies, shared content, build."""
     from .workbench_requests import fence_for
@@ -1699,6 +1733,16 @@ def _md_requests_sections(doc: dict[str, Any]) -> list[str]:
                 out.append(f"- Excluded: {_md_escape_cell(ex.get('kind'))} "
                            f"`{_md_escape_cell(ex.get('id') or ex.get('question_id'))}` "
                            f"({_md_escape_cell(ex.get('reason'))})")
+            vis = rq.get("evidence_visibility")
+            if isinstance(vis, dict):  # 2C.2A.2; older records have none (stated as unknown)
+                out.append("- Evidence in this call: current question "
+                           f"{_md_ids(vis.get('current_turn'))}; earlier results supplied "
+                           f"{_md_ids(vis.get('supplied_prior'))}")
+                for g in vis.get("excluded_prior") or []:
+                    out.append(f"- Earlier results recorded locally, not sent "
+                               f"({_md_escape_cell(g.get('reason'))}): {_md_ids(g.get('ids'))}")
+            elif doc.get("inspections"):
+                out.append("- Evidence visibility: not recorded (record predates 2C.2A.2)")
             out.append("")
             rs = resps.get(inv)
             if rs is not None:

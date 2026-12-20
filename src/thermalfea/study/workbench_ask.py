@@ -481,6 +481,51 @@ class AskRun:
                 ((self.context_block or {}).get("report") or {}).get("policy")),
             "context_block": self._block_summary(),
             "exclusions": self._exclusions(),
+            **({"evidence_visibility": self._evidence_visibility()}
+               if self.source.kind == "import" else {}),
+        }
+
+    def _evidence_visibility(self) -> dict[str, Any]:
+        """2C.2A.2: which recorded inspection payloads this call carries, and which not.
+
+        ``current_turn``: results of this question's earlier calls (sent as tool messages).
+        ``supplied_prior``: earlier questions' results replayed in the context block.
+        ``excluded_prior``: earlier results that exist locally but are not in this request,
+        grouped by reason (``unknown`` when no reason was recorded). An ID mentioned in an
+        assistant message never implies its payload was supplied.
+        """
+        rep = (self.context_block or {}).get("report") or {}
+        ev = rep.get("evidence") or {}
+        supplied = [str(i) for i in (ev.get("included") or [])] if self.context_text else []
+        current = [str(i["inspection_id"]) for i in self.qrec.inspections]
+        prior: list[str] = []
+        for q in (self.conv.questions if self.conv is not None else []):
+            if q.request_id == self.req_id:
+                continue
+            prior.extend(str(i["inspection_id"]) for i in q.inspections)
+        why = {str(x.get("id")): str(x.get("reason")) for x in rep.get("exclusions") or []
+               if x.get("kind") == "prior_inspection_result" and x.get("id")}
+        mode = ev.get("mode") or (rep.get("policy") or {}).get("prior_tool_information")
+        groups: dict[str, list[str]] = {}
+        for iid in prior:
+            if iid in supplied:
+                continue
+            if iid in why:
+                reason = why[iid]
+            elif mode in ("none", "calculation_summaries"):
+                reason = f"policy_{mode}"
+            elif mode == "selected":
+                reason = "not_selected"
+            else:
+                reason = "unknown"
+            groups.setdefault(reason, []).append(iid)
+        return {
+            "schema": "workbench-evidence-visibility/1",
+            "current_turn": current,
+            "supplied_prior": supplied,
+            "excluded_prior": [{"reason": r, "ids": ids} for r, ids in sorted(groups.items())],
+            "note": "Local records only. An inspection ID mentioned in an assistant message "
+                    "does not mean its payload was sent with this call.",
         }
 
     def _block_summary(self) -> dict[str, Any] | None:
@@ -1389,6 +1434,7 @@ class AskRun:
             rec["source_question_id"] = self.req_id
             rec["source_question_order"] = qrec.order
             rec["source_attempt_index"] = att_idx
+            rec["source_invocation_index"] = inv_idx  # 2C.2A.2: origin call for traceability
             qrec.inspections.append(rec)
             qrec.emit(
                 "evidence_recorded",
@@ -1402,6 +1448,9 @@ class AskRun:
                     "tool": rec["tool"],
                     "matched_ids": rec.get("matched_ids", []),
                     "complete": rec.get("complete"),
+                    # 2C.2A.2: the originating snapshot, for labels on older evidence.
+                    "source_snapshot_id": (rec.get("source") or {}).get("snapshot_id"),
+                    "source_revision": (rec.get("source") or {}).get("revision"),
                 },
             )
 

@@ -830,7 +830,63 @@ export function pickCall(records, chosen) {
   return reqs.find((r) => r.invocation_index === chosen) || reqs[reqs.length - 1];
 }
 
-export function renderRequestView(records, chosen, requestId) {
+/**
+ * 2C.2A.2: find where an inspection ID was recorded, searching ONLY the given traces (the
+ * selected conversation). Never rebinds: an unknown ID returns null.
+ */
+export function findInspectionOrigin(traces, inspectionId) {
+  for (const t of traces || []) {
+    const ev = (t.events || []).find((e) => e.type === "evidence_recorded" && e.payload?.inspection_id === inspectionId);
+    if (ev) {
+      return {
+        requestId: t.request_id,
+        order: t.order ?? null,
+        invocationIndex: ev.invocation_index ?? null,
+        attemptIndex: ev.attempt_index ?? null,
+        seq: ev.seq,
+        tool: ev.payload?.tool || null,
+        snapshotId: ev.payload?.source_snapshot_id || null,
+        revision: ev.payload?.source_revision ?? null,
+      };
+    }
+  }
+  return null;
+}
+
+const VIS_REASONS = {
+  policy_none: "Previous tool information is off",
+  policy_calculation_summaries: "policy sends calculation summaries only",
+  not_selected: "not selected for later questions",
+  source_question_not_in_history: "its question is outside the history window",
+  incompatible_projection: "recorded on a different snapshot projection",
+  unknown: "reason not recorded",
+};
+
+/** 2C.2A.2: evidence visibility of one call (local records only; never sends anything). */
+export function evidenceVisibilityHtml(cur, currentSnapshotId = null, origins = {}) {
+  const vis = cur?.evidence_visibility;
+  if (!vis) {
+    return cur?.source?.kind === "import"
+      ? '<div class="insp-caps">Evidence in this call</div><p class="sub">Not recorded for this call (record predates 2C.2A.2): unknown.</p>'
+      : "";
+  }
+  const chip = (id) => {
+    const o = origins[id];
+    const older = o && o.snapshotId && currentSnapshotId && o.snapshotId !== currentSnapshotId ? ` <small>(snapshot ${esc(o.snapshotId)}${o.revision != null ? ` r${esc(o.revision)}` : ""})</small>` : "";
+    return `<button type="button" class="link ev-chip" data-insp-action="follow-inspection" data-inspection-id="${esc(id)}">${esc(id)}</button>${older}`;
+  };
+  const list = (ids) => (ids && ids.length ? ids.map(chip).join(" ") : '<span class="sub">none</span>');
+  const excluded = (vis.excluded_prior || [])
+    .map((g) => `<li>${esc(VIS_REASONS[g.reason] || g.reason)}: ${list(g.ids)}</li>`)
+    .join("");
+  return `<div class="insp-caps">Evidence in this call</div>
+    <div class="insp-kv" data-testid="ev-current"><span>This question's earlier calls</span><b>${list(vis.current_turn)}</b></div>
+    <div class="insp-kv" data-testid="ev-supplied"><span>Earlier results sent with this call</span><b>${list(vis.supplied_prior)}</b></div>
+    ${excluded ? `<div class="sub" data-testid="ev-excluded">Recorded locally, not sent with this call:<ul class="req-excl">${excluded}</ul></div>` : '<div class="sub" data-testid="ev-excluded">No earlier results were left out.</div>'}
+    <p class="sub">${esc(vis.note || "")}</p>`;
+}
+
+export function renderRequestView(records, chosen, requestId, ctx = {}) {
   const reqs = records?.requests || [];
   if (!reqs.length) {
     return '<div class="insp-card" data-testid="request-view"><div class="insp-caps">Requests sent for this question</div><p class="sub">No request recorded yet (records begin with 2C.2A).</p></div>';
@@ -890,6 +946,7 @@ export function renderRequestView(records, chosen, requestId) {
     <ul class="req-tools">${tools || "<li class='sub'>None</li>"}</ul>
     <details data-req-key="${esc(key("settings"))}"${open("settings")}><summary>Other settings</summary>${fmtJsonBlock(cur.settings || {})}</details>
     ${excl ? `<div class="insp-caps">Excluded history</div><ul class="req-excl">${excl}</ul>` : ""}
+    ${evidenceVisibilityHtml(cur, cur?.source?.snapshot_id || null, ctx.origins || {})}
     ${origHtml}
     <p class="sub">${esc((cur.unknowns || [])[0] || "")} Application request, simulation and external response are labeled separately above.</p>
   </div>`;
@@ -911,6 +968,18 @@ export function previewStatusBanner(status, hasPreview) {
     return '<div class="insp-banner warn" role="status" data-preview-status="error">Preview unavailable: the last refresh failed. The values below are from an earlier preview and may be out of date. Refresh preview to try again.</div>';
   }
   return "";
+}
+
+function originsFor(traces, records) {
+  const out = {};
+  for (const r of records?.requests || []) {
+    const v = r.evidence_visibility || {};
+    const ids = [...(v.current_turn || []), ...(v.supplied_prior || []), ...(v.excluded_prior || []).flatMap((g) => g.ids || [])];
+    for (const id of ids) {
+      if (!(id in out)) out[id] = findInspectionOrigin(traces, id);
+    }
+  }
+  return out;
 }
 
 function renderContextTab(state, trace) {
@@ -981,7 +1050,9 @@ function renderContextTab(state, trace) {
       ${previewBanner}
       <div data-preview-body class="${["stale", "updating", "error"].includes(state.inspector?.contextPreviewStatus) && preview ? "preview-stale" : ""}">${plannedHtml}</div>
     </div>
-    ${trace ? renderRequestView(state.inspector?.requestRecords?.[trace.request_id], state.inspector?.contextCall?.[trace.request_id], trace.request_id) : ""}
+    ${state.inspector?.evidenceReturn ? `<div class="insp-banner" data-testid="ev-origin">Showing where <span class="mono">${esc(state.inspector.evidenceReturn.inspectionId)}</span> was recorded. <button type="button" class="link" data-insp-action="evidence-back">← Back to call #${Number(state.inspector.evidenceReturn.call || 1)} of the question you were reading</button></div>` : ""}
+    ${state.inspector?.evidenceNotice ? `<div class="insp-banner warn" role="status">${esc(state.inspector.evidenceNotice)}</div>` : ""}
+    ${trace ? renderRequestView(state.inspector?.requestRecords?.[trace.request_id], state.inspector?.contextCall?.[trace.request_id], trace.request_id, { origins: originsFor(state.liveSession?.traces || [], state.inspector?.requestRecords?.[trace.request_id]) }) : ""}
     <div class="insp-card">
       <div class="insp-caps">Actual transmitted context for selected question</div>
       ${recordedHtml}

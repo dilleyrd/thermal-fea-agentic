@@ -54,6 +54,9 @@ export function createEmptyInspectorState() {
     lastOpenerId: null,
     requestRecords: {},
     contextCall: {},
+    contextPreviewStatus: null,
+    evidenceReturn: null,
+    evidenceNotice: null,
   };
 }
 
@@ -574,9 +577,12 @@ export function buildConversationResetPatch(
     liveEvents: [],
     liveEventSeq: 0,
     contextPreview: null,
+    contextPreviewStatus: null,
     exportPreview: null,
     requestRecords: {},
     contextCall: {},
+    evidenceReturn: null, // 2C.2A.2
+    evidenceNotice: null,
   };
   if (profileMessage !== undefined) {
     nextInsp.profileMessage = profileMessage;

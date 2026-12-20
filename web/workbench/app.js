@@ -17,6 +17,7 @@ import {
 } from "./assistant_demo.js";
 import {
   REQUEST_VIEW_OPEN,
+  findInspectionOrigin,
   renderAgentInspector,
   resetExecutionViewState,
   selectActiveTrace,
@@ -2019,6 +2020,53 @@ function wireEvents(dom) {
           const done = await copyText(resp.original.text);
           e.target.textContent = done ? "Copied" : "Copy failed (select the text instead)";
         }
+        return;
+      }
+      if (inspAct === "follow-inspection") {
+        // 2C.2A.2: follow an inspection ID to the question and call that recorded it, within
+        // the selected conversation only. Local; never sends, selects or shares anything.
+        const iid = e.target.closest("[data-inspection-id]")?.getAttribute("data-inspection-id");
+        const s = store.getState();
+        const origin = findInspectionOrigin(s.liveSession?.traces || [], iid);
+        const from = selectActiveTrace(s.liveSession?.traces || [], s.inspector.selectedRequestId);
+        if (!origin) {
+          store.setState((cur) => ({
+            inspector: { ...cur.inspector, evidenceNotice: `${iid} is not recorded in this conversation. Nothing was rebound or fetched.` },
+          }));
+          return;
+        }
+        store.setState((cur) => ({
+          inspector: {
+            ...cur.inspector,
+            evidenceNotice: null,
+            evidenceReturn: cur.inspector.evidenceReturn || {
+              requestId: from?.request_id || null,
+              call: from ? cur.inspector.contextCall?.[from.request_id] ?? null : null,
+              inspectionId: iid,
+            },
+            selectedRequestId: origin.requestId,
+            contextCall: { ...(cur.inspector.contextCall || {}), [origin.requestId]: origin.invocationIndex },
+            selectedEventSeq: origin.seq,
+          },
+        }));
+        return;
+      }
+      if (inspAct === "evidence-back") {
+        store.setState((cur) => {
+          const back = cur.inspector.evidenceReturn;
+          if (!back) return {};
+          return {
+            inspector: {
+              ...cur.inspector,
+              evidenceReturn: null,
+              evidenceNotice: null,
+              selectedRequestId: back.requestId,
+              contextCall: back.requestId && back.call != null
+                ? { ...(cur.inspector.contextCall || {}), [back.requestId]: back.call }
+                : cur.inspector.contextCall,
+            },
+          };
+        });
         return;
       }
       if (inspAct === "goto-evidence") {
