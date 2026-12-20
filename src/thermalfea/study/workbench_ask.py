@@ -1060,10 +1060,13 @@ class AskRun:
                                         "from later history.")
                 return self.finalize_empty_reply()
             reply_text, intent_rec = classify_completed_reply(turn.text or "")
+            sig = intent_rec.get("intent_signal") or {}
             self._describe_response(
                 reply_text, reply_text,
-                "Intent marker line removed for display and history."
-                if (intent_rec.get("intent_signal") or {}).get("status") != "absent" else None)
+                None if sig.get("status") == "absent"
+                else "Inline intent suffix removed for display and history; the original reply "
+                "is kept unchanged." if sig.get("placement") == "inline_suffix"
+                else "Intent marker line removed for display and history.")
             is_clarify = intent_rec["intent"] == "clarification"
             status_val = "clarification_needed" if is_clarify else "answer_ready"
             return self.finalize(

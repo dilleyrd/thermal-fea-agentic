@@ -80,6 +80,12 @@ INTENDED_2C2A = (
     (re.compile(r"/(invocations|activity)\[\d+\]/(execution_mode|executor|usage_basis|"
                 r"execution_path)$|/export/export/mode$"),
      "WB-44 execution path classification of an unmarked injected transport (unknown)"),
+    # 2C.2A.2 intent parser /2: additive, versioned signal metadata on every completed reply
+    # (parser policy, placement, format compliance, decision basis, transformations). The
+    # status, value and raw marker of these standalone-marker replies are unchanged.
+    (re.compile(r"/intent_signal/(parser_policy|placement|format|recognized_value|raw_suffix|"
+                r"decision_basis|transformations)$"),
+     "additive intent-parser /2 signal metadata"),
 )
 _MODE_LINE = re.compile(r"- \*\*Mode:\*\* `[^`]+`")
 MD_2C2A = "\n## 9. Model Calls"  # Markdown sections 9-11 are new; 1-8 must match exactly.

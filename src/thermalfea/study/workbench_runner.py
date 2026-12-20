@@ -345,6 +345,11 @@ def _ratio(n: int, d: int) -> dict[str, Any]:
     return {"count": n, "of": d, "fraction": (round(n / d, 4) if d else None)}
 
 
+def _placement(q: dict[str, Any]) -> str | None:
+    s = q.get("intent_signal")
+    return s.get("placement") if isinstance(s, dict) else None
+
+
 def intent_counts(records: list[dict[str, Any] | None]) -> dict[str, Any]:
     """Count intent-signal facts over final question records (one per attempted slot).
 
@@ -376,6 +381,14 @@ def intent_counts(records: list[dict[str, Any] | None]) -> dict[str, Any]:
         "signal_absent": _ratio(sum(1 for q in with_meta if sig(q) == "absent"), d),
         "signal_malformed": _ratio(sum(1 for q in with_meta if sig(q) == "malformed"), d),
         "signal_conflicting": _ratio(sum(1 for q in with_meta if sig(q) == "conflicting"), d),
+        # 2C.2A.2: recognition (signal_valid) and format compliance are separate. A recognized
+        # inline suffix is valid but noncanonical; records from parser /1 have no placement.
+        "signal_valid_canonical": _ratio(sum(
+            1 for q in with_meta if sig(q) == "valid" and _placement(q) == "standalone_line"), d),
+        "signal_valid_inline": _ratio(sum(
+            1 for q in with_meta if sig(q) == "valid" and _placement(q) == "inline_suffix"), d),
+        "signal_placement_unrecorded": _ratio(sum(
+            1 for q in with_meta if sig(q) == "valid" and _placement(q) is None), d),
         "basis_explicit_signal": _ratio(
             sum(1 for q in with_meta if q.get("intent_basis") == "explicit_signal"), d
         ),
@@ -1927,5 +1940,12 @@ def render_execution_summary(
             f"{_fmt_ratio(d['explicit_inferred_disagreement'])} | "
             f"{d['excluded_not_completed']} | {d['unattempted']} |"
         )
+    ov = diagnostics["overall"]
+    if "signal_valid_inline" in ov:
+        lines += ["", "Valid markers by format (Overall): canonical line "
+                  f"{_fmt_ratio(ov['signal_valid_canonical'])}, inline suffix "
+                  f"{_fmt_ratio(ov['signal_valid_inline'])}, placement not recorded "
+                  f"{_fmt_ratio(ov['signal_placement_unrecorded'])}. Recognition and format "
+                  "compliance are counted separately; none is a quality measure."]
     lines.append("")
     return "\n".join(lines)

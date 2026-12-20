@@ -883,7 +883,7 @@ export function initRunner({ button, dialog, body, pop, getState, api }) {
         ${btn("New investigation", "new", "inv-full inv-block")}
         ${fold("res-export", "Export contents", `<small>${(pkg.files || []).map((f) => esc(f)).join("<br>") || "Preparing…"}</small>`)}
         ${fold("res-stats", "Execution details", stats)}
-        ${intent ? fold("res-intent", "Intent-signal counts", `${kv("Eligible replies", intent.eligible_completed)}${kv("Valid marker", `${intent.signal_valid.count} of ${intent.signal_valid.of}`)}${kv("Marker absent", `${intent.signal_absent.count} of ${intent.signal_absent.of}`)}${kv("Basis inferred", `${intent.basis_inferred.count} of ${intent.basis_inferred.of}`)}<small>Factual counts, not a quality measure.</small>`) : ""}
+        ${intent ? fold("res-intent", "Intent-signal counts", `${kv("Eligible replies", intent.eligible_completed)}${kv("Valid marker", `${intent.signal_valid.count} of ${intent.signal_valid.of}`)}${intent.signal_valid_inline ? kv("· as inline suffix", `${intent.signal_valid_inline.count} of ${intent.signal_valid_inline.of}`) : ""}${kv("Marker absent", `${intent.signal_absent.count} of ${intent.signal_absent.of}`)}${kv("Basis inferred", `${intent.basis_inferred.count} of ${intent.basis_inferred.of}`)}<small>Factual counts, not a quality measure.</small>`) : ""}
       </aside></div>`;
   }
 

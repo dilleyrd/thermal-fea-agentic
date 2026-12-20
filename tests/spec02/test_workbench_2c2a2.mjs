@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { previewStatusBanner } from "../../web/workbench/inspector.js";
+import { describeIntentSignal, previewStatusBanner } from "../../web/workbench/inspector.js";
 import { createPollManager } from "../../web/workbench/live_poll.js";
 import {
   attributedModel,
@@ -273,4 +273,19 @@ test("WB-45: only compatible sets are offered; both walls accept sample sets", (
   assert.equal(pickSuite(SUITES, "wall_asymmetric", "screening"), "screening");
   assert.equal(pickSuite(SUITES, "loaded", "historical"), "pump");
   assert.equal(pickSuite(SUITES.slice(0, 2), "loaded", "historical"), null);
+});
+
+// ---------------------------------------------------------------------------
+// Intent markers: canonical, inline, missing, literal and invalid stay distinct
+// ---------------------------------------------------------------------------
+
+test("intent signals are distinguishable in the Inspector", () => {
+  const p = "thermalfea-intent-parser/2";
+  assert.match(describeIntentSignal({ status: "valid", value: "answer", placement: "standalone_line", format: "canonical", parser_policy: p }), /canonical line/);
+  assert.match(describeIntentSignal({ status: "valid", value: "answer", placement: "inline_suffix", parser_policy: p }), /inline suffix, noncanonical/);
+  assert.match(describeIntentSignal({ status: "absent", decision_basis: "no_marker", parser_policy: p }), /^signal missing$/);
+  assert.match(describeIntentSignal({ status: "absent", decision_basis: "marker_text_in_block_quotation", parser_policy: p }), /left literal/);
+  assert.match(describeIntentSignal({ status: "malformed", parser_policy: p }), /malformed/);
+  assert.match(describeIntentSignal({ status: "valid", value: "answer", raw: ["x"] }), /parser policy not recorded/);
+  assert.equal(describeIntentSignal(null), "signal not recorded");
 });

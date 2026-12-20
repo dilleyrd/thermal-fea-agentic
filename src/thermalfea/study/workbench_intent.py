@@ -22,6 +22,9 @@ from typing import Any
 
 INTENT_SCHEMA = "workbench-intent/1"
 INTENT_SIGNAL_VERSION = "thermalfea-intent-marker/1"
+#: 2C.2A.2: parser policy that produced a signal record. /1 (implicit, older records) knew
+#: only standalone marker lines; /2 also recognizes one exact inline terminal suffix.
+INTENT_PARSER_POLICY = "thermalfea-intent-parser/2"
 
 INTENT_VALUES: tuple[str, ...] = ("answer", "clarification", "unknown")
 INTENT_BASES: tuple[str, ...] = ("explicit_signal", "inferred", "unknown")
@@ -45,6 +48,13 @@ INTENT_MARKER_RULE = (
 
 _MARKER_LINE_RE = re.compile(r"^\s*\[\[\s*thermalfea-intent\s*:(?P<val>[^\]]*)\]\]\s*$", re.I)
 _FENCE_RE = re.compile(r"^\s*(```|~~~)")
+#: 2C.2A.2: one exact canonical token after visible prose on the last non-blank line,
+#: separated by horizontal whitespace. Trailing horizontal whitespace is ignored.
+_INLINE_SUFFIX_RE = re.compile(
+    r"^(?P<prose>.*\S)(?P<suffix>[ \t]+\[\[thermalfea-intent: (?P<val>answer|clarification)\]\]"
+    r"[ \t]*)$"
+)
+_ANY_MARKER_RE = re.compile(r"\[\[\s*thermalfea-intent\s*:", re.I)
 MAX_CLASSIFY_CHARS = 20_000
 
 # --- Conservative fallback vocabulary (general dialogue cues, not sample wording) ----------
@@ -139,11 +149,11 @@ def parse_intent_signal(text: str) -> tuple[str, dict[str, Any]]:
         raw.insert(0, lines[cut - 1].strip())
         cut -= 1
     if not raw:
-        return src, {"status": "absent", "value": None, "raw": []}
+        return _parse_inline_suffix(src, lines, end)
     fence_count = sum(1 for ln in lines[:cut] if _FENCE_RE.match(ln))
     if fence_count % 2 == 1:
         # Marker sits inside an unclosed code block: treat as literal text, not control.
-        return src, {"status": "absent", "value": None, "raw": []}
+        return src, _absent("marker_text_inside_open_code_fence")
     body = "\n".join(lines[:cut]).rstrip()
     values: list[str] = []
     malformed = False
@@ -163,7 +173,56 @@ def parse_intent_signal(text: str) -> tuple[str, dict[str, Any]]:
         status, value = "conflicting", None
     else:
         status, value = "valid", distinct[0]
-    return body, {"status": status, "value": value, "raw": raw[:4]}
+    return body, {"status": status, "value": value, "raw": raw[:4],
+                  "parser_policy": INTENT_PARSER_POLICY, "placement": "standalone_line",
+                  "format": "canonical" if status == "valid" and len(raw) == 1 else (
+                      "duplicate_lines" if status == "valid" else "invalid"),
+                  "recognized_value": value, "raw_suffix": None,
+                  "decision_basis": "trailing_marker_lines",
+                  "transformations": ["marker_lines_removed_from_display_and_history"]}
+
+
+def _absent(basis: str) -> dict[str, Any]:
+    """No explicit signal. ``basis`` separates "no marker" from literal marker text."""
+    return {"status": "absent", "value": None, "raw": [], "parser_policy": INTENT_PARSER_POLICY,
+            "placement": None, "format": None, "recognized_value": None, "raw_suffix": None,
+            "decision_basis": basis, "transformations": []}
+
+
+def _parse_inline_suffix(src: str, lines: list[str], end: int) -> tuple[str, dict[str, Any]]:
+    """2C.2A.2: recognize one exact terminal suffix such as ``Result. [[thermalfea-intent:
+    answer]]`` (explicit but noncanonical). Anything ambiguous stays literal text.
+
+    Not a signal: marker text in the middle of a line, inside inline code or an open code
+    fence, in a block quotation, adjacent to prose without whitespace, after another marker,
+    or with a value outside the supported vocabulary. The original reply is never edited;
+    only the returned display/history body omits a recognized suffix.
+    """
+    if end == 0:
+        return src, _absent("no_marker")
+    if not _ANY_MARKER_RE.search(src):
+        return src, _absent("no_marker")
+    last = lines[end - 1]
+    m = _INLINE_SUFFIX_RE.match(last)
+    if m is None:
+        return src, _absent("marker_text_not_a_terminal_signal")
+    prose = m.group("prose")
+    if prose.lstrip().startswith(">"):
+        return src, _absent("marker_text_in_block_quotation")
+    if _ANY_MARKER_RE.search(prose):
+        return src, _absent("marker_text_not_a_terminal_signal")
+    if prose.count("`") % 2 == 1:
+        return src, _absent("marker_text_inside_inline_code")
+    if _FENCE_RE.match(last) or sum(1 for ln in lines[:end - 1] if _FENCE_RE.match(ln)) % 2:
+        return src, _absent("marker_text_inside_open_code_fence")
+    val = m.group("val")
+    body = "\n".join([*lines[:end - 1], prose]).rstrip()
+    return body, {"status": "valid", "value": val, "raw": [f"[[thermalfea-intent: {val}]]"],
+                  "parser_policy": INTENT_PARSER_POLICY, "placement": "inline_suffix",
+                  "format": "noncanonical_inline", "recognized_value": val,
+                  "raw_suffix": m.group("suffix"),
+                  "decision_basis": "exact_terminal_suffix_after_prose",
+                  "transformations": ["inline_suffix_removed_from_display_and_history"]}
 
 
 def infer_intent(body: str) -> dict[str, Any]:

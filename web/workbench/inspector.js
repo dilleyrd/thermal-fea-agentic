@@ -106,12 +106,32 @@ function renderIntentSummary(trace) {
         : "pill-unavail";
   const label =
     trace.intent === "clarification" ? "Awaiting engineer input" : trace.intent;
-  const sig = trace.intent_signal?.status ? ` · signal ${trace.intent_signal.status}` : "";
+  const sig = trace.intent_signal?.status ? ` · ${describeIntentSignal(trace.intent_signal)}` : "";
   const disagree =
     trace.intent_consistency === "inference_disagrees"
       ? " · wording suggests a request for input"
       : "";
   return `${pill(label, cls)} <span class="sub">${esc(basis)}${esc(sig)}${esc(disagree)}</span>`;
+}
+
+/**
+ * 2C.2A.2: canonical, recognized inline, missing, literal and invalid signals stay
+ * distinguishable. Older records (no parser policy) are labelled as such, never re-parsed.
+ */
+export function describeIntentSignal(sig) {
+  if (!sig || !sig.status) return "signal not recorded";
+  const legacy = sig.parser_policy ? "" : " (parser policy not recorded)";
+  if (sig.status === "valid") {
+    if (sig.placement === "inline_suffix") return `signal valid · inline suffix, noncanonical (${sig.value})`;
+    if (sig.placement === "standalone_line") return `signal valid · ${sig.format === "duplicate_lines" ? "repeated marker lines" : "canonical line"} (${sig.value})`;
+    return `signal valid${legacy}`;
+  }
+  if (sig.status === "absent") {
+    const b = sig.decision_basis || "";
+    if (b && b !== "no_marker") return `signal missing · marker text left literal (${b.replaceAll("_", " ")})`;
+    return `signal missing${legacy}`;
+  }
+  return `signal ${sig.status}${legacy}`;
 }
 
 function renderOverviewTab(state, trace) {
