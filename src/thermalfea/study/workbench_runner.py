@@ -205,6 +205,26 @@ class Run:
     )
     thread: threading.Thread | None = None
 
+    def execution_ended(self) -> bool:
+        """Execution outcome only (questions); caller holds ``lock``."""
+        return self.state != "running"
+
+    def package_settled(self) -> bool:
+        """WB-46: the package reached complete, partial or failed; caller holds ``lock``."""
+        return self.package.get("status") in PACKAGE_SETTLED
+
+    def finished(self) -> bool:
+        """WB-46 completion predicate: execution ended AND the package settled.
+
+        The single rule behind ``terminal`` for changed, unchanged, reattached and reopened
+        status replies, retention and run bookkeeping. Caller holds ``lock``.
+        """
+        return self.execution_ended() and self.package_settled()
+
+
+#: WB-46: package states after which the browser stops polling.
+PACKAGE_SETTLED = ("complete", "partial", "failed")
+
 
 def _conversation_key(mode: str, p: int, r: int, q: int) -> str:
     base = f"runs/p{p:03d}/r{r:03d}"
@@ -390,6 +410,9 @@ class RunnerService:
         #: Test seam (WB-33): called after a slot is published and before the worker registers
         #: its request, so tests can place a deterministic barrier exactly there.
         self.dispatch_hook: Callable[[Run, Slot], None] | None = None
+        #: Test seam (WB-46): called at the start of packaging, after the execution state is
+        #: final and before anything is published, so tests can hold the package pending.
+        self.finalize_hook: Callable[[Run], None] | None = None
 
     @property
     def output_root(self) -> Path:
@@ -1042,7 +1065,9 @@ class RunnerService:
             self._runs[run_id] = run
             while len(self._runs) > _MAX_RUNS:
                 oldest = next(iter(self._runs))
-                if self._runs[oldest].state == "running":
+                with self._runs[oldest].lock:
+                    busy = not self._runs[oldest].finished()  # WB-46: finalizing counts
+                if busy:
                     break
                 self._runs.popitem(last=False)
         run.thread = threading.Thread(target=self._execute, args=(run,), daemon=True,
@@ -1089,7 +1114,14 @@ class RunnerService:
             )
         except OSError:
             return
-        active = {r.run_dir.resolve() for r in self._runs.values() if r.state == "running"}
+        with self._lock:
+            runs = list(self._runs.values())
+        active = set()
+        for r in runs:  # WB-46: a run that is still packaging is as active as a running one
+            with r.lock:
+                busy = not r.finished()
+            if busy:
+                active.add(r.run_dir.resolve())
         excess = len(dirs) - (self._retention - 1)
         for d in dirs:
             if excess <= 0:
@@ -1166,6 +1198,10 @@ class RunnerService:
                 "slots": slots,
                 "package": copy.deepcopy(run.package),
             }
+            # WB-46: one locked snapshot; execution and packaging stay distinct.
+            execution_ended = run.execution_ended()
+            terminal = run.finished()
+            view["execution_ended"] = execution_ended
             if cur is not None:
                 s = run.slots[cur - 1]
                 prof = run.plan["profiles"][s.profile_index - 1]
@@ -1184,18 +1220,21 @@ class RunnerService:
                 }
         usage = run.worker.usage_summary()
         view["usage"] = usage
-        if view["state"] != "running":
+        if execution_ended:
             view["results"] = {"totals": self._totals(run),
                                "intent": self._diagnostics(run)["overall"]}
+        # The token covers state and package, so a package transition is always "changed".
         token_view = {k: v for k, v in view.items() if k != "wall_ms"}
         token = hashlib.sha256(
             json.dumps(token_view, sort_keys=True, default=str).encode("utf-8")
         ).hexdigest()[:32]
+        flags = {"terminal": terminal, "execution_terminal": execution_ended,
+                 "package_status": view["package"].get("status")}
         if isinstance(body.get("since_token"), str) and body["since_token"] == token:
             return 200, {"ok": True, "unchanged": True, "state_token": token,
-                         "terminal": run.state != "running", "run_id": run.run_id}
+                         "run_id": run.run_id, **flags}
         return 200, {"ok": True, "unchanged": False, "state_token": token,
-                     "terminal": run.state != "running", "run": view}
+                     "run": view, **flags}
 
     def run_events(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         """Current execution trace of a run question (same contract as /api/live/events)."""
@@ -1306,7 +1345,8 @@ class RunnerService:
             self._write(base / ".committed", json.dumps({"generation": gen}) + "\n")
         except Exception as exc:  # noqa: BLE001
             shutil.rmtree(gen_dir, ignore_errors=True)
-            return f"write failed: {type(exc).__name__}: {exc}"
+            log.exception("checkpoint write failed")
+            return f"write failed: {type(exc).__name__}"  # WB-46: no paths in the manifest
         for old in (base / ".gen").iterdir():  # best-effort cleanup of superseded generations
             if old.name != gen_dir.name:
                 shutil.rmtree(old, ignore_errors=True)
@@ -1412,7 +1452,7 @@ class RunnerService:
                         run.message = "All planned questions were sent."
         except Exception as exc:  # noqa: BLE001
             log.exception("runner execution failed")
-            self._halt(run, "internal_error", f"{type(exc).__name__}: {exc}")
+            self._halt(run, "internal_error", f"Unexpected {type(exc).__name__}.")
         finally:
             with run.lock:
                 if run.state == "running":
@@ -1551,27 +1591,77 @@ class RunnerService:
                     json.dumps(manifest, indent=2, ensure_ascii=False, allow_nan=False) + "\n")
 
     def _finalize(self, run: Run) -> None:
+        """Package the run, then publish exactly one settled package state (WB-46).
+
+        Ready is published only after validation and the final manifest write. Every failure
+        path (summary, validation, member enumeration, final manifest) still settles the
+        in-memory state, so the browser can never poll a pending package forever. Messages
+        name the stage and exception type only: no paths or raw exception text reach the
+        manifest or the browser. No lock is held across file I/O.
+        """
         errors: list[str] = []
+        status = "failed"
+        files: list[str] = []
         try:
-            self._write(run.run_dir / "execution-summary.md", render_execution_summary(
-                run.plan, [s.to_dict() for s in run.slots], self._conversation_usage(run),
-                self._diagnostics(run), {"state": run.state, "reason": run.reason,
-                                         "message": run.message, "wall_ms": run.wall_ms,
-                                         "started_at_utc": run.started_at_utc,
-                                         "finished_at_utc": run.finished_at_utc}))
+            if self.finalize_hook is not None:
+                self.finalize_hook(run)
+            with run.lock:
+                outcome = {"state": run.state, "reason": run.reason, "message": run.message,
+                           "wall_ms": run.wall_ms, "started_at_utc": run.started_at_utc,
+                           "finished_at_utc": run.finished_at_utc}
+            try:
+                self._write(run.run_dir / "execution-summary.md", render_execution_summary(
+                    run.plan, [s.to_dict() for s in run.slots], self._conversation_usage(run),
+                    self._diagnostics(run), outcome))
+            except Exception as exc:  # noqa: BLE001
+                log.exception("execution summary could not be written")
+                errors.append(f"execution-summary.md: could not be written ({type(exc).__name__})")
+            try:
+                errors.extend(self._validate_package(run))
+            except Exception as exc:  # noqa: BLE001
+                log.exception("package validation raised")
+                errors.append(f"validation: unexpected {type(exc).__name__}; the package was "
+                              "not verified")
+            status = "complete" if not errors else "partial"
+            try:
+                # Final manifest first; the package is only reported finished afterwards.
+                self._write_manifest(run, final_status=status, final_errors=errors)
+            except Exception as exc:  # noqa: BLE001
+                log.exception("final manifest could not be written")
+                status = "partial"
+                errors.append(f"manifest.json: final manifest could not be written "
+                              f"({type(exc).__name__}); the archived manifest is an earlier "
+                              "in-progress copy")
+            try:
+                files = sorted(self._members(run))
+            except Exception as exc:  # noqa: BLE001
+                log.exception("package members could not be listed")
+                files = []
+                errors.append(f"package files could not be listed ({type(exc).__name__})")
+            if not files:
+                status = "failed"
         except Exception as exc:  # noqa: BLE001
-            errors.append(f"execution-summary.md: {exc}")
-        errors.extend(self._validate_package(run))
-        status = "complete" if not errors else "partial"
-        try:
-            # Final manifest first; the package is only reported finished afterwards.
-            self._write_manifest(run, final_status=status, final_errors=errors)
-        except Exception as exc:  # noqa: BLE001
-            status = "partial"
-            errors.append(f"manifest.json: {exc}")
-        with run.lock:
-            run.package = {"status": status, "validation_errors": errors,
-                           "files": sorted(self._members(run))}
+            log.exception("packaging failed")
+            status = "failed"
+            errors.append(f"packaging: unexpected {type(exc).__name__}")
+        finally:
+            recovery = None
+            if status == "failed":
+                try:
+                    kept = sorted(k for k in run.conversations
+                                  if self._committed_pair(run, k) is not None)
+                except Exception:  # noqa: BLE001
+                    kept = []
+                recovery = {
+                    "committed_checkpoints": kept,
+                    "note": ("No downloadable package. Committed question records, if any, "
+                             "remain in this run's folder under the runner output root on "
+                             "this computer."),
+                }
+            with run.lock:
+                run.package = {"status": status, "validation_errors": errors, "files": files}
+                if recovery is not None:
+                    run.package["recovery"] = recovery
 
     def _conversation_usage(self, run: Run) -> dict[str, dict[str, Any]]:
         out: dict[str, dict[str, Any]] = {}
@@ -1593,7 +1683,7 @@ class RunnerService:
                 doc = json.loads(jpath.read_text(encoding="utf-8"))
                 md = mpath.read_text(encoding="utf-8")
             except Exception as exc:  # noqa: BLE001
-                errors.append(f"{key}: unreadable pair ({exc})")
+                errors.append(f"{key}: unreadable pair ({type(exc).__name__})")
                 continue
             errs = validate_investigation_export(doc)
             errors.extend(f"{key}: {e}" for e in errs)
@@ -1645,6 +1735,17 @@ class RunnerService:
         run = self._get_run_exact(body.get("run_id"))
         if run is None:
             return 404, {"error_code": "run_not_found", "error": "Run not found."}, ""
+        # WB-46: the same predicate as status. Never serve a pending archive.
+        with run.lock:
+            finished = run.finished()
+            pkg_status = run.package.get("status")
+        if not finished:
+            return 409, {"error_code": "package_pending", "package_status": pkg_status,
+                         "error": "Investigation records are still being prepared. Wait for "
+                                  "the package to be ready, then download."}, ""
+        if pkg_status == "failed":
+            return 409, {"error_code": "package_failed", "package_status": pkg_status,
+                         "error": "No package could be prepared for this run."}, ""
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
             for rel, path in sorted(self._package_files(run)):
@@ -1652,7 +1753,8 @@ class RunnerService:
                 info = zipfile.ZipInfo(f"{run.run_id}/{rel}", date_time=(2026, 1, 1, 0, 0, 0))
                 info.compress_type = zipfile.ZIP_DEFLATED
                 zf.writestr(info, data)
-        return 200, buf.getvalue(), f"thermalfea-{run.run_id}.zip"
+        suffix = "-partial" if pkg_status == "partial" else ""
+        return 200, buf.getvalue(), f"thermalfea-{run.run_id}{suffix}.zip"
 
 
 # ---------------------------------------------------------------------------

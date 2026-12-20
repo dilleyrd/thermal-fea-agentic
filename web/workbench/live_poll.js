@@ -21,6 +21,10 @@
  * @param {(owner: object) => boolean} [deps.isCurrent] Extra validity check (epochs etc.).
  * @param {(owner: object) => boolean} [deps.shouldContinue] Whether to schedule another tick.
  * @param {(owner: object, data: object) => void} [deps.onTerminal]
+ * @param {(owner: object, failures: number) => void} [deps.onError]
+ *   WB-46: called once when `maxFailures` consecutive requests failed; polling then stops so
+ *   the page can offer a manual refresh instead of a permanent spinner.
+ * @param {number} [deps.maxFailures] Consecutive failures tolerated (default: unlimited).
  * @param {(fn: Function, ms: number) => any} [deps.schedule]
  * @param {(handle: any) => void} [deps.cancel]
  * @param {number} [deps.intervalMs]
@@ -32,6 +36,8 @@ export function createPollManager({
   isCurrent = () => true,
   shouldContinue = () => true,
   onTerminal = () => {},
+  onError = () => {},
+  maxFailures = Infinity,
   schedule = (fn, ms) => setTimeout(fn, ms),
   cancel = (h) => clearTimeout(h),
   intervalMs = 260,
@@ -79,7 +85,16 @@ export function createPollManager({
       return;
     }
     const data = res && res.ok ? res.data : null;
+    if (!data) {
+      owner.failures = (owner.failures || 0) + 1;
+      if (owner.failures >= maxFailures) {
+        release(owner);
+        onError(owner, owner.failures);
+        return;
+      }
+    }
     if (data) {
+      owner.failures = 0;
       if (typeof data.last_seq === "number" && data.last_seq > owner.cursor) {
         owner.cursor = data.last_seq;
       }

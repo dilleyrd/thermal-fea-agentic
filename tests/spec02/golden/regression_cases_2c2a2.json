@@ -1,0 +1,153 @@
+{
+  "purpose": "Offline controller, renderer and export checks. Assertions describe semantics, not new wire enum names.",
+  "intent_cases": [
+    {
+      "id": "standalone",
+      "original": "14.9 W/(m·K)\n[[thermalfea-intent: answer]]\n",
+      "expect": "canonical_answer",
+      "expected_display": "14.9 W/(m·K)"
+    },
+    {
+      "id": "inline",
+      "original": "14.9 W/(m·K) [[thermalfea-intent: answer]]  \n",
+      "expect": "inline_answer",
+      "expected_display": "14.9 W/(m·K)"
+    },
+    {
+      "id": "inline-question",
+      "original": "Which surface? [[thermalfea-intent: clarification]]",
+      "expect": "inline_clarification",
+      "expected_display": "Which surface?"
+    },
+    {
+      "id": "plain",
+      "original": "No result is loaded.",
+      "expect": "no_explicit_signal",
+      "expected_display": "No result is loaded."
+    },
+    {
+      "id": "middle",
+      "original": "Value [[thermalfea-intent: answer]] continues.",
+      "expect": "literal_no_new_explicit_signal",
+      "expected_display": "Value [[thermalfea-intent: answer]] continues."
+    },
+    {
+      "id": "quoted",
+      "original": "> Example [[thermalfea-intent: answer]]",
+      "expect": "literal_no_new_explicit_signal",
+      "expected_display": "> Example [[thermalfea-intent: answer]]"
+    },
+    {
+      "id": "code",
+      "original": "Example `[[thermalfea-intent: answer]]`",
+      "expect": "literal_no_new_explicit_signal",
+      "expected_display": "Example `[[thermalfea-intent: answer]]`"
+    },
+    {
+      "id": "open-fence",
+      "original": "```text\nSample [[thermalfea-intent: answer]]",
+      "expect": "literal_no_new_explicit_signal",
+      "expected_display": "```text\nSample [[thermalfea-intent: answer]]"
+    },
+    {
+      "id": "closed-fence",
+      "original": "```text\n[[thermalfea-intent: answer]]\n```",
+      "expect": "literal_no_new_explicit_signal",
+      "expected_display": "```text\n[[thermalfea-intent: answer]]\n```"
+    },
+    {
+      "id": "adjacent",
+      "original": "Value[[thermalfea-intent: answer]]",
+      "expect": "literal_no_new_explicit_signal",
+      "expected_display": "Value[[thermalfea-intent: answer]]"
+    },
+    {
+      "id": "mixed-inline",
+      "original": "Value [[thermalfea-intent: answer]] [[thermalfea-intent: clarification]]",
+      "expect": "literal_no_new_explicit_signal",
+      "expected_display": "Value [[thermalfea-intent: answer]] [[thermalfea-intent: clarification]]"
+    },
+    {
+      "id": "unknown-inline",
+      "original": "Value [[thermalfea-intent: unknown]]",
+      "expect": "literal_no_new_explicit_signal",
+      "expected_display": "Value [[thermalfea-intent: unknown]]"
+    },
+    {
+      "id": "conflict",
+      "original": "Value\n[[thermalfea-intent: answer]]\n[[thermalfea-intent: clarification]]",
+      "expect": "existing_conflicting",
+      "expected_display": "Value"
+    },
+    {
+      "id": "malformed",
+      "original": "Value\n[[thermalfea-intent: unknown]]",
+      "expect": "existing_malformed",
+      "expected_display": "Value"
+    },
+    {
+      "id": "blank",
+      "original": "[[thermalfea-intent: answer]]",
+      "expect": "empty_reply_without_prior_calculation",
+      "expected_display": ""
+    },
+    {
+      "id": "repeated",
+      "original": "Value\n[[thermalfea-intent: answer]]\n[[thermalfea-intent: answer]]",
+      "expect": "existing_standalone_duplicate_behavior",
+      "expected_display": "Value"
+    }
+  ],
+  "runner": {
+    "profiles": 4,
+    "questions_per_profile": 12,
+    "repeat": 1,
+    "answers": 42,
+    "clarifications": 5,
+    "incomplete": 1,
+    "unattempted": 0,
+    "execution_processed": 48,
+    "expected_package_if_records_valid": "complete",
+    "incomplete_case": {
+      "finish_reason": "length",
+      "completion_tokens": 8192,
+      "reasoning_tokens": 8191,
+      "visible_final_text": null
+    }
+  },
+  "context": {
+    "utf8_probe": "ΔT = 10 K · 14.9 W/(m·K)",
+    "probe_bytes": 27,
+    "block_limit_bytes": 262144,
+    "marker_replay": [
+      "Stored.\n[[thermalfea-intent: answer]]",
+      "Stored. [[thermalfea-intent: answer]]",
+      "Stored. [[thermalfea-intent: answer]]",
+      "Stored. [[thermalfea-intent: answer]]",
+      "Stored. [[thermalfea-intent: answer]]",
+      "Stored. [[thermalfea-intent: answer]]",
+      "Stored. [[thermalfea-intent: answer]]",
+      "Stored. [[thermalfea-intent: answer]]",
+      "Stored. [[thermalfea-intent: answer]]",
+      "Stored. [[thermalfea-intent: answer]]",
+      "Stored. [[thermalfea-intent: answer]]",
+      "Stored. [[thermalfea-intent: answer]]"
+    ],
+    "expected_prior_control_markers_in_question_12": 0
+  },
+  "pump": {
+    "example": "closure_steady.tfea",
+    "casing_material": "Stainless steel 304",
+    "casing_k_W_mK": 14.9,
+    "material_part_count": 6,
+    "casing_section_area_m2": 0.037378,
+    "section_area_is_heat_flow_area": false,
+    "contact": "stud_anchor",
+    "conductance_W_m2K": 5000,
+    "physical_area_m2": 0.030159289474461705,
+    "resistance_K_W": 0.006631455962162374,
+    "area_basis": "geometry_axisymmetric_revolution",
+    "reference_exterior_c54_area_m2": 0.39406793830413045,
+    "notes": "Resolve using the loaded topology. Numbers are reference observations for this fixture only. Use appropriate numerical tolerances and check units."
+  }
+}

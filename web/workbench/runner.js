@@ -177,6 +177,47 @@ export function portableSuite(s) {
 }
 
 /** Readable duration: "0.8 s", "42 s", "3 min 05 s". */
+/** WB-46 package states after which status polling ends. */
+export const PACKAGE_SETTLED = ["complete", "partial", "failed"];
+
+/** WB-46: execution ended AND the package settled (mirrors the server's `terminal`). */
+export function runFinished(run) {
+  return Boolean(run) && run.state !== "running" && PACKAGE_SETTLED.includes(run.package?.status);
+}
+
+/**
+ * WB-46: what the Results aside shows for the package. Pure, so it is unit tested.
+ * @returns {{kind: string, title: string, detail: string, download: string|null}}
+ */
+export function packageView(run, statusError = false) {
+  const pkg = run?.package || {};
+  const errs = pkg.validation_errors || [];
+  if (pkg.status === "complete") {
+    return { kind: "complete", title: "Records ready", detail: "", download: "Download ZIP ↓" };
+  }
+  if (pkg.status === "partial") {
+    return {
+      kind: "partial",
+      title: "Partial package",
+      detail: `${errs.length} ${errs.length === 1 ? "limitation" : "limitations"}; the ZIP contains only the records that were published and is named …-partial.zip.`,
+      download: "Download partial ZIP ↓",
+    };
+  }
+  if (pkg.status === "failed") {
+    const kept = pkg.recovery?.committed_checkpoints?.length || 0;
+    return {
+      kind: "failed",
+      title: "No package could be prepared",
+      detail: `${errs.join("; ") || "Packaging failed."} ${kept ? `${kept} committed conversation record${kept === 1 ? "" : "s"} remain` : "Any committed records remain"} in this run's folder under the runner output root on this computer.`,
+      download: null,
+    };
+  }
+  if (statusError) {
+    return { kind: "status_error", title: "Status could not be refreshed", detail: "The records may already be ready. Refresh to check again.", download: null };
+  }
+  return { kind: "pending", title: "Preparing investigation records…", detail: "Results are shown; the download becomes available here when the package is ready.", download: null };
+}
+
 export function fmtDuration(ms) {
   if (typeof ms !== "number" || !Number.isFinite(ms)) return "—";
   if (ms < 10000) return `${(ms / 1000).toFixed(1)} s`;
@@ -215,6 +256,7 @@ export function initRunner({ button, dialog, body, pop, getState, api }) {
     catalogMsg: "",
     loaded: false,
     approveSharing: false,
+    statusError: false,
   };
   const popBody = pop.querySelector("[data-pop-body]");
   const popTitle = pop.querySelector("[data-pop-title]");
@@ -316,8 +358,9 @@ export function initRunner({ button, dialog, body, pop, getState, api }) {
         ...(owner.token ? { since_token: owner.token } : {}),
       }),
     onUpdate: (owner, data) => {
-      if (!data.run) return;
+      if (!data.run || data.run.run_id !== owner.batchId) return; // stale run (WB-46)
       S.run = data.run;
+      S.statusError = false;
       const cur = data.run.current;
       const ev = eventsPoll.active();
       if (cur && cur.request_id && (!ev || ev.requestId !== cur.request_id)) {
@@ -325,7 +368,12 @@ export function initRunner({ button, dialog, body, pop, getState, api }) {
         S.trace = null;
         eventsPoll.start({ scope: "runner-events", batchId: owner.batchId, slot: cur.slot, requestId: cur.request_id });
       }
-      if (data.run.state !== "running" && S.stage === 2) S.stage = 3;
+      if (data.run.state !== "running") {
+        // WB-46: execution ended. Question events stop; status polling continues until the
+        // package settles (server `terminal`).
+        if (!cur) eventsPoll.stop();
+        if (S.stage === 2) S.stage = 3;
+      }
       if (!patchRun()) render();
     },
     onTerminal: () => {
@@ -333,9 +381,19 @@ export function initRunner({ button, dialog, body, pop, getState, api }) {
       if (S.stage === 2) S.stage = 3;
       render();
     },
+    onError: () => {
+      S.statusError = true; // WB-46: no permanent spinner; offer Refresh status
+      render();
+    },
+    maxFailures: 5,
     intervalMs: 400,
     firstDelayMs: 0,
   });
+
+  function pollRun(runId) {
+    S.statusError = false;
+    statusPoll.start({ scope: "runner", batchId: runId });
+  }
 
   const eventsPoll = createPollManager({
     request: (owner) =>
@@ -761,13 +819,24 @@ export function initRunner({ button, dialog, body, pop, getState, api }) {
           : ""
       }</div>${rows}</section></div>
       <aside class="inv-aside"><h2>Investigation records</h2><p class="inv-block">Download the questions, replies, events and calculation records for review.</p>
-        ${pkg.status === "partial" ? `<p class="inv-warn">Partial package: ${plural((pkg.validation_errors || []).length, "limitation")} listed in manifest.json.</p>` : ""}
-        ${btn("Download ZIP ↓", "download", "inv-primary inv-full inv-block", pkg.status === "pending" ? "disabled" : "")}
+        ${packageBlock(r)}
         ${btn("New investigation", "new", "inv-full inv-block")}
         ${fold("res-export", "Export contents", `<small>${(pkg.files || []).map((f) => esc(f)).join("<br>") || "Preparing…"}</small>`)}
         ${fold("res-stats", "Execution details", stats)}
         ${intent ? fold("res-intent", "Intent-signal counts", `${kv("Eligible replies", intent.eligible_completed)}${kv("Valid marker", `${intent.signal_valid.count} of ${intent.signal_valid.of}`)}${kv("Marker absent", `${intent.signal_absent.count} of ${intent.signal_absent.of}`)}${kv("Basis inferred", `${intent.basis_inferred.count} of ${intent.basis_inferred.of}`)}<small>Factual counts, not a quality measure.</small>`) : ""}
       </aside></div>`;
+  }
+
+  /** WB-46 package panel: pending, ready, partial, failed or status unavailable. */
+  function packageBlock(r) {
+    const v = packageView(r, S.statusError);
+    const cls = v.kind === "failed" || v.kind === "status_error" ? "inv-warn" : v.kind === "partial" ? "inv-warn" : "inv-note";
+    const role = v.kind === "failed" ? "alert" : "status";
+    const head = `<div class="${cls} inv-block" role="${role}" data-testid="runner-package" data-package="${v.kind}"><b>${esc(v.title)}</b>${v.detail ? `<br><small>${esc(v.detail)}</small>` : ""}</div>`;
+    if (v.kind === "status_error") return head + btn("Refresh status", "refresh-status", "inv-full inv-block");
+    if (v.download) return head + btn(v.download, "download", "inv-primary inv-full inv-block");
+    if (v.kind === "pending") return head + btn("Download ZIP ↓", "download", "inv-primary inv-full inv-block", "disabled");
+    return head;
   }
 
   // --------------------------------------------------------------- main render
@@ -1070,7 +1139,7 @@ export function initRunner({ button, dialog, body, pop, getState, api }) {
     S.stage = 2;
     S.events = [];
     say(data.duplicate_start ? "This plan was already started; showing its run." : "");
-    statusPoll.start({ scope: "runner", batchId: data.run.run_id });
+    pollRun(data.run.run_id);
     render();
   }
 
@@ -1093,11 +1162,19 @@ export function initRunner({ button, dialog, body, pop, getState, api }) {
       body: JSON.stringify({ run_id: S.run.run_id }),
     });
     if (!res.ok) {
-      say("Download failed.", true);
+      let msg = "Download failed.";
+      try {
+        msg = (await res.json())?.error || msg; // WB-46: pending or failed package
+      } catch {
+        /* keep the generic message */
+      }
+      say(msg, true);
       render();
       return;
     }
-    saveBlob(await res.blob(), `thermalfea-${S.run.run_id}.zip`);
+    const disp = res.headers.get("Content-Disposition") || "";
+    const m = /filename="([^"]+)"/.exec(disp);
+    saveBlob(await res.blob(), m ? m[1] : `thermalfea-${S.run.run_id}.zip`);
   }
 
   async function saveSuiteDoc(doc, expectedRevision) {
@@ -1112,10 +1189,12 @@ export function initRunner({ button, dialog, body, pop, getState, api }) {
 
   async function recover() {
     const { ok, data } = await api("/api/live/runner/status", {});
+    if (S.run || S.stage !== 0) return; // a run was started or chosen meanwhile
     if (ok && data?.run) {
       S.run = data.run;
       S.stage = data.run.state === "running" ? 2 : 3;
-      if (data.run.state === "running") statusPoll.start({ scope: "runner", batchId: data.run.run_id });
+      // WB-46: keep polling while either execution or packaging is unfinished.
+      if (!data.terminal) pollRun(data.run.run_id);
     }
   }
 
@@ -1296,6 +1375,10 @@ export function initRunner({ button, dialog, body, pop, getState, api }) {
       case "download":
         await downloadZip();
         break;
+      case "refresh-status":
+        if (S.run) pollRun(S.run.run_id);
+        render();
+        break;
       case "new":
         recordGen += 1; // WB-35
         statusPoll.stop();
@@ -1421,6 +1504,8 @@ export function initRunner({ button, dialog, body, pop, getState, api }) {
     } else {
       await loadAgents();
     }
+    // WB-46: a reopened window resumes status polling for an unfinished package.
+    if (S.run && !runFinished(S.run) && !statusPoll.active()) pollRun(S.run.run_id);
     render();
   });
   dialog.querySelector("[data-run-close]")?.addEventListener("click", () => dialog.close());
