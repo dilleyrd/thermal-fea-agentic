@@ -1831,6 +1831,8 @@ class LiveWorkbenchController:
             history_projection=projection,
             context_capacity_tokens=settings.get("context_capacity_tokens"),
             output_reserve_tokens=int(settings.get("max_output_tokens") or 4096),
+            context_block_text=ctx_block.get("text"),
+            context_block_report=ctx_block["report"],
         )
         cap = check_context_capacity(
             total_input_bytes=est["total_bytes"],
@@ -2138,6 +2140,8 @@ class LiveWorkbenchController:
                 history_projection=history_projection,
                 context_capacity_tokens=settings.get("context_capacity_tokens"),
                 output_reserve_tokens=int(settings["max_output_tokens"]),
+                context_block_text=ctx_block.get("text"),
+                context_block_report=ctx_block["report"],
             )
             cap_check = check_context_capacity(
                 total_input_bytes=planned_ctx["total_bytes"],

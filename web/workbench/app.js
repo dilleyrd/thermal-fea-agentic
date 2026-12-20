@@ -57,7 +57,9 @@ import {
   createEmptyLiveSession,
   indexSnapshot,
   isAsyncConversationResultCurrent,
+  isPreviewReplyCurrent,
   pickInitialObjectId,
+  previewInvalidationKey,
   resolveLiveCalculation,
   store,
 } from "./state.js";
@@ -646,6 +648,35 @@ async function copyText(text) {
   }
 }
 
+// WB-43: next-send preview freshness. Each request has a generation; a reply applies only
+// if it is the newest request and its inputs (key, draft) are unchanged. The preview never
+// calls a provider, grants consent or touches recorded traces.
+let _previewGen = 0;
+let _previewKey = null;
+let _previewTimer = null;
+const PREVIEW_DEBOUNCE_MS = 300;
+
+const previewDraft = (dom) => String(dom?.askInput?.value || "").trim();
+
+function setPreviewStatus(status) {
+  if (store.getState().inspector?.contextPreviewStatus === status) return;
+  store.setState((cur) => ({ inspector: { ...cur.inspector, contextPreviewStatus: status } }));
+}
+
+/** Mark the preview stale and, when Context is visible, recompute it after a short pause. */
+function invalidateContextPreview(dom) {
+  const s = store.getState();
+  if (s.inspector?.contextPreview && s.inspector?.contextPreviewStatus !== "updating") setPreviewStatus("stale");
+  if (_previewTimer) clearTimeout(_previewTimer);
+  _previewTimer = null;
+  if (s.inspector?.mode !== "closed" && s.inspector?.tab === "Context") {
+    _previewTimer = setTimeout(() => {
+      _previewTimer = null;
+      refreshContextPreview(dom);
+    }, PREVIEW_DEBOUNCE_MS);
+  }
+}
+
 async function refreshContextPreview(dom) {
   const s = store.getState();
   const handle = s.snapshot?.meta?.snapshot_handle;
@@ -653,31 +684,38 @@ async function refreshContextPreview(dom) {
   const epoch = _liveEpoch;
   const convEpoch = Number(s.conversationEpoch || 0);
   const cid = s.liveSession?.conversationId || null;
+  _previewGen += 1;
+  const ticket = { gen: _previewGen, key: previewInvalidationKey(s), draft: previewDraft(dom) };
+  setPreviewStatus("updating");
+  let res = null;
   try {
-    const { ok, data } = await postLiveApi("/api/live/context_preview", {
+    res = await postLiveApi("/api/live/context_preview", {
       conversation_id: cid,
       snapshot_handle: handle,
-      question: String(dom?.askInput?.value || "").trim(),
+      question: ticket.draft,
       attached_object_ids: (s.attachedObjects || []).map((r) => r.id),
     });
-    const after = store.getState();
-    if (
-      epoch !== _liveEpoch ||
-      !isAsyncConversationResultCurrent(after, {
-        conversationEpoch: convEpoch,
-        conversationId: cid,
-      }) ||
-      after.snapshot?.meta?.snapshot_handle !== handle
-    ) {
-      return;
-    }
-    if (ok && data) {
-      store.setState((cur) => ({
-        inspector: { ...cur.inspector, contextPreview: data },
-      }));
-    }
   } catch {
-    // Ignore transient preview error
+    res = null;
+  }
+  const after = store.getState();
+  if (
+    epoch !== _liveEpoch ||
+    !isAsyncConversationResultCurrent(after, {
+      conversationEpoch: convEpoch,
+      conversationId: cid,
+    }) ||
+    after.snapshot?.meta?.snapshot_handle !== handle ||
+    !isPreviewReplyCurrent(ticket, { gen: _previewGen, key: previewInvalidationKey(after), draft: previewDraft(dom) })
+  ) {
+    return; // a later request or changed inputs own the preview (WB-43)
+  }
+  if (res?.ok && res.data) {
+    store.setState((cur) => ({
+      inspector: { ...cur.inspector, contextPreview: res.data, contextPreviewStatus: "current" },
+    }));
+  } else {
+    setPreviewStatus("error"); // labelled unavailable; Refresh preview retries
   }
 }
 
@@ -2785,7 +2823,15 @@ async function init() {
     renderAll(dom, state);
     ensureConnections(state);
     ensureRequestRecords(state);
+    // WB-43: any change to the inputs of the next send invalidates the preview.
+    const key = previewInvalidationKey(state);
+    if (key !== _previewKey) {
+      const first = _previewKey === null;
+      _previewKey = key;
+      if (!first) queueMicrotask(() => invalidateContextPreview(dom));
+    }
   });
+  dom.askInput?.addEventListener("input", () => invalidateContextPreview(dom));
 
   // 2C.0.3 Investigations panel: renders itself only; never triggers global renders.
   const runnerDialog = document.getElementById("runner-dialog");

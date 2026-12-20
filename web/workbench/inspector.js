@@ -875,10 +875,29 @@ export function renderRequestView(records, chosen, requestId) {
   </div>`;
 }
 
+/** WB-43: the next-send preview's freshness label (never shows stale values as current). */
+export function previewStatusBanner(status, hasPreview) {
+  if (!hasPreview && status === "error") {
+    return '<div class="insp-banner warn" role="status" data-preview-status="error">Preview unavailable. Refresh preview to try again; nothing was sent.</div>';
+  }
+  if (!hasPreview) return "";
+  if (status === "updating") {
+    return '<div class="insp-banner" role="status" data-preview-status="updating">Updating… The values below are from the previous preview and may be out of date.</div>';
+  }
+  if (status === "stale") {
+    return '<div class="insp-banner warn" role="status" data-preview-status="stale">Out of date: something changed since this preview (question, draft, references, policy, sharing or source). It refreshes when Context is open; use Refresh preview.</div>';
+  }
+  if (status === "error") {
+    return '<div class="insp-banner warn" role="status" data-preview-status="error">Preview unavailable: the last refresh failed. The values below are from an earlier preview and may be out of date. Refresh preview to try again.</div>';
+  }
+  return "";
+}
+
 function renderContextTab(state, trace) {
   const preview = state.inspector?.contextPreview || null;
   const plannedProj = preview?.history_projection || null;
   const plannedCap = preview?.capacity || null;
+  const previewBanner = previewStatusBanner(state.inspector?.contextPreviewStatus || "current", Boolean(preview));
 
   const plannedHtml = preview
     ? `
@@ -939,7 +958,8 @@ function renderContextTab(state, trace) {
         <div class="insp-caps" style="margin:0">Planned context before next send</div>
         <button type="button" class="link right" data-insp-action="refresh-context">↻ Refresh preview</button>
       </div>
-      ${plannedHtml}
+      ${previewBanner}
+      <div data-preview-body class="${["stale", "updating", "error"].includes(state.inspector?.contextPreviewStatus) && preview ? "preview-stale" : ""}">${plannedHtml}</div>
     </div>
     ${trace ? renderRequestView(state.inspector?.requestRecords?.[trace.request_id], state.inspector?.contextCall?.[trace.request_id], trace.request_id) : ""}
     <div class="insp-card">

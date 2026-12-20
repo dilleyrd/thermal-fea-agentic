@@ -2784,6 +2784,11 @@ body.insp-wide .agent-inspector {
   margin-bottom: 10px;
 }
 
+/* WB-43: values kept for reference while the next-send preview is stale. */
+.preview-stale {
+  opacity: 0.62;
+}
+
 .insp-banner.warn {
   background: #fff7e6;
   border-left-color: #d97706;

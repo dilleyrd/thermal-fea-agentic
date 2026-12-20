@@ -596,6 +596,41 @@ export function buildConversationResetPatch(
 }
 
 /**
+ * WB-43: a key over every input of the next-send preview except the draft text (which is
+ * debounced separately): source, conversation, admission and terminal outcomes, staged
+ * references, active profile, selected evidence and the sharing grant. A change marks the
+ * preview stale; it never sends anything.
+ */
+export function previewInvalidationKey(state) {
+  const ls = state?.liveSession || {};
+  const st = state?.liveStatus || {};
+  const prof = st.active_profile || {};
+  const g = st.sharing || null;
+  return JSON.stringify([
+    state?.snapshot?.meta?.snapshot_handle || null,
+    ls.conversationId || null,
+    Number(state?.conversationEpoch || 0),
+    ls.activeRequestId || null,
+    (ls.messages || []).length,
+    (ls.traces || []).map((t) => [t.request_id, t.status || null]),
+    (state?.attachedObjects || []).map((r) => r.id),
+    prof.profile_id || null,
+    prof.revision ?? null,
+    prof.settings_fingerprint || null,
+    st.selected_evidence || [],
+    g ? [g.grant_id || null, g.conversation_id || null, Boolean(g.revoked), g.context_policy || null] : null,
+  ]);
+}
+
+/**
+ * WB-43: a preview reply applies only if it is the latest request (generation) AND its
+ * inputs (key, draft) are still the current ones; otherwise it is discarded.
+ */
+export function isPreviewReplyCurrent(ticket, current) {
+  return Boolean(ticket && current) && ticket.gen === current.gen && ticket.key === current.key && ticket.draft === current.draft;
+}
+
+/**
  * Return true only if an asynchronous conversation response still belongs to the
  * current conversation epoch and conversation ID (WB-20).
  */

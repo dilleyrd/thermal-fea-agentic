@@ -30,7 +30,7 @@ from typing import TYPE_CHECKING, Any
 
 from .openrouter_adapter import OpenRouterError, chat_completion
 from .record import canonical
-from .workbench_events import QuestionRecord
+from .workbench_events import QuestionRecord, check_context_capacity
 from .workbench_intent import classify_completed_reply, not_evaluated_intent, parse_intent_signal
 from .workbench_profiles import classify_model_identity
 from .workbench_requests import (
@@ -301,6 +301,8 @@ class AskRun:
             history_projection=self.history_projection,
             context_capacity_tokens=self.context_capacity,
             output_reserve_tokens=self.max_output_tokens,
+            context_block_text=self.context_text,
+            context_block_report=(self.context_block or {}).get("report"),
         )
 
     def _calc_fields(self) -> dict[str, Any]:
@@ -355,6 +357,20 @@ class AskRun:
         sent_inter_asst = list(self.inter_asst_msgs)
         sent_inter_tool = list(self.inter_tool_msgs)
         inv_started_utc = utc_now_iso()
+        if inv_idx > 1:
+            # WB-42: the configured capacity check before EVERY dispatch, on the input this
+            # call would actually carry (history, context block once, this question's tool
+            # exchanges so far). The first call was checked at admission with the same
+            # estimator. No truncation, retry or policy change: the call is not made.
+            est = self._context(sent_inter_asst, sent_inter_tool, None)
+            cap = check_context_capacity(
+                total_input_bytes=est["total_bytes"],
+                max_output_tokens=self.max_output_tokens,
+                context_capacity_tokens=self.context_capacity,
+            )
+            if cap["exceeds_capacity"]:
+                self.provider_calls_used -= 1
+                return self.finalize_context_exhausted(cap, est)
         # WB-33: admission and cancellation are decided under one lock, so a Stop
         # acknowledged before this point prevents the call; an admitted call settles.
         blocked: tuple[str, str] | None = None
@@ -1574,6 +1590,44 @@ class AskRun:
                 "calculations": [],
                 "has_new_calculation": False,
                 "active_calculation_id": None,
+                "model": self.actual_model,
+            },
+        )
+
+    def finalize_context_exhausted(self, cap: dict[str, Any], est: dict[str, Any]) -> Result:
+        """WB-42: a follow-up call would exceed the configured context capacity.
+
+        Nothing is dispatched. Completed calls, tool evidence and usage stay recorded.
+        """
+        note = (
+            f"The next model call was not sent: {cap['note']} "
+            f"{self.provider_calls_used} model call(s) completed. {self._evidence_note()} "
+            "Nothing was truncated or retried; raise the profile's context capacity, narrow "
+            "the history or context policy, or ask a narrower follow-up."
+        )
+        self.qrec.emit("context_capacity_exhausted", elapsed_ms=self._ms(),
+                       invocation_index=self.provider_calls_used + 1,
+                       payload={"capacity": cap, "estimated_total_bytes": est["total_bytes"],
+                                "context_block": est.get("context_block")})
+        has_ev = self._has_evidence()
+        status_val = "partial" if has_ev else "error"
+        return self.finalize(
+            200,
+            status_val=status_val,
+            termination_val="context_budget_exceeded",
+            terminal_event_type="question_partial" if has_ev else "question_failed",
+            err_msg=note,
+            incomplete_val=True,
+            limit_note=note,
+            payload_body={
+                "ok": has_ev,
+                "status": status_val,
+                "termination": "context_budget_exceeded",
+                "error_code": "context_budget_exceeded",
+                "error": note,
+                "limit_notice": note,
+                "capacity": cap,
+                **self._calc_fields(),
                 "model": self.actual_model,
             },
         )

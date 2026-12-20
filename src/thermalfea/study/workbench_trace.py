@@ -333,11 +333,19 @@ def estimate_input_context(
     history_projection: dict[str, Any] | None = None,
     context_capacity_tokens: int | None = None,
     output_reserve_tokens: int | None = None,
+    context_block_text: str | None = None,
+    context_block_report: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compute B7 category byte weights, largest-remainder token estimates, and safe previews.
 
     Never exposes hidden system instructions or private reasoning/signature payloads.
     Opaque provider continuation fields are counted only in aggregate under Other / overhead.
+
+    WB-42: ``context_block_text`` is the frozen optional context message (object directory
+    and/or retained prior results) exactly as it is sent before the question. When present it
+    is counted once, as its own ``context_block`` category of UTF-8 content bytes, in every
+    invocation of the question (follow-ups included). It is never part of history or of the
+    question text. Absent or empty, the result is identical to the pre-2C.2A.2 estimate.
     """
     refs_list: list[dict[str, Any]] = (
         list(attached_objects)
@@ -400,6 +408,16 @@ def estimate_input_context(
             "history_index": idx_h,
             "bytes": a_b,
             "excerpt": redact_text(a_short[:120], api_key=api_key),
+        })
+
+    block_text = context_block_text or ""
+    block_bytes = _utf8_len(block_text)
+    if block_text:
+        msg_descriptors.append({
+            "role": "user",
+            "category": "context_block",
+            "bytes": block_bytes,
+            "preview_omitted": True,
         })
 
     q_bytes = _utf8_len(current_question)
@@ -480,6 +498,7 @@ def estimate_input_context(
         1  # system
         + 2 * len(history_exchanges)
         + 1  # current user
+        + (1 if block_text else 0)  # WB-42: the context block is its own message
         + len(intermediate_assistant_messages)
         + len(intermediate_tool_messages)
     )
@@ -541,6 +560,18 @@ def estimate_input_context(
             ),
             "\n---\n".join(hist_lines) if hist_lines else None,
             False,
+        ),
+        *(
+            [(
+                "context_block",
+                "Optional context block",
+                block_bytes,
+                _context_block_desc(context_block_report),
+                None,
+                True,
+            )]
+            if block_text
+            else []
         ),
         (
             "current_question",
@@ -640,7 +671,37 @@ def estimate_input_context(
     }
     if history_projection is not None:
         out_ctx["history_projection"] = history_projection
+    if block_text:
+        rep = context_block_report or {}
+        out_ctx["context_block"] = {
+            "present": True,
+            "content_bytes": block_bytes,
+            "content_basis": "utf8_text_bytes_of_the_sent_block_message",
+            "directory_entries": ((rep.get("directory") or {}).get("count")
+                                  if (rep.get("directory") or {}).get("sent") else 0),
+            "retained_results": len((rep.get("evidence") or {}).get("included") or []),
+            "counted_once_per_invocation": True,
+            "note": ("Content bytes of the block text. The serialized request (JSON framing, "
+                     "escapes) is measured separately in the request record. Category tokens "
+                     "are an allocation of the reported total, not provider billing per "
+                     "category."),
+        }
     return out_ctx
+
+
+def _context_block_desc(report: dict[str, Any] | None) -> str:
+    """One factual line for the WB-42 ``context_block`` category."""
+    rep = report or {}
+    parts = []
+    d = rep.get("directory") or {}
+    if d.get("sent"):
+        parts.append(f"object directory ({d.get('count', 0)} identities)")
+    n = len((rep.get("evidence") or {}).get("included") or [])
+    if n:
+        parts.append(f"{n} retained prior inspection result(s)")
+    what = " and ".join(parts) if parts else "application context"
+    return (f"Application-labelled {what}, sent once per model call before the question; "
+            "never stored in history.")
 
 
 def build_sanitized_tool_attempt(
