@@ -924,4 +924,3 @@ class WritableStudyService:
             ("preview", self.preview), ("discard", self.discard), ("apply", self.apply),
             ("reconcile", self.reconcile), ("adopt", self.adopt),
             ("assistant", self.assistant_source))}
-
