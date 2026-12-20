@@ -18,7 +18,9 @@ class                       policy
 ==========================  ===================================================================
 
 Approvals are created only by :func:`grant_approval`, which requires an *analyst channel*
-(``desktop``, ``elicitation``, ``cli`` or ``analyst_api``). No agent-visible tool can call it.
+(``desktop``, ``elicitation``, ``cli``, ``analyst_api`` or ``workbench``). No agent-visible tool
+can call it. ``workbench`` (3A) is the owner's **Apply and save** in the local browser editor
+for studies that editor created; the server records it only from that token-protected route.
 An approval binds the proposal digest, the base revision and the scope; a changed proposal,
 another revision or an expired approval cannot reuse it. Approvals are never copied into a
 replayed study.
@@ -35,7 +37,7 @@ from .record import StudyRecord, new_id, now
 
 CLASSES = ("inspect", "draft", "mechanical", "envelope", "consequential", "authority",
            "acceptance")
-ANALYST_CHANNELS = ("desktop", "elicitation", "cli", "analyst_api")
+ANALYST_CHANNELS = ("desktop", "elicitation", "cli", "analyst_api", "workbench")
 
 #: Default study limits shown before any execution (§6: finite and editable).
 DEFAULT_BUDGET = {

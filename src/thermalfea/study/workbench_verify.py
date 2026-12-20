@@ -1,0 +1,270 @@
+"""Offline numerical check of a browser-saved 3A plate study (explicit, repeatable).
+
+Two commands, both local and offline (no provider, no browser)::
+
+    python -m thermalfea.study.workbench_verify solve --root FOLDER --key STUDY_KEY \
+        --revision 1 --authorize
+    python -m thermalfea.study.workbench_verify read --root FOLDER --key STUDY_KEY
+
+``solve`` reads back the persisted definition of exactly one saved revision, takes the study's
+writer lock (the browser editor must have released it with **Close study**), records the
+analyst confirmation and an explicit authorization for that revision (channel ``cli``),
+rechecks revision and physical basis at submission, and runs one job through the normal
+``JobQueue`` -> ``study.worker`` path. A complete run for the same revision and basis is
+never repeated. ``read`` never takes the writer lock, never meshes or solves: it reopens each
+completed run's ``case.tfea`` and HDF5 results and reports mesh counts, the interpolated
+temperature at the plate centre, both fixed-temperature reactions and the stored energy
+balance, after checking that the job record and the results file agree.
+
+The plate is never rebuilt from constants here: the solved case is the saved revision.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+from ..core.errors import ModelError
+from ..model.serialize import from_json, to_json
+from . import analyst, open_study
+from . import plate_definition as pdef
+from .jobs import results_path
+from .record import SUFFIX, StudyRecord, now, physical_digest
+from .workbench_study import ORIGIN
+
+
+def find_study(root: Path | None, key: str | None, study: Path | None) -> Path:
+    """The study folder from ``--study`` or from ``--root`` and a study key."""
+    if study is not None:
+        return study
+    if root is None or not key:
+        raise ModelError("give --study FOLDER, or --root FOLDER and --key STUDY_KEY")
+    for p in sorted(Path(root).glob(f"*{SUFFIX}")):
+        try:
+            data = StudyRecord.open(p).data
+        except (ModelError, OSError, ValueError):
+            continue
+        if data.get("study_id") == key:
+            return p
+    raise ModelError(f"no study with key {key} under {root}")
+
+
+def _revision_entry(data: dict[str, Any], revision: int) -> dict[str, Any]:
+    for r in data["revisions"]:
+        if r.get("variant") is None and r["revision"] == revision:
+            return r
+    raise ModelError(f"the study has no saved revision r{revision}")
+
+
+def solve(path: Path, revision: int, *, authorize: bool, wait_s: float = 600.0
+          ) -> dict[str, Any]:
+    """Explicitly solve one saved revision once (see module docstring)."""
+    data = StudyRecord.open(path).data
+    if (data.get("workbench") or {}).get("origin") != ORIGIN:
+        raise ModelError("this command only solves studies created by the browser editor")
+    entry = _revision_entry(data, revision)
+    model_json = StudyRecord.open(path).get_model(entry["model_hash"])
+    definition, problems = pdef.definition_from_model(from_json(model_json))
+    if definition is None:
+        raise ModelError("the saved revision is not a 3A plate: " + "; ".join(problems))
+    basis = physical_digest(model_json)
+    plan = {"study_key": data["study_id"], "revision": revision,
+            "model_hash": entry["model_hash"], "basis_physical": basis,
+            "definition": definition}
+    if not authorize:
+        return {"status": "not_authorized", "plan": plan,
+                "message": "add --authorize to run this one local job"}
+    holder = f"verify-{int(now() * 1000)}"
+    st = open_study(path, actor="analyst", client="cli")
+    try:
+        if not st.record.acquire_writer(holder):
+            raise ModelError("the study is open in the browser editor (writer lock held); "
+                             "click Close study there, then run this command again")
+        try:
+            done = [r for r in st.record.data["runs"].values()
+                    if r.get("revision") == revision and r.get("basis_physical") == basis
+                    and r.get("state") == "complete"]
+            if done:
+                return {"status": "already_solved", "plan": plan, "run_id": done[0]["run_id"],
+                        "message": "this revision was already solved; use the read command"}
+            # recheck revision and basis at submission
+            if st.session.revision() != revision or st.session.current_digest() != basis:
+                raise ModelError(
+                    f"r{revision} is no longer the saved baseline (now "
+                    f"r{st.session.revision()}); only the current revision can be solved")
+            if st.record.data.get("status") == "draft":
+                analyst.confirm_model(st.session, channel="cli")
+            op_id = f"verify-r{revision}-{basis[:16]}"
+            st.record.event("workbench_verify_authorized", channel="cli", revision=revision,
+                            basis_physical=basis, model_hash=entry["model_hash"],
+                            operation_id=op_id)
+            model, rev_now = st.session.snapshot()
+            case = to_json(model)
+            if physical_digest(case) != basis or rev_now != revision:
+                raise ModelError("the saved model changed during submission; nothing was run")
+            run = st.jobs.submit(case, label=f"3A verification r{revision}",
+                                 basis_physical=basis, operation_id=op_id,
+                                 purpose="3A offline numerical check")
+            with st.record.update() as d:
+                d["runs"][run["run_id"]]["revision"] = revision
+            run = st.jobs.wait(run["run_id"], timeout=wait_s)
+            return {"status": run["state"], "plan": plan, "run_id": run["run_id"],
+                    "operation_id": op_id, "case_hash": run.get("case_hash"),
+                    "mesh": run.get("mesh"), "error": run.get("error")}
+        finally:
+            st.record.release_writer(holder)
+    finally:
+        st.close()
+
+
+def read_run(record: StudyRecord, run: dict[str, Any]) -> dict[str, Any]:
+    """Read one stored run without solving: identities, mesh, field, probe, reactions."""
+    from .. import api
+    from ..post.path import value_at
+
+    out: dict[str, Any] = {"run_id": run["run_id"], "revision": run.get("revision"),
+                           "state": run.get("state"), "checks": {}}
+    path = results_path(record, run)
+    if run.get("state") != "complete" or path is None:
+        out["checks"]["complete"] = False
+        return out
+    res = api.Results(path)
+    case = api.load(record.run_dir(run["run_id"]) / "case.tfea")
+    rev_entry = next((r for r in record.data["revisions"]
+                      if r.get("variant") is None and r["revision"] == run.get("revision")), {})
+    mesh = res.mesh
+    temps = res.temperature()
+    n_nodes = int(mesh.nodes.shape[0])
+    n_elems = int(sum(len(getattr(b, "conn", ())) for b in mesh.blocks))
+    out["identity"] = {
+        "study_run_id": run["run_id"], "job_results_run_id": run.get("results_run_id"),
+        "file_run_id": res.run_id, "file_status": res.status,
+        "converged_last_step": bool(res.converged[-1]), "steps": int(res.n_steps),
+        "case_hash": run.get("case_hash"), "revision_model_hash": rev_entry.get("model_hash"),
+        "basis_physical": run.get("basis_physical"),
+        "file_model_hash": res.meta.get("model_hash"),
+    }
+    out["checks"] = {
+        "complete": res.status == "complete",
+        "converged": bool(res.converged[-1]),
+        "job_matches_file_run_id": run.get("results_run_id") == res.run_id,
+        "case_is_saved_revision": run.get("case_hash") == rev_entry.get("model_hash"),
+        "basis_matches_case": run.get("basis_physical") == physical_digest(to_json(case)),
+        "mesh_nonempty": n_nodes > 0 and n_elems > 0,
+        "field_aligned": int(temps.shape[0]) == n_nodes,
+    }
+    out["mesh"] = {"nodes": n_nodes, "elements": n_elems,
+                   "job_reported": run.get("mesh")}
+    g = next(x for x in to_json(case)["geometry"] if x.get("type") == "rectangle")
+    probe = (g["x"] + g["width"] / 2.0, g["y"] + g["height"] / 2.0)
+    out["probe"] = {"point_m": list(probe), "T_K": value_at(res, -1, probe, "T"),
+                    "method": "shape-function interpolation (post.path.value_at)"}
+    reactions = []
+    for bc in case.bcs:
+        if type(bc).__name__ != "FixedTemperature":
+            continue
+        m = api.measure(res, {"quantity": "boundary_heat", "source": bc.name},
+                        run_id=res.run_id)
+        reactions.append({"source": bc.name, "source_uid": bc.uid, "W": m["value_si"],
+                          "method": m.get("method"), "aggregation": m.get("aggregation"),
+                          "sign": m.get("sign")})
+    out["reactions"] = reactions
+    out["checks"]["reactions_present"] = len(reactions) >= 1
+    eb = res.energy_balance()
+    out["energy_balance"] = {k: float(v[-1]) for k, v in eb.items()}
+    mat = next(iter(case.materials.values()))
+    out["case"] = {"k_W_mK": float(mat.k.value), "depth_m": float(case.regions[0].thickness),
+                   "width_m": g["width"], "height_m": g["height"],
+                   "mesh_target_m": case.mesh_settings.global_size}
+    return out
+
+
+def read(path: Path) -> dict[str, Any]:
+    """Read every run of the study (read-only: no writer lock, no mesh, no solve)."""
+    record = StudyRecord.open(path)
+    before = len(record.data["runs"])
+    runs = [read_run(record, r) for r in record.data["runs"].values()]
+    current = record.data["baseline"].get("physical")
+    for r, src in zip(runs, record.data["runs"].values(), strict=True):
+        r["current"] = src.get("basis_physical") == current
+    after = len(StudyRecord.open(path).data["runs"])
+    return {"study_key": record.data["study_id"], "saved_revision": max(
+        [x["revision"] for x in record.data["revisions"] if x.get("variant") is None],
+        default=0), "runs": runs, "jobs_before": before, "jobs_after": after}
+
+
+def _fmt(report: dict[str, Any]) -> str:
+    lines = [f"Study {report['study_key']}  saved revision r{report['saved_revision']}  "
+             f"jobs {report['jobs_after']} (no job started by this command)"]
+    for r in report["runs"]:
+        if "identity" not in r:
+            lines.append(f"  {r['run_id']} r{r['revision']}: {r['state']} (no stored results)")
+            continue
+        tag = "current" if r["current"] else "historical"
+        lines.append(f"  {r['run_id']}  r{r['revision']} ({tag})  k={r['case']['k_W_mK']:g} "
+                     f"W/(m K)  mesh {r['mesh']['nodes']} nodes / {r['mesh']['elements']} "
+                     "elements")
+        lines.append(f"    T at centre {r['probe']['T_K']:.4f} K "
+                     f"({r['probe']['point_m'][0] * 1000:g}, {r['probe']['point_m'][1] * 1000:g}"
+                     " mm, interpolated)")
+        for x in r["reactions"]:
+            lines.append(f"    {x['source']:<16} {x['W']:+.4f} W  (positive into the solid)")
+        eb = r["energy_balance"]
+        lines.append(f"    energy balance: in {eb.get('heat_in', 0):.4f} W, out "
+                     f"{eb.get('heat_out', 0):.4f} W, imbalance {eb.get('imbalance', 0):.3e} W")
+        bad = [k for k, v in r["checks"].items() if not v]
+        lines.append("    identity checks: " + ("all passed" if not bad else
+                                                  "FAILED " + ", ".join(bad)))
+        lines.append(f"    file run id {r['identity']['file_run_id']} = job results run id "
+                     f"{r['identity']['job_results_run_id']}")
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="python -m thermalfea.study.workbench_verify",
+                                     description=__doc__.split("\n\n")[0])
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    for name in ("solve", "read"):
+        p = sub.add_parser(name)
+        p.add_argument("--root", type=Path, help="the editor's study folder")
+        p.add_argument("--key", help="study key shown in the editor (study-...)")
+        p.add_argument("--study", type=Path, help="a study folder (instead of --root/--key)")
+        p.add_argument("--json", action="store_true", help="print JSON")
+        if name == "solve":
+            p.add_argument("--revision", type=int, required=True)
+            p.add_argument("--authorize", action="store_true",
+                           help="explicitly authorize one local job for this revision")
+            p.add_argument("--wait", type=float, default=600.0)
+    args = parser.parse_args(argv)
+    try:
+        path = find_study(args.root, args.key, args.study)
+        if args.cmd == "solve":
+            t0 = time.perf_counter()
+            out = solve(path, args.revision, authorize=args.authorize, wait_s=args.wait)
+            out["elapsed_s"] = round(time.perf_counter() - t0, 2)
+            if out.get("status") == "complete":
+                out["readback"] = read(path)
+        else:
+            out = read(path)
+    except ModelError as exc:
+        sys.stderr.write(f"error: {exc}\n")
+        return 2
+    if args.json:
+        sys.stdout.write(json.dumps(out, indent=1, default=str) + "\n")
+    elif args.cmd == "read":
+        sys.stdout.write(_fmt(out) + "\n")
+    else:
+        sys.stdout.write(json.dumps({k: v for k, v in out.items() if k != "readback"},
+                                    indent=1, default=str) + "\n")
+        if "readback" in out:
+            sys.stdout.write(_fmt(out["readback"]) + "\n")
+    return 0 if out.get("status", "complete") in ("complete", "already_solved",
+                                                   "not_authorized") else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

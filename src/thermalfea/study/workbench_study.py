@@ -1,0 +1,899 @@
+"""Writable local engineering studies for the browser Workbench (3A).
+
+This is the one, narrow exception to the Workbench's read-only operation: a **new** local
+study created by this editor (inside a server-configured folder) can be edited, reviewed
+and saved. Imported models and studies stay read-only and are never turned into writable
+sessions; studies are reached only through server-issued keys and handles, never paths.
+
+Authority (the application, not the browser or the model, decides):
+
+* one writer per study: the server holds the study's ``writer.lock`` while it is open and
+  issues one *lease* per tab; a superseded lease is refused (``lease_superseded``);
+* every state change is serialized under the study's lock; Gmsh work runs under the server
+  build lock and the process-wide :class:`GmshSession` lock;
+* **Preview** composes one detached candidate from the typed definition
+  (:mod:`thermalfea.study.plate_definition`), builds it, checks the four edges against the
+  built geometry and records a native *consequential* proposal (nothing is committed);
+* **Apply and save** is one owner action: under the lock it re-verifies lease, revision,
+  base physical digest, proposal state, exact candidate hash and validation, then grants the
+  analyst approval (channel ``workbench``) and commits, inside the native operation ledger
+  (a retried operation id returns the recorded outcome, never a second commit);
+* a failed save reloads the durable revision, invalidates the attempt's proposal and
+  approval, and blocks further writes if the outcome cannot be reconciled.
+
+No solve is started here. Run artifacts in 3A come only from the explicit offline
+verification command (:mod:`thermalfea.study.workbench_verify`).
+"""
+
+from __future__ import annotations
+
+import copy
+import logging
+import re
+import secrets
+import threading
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from ..core.errors import ModelError
+from ..model.compare import model_changes
+from ..model.model import Model
+from ..model.serialize import from_json, to_json
+from . import Study, authority, open_study
+from . import plate_definition as pdef
+from .authority import AuthorityError
+from .jobs import FINAL_STATES
+from .record import SUFFIX, StudyRecord, now, physical_digest
+
+log = logging.getLogger(__name__)
+
+ORIGIN = "workbench-writable/1"
+PROPOSAL_TOOL = "workbench_plate_definition"
+APPLY_TOOL = "workbench_apply_and_save"
+CHANNEL = "workbench"
+#: Fields whose origin (owner, assistant, saved revision) is tracked per value.
+ORIGIN_FIELDS: tuple[str, ...] = (
+    "width", "height", "depth", "material.name", "material.k", "edges.left", "edges.right",
+    "edges.bottom", "edges.top", "mesh_size",
+)
+_TITLE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _\-\.\(\)]{0,59}$")
+
+
+class StudyRouteError(Exception):
+    """A refused study request (HTTP status, error code, safe message, details)."""
+
+    def __init__(self, status: int, code: str, message: str, **details: Any) -> None:
+        super().__init__(message)
+        self.status = status
+        self.code = code
+        self.details = details
+
+    def payload(self) -> dict[str, Any]:
+        return {"error_code": self.code, "error": str(self), **self.details}
+
+
+@dataclass
+class OpenStudy:
+    """One writable study held open by this server."""
+
+    handle: str
+    study_id: str
+    path: Path
+    study: Study
+    lease: str
+    holder: str
+    lock: threading.RLock = field(default_factory=threading.RLock)
+    draft: dict[str, Any] = field(default_factory=dict)
+    assistant: dict[str, Any] | None = None
+    preview: dict[str, Any] | None = None
+    reopen_check: dict[str, Any] | None = None
+    needs_reconcile: dict[str, Any] | None = None
+    notices: list[dict[str, Any]] = field(default_factory=list)
+
+
+def field_values(definition: dict[str, Any] | None) -> dict[str, Any]:
+    """Comparable per-field values of a definition (entered values and units)."""
+    d = definition if isinstance(definition, dict) else {}
+    mat = d.get("material") if isinstance(d.get("material"), dict) else {}
+    by_edge = {e.get("edge"): e for e in d.get("edges") or [] if isinstance(e, dict)}
+    out: dict[str, Any] = {
+        "width": d.get("width"), "height": d.get("height"), "depth": d.get("depth"),
+        "material.name": mat.get("name"), "material.k": mat.get("k"),
+        "mesh_size": d.get("mesh_size"),
+    }
+    for edge in pdef.EDGES:
+        e = by_edge.get(edge)
+        out[f"edges.{edge}"] = None if e is None else {
+            "kind": e.get("kind"), "temperature": e.get("temperature")}
+    return out
+
+
+def _same(a: Any, b: Any) -> bool:
+    """Equal entered values (numbers compared as floats, so 100 equals 100.0)."""
+    if isinstance(a, dict) and isinstance(b, dict):
+        return set(a) == set(b) and all(_same(a[k], b[k]) for k in a)
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)) and not (
+            isinstance(a, bool) or isinstance(b, bool)):
+        return float(a) == float(b)
+    return bool(a == b)
+
+
+def compute_origins(definition: dict[str, Any], *, saved: dict[str, Any] | None,
+                    saved_revision: int, assistant: dict[str, Any] | None) -> dict[str, Any]:
+    """Who supplied each value: the saved revision, the assistant proposal or the owner."""
+    cur = field_values(definition)
+    sav = field_values(saved) if saved else {}
+    asst = field_values(assistant["definition"]) if assistant else {}
+    out: dict[str, Any] = {}
+    for f in ORIGIN_FIELDS:
+        if assistant and f in asst and asst[f] is not None:
+            if _same(cur.get(f), asst[f]):
+                out[f] = {"source": "assistant", "proposal_id": assistant["proposal_id"]}
+            else:
+                out[f] = {"source": "owner_correction", "proposal_id": assistant["proposal_id"],
+                          "assistant_value": copy.deepcopy(asst[f])}
+        elif saved and _same(cur.get(f), sav.get(f)):
+            out[f] = {"source": "saved", "revision": saved_revision}
+        elif cur.get(f) is None:
+            out[f] = {"source": "missing"}
+        else:
+            out[f] = {"source": "owner"}
+    return out
+
+
+def edge_report(model: Model, built: Any, norm: dict[str, Any]) -> tuple[list[dict[str, Any]],
+                                                                          list[dict[str, Any]]]:
+    """Resolve the four named edge selections on the built geometry and check them.
+
+    Returns ``(edges, issues)``. Each edge must resolve to exactly one exterior curve of the
+    plate with the intended extent; together they must cover every exterior curve once.
+    Missing, ambiguous or overlapping selections are blocking issues.
+    """
+    from .. import api
+    from . import inspect
+
+    w, h = norm["width_m"], norm["height_m"]
+    tol = 1e-9 * max(w, h)
+    expect = {"left": ([0.0, 0.0], [0.0, h]), "right": ([w, w], [0.0, h]),
+              "bottom": ([0.0, w], [0.0, 0.0]), "top": ([0.0, w], [h, h])}
+    edges: list[dict[str, Any]] = []
+    issues: list[dict[str, Any]] = []
+    seen: dict[int, str] = {}
+    for edge in pdef.EDGES:
+        sel = pdef.selection_name(edge)
+        facts = inspect.target_facts(model, built, sel)
+        tags = [int(t) for t in facts["highlight"]["tags"]]
+        ext = facts.get("extent") or {}
+        xs, ys = expect[edge]
+        ok_extent = bool(ext) and all(
+            abs(a - b) <= tol for a, b in zip([*ext.get("x_m", []), *ext.get("y_m", [])],
+                                              [*xs, *ys], strict=False))
+        points = [[[float(p[0]), float(p[1])] for p in built.curve_polylines[t][:, :2]]
+                  for t in tags if t in built.curve_polylines]
+        length = sum(float(built.curves[t].measure) for t in tags if t in built.curves)
+        spec = norm["edges"][edge]
+        problems = []
+        if facts["members"] == 0:
+            problems.append("resolves to no geometry")
+        elif facts["members"] > 1:
+            problems.append(f"resolves to {facts['members']} curves (ambiguous)")
+        if facts["owners"] != [pdef.PART_NAME]:
+            problems.append(f"owner is {', '.join(facts['owners']) or 'none'}")
+        if facts["members"] and not ok_extent:
+            problems.append("extent does not match the intended side")
+        for t in tags:
+            if t in seen:
+                problems.append(f"overlaps the {pdef.EDGE_LABEL[seen[t]]} edge")
+            seen[t] = edge
+        for p in problems:
+            issues.append({"field": f"edges.{edge}", "code": "selection_check",
+                           "severity": "error",
+                           "message": f"{pdef.EDGE_LABEL[edge]} edge {p}."})
+        edges.append({
+            "edge": edge, "label": pdef.EDGE_LABEL[edge], "selection": sel,
+            "condition": pdef.condition_name(edge), "kind": spec["kind"],
+            "temperature_K": spec.get("T_K"), "members": facts["members"], "tags": tags,
+            "owners": facts["owners"], "extent_m": ext, "length_m": length,
+            "physical_area_m2": (facts.get("physical_area") or {}).get("value"),
+            "points_m": points, "ok": not problems,
+        })
+    facts = api.inspect_geometry(model, built)
+    exterior = {int(b["tag"]) for b in facts.get("boundaries", [])
+                if len(b.get("domains", [])) == 1}
+    uncovered = sorted(exterior - set(seen))
+    if uncovered:
+        issues.append({"field": "edges", "code": "uncovered_boundary", "severity": "error",
+                       "message": f"{len(uncovered)} exterior curve(s) have no edge condition."})
+    return edges, issues
+
+
+class WritableStudyService:
+    """Create, review, save and reopen writable local studies (one server process).
+
+    Parameters
+    ----------
+    root : Path
+        Server-configured folder for studies created by this editor.
+    build_lock : threading.Lock
+        The server's geometry build lock (shared with snapshot building).
+    snapshot_builder : callable
+        ``(model, built, source) -> snapshot`` (the Workbench snapshot exporter).
+    proposal_lookup : callable, optional
+        ``(conversation_id, proposal_id) -> record | None``: an assistant proposal recorded
+        by the live controller in that conversation (server-side; never the browser's copy).
+    decision_sink : callable, optional
+        ``(conversation_id, proposal_id, decision) -> None``: links owner decisions back to
+        the assistant proposal record for the Inspector and its export.
+    """
+
+    def __init__(self, root: Path, *, build_lock: Any,
+                 snapshot_builder: Callable[..., dict[str, Any]],
+                 proposal_lookup: Callable[[str, str], dict[str, Any] | None] | None = None,
+                 decision_sink: Callable[[str, str, dict[str, Any]], None] | None = None
+                 ) -> None:
+        self.root = Path(root)
+        self._build_lock = build_lock
+        self._snapshot = snapshot_builder
+        self._lookup = proposal_lookup
+        self._decide = decision_sink
+        self._lock = threading.RLock()
+        self._open: dict[str, OpenStudy] = {}
+        self.server_id = secrets.token_hex(4)
+        #: test seam: called inside Apply after approval, before the commit (A4 fault tests)
+        self.apply_hook: Callable[[str], None] | None = None
+
+    # ------------------------------------------------------------------ helpers
+    def _holder(self) -> str:
+        return f"workbench-{self.server_id}"
+
+    def _gmsh(self) -> Any:
+        from ..geometry.gmsh_session import GmshSession
+
+        return GmshSession.get().lock
+
+    def _get(self, body: dict[str, Any], *, lease: bool) -> OpenStudy:
+        handle = body.get("study_handle")
+        with self._lock:
+            ost = self._open.get(handle) if isinstance(handle, str) else None
+        if ost is None:
+            raise StudyRouteError(404, "study_not_open",
+                                  "This study is not open. Reopen it from the study list.")
+        if lease and body.get("lease") != ost.lease:
+            raise StudyRouteError(
+                409, "lease_superseded",
+                "This study was opened for editing in another tab. Reload or take over editing "
+                "here; nothing from this tab was saved.")
+        return ost
+
+    def _writable(self, ost: OpenStudy) -> None:
+        if ost.needs_reconcile is not None:
+            raise StudyRouteError(
+                409, "reconcile_required",
+                "The last save could not be reconciled with the study on disk. Use Reconcile "
+                "before making further changes.", reconcile=copy.deepcopy(ost.needs_reconcile))
+        if ost.study.session.needs_reload:
+            raise StudyRouteError(409, "reload_required",
+                                  "Reload the saved revision before making further changes.")
+
+    def _saved(self, ost: OpenStudy) -> tuple[Model, int, dict[str, Any] | None]:
+        model, rev = ost.study.session.snapshot()
+        if rev == 0:
+            return model, rev, None
+        definition, _problems = pdef.definition_from_model(model)
+        return model, rev, definition
+
+    def _scan(self) -> list[tuple[Path, dict[str, Any]]]:
+        out = []
+        if not self.root.is_dir():
+            return out
+        for p in sorted(self.root.glob(f"*{SUFFIX}")):
+            try:
+                rec = StudyRecord.open(p)
+            except (ModelError, OSError, ValueError):
+                continue
+            if (rec.data.get("workbench") or {}).get("origin") == ORIGIN:
+                out.append((p, rec.data))
+        return out
+
+    # ------------------------------------------------------------------ listing
+    def list_studies(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """Studies created by this editor in the configured folder (keys, never paths)."""
+        studies = []
+        for p, data in self._scan():
+            revs = [r["revision"] for r in data["revisions"] if r.get("variant") is None]
+            rec = StudyRecord(p, data)
+            with self._lock:
+                open_here = any(o.study_id == data["study_id"] for o in self._open.values())
+            studies.append({
+                "study_key": data["study_id"], "title": data.get("title"),
+                "saved_revision": max(revs, default=0), "status": data.get("status"),
+                "runs": len(data.get("runs") or {}), "open_here": open_here,
+                "writer_held_elsewhere": (rec.writer() is not None and not open_here),
+            })
+        return 200, {"folder_label": self.root.name, "studies": studies}
+
+    # ------------------------------------------------------------------ open/close
+    def create(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        title = str(body.get("title") or "").strip() or "Plate study"
+        if not _TITLE.match(title):
+            raise StudyRouteError(400, "invalid_title",
+                                  "Use letters, digits, spaces and _-.() (at most 60 characters).")
+        self.root.mkdir(parents=True, exist_ok=True)
+        slug = re.sub(r"[^A-Za-z0-9]+", "-", title).strip("-").lower() or "study"
+        path = self.root / f"{slug}-{secrets.token_hex(3)}{SUFFIX}"
+        st = open_study(path, create=True, title=title, actor="analyst", client="workbench")
+        try:
+            with st.record.update() as d:
+                d["workbench"] = {"origin": ORIGIN, "created": now(),
+                                  "definition_schema": pdef.SCHEMA}
+                d["history"].append({"time": now(), "kind": "workbench_created",
+                                     "channel": CHANNEL})
+        finally:
+            st.close()
+        return self._open_path(path, take_over=False)
+
+    def reopen(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        key = body.get("study_key")
+        match = [p for p, d in self._scan() if d["study_id"] == key]
+        if not isinstance(key, str) or not match:
+            raise StudyRouteError(404, "unknown_study",
+                                  "No study created by this editor has that key.")
+        return self._open_path(match[0], take_over=bool(body.get("take_over")))
+
+    def _open_path(self, path: Path, *, take_over: bool) -> tuple[int, dict[str, Any]]:
+        with self._lock:
+            for ost in self._open.values():
+                if ost.path == path:
+                    if not take_over:
+                        raise StudyRouteError(
+                            409, "study_open_elsewhere",
+                            "This study is already open for editing in another tab. Take over "
+                            "editing here (the other tab can no longer save) or keep it there.",
+                            study_key=ost.study_id)
+                    with ost.lock:
+                        ost.lease = secrets.token_urlsafe(16)
+                        ost.notices.append({"time": now(), "kind": "lease_taken_over"})
+                        return 200, {"lease": ost.lease, **self._view(ost)}
+            st = open_study(path, actor="analyst", client="workbench")
+            if not st.record.acquire_writer(self._holder()):
+                holder = st.record.writer() or {}
+                st.close()
+                raise StudyRouteError(
+                    409, "study_locked",
+                    "Another ThermalFEA process is writing this study (for example the "
+                    "verification command). Close it, then reopen here.",
+                    writer_pid=holder.get("pid"))
+            ost = OpenStudy(handle=secrets.token_urlsafe(16), study_id=st.record.data["study_id"],
+                            path=path, study=st, lease=secrets.token_urlsafe(16),
+                            holder=self._holder())
+            self._open[ost.handle] = ost
+        try:
+            with ost.lock:
+                ost.study.record.event("workbench_opened", channel=CHANNEL,
+                                       revision=ost.study.session.revision())
+                self._reset_draft(ost)
+                ost.reopen_check = self._reopen_check(ost)
+        except Exception:
+            self._release(ost)
+            raise
+        return 200, {"lease": ost.lease, **self._view(ost)}
+
+    def _reopen_check(self, ost: OpenStudy) -> dict[str, Any] | None:
+        """Rebuild the saved model and re-resolve its edges (stale selections block edits)."""
+        model, rev, definition = self._saved(ost)
+        if rev == 0:
+            return None
+        if definition is None:
+            _d, problems = pdef.definition_from_model(model)
+            return {"revision": rev, "ok": False, "issues": [
+                {"field": "definition", "code": "not_editable", "severity": "error",
+                 "message": f"The saved model is not a 3A plate: {p}."} for p in problems]}
+        norm, issues = pdef.validate_definition(definition)
+        if norm is None:
+            return {"revision": rev, "ok": False, "issues": issues}
+        with self._build_lock, self._gmsh():
+            from .. import api
+
+            built = api.build(model)
+            edges, edge_issues = edge_report(model, built, norm)
+            snap = self._snapshot(model, built, {
+                "kind": "engineering_saved", "label": f"Saved revision r{rev}"})
+        return {"revision": rev, "ok": not edge_issues, "issues": edge_issues, "edges": edges,
+                "snapshot": snap}
+
+    def close(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        ost = self._get(body, lease=True)
+        self._release(ost)
+        return 200, {"closed": True, "writer_released": True}
+
+    def _release(self, ost: OpenStudy) -> None:
+        with self._lock:
+            self._open.pop(ost.handle, None)
+        with ost.lock:
+            try:
+                ost.study.record.event("workbench_closed", channel=CHANNEL)
+            except Exception:  # noqa: BLE001 - closing must still release the writer
+                log.exception("could not record the close event")
+            ost.study.record.release_writer(ost.holder)
+            ost.study.close()
+
+    def shutdown(self) -> None:
+        """Release every writer (server shutdown)."""
+        with self._lock:
+            items = list(self._open.values())
+        for ost in items:
+            self._release(ost)
+
+    # ------------------------------------------------------------------ state
+    def _reset_draft(self, ost: OpenStudy) -> None:
+        _m, rev, definition = self._saved(ost)
+        ost.draft = {"definition": copy.deepcopy(definition) if definition else None,
+                     "source": "saved" if definition else "blank"}
+        ost.assistant = None
+        ost.preview = None
+
+    def _runs(self, ost: OpenStudy) -> list[dict[str, Any]]:
+        current = ost.study.session.current_digest()
+        out = []
+        for run in ost.study.record.data["runs"].values():
+            out.append({
+                "run_id": run["run_id"], "revision": run.get("revision"),
+                "label": run.get("label"), "state": run.get("state"),
+                "mesh": run.get("mesh"), "results_run_id": run.get("results_run_id"),
+                "current": run.get("basis_physical") == current,
+                "final": run.get("state") in FINAL_STATES,
+            })
+        return out
+
+    def _view(self, ost: OpenStudy) -> dict[str, Any]:
+        rec = ost.study.record.data
+        model, rev, saved = self._saved(ost)
+        runs = self._runs(ost)
+        solved_current = any(r["current"] and r["state"] == "complete" for r in runs)
+        definition = ost.draft.get("definition")
+        origins = compute_origins(definition or {}, saved=saved, saved_revision=rev,
+                                  assistant=ost.assistant)
+        draft_issues: list[dict[str, Any]] = []
+        if definition is not None:
+            _norm, draft_issues = pdef.validate_definition(definition)
+        if ost.needs_reconcile:
+            pending, step = "reconcile", "Reconcile the study with the saved file."
+        elif ost.preview is not None:
+            pending = "review"
+            step = ("Review the proposed model, then Apply and save or Discard."
+                    if not ost.preview["blocking"] else
+                    "Fix the highlighted problems; the proposal cannot be applied.")
+        elif rev == 0:
+            pending, step = "define", "Enter the plate or ask the offline assistant, then Preview."
+        else:
+            pending = "none"
+            step = ("Saved and solved." if solved_current else
+                    "Saved. Solve this revision with the verification command (not started "
+                    "by the browser in 3A), or edit and Preview a new revision.")
+        revisions = []
+        for r in rec["revisions"]:
+            if r.get("variant") is not None:
+                continue
+            seq = next((j["seq"] for j in rec["journal"]
+                        if j.get("proposal_id") == r.get("proposal_id")), None)
+            revisions.append({"revision": r["revision"], "model_hash": r["model_hash"],
+                              "proposal_id": r.get("proposal_id"), "journal_seq": seq,
+                              "time": r.get("time"),
+                              "runs": [x["run_id"] for x in runs if x["revision"] == r["revision"]
+                                       and x["state"] == "complete"]})
+        saved_snapshot = None
+        if ost.reopen_check and ost.reopen_check.get("revision") == rev:
+            saved_snapshot = ost.reopen_check.get("snapshot")
+        return {
+            "study": {
+                "handle": ost.handle, "study_key": ost.study_id, "title": rec.get("title"),
+                "origin": ORIGIN, "saved_revision": rev, "status": rec.get("status"),
+                "model_state": ("blank" if rev == 0 else "solved" if solved_current else
+                                "analyst_confirmed" if rec.get("status") == "confirmed" else
+                                "saved_draft"),
+                "baseline_hash": rec["baseline"]["model_hash"],
+                "physical": rec["baseline"].get("physical"),
+                "journal_count": len(rec["journal"]), "writer": "held by this editor",
+                "needs_reconcile": copy.deepcopy(ost.needs_reconcile),
+            },
+            "saved": {"revision": rev, "definition": copy.deepcopy(saved),
+                      "snapshot": saved_snapshot,
+                      "check": ({k: v for k, v in ost.reopen_check.items() if k != "snapshot"}
+                                if ost.reopen_check else None)},
+            "revisions": revisions, "runs": runs,
+            "draft": {"definition": copy.deepcopy(definition), "source": ost.draft.get("source"),
+                      "origins": origins, "issues": draft_issues,
+                      "assistant": ({k: ost.assistant[k] for k in (
+                          "proposal_id", "conversation_id", "request_id")}
+                          if ost.assistant else None)},
+            "preview": copy.deepcopy(ost.preview),
+            "pending_action": pending, "next_step": step,
+            "notices": copy.deepcopy(ost.notices[-5:]),
+        }
+
+    def state(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        ost = self._get(body, lease=False)
+        with ost.lock:
+            view = self._view(ost)
+        view["lease_valid"] = body.get("lease") == ost.lease
+        return 200, view
+
+    # ------------------------------------------------------------------ draft/preview
+    def check(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """Validate a draft definition without any write (field-localized feedback)."""
+        ost = self._get(body, lease=True)
+        definition = body.get("definition")
+        _norm, issues = pdef.validate_definition(definition)
+        with ost.lock:
+            _m, rev, saved = self._saved(ost)
+            origins = compute_origins(definition if isinstance(definition, dict) else {},
+                                      saved=saved, saved_revision=rev, assistant=ost.assistant)
+        return 200, {"issues": issues, "origins": origins,
+                     "complete": not any(i["severity"] == "error" for i in issues)}
+
+    def preview(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        ost = self._get(body, lease=True)
+        with ost.lock:
+            self._writable(ost)
+            return self._preview_locked(ost, body.get("definition"),
+                                        source=str(body.get("source") or "direct"))
+
+    def _preview_locked(self, ost: OpenStudy, definition: Any, *, source: str
+                        ) -> tuple[int, dict[str, Any]]:
+        from .. import api
+
+        session = ost.study.session
+        base_model, rev, saved = self._saved(ost)
+        ost.draft = {"definition": copy.deepcopy(definition) if isinstance(definition, dict)
+                     else None, "source": source if source in ("direct", "assistant") else
+                     "direct"}
+        norm, issues = pdef.validate_definition(definition)
+        if norm is None:
+            self._supersede_preview(ost, "the draft changed and is incomplete")
+            return 200, {"ok": False, "issues": issues, **self._view(ost)}
+        cand, assumptions = pdef.build_plate_model(norm)
+        cand_json = to_json(cand)
+        if rev > 0:
+            cand_json = pdef.carry_identity(to_json(base_model), cand_json)
+            cand = from_json(copy.deepcopy(cand_json))
+            if physical_digest(cand_json) == session.current_digest():
+                self._supersede_preview(ost, "the draft matches the saved revision")
+                return 200, {"ok": False, "issues": [
+                    {"field": None, "code": "no_change", "severity": "info",
+                     "message": f"The draft matches saved revision r{rev}; nothing to save."}],
+                    **self._view(ost)}
+        with self._build_lock, self._gmsh():
+            built = api.build(cand)
+            native = [{"field": None, "code": i.code, "severity": i.severity,
+                       "message": i.message} for i in api.validate(cand, built)]
+            edges, edge_issues = edge_report(cand, built, norm)
+            snap = self._snapshot(cand, built, {"kind": "engineering_candidate",
+                                                "label": "Proposed model (not saved)"})
+        origins = compute_origins(definition, saved=saved, saved_revision=rev,
+                                  assistant=ost.assistant)
+        origin_info = {"input": source}
+        if ost.assistant:
+            origin_info.update({k: ost.assistant[k] for k in (
+                "proposal_id", "conversation_id", "request_id")})
+            origin_info["owner_corrections"] = sorted(
+                f for f, o in origins.items() if o["source"] == "owner_correction")
+        data = copy.deepcopy(cand_json)
+
+        def mutate(m: Model) -> None:
+            m.__dict__.update(vars(from_json(copy.deepcopy(data))))
+
+        prop = session.propose(
+            tool=PROPOSAL_TOOL,
+            args={"definition": norm["entered"], "origin": origin_info},
+            title=("Create plate study model" if rev == 0 else f"Revise plate model (r{rev})"),
+            mutate=mutate, cls="consequential",
+            reason=("the owner reviews and approves every saved revision in the browser editor"),
+            targets=[{"part": pdef.PART_NAME}], assumptions=assumptions)
+        all_issues = issues + native + edge_issues + [
+            {"field": None, "code": i["code"], "severity": i["severity"],
+             "message": i["message"]} for i in prop["issues"]
+            if i["code"] not in {n["code"] for n in native}]
+        blocking = [i for i in all_issues if i["severity"] == "error"]
+        changes = model_changes(to_json(base_model), cand_json, cand.display_units)
+        ost.preview = {
+            "proposal_id": prop["id"], "digest": prop["digest"],
+            "candidate_hash": prop["after_hash"], "candidate_physical": prop["after_physical"],
+            "base_revision": prop["base_revision"], "base_physical": prop["base_physical"],
+            "title": prop["title"], "changes": changes,
+            "changed": prop["changed"], "impact": prop["impact"],
+            "issues": all_issues, "blocking": bool(blocking) or not prop["changed"],
+            "unchanged": not prop["changed"], "assumptions": assumptions,
+            "edges": edges, "origins": origins, "origin": origin_info,
+            "definition": copy.deepcopy(norm["entered"]),
+            "si": {k: norm[k] for k in ("width_m", "height_m", "depth_m", "mesh_size_m")} | {
+                "k_W_mK": norm["material"]["k_W_mK"],
+                "edges": copy.deepcopy(norm["edges"])},
+            "snapshot": snap, "invalidates": prop["invalidates"],
+            "authority": prop["authority"],
+        }
+        if ost.assistant:
+            self._link(ost, {"decision": "previewed", "native_proposal_id": prop["id"],
+                             "owner_corrections": origin_info["owner_corrections"],
+                             "base_revision": rev})
+        return 200, {"ok": True, **self._view(ost)}
+
+    def _supersede_preview(self, ost: OpenStudy, reason: str) -> None:
+        if ost.preview is None:
+            return
+        pid = ost.preview["proposal_id"]
+        prop = ost.study.record.data["proposals"].get(pid)
+        if prop is not None and prop["status"] == "proposed":
+            ost.study.session._mark(prop, "superseded", reason=reason)
+        ost.preview = None
+
+    def discard(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        ost = self._get(body, lease=True)
+        with ost.lock:
+            self._writable(ost)
+            pid = body.get("proposal_id")
+            if ost.preview is not None and pid == ost.preview["proposal_id"]:
+                prop = ost.study.record.data["proposals"].get(pid)
+                if prop is not None and prop["status"] == "proposed":
+                    ost.study.session.reject(pid, channel=CHANNEL,
+                                             reason="discarded in the browser editor")
+            if ost.assistant:
+                self._link(ost, {"decision": "discarded", "native_proposal_id": pid})
+            self._reset_draft(ost)
+            return 200, {"discarded": pid, **self._view(ost)}
+
+    # ------------------------------------------------------------------ apply
+    def apply(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        ost = self._get(body, lease=True)
+        op_id = body.get("operation_id")
+        if not isinstance(op_id, str) or not re.match(r"^[A-Za-z0-9_\-]{8,64}$", op_id):
+            raise StudyRouteError(400, "operation_id_required",
+                                  "Apply and save needs a client operation ID.")
+        with ost.lock:
+            self._writable(ost)
+            session, record = ost.study.session, ost.study.record
+            pid = body.get("proposal_id")
+            prior = record.data["operations"].get(op_id)
+            if prior is not None and prior.get("outcome") is not None:
+                # same click retried (lost response): the ledger returns the first outcome
+                pass
+            elif ost.preview is None or pid != ost.preview["proposal_id"]:
+                prop = record.data["proposals"].get(pid) if isinstance(pid, str) else None
+                status = prop["status"] if prop else "unknown"
+                raise StudyRouteError(
+                    409, "proposal_superseded",
+                    "This review is no longer current"
+                    + (f" (it is {status})" if prop else "")
+                    + ". The draft or study changed after it was shown; review the latest "
+                    "proposal.", proposal_status=status,
+                    current_proposal_id=(ost.preview or {}).get("proposal_id"),
+                    saved_revision=session.revision())
+            args = {"proposal_id": pid, "expected_revision": body.get("expected_revision"),
+                    "candidate_hash": body.get("candidate_hash")}
+
+            def run() -> dict[str, Any]:
+                return self._apply_checked(ost, args, op_id)
+
+            try:
+                outcome = session.ledger(op_id, APPLY_TOOL, args, run)
+            except AuthorityError as exc:  # key reuse or an operation in progress
+                raise StudyRouteError(409, exc.code, str(exc)) from exc
+            except Exception as exc:  # noqa: BLE001 - durable failure: reconcile from disk
+                return self._recover(ost, args, op_id, exc)
+            if outcome.get("status") != "applied":
+                code = outcome.get("code") or outcome.get("status") or "refused"
+                raise StudyRouteError(409, str(code), str(outcome.get("message") or code),
+                                      saved_revision=session.revision(),
+                                      **{k: outcome[k] for k in ("changed",) if k in outcome})
+            replayed = bool(outcome.get("replayed_from_ledger"))
+            if not replayed:
+                if ost.assistant:
+                    self._link(ost, {"decision": "applied", "native_proposal_id": pid,
+                                     "revision": outcome["revision"],
+                                     "approval_id": outcome.get("approval_id"),
+                                     "journal_seq": outcome.get("journal_seq")})
+                self._reset_draft(ost)
+                ost.reopen_check = self._reopen_check(ost)
+            return 200, {"applied": True, "replayed": replayed,
+                         "revision": outcome["revision"], "proposal_id": pid,
+                         "approval_id": outcome.get("approval_id"),
+                         "journal_seq": outcome.get("journal_seq"), **self._view(ost)}
+
+    def _apply_checked(self, ost: OpenStudy, args: dict[str, Any], op_id: str
+                       ) -> dict[str, Any]:
+        """Re-verify everything under the writer lock, then approve and commit once."""
+        from .. import api
+
+        session, record = ost.study.session, ost.study.record
+        pid = args["proposal_id"]
+        prop = record.data["proposals"].get(pid)
+        if prop is None or prop["status"] != "proposed":
+            raise AuthorityError("proposal_not_open",
+                                 f"the reviewed proposal is {prop['status'] if prop else 'gone'}")
+        rev = session.revision()
+        if args["expected_revision"] != rev or prop["base_revision"] != rev:
+            raise AuthorityError(
+                "stale_revision",
+                f"the review was made at r{prop['base_revision']}; the study is now r{rev}",
+                changed=["revision"])
+        if session.current_digest() != prop["base_physical"]:
+            raise AuthorityError("stale_basis", "the saved model changed after the review",
+                                 changed=["model"])
+        if args["candidate_hash"] != prop["after_hash"]:
+            raise AuthorityError("candidate_mismatch",
+                                 "the candidate sent with Apply is not the reviewed candidate",
+                                 changed=["candidate"])
+        if not prop["changed"]:
+            raise AuthorityError("no_change", "the proposal does not change the saved model")
+        cand = from_json(record.get_model(prop["after_hash"]))
+        definition = prop["args"]["definition"]
+        norm, issues = pdef.validate_definition(definition)
+        if norm is None:
+            raise AuthorityError("validation_failed", "the reviewed definition is incomplete")
+        with self._build_lock, self._gmsh():
+            built = api.build(cand)
+            errors = [i for i in api.validate(cand, built) if i.severity == "error"]
+            _edges, edge_issues = edge_report(cand, built, norm)
+        if errors or edge_issues:
+            raise AuthorityError("validation_failed",
+                                 "the candidate no longer passes validation; review again")
+        appr = authority.grant_approval(record, pid, channel=CHANNEL, analyst="owner",
+                                        note=f"Apply and save (operation {op_id})")
+        if self.apply_hook is not None:
+            self.apply_hook("after_approval")
+        out = session.apply(pid, expected_revision=rev)
+        seq = next((j["seq"] for j in record.data["journal"] if j.get("proposal_id") == pid),
+                   None)
+        return {**out, "approval_id": appr["id"], "journal_seq": seq,
+                "candidate_hash": prop["after_hash"]}
+
+    # ------------------------------------------------------------------ recovery
+    def _recover(self, ost: OpenStudy, args: dict[str, Any], op_id: str,
+                 exc: Exception) -> tuple[int, dict[str, Any]]:
+        """After a failed Apply: trust only the durable manifest and settle the attempt."""
+        log.warning("Apply and save failed (%s); reloading the durable study",
+                    type(exc).__name__)
+        pid = args["proposal_id"]
+        try:
+            self._reload(ost)
+        except Exception:  # noqa: BLE001 - cannot read the study back: block writes
+            ost.needs_reconcile = {"operation_id": op_id, "proposal_id": pid,
+                                   "reason": "the study could not be read back"}
+            raise StudyRouteError(
+                500, "save_uncertain",
+                "The save failed and the study could not be read back. No further changes "
+                "are allowed until Reconcile succeeds.", reconcile=ost.needs_reconcile) from None
+        record = ost.study.record
+        committed = any(j.get("proposal_id") == pid for j in record.data["journal"])
+        if committed:
+            self._reset_draft(ost)
+            ost.reopen_check = self._reopen_check(ost)
+            return 200, {"applied": True, "recovered": True,
+                         "revision": ost.study.session.revision(), **self._view(ost)}
+        try:
+            self._settle_failed(ost, pid, op_id, type(exc).__name__)
+        except Exception:  # noqa: BLE001
+            ost.needs_reconcile = {"operation_id": op_id, "proposal_id": pid,
+                                   "reason": "the failed attempt could not be recorded"}
+        ost.preview = None
+        view = self._view(ost)
+        raise StudyRouteError(
+            500, "save_failed",
+            "The study could not be saved. Nothing was committed: the study is still at the "
+            f"saved revision r{view['study']['saved_revision']} and its journal is unchanged. "
+            "Review the proposal again, then retry.",
+            persisted_revision=view["study"]["saved_revision"],
+            journal_count=view["study"]["journal_count"],
+            baseline_hash=view["study"]["baseline_hash"],
+            recovery=("reloaded the saved revision; the failed review and its approval were "
+                      "invalidated" if ost.needs_reconcile is None else
+                      "reloaded the saved revision; Reconcile is required"),
+            view=view)
+
+    def _reload(self, ost: OpenStudy) -> None:
+        """Replace the in-memory study with the durable one (writer lock is kept)."""
+        old = ost.study
+        fresh = open_study(ost.path, actor="analyst", client="workbench")
+        old.close()
+        ost.study = fresh
+
+    def _settle_failed(self, ost: OpenStudy, pid: str, op_id: str, error_type: str) -> None:
+        with ost.study.record.update() as data:
+            prop = data["proposals"].get(pid)
+            if prop is not None and prop["status"] == "proposed":
+                prop["status"] = "stale"
+                prop["stale_reason"] = "the save failed; review again"
+            for appr in data["approvals"]:
+                if appr["proposal_id"] == pid and not appr["used"]:
+                    appr["used"] = True
+                    appr["invalidated"] = "save_failed"
+            op = data["operations"].get(op_id)
+            if op is not None and op.get("outcome") is None:
+                data["operations"].pop(op_id)
+            data["history"].append({"time": now(), "kind": "workbench_apply_failed",
+                                    "proposal_id": pid, "operation_id": op_id,
+                                    "error_type": error_type, "committed": False})
+        ost.needs_reconcile = None
+
+    def reconcile(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        ost = self._get(body, lease=True)
+        with ost.lock:
+            pending = ost.needs_reconcile
+            if pending is None:
+                return 200, {"reconciled": False, **self._view(ost)}
+            try:
+                self._reload(ost)
+                committed = any(j.get("proposal_id") == pending["proposal_id"]
+                                for j in ost.study.record.data["journal"])
+                if not committed:
+                    self._settle_failed(ost, pending["proposal_id"], pending["operation_id"],
+                                        "reconciled")
+                ost.needs_reconcile = None
+            except Exception as exc:  # noqa: BLE001
+                raise StudyRouteError(500, "reconcile_failed",
+                                      "The study still cannot be reconciled. Check the disk "
+                                      "and try again.") from exc
+            self._reset_draft(ost)
+            ost.reopen_check = self._reopen_check(ost)
+            return 200, {"reconciled": True, "committed": committed, **self._view(ost)}
+
+    # ------------------------------------------------------------------ assistant
+    def adopt(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """Load one recorded assistant proposal into the review (server-side lookup)."""
+        ost = self._get(body, lease=True)
+        cid, apid = body.get("conversation_id"), body.get("proposal_id")
+        rec = self._lookup(cid, apid) if (self._lookup and isinstance(cid, str)
+                                          and isinstance(apid, str)) else None
+        if rec is None:
+            raise StudyRouteError(404, "unknown_proposal",
+                                  "That assistant proposal is not in this conversation.")
+        if rec.get("study_key") != ost.study_id:
+            raise StudyRouteError(409, "proposal_other_study",
+                                  "That proposal was made for a different study.")
+        with ost.lock:
+            self._writable(ost)
+            ost.assistant = {"proposal_id": apid, "conversation_id": cid,
+                             "request_id": rec.get("source_question_id"),
+                             "definition": copy.deepcopy(rec["definition"])}
+            self._link(ost, {"decision": "adopted_for_review"})
+            return self._preview_locked(ost, copy.deepcopy(rec["definition"]),
+                                        source="assistant")
+
+    def _link(self, ost: OpenStudy, decision: dict[str, Any]) -> None:
+        if not ost.assistant or self._decide is None:
+            return
+        try:
+            self._decide(ost.assistant["conversation_id"], ost.assistant["proposal_id"],
+                         {"time": now(), "study_key": ost.study_id, **decision})
+        except Exception:  # noqa: BLE001 - linking evidence never blocks the owner's action
+            log.exception("could not link the owner decision to the assistant proposal")
+
+    def study_identity(self, handle: str) -> dict[str, Any] | None:
+        """``{study_key, saved_revision}`` for an open handle (assistant source context)."""
+        with self._lock:
+            ost = self._open.get(handle)
+        if ost is None:
+            return None
+        return {"study_key": ost.study_id, "saved_revision": ost.study.session.revision()}
+
+    # ------------------------------------------------------------------ routing
+    def routes(self) -> dict[str, Callable[[dict[str, Any]], tuple[int, dict[str, Any]]]]:
+        def wrap(fn: Callable[[dict[str, Any]], tuple[int, dict[str, Any]]]
+                 ) -> Callable[[dict[str, Any]], tuple[int, dict[str, Any]]]:
+            def call(body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+                try:
+                    return fn(body)
+                except StudyRouteError as exc:
+                    return exc.status, exc.payload()
+                except ModelError as exc:
+                    return 400, {"error_code": getattr(exc, "code", "model_error"),
+                                 "error": str(exc)}
+            return call
+
+        return {f"/api/study/{name}": wrap(fn) for name, fn in (
+            ("list", self.list_studies), ("create", self.create), ("reopen", self.reopen),
+            ("close", self.close), ("state", self.state), ("check", self.check),
+            ("preview", self.preview), ("discard", self.discard), ("apply", self.apply),
+            ("reconcile", self.reconcile), ("adopt", self.adopt))}
+

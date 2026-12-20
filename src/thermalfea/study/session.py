@@ -91,6 +91,19 @@ class HeadlessStore:
             self._revision += 1
             return self._revision
 
+    def rollback(self, expected_revision: int, committed_revision: int) -> bool:
+        """Undo the commit that produced ``committed_revision`` (a failed durable save).
+
+        Returns ``False`` when the store has moved on, in which case the caller must reload
+        the durable revision instead.
+        """
+        with self._lock:
+            if self._revision != committed_revision or not self._undo:
+                return False
+            self._json = self._undo.pop()
+            self._revision = int(expected_revision)
+            return True
+
     def manual_edit(self, mutate: Callable[[Model], None], description: str) -> int:
         """An analyst edit made outside the session (headless stand-in for the GUI)."""
         with self._lock:
@@ -148,6 +161,8 @@ class StudySession:
         self._lock = threading.RLock()
         self._built_key: str | None = None
         self._built: Any = None
+        #: Set when a failed save could not be undone in the store (reload before editing).
+        self.needs_reload = False
         self.on_change: list[Callable[[str], None]] = []
         if hasattr(store, "listeners"):
             store.listeners.append(self._external_change)
@@ -464,33 +479,53 @@ class StudySession:
                 "model_hash": prop["after_hash"],
                 "time": now(),
             }
-            with self.record.update() as data:
-                p = data["proposals"][proposal_id]
-                p["status"] = "applied"
-                p["applied_revision"] = new_rev
-                if need.get("via") == "approval":
-                    for appr in data["approvals"]:
-                        if appr["id"] == need["approval_id"]:
-                            appr["used"] = True
-                data["journal"].append(entry)
-                data["revisions"].append({"revision": new_rev, "variant": variant,
-                                          "model_hash": prop["after_hash"],
-                                          "source": "operation", "proposal_id": proposal_id,
-                                          "time": now()})
-                data["history"].append({"time": now(), "kind": "applied", "id": proposal_id,
-                                        "revision": new_rev})
-                if variant is None:
-                    data["baseline"]["model_hash"] = prop["after_hash"]
-                    data["baseline"]["physical"] = prop["after_physical"]
-                for other in data["proposals"].values():
-                    if (other["status"] == "proposed" and other["variant"] == variant
-                            and other["id"] != proposal_id):
-                        other["status"] = "stale"
-                        other["stale_reason"] = f"model changed by {proposal_id}"
+            try:
+                self._record_applied(proposal_id, prop, need, entry, new_rev, variant)
+            except BaseException:
+                # The manifest is authoritative: undo the in-memory commit so memory and disk
+                # agree on the prior revision (3A). A store that cannot roll back is flagged
+                # so the owner reloads the durable revision before any further edit.
+                if variant is None and not self._rollback_store(prop["base_revision"], new_rev):
+                    self.needs_reload = True
+                raise
             self._notify("applied")
             return {"status": "applied", "committed": True, "proposal_id": proposal_id,
                     "revision": new_rev, "variant": variant, "changes": prop["changes"],
                     "undo": {"revision": prop["base_revision"]}}
+
+    def _rollback_store(self, expected_revision: int, committed_revision: int) -> bool:
+        rollback = getattr(self.store, "rollback", None)
+        if not callable(rollback):
+            log.error("model store cannot roll back a failed save; reload the study")
+            return False
+        return bool(rollback(expected_revision, committed_revision))
+
+    def _record_applied(self, proposal_id: str, prop: dict[str, Any], need: dict[str, Any],
+                        entry: dict[str, Any], new_rev: int, variant: str | None) -> None:
+        """Persist an applied proposal: journal, revision, approval use and baseline."""
+        with self.record.update() as data:
+            p = data["proposals"][proposal_id]
+            p["status"] = "applied"
+            p["applied_revision"] = new_rev
+            if need.get("via") == "approval":
+                for appr in data["approvals"]:
+                    if appr["id"] == need["approval_id"]:
+                        appr["used"] = True
+            data["journal"].append(entry)
+            data["revisions"].append({"revision": new_rev, "variant": variant,
+                                      "model_hash": prop["after_hash"],
+                                      "source": "operation", "proposal_id": proposal_id,
+                                      "time": now()})
+            data["history"].append({"time": now(), "kind": "applied", "id": proposal_id,
+                                    "revision": new_rev})
+            if variant is None:
+                data["baseline"]["model_hash"] = prop["after_hash"]
+                data["baseline"]["physical"] = prop["after_physical"]
+            for other in data["proposals"].values():
+                if (other["status"] == "proposed" and other["variant"] == variant
+                        and other["id"] != proposal_id):
+                    other["status"] = "stale"
+                    other["stale_reason"] = f"model changed by {proposal_id}"
 
     def reject(self, proposal_id: str, *, channel: str, reason: str = "") -> dict[str, Any]:
         """Decline a proposal (analyst action); it stays in history."""

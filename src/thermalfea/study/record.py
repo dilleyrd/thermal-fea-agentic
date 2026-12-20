@@ -207,14 +207,18 @@ class StudyRecord:
 
     @contextmanager
     def update(self) -> Iterator[dict[str, Any]]:
-        """Mutate the manifest and save it atomically on exit (nothing saved on error)."""
+        """Mutate the manifest and save it atomically on exit (nothing saved on error).
+
+        A failed save also restores the in-memory manifest, so memory never runs ahead of
+        the durable file (3A: a failed save is not a phantom success).
+        """
         backup = copy.deepcopy(self.data)
         try:
             yield self.data
+            self.save()
         except BaseException:
             self.data = backup
             raise
-        self.save()
 
     # -------------------------------------------------------------- model store
     def put_model(self, model_json: dict[str, Any]) -> str:
