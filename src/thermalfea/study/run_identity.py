@@ -25,8 +25,10 @@ stores a nonempty mesh with an aligned temperature field and a heat-flow reactio
 fixed-temperature condition, and the run folder's ``case.tfea`` is byte-identical to the
 recorded case hash with the recorded physical basis. Unreadable, substituted or failed
 evidence never contributes to solved status, while the run keeps its revision binding.
-The check reads only the HDF5 header, dataset shapes and the last convergence flag (never a
-field array) and is cached by file identity, so it is cheap on every editor refresh. Without
+The header, dataset shapes and last convergence flag are checked first (preliminary); only
+then are the mesh, the final temperature row and the named reactions actually decoded, once
+per result and case file identity (cached), so a refresh never re-reads field data and a
+damaged compressed chunk behind a valid header is never called verified. Without
 a study record (metadata-only projection) evidence is ``pending``: "recorded complete,
 verification pending", never solved.
 """
@@ -52,7 +54,7 @@ VERIFIED, INVALID, UNAVAILABLE, PENDING, NOT_APPLICABLE = (
 #: the required readback checks shared by the editor, the CLI and repeat-solve decisions
 EVIDENCE_CHECKS = ("results_readable", "job_matches_file_run_id", "complete", "converged",
                    "stored_case_matches_hash", "basis_matches_case", "mesh_nonempty",
-                   "field_aligned", "reactions_present")
+                   "field_aligned", "reactions_present", "required_data_readable")
 
 _CACHE: dict[tuple[Any, ...], dict[str, Any]] = {}
 _CACHE_LOCK = threading.Lock()
@@ -132,6 +134,35 @@ def _header_checks(h5: Any, case_text: str | None, run: dict[str, Any]
     return checks, problems
 
 
+def _read_required(path: Any, case_text: str | None) -> list[str]:
+    """Read the data a solution claim rests on, through the normal results reader.
+
+    3A.1 correction (C4, second review): a valid header can hide an unreadable compressed
+    field. The mesh, the final temperature row and the final heat flow of every named
+    fixed-temperature condition are decoded once (the caller caches the outcome per result
+    and case file identity), so a refresh never re-reads them.
+    """
+    import numpy as np
+
+    from ..post.results import Results
+
+    res = Results(path)
+    problems: list[str] = []
+    mesh = res.mesh
+    if mesh.n_nodes <= 0:
+        problems.append("the stored mesh could not be read")
+    temp = res.temperature(-1)
+    if temp.shape[0] != mesh.n_nodes or not np.all(np.isfinite(temp)):
+        problems.append("the final temperature field is not finite or not aligned")
+    case = json.loads(case_text) if case_text else {}
+    for bc in case.get("bcs") or []:
+        if bc.get("type") == "fixed_temperature" and bc.get("active", True):
+            q = res.heat_flow(str(bc.get("name")))
+            if not np.isfinite(q[-1]):
+                problems.append(f"the heat flow of {bc.get('name')} is not finite")
+    return problems
+
+
 def check_evidence(record: StudyRecord, run: dict[str, Any]) -> dict[str, Any]:
     """Validate one recorded complete run's stored results (header only, cached).
 
@@ -160,6 +191,15 @@ def check_evidence(record: StudyRecord, run: dict[str, Any]) -> dict[str, Any]:
     except Exception as exc:  # noqa: BLE001 - any unreadable file is invalid evidence
         checks = dict.fromkeys(EVIDENCE_CHECKS, False)
         problems = [f"the stored results could not be read ({type(exc).__name__})"]
+    if all(v for k, v in checks.items() if k != "required_data_readable"):
+        # the header is only preliminary: decode the required data before "verified"
+        try:
+            data_problems = _read_required(path, case_text)
+        except Exception as exc:  # noqa: BLE001 - e.g. a corrupted compressed chunk
+            data_problems = ["the stored mesh, temperature field or reactions could not be "
+                             f"decoded ({type(exc).__name__})"]
+        checks["required_data_readable"] = not data_problems
+        problems.extend(data_problems)
     out = {"status": VERIFIED if all(checks.values()) else INVALID,
            "checks": checks, "problems": problems}
     with _CACHE_LOCK:

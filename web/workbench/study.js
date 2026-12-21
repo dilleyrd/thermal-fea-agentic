@@ -265,6 +265,14 @@ async function applySave() {
 }
 
 /**
+ * 3A.1 correction (C3, second review): the recovery action belongs to the pending operation,
+ * not to the transient notice. It stays in the define and review panes until settled.
+ */
+function saveStatusButton(where) {
+  return `<button type="button" class="link" data-sx-act="save-status" data-testid="sx-save-status-${where}"${S.applying ? " disabled" : ""}>Check save status</button>`;
+}
+
+/**
  * "Check save status": re-send the uncertain operation exactly (same operation ID, review,
  * definition and sequence). The ledger returns the recorded outcome, or this one reviewed
  * save happens once. It is distinct from Apply and never carries a newer edit.
@@ -711,7 +719,7 @@ function renderDefine() {
   const general = [...(issues.edges || []), ...(issues.general || []), ...(issues.definition || [])];
   const lock = S.op ? `${S.op.label}: editing is paused until the server answers.`
     : applies.uncertain ? "The outcome of Apply and save is unknown: editing is paused until Check save status settles it." : "";
-  el.innerHTML = `${lock ? `<p class="sx-op" role="status" data-testid="sx-op-pending">${esc(lock)}</p>` : ""}<fieldset class="sx-fs"${lock ? " disabled" : ""}><div class="sx-card"><div class="sx-caps">Plate · planar steady conduction</div>
+  el.innerHTML = `${lock ? `<p class="sx-op" role="status" data-testid="sx-op-pending">${esc(lock)}${applies.uncertain ? ` ${saveStatusButton("define")}` : ""}</p>` : ""}<fieldset class="sx-fs"${lock ? " disabled" : ""}><div class="sx-card"><div class="sx-caps">Plate · planar steady conduction</div>
     <p class="sub">One rectangle at (0, 0), no internal generation, no other heat exchange. Enter every value with its unit; ThermalFEA converts to SI and never assumes a missing value.</p>
     <div class="sx-grid2">${field("Width", "width", f.width, UNITS.length, issues, org.width)}${field("Height", "height", f.height, UNITS.length, issues, org.height)}</div>
     ${field("Out-of-plane depth (required)", "depth", f.depth, UNITS.length, issues, org.depth)}
@@ -782,6 +790,7 @@ function renderReview() {
     <div class="sx-kv"><span>Input</span><b>${origin}</b></div>
     <div class="sx-kv"><span>Authority</span><b>${esc(pv.authority?.class)}: the owner approves in this editor</b></div>
     ${S.stale || S.dirty ? '<p class="sx-issue" data-testid="sx-stale">The draft changed after this review was built; the review is refreshing. Apply is disabled until it matches.</p>' : ""}
+    ${applies.uncertain ? `<div class="sx-op" role="status" data-testid="sx-save-uncertain-review">The outcome of Apply and save is unknown (operation <span class="sx-mono">${esc(applies.pending?.opId)}</span>). ${saveStatusButton("review")}</div>` : ""}
     ${blocking ? `<p class="sub" data-testid="sx-apply-why">Apply unavailable: ${esc(blockers.join(" "))}</p>` : ""}
     <div class="sx-caps">What changes</div><ul class="sx-changes" data-testid="sx-changes">${changes}</ul>
     <div class="sx-caps">Resolved edges (built geometry)</div><ul class="sx-edge-list">${edges}</ul>

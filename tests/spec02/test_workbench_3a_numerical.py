@@ -61,6 +61,18 @@ def _corrupt_current_evidence(path: Path, tmp_path: Path, r1_id: str, r2_id: str
             f.write_bytes(b"")
         elif kind == "wrong_run":
             shutil.copy2(other, f)  # r1's valid file in r2's place
+        elif kind == "damaged_chunk":
+            # second review: one byte inside the compressed T chunk; the header stays valid
+            with h5py.File(f, "r") as h:
+                info = h["steps/fields/T"].id.get_chunk_info_by_coord((0, 0))
+            raw = bytearray(f.read_bytes())
+            raw[int(info.byte_offset) + int(info.size) // 2] ^= 0xFF
+            f.write_bytes(bytes(raw))
+            with h5py.File(f, "r") as h:  # metadata still passes...
+                assert str(h["meta"].attrs["status"]) == "complete"
+                assert bool(h["steps/converged"][-1])
+                with pytest.raises(OSError):  # ...but the field cannot be decoded
+                    h["steps/fields/T"][-1]
         else:
             with h5py.File(f, "r+") as h:
                 conv = h["steps/converged"][()]
@@ -69,7 +81,8 @@ def _corrupt_current_evidence(path: Path, tmp_path: Path, r1_id: str, r2_id: str
 
     expected = {"unreadable": "could not be read", "empty": "could not be read",
                 "wrong_run": "belongs to a different run",
-                "unconverged": "did not converge"}
+                "unconverged": "did not converge",
+                "damaged_chunk": "could not be decoded"}
     for kind, problem in expected.items():
         p = tmp_path / f"copy-{kind}.tfstudy"
         shutil.copytree(path, p, ignore=shutil.ignore_patterns("writer.lock"))
@@ -100,6 +113,23 @@ def _corrupt_current_evidence(path: Path, tmp_path: Path, r1_id: str, r2_id: str
         assert len(StudyRecord.open(p).data["runs"]) == 2
         assert sorted(x.name for x in (p / "runs").iterdir()) == runs_dirs
         assert target.read_bytes() == bad_bytes
+        if kind == "damaged_chunk":
+            # the required data is decoded once per result/case identity, then cached
+            from thermalfea.study import run_identity
+
+            calls = []
+            real = run_identity._read_required
+            run_identity._read_required = (
+                lambda *a, _c=calls, _r=real: _c.append(1) or _r(*a))
+            try:
+                run_identity._CACHE.clear()
+                rec = StudyRecord.open(p)
+                for _ in range(3):
+                    run_identity.classify_run(rec.data, rec.data["runs"][r2_id], record=rec)
+                good = run_identity.classify_run(rec.data, rec.data["runs"][r1_id], record=rec)
+            finally:
+                run_identity._read_required = real
+            assert good["evidence"] == "verified" and len(calls) == 2  # r2 once, r1 once
         # the editor and the read-only projection agree: recorded complete, not solved
         svc = make_service(p.parent)
         try:
