@@ -30,10 +30,10 @@ from typing import Any
 
 from ..core.errors import ModelError
 from ..model.serialize import from_json, to_json
-from . import analyst, open_study
+from . import analyst, open_study, run_identity
 from . import plate_definition as pdef
 from .jobs import results_path
-from .record import SUFFIX, StudyRecord, now, physical_digest
+from .record import SUFFIX, StudyRecord, WriterLock, now, physical_digest
 from .workbench_study import ORIGIN
 
 
@@ -79,24 +79,34 @@ def solve(path: Path, revision: int, *, authorize: bool, wait_s: float = 600.0
         return {"status": "not_authorized", "plan": plan,
                 "message": "add --authorize to run this one local job"}
     holder = f"verify-{int(now() * 1000)}"
-    st = open_study(path, actor="analyst", client="cli")
+    # 3A.1: claim the writer BEFORE opening the study for writing, so a losing contender
+    # never reconnects jobs or writes recovery state; then recheck the authoritative record.
+    lock = WriterLock.try_acquire(path, holder)
+    if lock is None:
+        raise ModelError("another ThermalFEA process holds this study's writer lock (for "
+                         "example the browser editor); click Close study there, then run "
+                         "this command again. Nothing was changed.")
     try:
-        if not st.record.acquire_writer(holder):
-            raise ModelError("the study is open in the browser editor (writer lock held); "
-                             "click Close study there, then run this command again")
+        st = open_study(path, actor="analyst", client="cli")
         try:
-            done = [r for r in st.record.data["runs"].values()
-                    if r.get("revision") == revision and r.get("basis_physical") == basis
-                    and r.get("state") == "complete"]
-            if done:
-                return {"status": "already_solved", "plan": plan, "run_id": done[0]["run_id"],
+            data = st.record.data
+            entry = _revision_entry(data, revision)
+            done = run_identity.solved_run_for(data, revision, record=st.record)
+            if done is not None:
+                return {"status": "already_solved", "plan": plan, "run_id": done["run_id"],
                         "message": "this revision was already solved; use the read command"}
-            # recheck revision and basis at submission
-            if st.session.revision() != revision or st.session.current_digest() != basis:
+            active = run_identity.active_run_for(data, revision)
+            if active is not None:
+                return {"status": "in_progress", "plan": plan, "run_id": active["run_id"],
+                        "message": "a job for this revision is already queued or running"}
+            # recheck revision, saved model and basis under the writer, at submission
+            if (st.session.revision() != revision or st.session.current_digest() != basis
+                    or data["baseline"].get("model_hash") != entry["model_hash"]):
                 raise ModelError(
                     f"r{revision} is no longer the saved baseline (now "
-                    f"r{st.session.revision()}); only the current revision can be solved")
-            if st.record.data.get("status") == "draft":
+                    f"r{st.session.revision()}); only the current revision can be solved. "
+                    "Nothing was run.")
+            if data.get("status") == "draft":
                 analyst.confirm_model(st.session, channel="cli")
             op_id = f"verify-r{revision}-{basis[:16]}"
             st.record.event("workbench_verify_authorized", channel="cli", revision=revision,
@@ -108,17 +118,15 @@ def solve(path: Path, revision: int, *, authorize: bool, wait_s: float = 600.0
                 raise ModelError("the saved model changed during submission; nothing was run")
             run = st.jobs.submit(case, label=f"3A verification r{revision}",
                                  basis_physical=basis, operation_id=op_id,
-                                 purpose="3A offline numerical check")
-            with st.record.update() as d:
-                d["runs"][run["run_id"]]["revision"] = revision
+                                 purpose="3A offline numerical check", revision=revision)
             run = st.jobs.wait(run["run_id"], timeout=wait_s)
             return {"status": run["state"], "plan": plan, "run_id": run["run_id"],
                     "operation_id": op_id, "case_hash": run.get("case_hash"),
                     "mesh": run.get("mesh"), "error": run.get("error")}
         finally:
-            st.record.release_writer(holder)
+            st.close()
     finally:
-        st.close()
+        lock.release()
 
 
 def read_run(record: StudyRecord, run: dict[str, Any]) -> dict[str, Any]:
@@ -187,24 +195,49 @@ def read(path: Path) -> dict[str, Any]:
     """Read every run of the study (read-only: no writer lock, no mesh, no solve)."""
     record = StudyRecord.open(path)
     before = len(record.data["runs"])
-    runs = [read_run(record, r) for r in record.data["runs"].values()]
-    current = record.data["baseline"].get("physical")
-    for r, src in zip(runs, record.data["runs"].values(), strict=True):
-        r["current"] = src.get("basis_physical") == current
+    runs = []
+    for src in record.data["runs"].values():
+        try:
+            r = read_run(record, src)
+        except Exception as exc:  # noqa: BLE001 - report unreadable evidence, never repair
+            r = {"run_id": src.get("run_id"), "revision": src.get("revision"),
+                 "state": src.get("state"),
+                 "checks": {"complete": False, "results_readable": False},
+                 "error": f"stored results could not be read ({type(exc).__name__})"}
+        cls = run_identity.classify_run(record.data, src, record=record)
+        r["binding"] = cls["binding"]
+        r["current"] = cls["current"]
+        r["lifecycle"] = cls["lifecycle"]
+        r["solves_current"] = cls["solves_current"]
+        r["identity_reasons"] = cls["reasons"]
+        r["checks"]["revision_bound"] = cls["binding"] in (run_identity.CURRENT,
+                                                            run_identity.HISTORICAL)
+        runs.append(r)
     after = len(StudyRecord.open(path).data["runs"])
-    return {"study_key": record.data["study_id"], "saved_revision": max(
-        [x["revision"] for x in record.data["revisions"] if x.get("variant") is None],
-        default=0), "runs": runs, "jobs_before": before, "jobs_after": after}
+    saved = run_identity.current_revision(record.data)
+    return {"study_key": record.data["study_id"], "saved_revision": saved,
+            "saved_revision_solved": any(r["solves_current"] for r in runs),
+            "revisions": [{"revision": n, "model_hash": e.get("model_hash"),
+                           "current": n == saved,
+                           "runs": [r["run_id"] for r in runs if r["revision"] == n]}
+                          for n, e in sorted(run_identity.baseline_revisions(
+                              record.data).items())],
+            "runs": runs, "jobs_before": before, "jobs_after": after}
 
 
 def _fmt(report: dict[str, Any]) -> str:
-    lines = [f"Study {report['study_key']}  saved revision r{report['saved_revision']}  "
+    lines = [f"Study {report['study_key']}  saved revision r{report['saved_revision']} "
+             f"({'solved' if report.get('saved_revision_solved') else 'unsolved'})  "
              f"jobs {report['jobs_after']} (no job started by this command)"]
+    for rv in report.get("revisions", []):
+        lines.append(f"  r{rv['revision']} {'current' if rv['current'] else 'historical'}: "
+                     + (", ".join(rv["runs"]) or "no run"))
     for r in report["runs"]:
         if "identity" not in r:
-            lines.append(f"  {r['run_id']} r{r['revision']}: {r['state']} (no stored results)")
+            lines.append(f"  {r['run_id']} r{r['revision']}: {r['state']} (no stored results; "
+                         f"{r.get('binding')})")
             continue
-        tag = "current" if r["current"] else "historical"
+        tag = r.get("binding", "historical")
         lines.append(f"  {r['run_id']}  r{r['revision']} ({tag})  k={r['case']['k_W_mK']:g} "
                      f"W/(m K)  mesh {r['mesh']['nodes']} nodes / {r['mesh']['elements']} "
                      "elements")
@@ -263,7 +296,7 @@ def main(argv: list[str] | None = None) -> int:
         if "readback" in out:
             sys.stdout.write(_fmt(out["readback"]) + "\n")
     return 0 if out.get("status", "complete") in ("complete", "already_solved",
-                                                   "not_authorized") else 1
+                                                   "not_authorized", "in_progress") else 1
 
 
 if __name__ == "__main__":

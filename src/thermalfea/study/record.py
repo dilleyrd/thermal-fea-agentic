@@ -252,37 +252,141 @@ class StudyRecord:
 
     # ------------------------------------------------------------------- locks
     def acquire_writer(self, holder: str) -> bool:
-        """Claim the single-writer lock; ``False`` when another live holder owns it."""
-        lock = self.root / LOCK_NAME
-        if lock.exists():
-            try:
-                info = json.loads(lock.read_text("utf-8"))
-            except (OSError, ValueError):
-                info = {}
-            if info.get("holder") != holder and _pid_alive(int(info.get("pid", -1))):
-                return False
-        _atomic_write_text(lock, json.dumps({"holder": holder, "pid": os.getpid()}))
+        """Claim the single-writer lock; ``False`` when another holder owns it (3A.1).
+
+        The claim is an operating-system lock (:class:`WriterLock`), exclusive across
+        processes and file handles and released by the OS if the holder dies. A second call
+        with the same holder on this record keeps the existing claim.
+        """
+        mine = getattr(self, "_writer_lock", None)
+        if mine is not None and mine.held:
+            return mine.holder == holder
+        lock = WriterLock.try_acquire(self.root, holder)
+        if lock is None:
+            return False
+        self._writer_lock = lock
         return True
 
     def release_writer(self, holder: str) -> None:
-        lock = self.root / LOCK_NAME
-        try:
-            info = json.loads(lock.read_text("utf-8"))
-        except (OSError, ValueError):
-            return
-        if info.get("holder") == holder:
-            try:
-                lock.unlink()
-            except OSError:
-                pass
+        """Release this record's claim if ``holder`` owns it (never another instance's)."""
+        mine = getattr(self, "_writer_lock", None)
+        if mine is not None and mine.holder == holder:
+            mine.release()
+            self._writer_lock = None
 
     def writer(self) -> dict[str, Any] | None:
-        lock = self.root / LOCK_NAME
+        """The current holder's information, or ``None`` when no live writer holds the lock."""
+        return WriterLock.holder_info(self.root)
+
+
+class WriterLock:
+    """Exclusive single-writer claim on one study folder (3A.1, R2).
+
+    An OS byte-range lock on ``writer.lock`` (``msvcrt.locking`` on Windows, ``flock``
+    elsewhere) is held through an open handle for as long as the claim lasts. It is
+    exclusive across processes and handles, protects first creation and takeover alike, and
+    the OS releases it when the owner exits or dies, so a stale claim never needs to be
+    stolen and a live one cannot be. Holder details (name, pid, time) are written at the
+    start of the file for display only; they never decide ownership.
+    """
+
+    #: Byte offset of the locked region (beyond the holder details, readable by others).
+    _OFFSET = 1 << 16
+
+    def __init__(self, root: Path, holder: str, fd: int) -> None:
+        self.root = Path(root)
+        self.holder = holder
+        self.token = uuid.uuid4().hex
+        self._fd: int | None = fd
+
+    @property
+    def held(self) -> bool:
+        return self._fd is not None
+
+    @staticmethod
+    def _lock_fd(fd: int) -> bool:
+        os.lseek(fd, WriterLock._OFFSET, os.SEEK_SET)
         try:
-            info = json.loads(lock.read_text("utf-8"))
-        except (OSError, ValueError):
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return False
+        return True
+
+    @staticmethod
+    def _unlock_fd(fd: int) -> None:
+        os.lseek(fd, WriterLock._OFFSET, os.SEEK_SET)
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+
+    @classmethod
+    def try_acquire(cls, root: str | Path, holder: str) -> WriterLock | None:
+        """Claim the study's writer lock without blocking; ``None`` if another holds it."""
+        path = Path(root) / LOCK_NAME
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o644)
+        if not cls._lock_fd(fd):
+            os.close(fd)
             return None
-        return info if _pid_alive(int(info.get("pid", -1))) else None
+        lock = cls(Path(root), holder, fd)
+        info = json.dumps({"holder": holder, "pid": os.getpid(), "time": now(),
+                           "token": lock.token}).encode("utf-8")
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.write(fd, info.ljust(4096, b" "))
+        return lock
+
+    def release(self) -> None:
+        """Release this claim (idempotent; only this instance's handle is affected)."""
+        fd, self._fd = self._fd, None
+        if fd is None:
+            return
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            os.write(fd, b" " * 4096)  # clear the display details; the file stays
+        except OSError:
+            pass
+        self._unlock_fd(fd)
+        os.close(fd)
+
+    @classmethod
+    def holder_info(cls, root: str | Path) -> dict[str, Any] | None:
+        """Who holds the lock (display only); ``None`` when it is free."""
+        path = Path(root) / LOCK_NAME
+        if not path.is_file():
+            return None
+        try:
+            fd = os.open(path, os.O_RDWR | getattr(os, "O_BINARY", 0))
+        except OSError:
+            return None
+        try:
+            if cls._lock_fd(fd):
+                cls._unlock_fd(fd)
+                return None
+            os.lseek(fd, 0, os.SEEK_SET)
+            raw = os.read(fd, 4096).decode("utf-8", "replace").strip()
+        finally:
+            os.close(fd)
+        try:
+            info = json.loads(raw) if raw else {}
+        except ValueError:
+            info = {}
+        info.pop("token", None)
+        return info or {"holder": "unknown"}
 
 
 def _pid_alive(pid: int) -> bool:

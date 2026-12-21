@@ -79,8 +79,13 @@ class JobQueue:
         sample: dict[str, Any] | None = None,
         fault: str | None = None,
         restart_from: str | None = None,
+        revision: int | None = None,
     ) -> dict[str, Any]:
-        """Queue one solve; consumes one solve attempt (refused when exhausted or stopped)."""
+        """Queue one solve; consumes one solve attempt (refused when exhausted or stopped).
+
+        ``revision`` (3A.1) names the saved baseline revision this case is; it is part of
+        the first durable run record, written before the worker is dispatched.
+        """
         with self._lock:
             if operation_id:
                 for run in self.record.data["runs"].values():
@@ -123,6 +128,7 @@ class JobQueue:
                 "purpose": purpose,
                 "sample": sample or {},
                 "continued_from": restart_from,
+                **({"revision": int(revision)} if revision is not None else {}),
                 "state": "queued",
                 "submitted": now(),
                 "wall_time_s": float(limit),

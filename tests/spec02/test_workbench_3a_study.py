@@ -7,7 +7,6 @@ numerical test). Expected engineering values come from the plate exercise in the
 from __future__ import annotations
 
 import copy
-import json
 import subprocess
 import sys
 import threading
@@ -68,6 +67,41 @@ def plate(**changes: Any) -> dict[str, Any]:
         else:
             d[key] = value
     return d
+
+
+HOLD_SCRIPT = (
+    "import os, sys, time\n"
+    "from thermalfea.study.record import WriterLock\n"
+    "lock = WriterLock.try_acquire(sys.argv[1], 'verify-test')\n"
+    "print(('held ' if lock else 'busy ') + str(os.getpid()), flush=True)\n"
+    "time.sleep(120)\n")
+
+
+def hold_writer_in_subprocess(path: Path) -> tuple[subprocess.Popen[str], int]:
+    """Start an independent process that claims the study's writer lock and keeps it.
+
+    Returns the process and the pid of the interpreter that holds the lock (on Windows a
+    virtual-environment launcher may sit between them).
+    """
+    proc = subprocess.Popen([sys.executable, "-c", HOLD_SCRIPT, str(path)],
+                            stdout=subprocess.PIPE, text=True)
+    assert proc.stdout is not None
+    word, pid = proc.stdout.readline().split()
+    assert word == "held", word
+    return proc, int(pid)
+
+
+def stop_holder(proc: subprocess.Popen[str], pid: int) -> None:
+    """Kill the holder (and the interpreter behind a launcher); the OS frees its lock."""
+    import os
+    import signal
+
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        pass
+    proc.kill()
+    proc.wait()
 
 
 def ok(res: tuple[int, dict[str, Any]], code: int = 200) -> dict[str, Any]:
@@ -198,16 +232,15 @@ def test_a3_second_process_writer_cannot_open(tmp_path: Path) -> None:
     view, auth = opened(svc)
     ok(call(svc, "close", auth))
     path = next(svc.root.glob("*.tfstudy"))
-    holder = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    # 3A.1: a second process really holds the OS writer lock (a JSON file alone does not)
+    holder, pid = hold_writer_in_subprocess(path)
     try:
-        (path / "writer.lock").write_text(json.dumps({"holder": "verify", "pid": holder.pid}),
-                                          "utf-8")
         status, body = call(svc, "reopen", {"study_key": view["study"]["study_key"]})
         assert status == 409 and body["error_code"] == "study_locked"
+        assert body["writer_pid"] == pid
     finally:
-        holder.kill()
-        holder.wait()
-    # a dead holder's lock is reclaimed
+        stop_holder(holder, pid)
+    # a dead holder's lock is released by the OS and can be claimed
     ok(call(svc, "reopen", {"study_key": view["study"]["study_key"]}))
 
 
