@@ -2,7 +2,7 @@
 
 3A adds one narrow exception to the Workbench's read-only operation. A **new** local study created by the browser editor can be defined, reviewed, saved and reopened. A separate offline command solves a selected saved revision once and reads the stored results back. Imported models and studies stay read-only (the existing **Inspect** route). The assistant can only *propose*.
 
-Decisions: AD-23 to AD-26 in [DECISIONS-2C.md](DECISIONS-2C.md). Browser job controls, mesh and contour display and assistant access to results are deferred to 3B.
+Decisions: AD-23 to AD-26 in [DECISIONS-2C.md](DECISIONS-2C.md), with the 3A.1 integrity rules in AD-27 to AD-30 and [the 3A.1 section](#3a1-trust-the-reviewed-plate) below. Browser job controls, mesh and contour display and assistant access to results are deferred to 3B.
 
 ## Launch (Windows, offline)
 
@@ -19,7 +19,7 @@ Open `http://127.0.0.1:8765/study.html`, or use **New study ↗** in the Workben
 1. **Studies → New study**, title *Plate exercise*. The header shows **Saved r0 · Blank study · Writable local study**. The viewport says the study is blank, and nothing is built.
 2. **Assistant** tab: paste the walkthrough request and press **Send**. The reply lists the proposed values, and a card reads *Proposal aprop-… · not applied*. **Original response (as received)** shows the reply including its intent marker.
 3. **Review proposal**. The viewport shows **Proposed model · not saved on base r0**: the actual built edges, 100 mm and 40 mm dimensions, the depth line, the material label and the edge labels (*Left · 400 K*, *Right · 300 K*, *Top/Bottom · Insulated*). Click an edge, in the viewport or in the Model explorer. The **Object inspector** shows its resolved curve, owner, length, x/y extent and heat-flow area (length × depth, for example 0.0004 m² on the left side), and the matching row in **Define** is highlighted. Every value is labelled *assistant proposal*.
-4. In **Define**, change Width to **120**. The review is marked out of date and **Apply and save** is disabled until the refreshed review arrives. The right edge then moves to x = 120 mm, and the field reads *owner correction (assistant proposed 100 mm)*.
+4. In **Define**, change Width to **120**. The review is marked out of date at once (*Previous review · out of date*) and **Apply and save** is disabled until the refreshed review arrives; a reply for the older draft is ignored even if it arrives before the next request. The right edge then moves to x = 120 mm, and the field reads *owner correction (assistant proposed 100 mm)*.
 5. **Agent Inspector** shows:
    - the study record: key, saved revision, open review and candidate hash;
    - the tool catalog and the server-enforced powers (`proposal_only`);
@@ -125,6 +125,7 @@ Records added: `ToolResult.proposal`, per-question `proposals` and `proposal_ids
 - `test_workbench_3a_numerical.py`: A5, two real jobs.
 - `test_workbench_3a_assistant.py`: assistant correction and owner edit, denials, the fixture matching direct entry.
 - `test_workbench_3a.mjs`: editor helpers.
+- 3A.1: `test_workbench_3a1_integrity.py` (C1–C4 service checks, two-process writer race, run identity fixtures), `test_workbench_3a1_assistant_scope.py` (C5 consent, scope, late reply; recording fake only) and `test_workbench_3a1.mjs` (draft tracker, Apply blockers, kelvin ordering).
 
 The browser pass used a scratch CDP driver against the launch above.
 
@@ -132,8 +133,38 @@ The browser pass used a scratch CDP driver against the launch above.
 
 - One rectangle, one material, fixed-temperature or insulated edges, planar steady conduction only.
 - Run state comes from the study record. In 3A the browser never starts or monitors a job.
-- One server process owns the writer lock. A tab that loses its lease must take over; a crashed server leaves a lock that the next open reclaims (dead process).
+- One process owns the writer lock (an operating-system lock, 3A.1). A tab that loses its lease must take over; a crashed owner's lock is released by the operating system.
 - The assistant receives no model values. A revision proposed by the assistant restates every field.
 - The writable-studies folder is listed by the server, so studies created elsewhere in that folder are ignored.
 - The verification command solves only the current saved revision. An older revision keeps its original run.
 - Real OpenRouter behavior with `propose_plate` is unverified (offline fixture and recording transports only).
+
+## 3A.1: trust the reviewed plate
+
+3A.1 closes the integrity gaps found in 3A by static review. Each was reproduced first on `4417199` (two processes both won the writer lock in 20 of 20 trials; a stale tab discarded the new tab's review; restored r3 showed **Solved** through r1's run; an r0 proposal was adopted at r1; a 100 mm reply released after an edit to 120 mm re-enabled Apply).
+
+| Requirement | Behavior now | Where |
+|---|---|---|
+| R1 fresh review | Every edit or context change (discard, adopt, save, close, reopen, takeover) advances a draft generation, so an older reply (success or error) is ignored. Each preview carries `draft_seq`; the server refuses an older sequence (`stale_draft`, nothing written). Apply is disabled while dirty, building, saving, invalid, superseded or reconciling, with the reason shown. Apply sends the displayed definition; the server refuses a mismatch (`candidate_mismatch`). Edits made during a save are kept as a new draft. | `study_model.createDraftTracker`, `applyBlockers`; `WritableStudyService.preview`, `_apply_checked` |
+| R2 one writer | `WriterLock`: an OS byte-range lock on `writer.lock` (msvcrt on Windows, flock elsewhere), exclusive across processes and handles and released by the OS when the owner dies. The editor and the verification command claim it **before** `open_study`, so a loser never reconnects jobs or writes. Every mutating route rechecks handle and lease inside the study's lock; a takeover between lookup and mutation is refused (`lease_superseded`). `read` and imports never claim it. | `record.WriterLock`; `_open_path`, `_held`; `workbench_verify.solve` |
+| R3 run ↔ revision | `JobQueue.submit(revision=…)` writes the revision into the first durable run record, before dispatch. One rule, `run_identity.classify_run`, is used by the editor (status, history, invalidation preview), `workbench_verify` (`read`, repeat and stale solve) and the read-only projection of editor studies: current only if revision, saved model hash and physical basis all match the current baseline; otherwise historical, `unbound` (no revision), `variant` or `conflict`. Lifecycle is separate; only a complete run with stored results solves a revision. | `run_identity.py`, `jobs.py`, `workbench_verify.py`, `workbench.py` |
+| R4 assistant scope | `/api/study/assistant` creates a server-held scope (study, saved revision, lease). It is checked at authorize, at admission and before every provider call, and expires on save, takeover or close. A remote destination requires an explicit owner decision on a disclosure (destination, model and profile, study key, saved revision, proposal-only powers, tool, data sent and not sent, cost); the offline fixture needs none. Adoption rechecks the proposal's revision and scope (`proposal_stale`, recorded as `refused_stale`). Expired conversations stay readable and exportable until **Start a fresh conversation**. | `assistant_source`, `scope_problem`, `adopt`; `LiveWorkbenchController.authorize`, `_engineering_problem_locked` |
+| R5 legible boundaries | Hot and cold come from the server's validated kelvin values (`temperature_K`), so 100 °C is hotter than 300 K; equal temperatures share a neutral style; missing values are *unresolved*; an outdated review is dimmed and labelled. Edge labels use two short lines with the full text, kelvin value and *hotter/colder* in a tooltip; a long material label is truncated with a tooltip. | `edgeTemperatureStyles`, `renderViewport` |
+
+Why physics is not enough: restoring k = 50 at r3 produced a saved model **byte-identical** to r1 (same content hash `af1d4313…` in the evidence run). Only the revision bound into r1's first run record keeps r3 unsolved.
+
+### What changed for the model (3A.1)
+
+- Requests: unchanged for walls and imports. The engineering header still names only the study key and saved revision; the scope ID, lease, handles, paths and title are never sent. A fresh conversation starts with no earlier history.
+- Instructions and tool: unchanged (`workbench-engineering-system/3a`, `propose_plate/1`).
+- Enforcement (new, server side, not model guidance): scope validity before every provider call; remote consent bound to study, revision, model and destination; stale proposals refused at adoption. A continuation after a scope expires is not sent.
+- Records: proposals carry `scope_id`; the export `authority.engineering_scope` shows the consent decision, destination, revision and `valid_now`; the decision `refused_stale` is valid in exports.
+
+### Verification commands (3A.1 behavior)
+
+- `solve` claims the writer first (a loser changes nothing), returns `already_solved` for a revision with a complete bound run, `in_progress` for a queued or running one, and refuses any revision that is not the current saved baseline. No authorization means no job.
+- `read` reports `binding` (current, historical, unbound, conflict, variant), `lifecycle`, `revision_bound` and the per-revision list, plus whether the current saved revision is solved.
+
+### Owner exercise
+
+The package's *Which plate did I solve?* walkthrough: save r1 from the reviewed fixture proposal, solve r1, save r2 with k = 25 and solve it, then restore k = 50 as r3. Expect **three saved revisions, two jobs**; r1 and r2 historical; r3 *Analyst-confirmed, unsolved*.
