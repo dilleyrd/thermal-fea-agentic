@@ -214,9 +214,18 @@ An independent review of `3bcf131` found three gaps. Each was reproduced on `3bc
 
 The original study is unchanged.
 
+### Second review (two focused checks)
+
+Both findings were reproduced on `1f40caa` first.
+
+| Finding | Behavior now | Where |
+|---|---|---|
+| **C4.** One altered byte inside the compressed `steps/fields/T` chunk left the header valid (run ID, status, convergence, shape, case). The native field read failed, yet the shared check said *verified*, the editor *Solved* and repeat `solve` `already_solved`. Only the `read` summary said not solved. | The header checks are preliminary. Before *verified*, `_read_required` decodes, through the normal results reader, the mesh, the final temperature row (finite and aligned) and the final heat flow of every named fixed-temperature condition. It does this once per result and case file identity; the outcome is cached, so a refresh does not read the field again. A decode failure gives *invalid* with the reason *the stored mesh, temperature field or reactions could not be decoded*. Binding and recorded completion are kept, repeat `solve` returns `evidence_invalid` with no job, and another intact current run stays eligible. After the original bytes are restored, the run is verified again. | `run_identity.check_evidence`, `_read_required` |
+| **C3.** After a lost Apply response, dismissing the notice removed **Check save status**. The form stayed locked and Apply stayed blocked, and the only recovery path was gone. | The recovery action belongs to the pending operation. While the outcome is unknown, **Check save status** stays in the editing notice of the define pane and in the review panel, independent of banners. It re-sends the identical operation. | `study.js` `saveStatusButton`, `renderDefine`, `renderReview` |
+
 ### Known limits (corrective pass)
 
-- The evidence check proves that a result is the right file and is complete, converged and aligned. It does not re-derive field values. `read` reports values; their engineering meaning is the owner's judgment.
+- The evidence check proves that a result is the right file, is complete and converged, and that its mesh, final temperature and named reactions can be read. It does not re-derive field values, and it reads only the final step of a transient run. `read` reports values; their engineering meaning is the owner's judgment.
 - A revision whose recorded run failed verification cannot be re-solved from the CLI. `solve` deliberately refuses (no silent repair). Save a new revision to solve again. A sanctioned re-run is a 3B decision.
 - The interlock pauses editing while an adoption or Discard is pending. Switching studies stays possible, and the late reply is ignored.
 - A Discard of an outdated review is refused when the server already holds a newer one; press Discard again on the current review.
