@@ -28,6 +28,9 @@ import {
   parseNumber,
   shortCondition,
   truncate,
+  createApplyTracker,
+  runStatusLabel,
+  unlistedRuns,
 } from "./study_model.js";
 
 const $ = (id) => document.getElementById(id);
@@ -37,12 +40,32 @@ const mm = (m) => (m == null ? "—" : `${+(m * 1000).toPrecision(6)} mm`);
 const S = {
   token: "", status: null, view: null, lease: null,
   form: blankDefinition(), dirty: false, stale: false, selected: null,
-  tab: "define", previewBusy: false, pendingApply: null, applying: false, notice: null,
+  tab: "define", previewBusy: false, applying: false, notice: null, op: null,
   chat: { handle: null, conv: null, items: [], busy: false, n: 0, revision: null, expired: null },
   inspector: { open: false, export: null, rid: null, records: {}, call: null },
 };
 const drafts = createDraftTracker();
+const applies = createApplyTracker(() => crypto.getRandomValues(new Uint32Array(3)).join("-"));
 let previewTimer = null;
+
+/**
+ * 3A.1 correction (C1/C3): a visible interlock. While an adoption or Discard is pending, or
+ * a save's outcome is unknown, the draft cannot be edited, so a late reply can never replace
+ * a newer edit and an uncertain save can never be mixed with one.
+ */
+const locked = () => !!S.op || applies.uncertain;
+function beginOp(kind, label, ticket) {
+  S.op = { kind, label, seq: ticket.seq };
+  render();
+}
+function endOp(ticket) {
+  if (S.op && S.op.seq === ticket.seq) S.op = null;
+}
+/** Leaving a study or lease: its pending interlock and any uncertain save no longer apply. */
+function leaveContext() {
+  S.op = null;
+  applies.settle();
+}
 
 /** An editing-context change: replies requested before it can no longer apply (3A.1 R1). */
 function newContext() {
@@ -134,8 +157,11 @@ async function openStudies() {
 async function createStudy() {
   const title = $("sx-new-title")?.value || "Plate exercise";
   newContext();
+  const t = drafts.ticket("study");
   const res = await api("/api/study/create", { title });
+  if (!drafts.latest(t)) return; // a newer study action superseded this reply
   if (!res.ok) return handleError(res, "New study");
+  leaveContext();
   $("sx-dialog").close();
   expireChat("another study was opened");
   applyView(res.data);
@@ -144,12 +170,17 @@ async function createStudy() {
 
 async function reopen(key, takeOver = false) {
   newContext();
+  let t = drafts.ticket("study");
   let res = await api("/api/study/reopen", { study_key: key, take_over: takeOver });
+  if (!drafts.latest(t)) return;
   if (res.status === 409 && res.data.error_code === "study_open_elsewhere") {
     if (!window.confirm(`${res.data.error}\n\nTake over editing in this tab?`)) return;
+    t = drafts.ticket("study");
     res = await api("/api/study/reopen", { study_key: key, take_over: true });
+    if (!drafts.latest(t)) return;
   }
   if (!res.ok) return handleError(res, "Reopen");
+  leaveContext();
   if ($("sx-dialog").open) $("sx-dialog").close();
   expireChat(takeOver ? "editing was taken over" : "the study was reopened");
   applyView(res.data);
@@ -164,8 +195,11 @@ async function closeStudy() {
   if (!S.view) return;
   const key = S.view.study.study_key;
   newContext();
+  const t = drafts.ticket("study");
   const res = await api("/api/study/close", auth());
+  if (!drafts.latest(t)) return;
   if (!res.ok) return handleError(res, "Close study");
+  leaveContext();
   S.view = null;
   S.lease = null;
   S.form = blankDefinition();
@@ -189,6 +223,8 @@ function markEdited() {
 async function preview(source) {
   if (!S.view) return;
   clearTimeout(previewTimer);
+  // the draft stays dirty; the review is rebuilt once the pending operation settles
+  if (locked() || S.applying) return;
   const ticket = drafts.ticket(ctxKey());
   S.previewBusy = true;
   renderReview();
@@ -208,32 +244,60 @@ async function preview(source) {
   render();
 }
 
+const currentBlockers = () => applyBlockers({ view: S.view, dirty: S.dirty, stale: S.stale, busy: S.previewBusy, applying: S.applying, uncertain: applies.uncertain, op: S.op?.label });
+
+/** A NEW Apply of the shown review (refused while an earlier save's outcome is unknown). */
 async function applySave() {
   const pv = S.view?.preview;
-  const retry = S.pendingApply && S.pendingApply.proposal_id === pv?.proposal_id && S.pendingApply.lost;
-  if (!pv || (!retry && applyBlockers({ view: S.view, dirty: S.dirty, stale: S.stale, busy: S.previewBusy, applying: S.applying }).length)) return;
-  const opId = S.pendingApply?.proposal_id === pv.proposal_id ? S.pendingApply.opId
-    : `op-${crypto.getRandomValues(new Uint32Array(3)).join("-")}`;
-  const definition = S.pendingApply?.proposal_id === pv.proposal_id ? S.pendingApply.definition : definitionForServer(S.form);
-  S.pendingApply = { opId, proposal_id: pv.proposal_id, definition, lost: false };
-  const genAtSave = drafts.gen;
+  if (!pv || currentBlockers().length) return;
+  const t = drafts.ticket(ctxKey());
+  const p = applies.begin({
+    proposalId: pv.proposal_id, definition: definitionForServer(S.form), gen: drafts.gen, seq: t.seq,
+    body: { ...auth(), expected_revision: pv.base_revision, candidate_hash: pv.candidate_hash },
+  });
+  if (!p) return;
+  p.ctx = ctxKey();
   S.applying = true;
   renderReview();
-  const res = await api("/api/study/apply", {
-    ...auth(), proposal_id: pv.proposal_id, expected_revision: pv.base_revision,
-    candidate_hash: pv.candidate_hash, definition, operation_id: opId,
-  });
+  const res = await api("/api/study/apply", p.body);
   S.applying = false;
+  settleApply(res, p);
+}
+
+/**
+ * "Check save status": re-send the uncertain operation exactly (same operation ID, review,
+ * definition and sequence). The ledger returns the recorded outcome, or this one reviewed
+ * save happens once. It is distinct from Apply and never carries a newer edit.
+ */
+async function saveStatus() {
+  const p = applies.pending;
+  const body = applies.retryBody();
+  if (!body || S.applying) return;
+  S.applying = true;
+  render();
+  const res = await api("/api/study/apply", body);
+  S.applying = false;
+  settleApply(res, p);
+}
+
+function settleApply(res, p) {
   if (res.status === 0) {
-    S.pendingApply.lost = true;
-    banner(`<b>No response from the server.</b> <button type="button" class="link" data-sx-act="apply">Retry the same Apply</button> (the server returns the recorded outcome instead of saving twice).`, "warn");
-    renderReview();
+    applies.lost();
+    clearTimeout(previewTimer);
+    banner(`<span data-testid="sx-save-uncertain"><b>No response from the server: the outcome of Apply and save is unknown.</b> Editing is paused. <b>Check save status</b> re-sends the same request (operation <span class="sx-mono">${esc(p.opId)}</span>, review <span class="sx-mono">${esc(p.proposalId)}</span>): the server returns the recorded save, or saves this reviewed model once. It never saves a newer edit.</span> <button type="button" class="link" data-sx-act="save-status" data-testid="sx-save-status">Check save status</button>`, "warn");
+    render();
     return;
   }
-  S.pendingApply = null;
-  if (!res.ok) return handleError(res, "Apply and save");
+  applies.settle();
+  const editedDuringSave = drafts.gen !== p.gen;
+  if (p.ctx !== ctxKey()) { render(); return; } // another study or lease is shown now
+  if (!res.ok) {
+    render();
+    handleError(res, "Apply and save");
+    if (editedDuringSave) markEdited(); // edits made during the save get a fresh review
+    return;
+  }
   S.lastApply = res.data;
-  const editedDuringSave = drafts.gen !== genAtSave;
   newContext();
   expireChat(`saved revision r${res.data.revision}`);
   applyView(res.data, { keepForm: editedDuringSave });
@@ -241,17 +305,40 @@ async function applySave() {
   if (editedDuringSave) markEdited();
 }
 
+/** Re-read the server's view (after a refused stale request); ordered like any reply. */
+async function refreshState() {
+  const t = drafts.ticket(ctxKey());
+  const res = await api("/api/study/state", auth());
+  if (!drafts.accept(t, ctxKey()) || !res.ok) return;
+  applyView(res.data);
+}
+
 async function discard() {
+  if (locked()) return;
   const pv = S.view?.preview;
   newContext();
-  const res = await api("/api/study/discard", { ...auth(), proposal_id: pv?.proposal_id });
-  if (!res.ok) return handleError(res, "Discard");
+  const t = drafts.ticket(ctxKey());
+  beginOp("discard", "Discarding the review", t);
+  const res = await api("/api/study/discard", { ...auth(), proposal_id: pv?.proposal_id, draft_seq: t.seq });
+  const mine = drafts.accept(t, ctxKey());
+  endOp(t);
+  if (!mine) { render(); return; } // a newer action or another study owns the screen now
+  if (!res.ok) {
+    if (["stale_discard", "stale_draft"].includes(res.data?.error_code)) {
+      banner("That review was already replaced; the current review was kept and nothing was changed.", "info");
+      return refreshState();
+    }
+    render();
+    return handleError(res, "Discard");
+  }
   applyView(res.data);
   banner(`Discarded the proposed model; showing saved revision r${esc(res.data.study.saved_revision)}. Nothing was saved.`);
 }
 
 async function reconcile() {
+  const t = drafts.ticket(ctxKey());
   const res = await api("/api/study/reconcile", auth());
+  if (!drafts.latest(t)) return;
   if (!res.ok) return handleError(res, "Reconcile");
   applyView(res.data);
   banner(`Reconciled with the study on disk: saved revision r${esc(res.data.study.saved_revision)}.`, "ok");
@@ -278,7 +365,7 @@ function confirmConsent(d) {
   return new Promise((resolve) => {
     $("sx-dialog-title").textContent = "Send to a remote assistant?";
     $("sx-dialog-body").innerHTML = `<div class="sx-dialog-sec" data-testid="sx-consent">
-      <p><b>Destination:</b> ${esc(d.destination)} · model <span class="sx-mono">${esc(d.model)}</span>${d.profile ? ` (profile ${esc(d.profile)})` : ""}</p>
+      <p><b>Destination:</b> ${esc(d.destination)} · model <span class="sx-mono">${esc(d.model)}</span>${d.profile ? ` · profile ${esc(d.profile)} (revision ${esc(d.profile_revision)}, activation ${esc(d.activation)})` : ""}</p>
       <p><b>Scope:</b> study <span class="sx-mono">${esc(d.study_key)}</span>, saved revision r${esc(d.saved_revision)} · powers: ${esc((d.powers || []).join(", "))} · tool: <span class="sx-mono">${esc((d.allowed_tools || []).join(", "))}</span></p>
       <p><b>Sent:</b> ${esc((d.sent || []).join("; "))}. These may contain engineering values.</p>
       <p><b>Never sent:</b> ${esc((d.not_sent || []).join(", "))}.</p>
@@ -294,23 +381,30 @@ function confirmConsent(d) {
   });
 }
 
-async function ensureConversation() {
-  if (S.chat.conv && S.chat.handle && !S.chat.expired) return true;
-  if (S.chat.expired) return false;
+async function ensureConversation(chat) {
+  if (chat.conv && chat.handle && !chat.expired) return true;
+  if (chat.expired) return false;
   const src = await api("/api/study/assistant", auth());
+  if (S.chat !== chat) return false;
   if (!src.ok) { handleError(src, "Assistant"); return false; }
   let conv = await api("/api/live/authorize", { snapshot_handle: src.data.snapshot_handle });
+  if (S.chat !== chat) return false;
   if (conv.status === 428 && conv.data.error_code === "engineering_consent_required") {
     const d = conv.data.disclosure;
     if (!(await confirmConsent(d))) { banner("Nothing was sent. The assistant needs your approval for this remote destination.", "info"); return false; }
+    if (S.chat !== chat) return false;
+    // 3A.1 correction (C5): echo exactly the fields the server binds consent to (profile and
+    // activation included); the server recomputes them and refuses any mismatch
+    const fields = d.consent_fields || ["study_key", "saved_revision", "model", "destination"];
     conv = await api("/api/live/authorize", { snapshot_handle: src.data.snapshot_handle, engineering_consent: {
-      acknowledged: true, study_key: d.study_key, saved_revision: d.saved_revision, model: d.model, destination: d.destination } });
+      acknowledged: true, ...Object.fromEntries(fields.map((k) => [k, d[k]])) } });
+    if (S.chat !== chat) return false;
   }
   if (!conv.ok) { handleError(conv, "Assistant"); return false; }
-  S.chat.handle = src.data.snapshot_handle;
-  S.chat.conv = conv.data.conversation_id;
-  S.chat.revision = src.data.saved_revision;
-  S.chat.scope = conv.data.engineering_scope || null;
+  chat.handle = src.data.snapshot_handle;
+  chat.conv = conv.data.conversation_id;
+  chat.revision = src.data.saved_revision;
+  chat.scope = conv.data.engineering_scope || null;
   return true;
 }
 
@@ -325,22 +419,26 @@ async function send() {
   const q = box?.value || "";
   if (!q.trim() || S.chat.busy || !S.view) return;
   if (S.chat.expired) { renderAssistant(); return; }
-  S.chat.busy = true;
-  S.chat.items.push({ role: "user", text: q });
+  // 3A.1 correction (C1/C3): this request belongs to THIS conversation object; a reply or
+  // error for it never enters a fresh conversation (it stays in the Inspector export)
+  const chat = S.chat;
+  chat.busy = true;
+  chat.items.push({ role: "user", text: q });
   box.value = "";
   renderAssistant();
-  if (!(await ensureConversation())) { S.chat.busy = false; renderAssistant(); return; }
-  S.chat.n += 1;
-  const rid = `q${S.chat.n}-${crypto.getRandomValues(new Uint32Array(1))[0].toString(36)}`;
-  const res = await api("/api/live/ask", { conversation_id: S.chat.conv, snapshot_handle: S.chat.handle, request_id: rid, question: q });
-  S.chat.busy = false;
+  if (!(await ensureConversation(chat))) { chat.busy = false; if (S.chat === chat) renderAssistant(); return; }
+  chat.n += 1;
+  const rid = `q${chat.n}-${crypto.getRandomValues(new Uint32Array(1))[0].toString(36)}`;
+  const res = await api("/api/live/ask", { conversation_id: chat.conv, snapshot_handle: chat.handle, request_id: rid, question: q });
+  chat.busy = false;
+  if (S.chat !== chat) return;
   if (!res.ok) {
-    S.chat.items.push({ role: "error", text: res.data.error || "The assistant request failed." });
-    if (["engineering_scope_expired", "engineering_consent_stale", "engineering_consent_required", "conversation_replaced"].includes(res.data.error_code)) {
-      S.chat.expired = { reason: res.data.error };
+    chat.items.push({ role: "error", text: res.data.error || "The assistant request failed." });
+    if (["engineering_scope_expired", "engineering_consent_stale", "engineering_consent_required", "engineering_consent_revoked", "conversation_replaced"].includes(res.data.error_code)) {
+      chat.expired = { reason: res.data.error };
     }
   } else {
-    S.chat.items.push({
+    chat.items.push({
       role: "assistant", rid, text: res.data.text || "", status: res.data.status,
       original: res.data.original_response?.original?.text ?? null,
       proposals: res.data.proposals || [], attempts: (res.data.activity || []).filter((a) => a.kind === "tool"),
@@ -352,9 +450,19 @@ async function send() {
 }
 
 async function adopt(apid) {
+  if (locked()) return;
   newContext();
-  const res = await api("/api/study/adopt", { ...auth(), conversation_id: S.chat.conv, proposal_id: apid });
-  if (!res.ok) return handleError(res, "Review proposal");
+  const t = drafts.ticket(ctxKey());
+  beginOp("adopt", "Loading the assistant proposal into the review", t);
+  const res = await api("/api/study/adopt", { ...auth(), conversation_id: S.chat.conv, proposal_id: apid, draft_seq: t.seq });
+  const mine = drafts.accept(t, ctxKey());
+  endOp(t);
+  if (!mine) { render(); return; }
+  if (!res.ok) {
+    render();
+    if (res.data?.error_code === "stale_draft") return banner("A newer edit already reached the server; the proposal was not loaded.", "info");
+    return handleError(res, "Review proposal");
+  }
   applyView(res.data);
   banner(`Loaded assistant proposal <span class="sx-mono">${esc(apid)}</span> into the review. Check the highlighted edges and values; change anything before deciding.`);
 }
@@ -548,12 +656,20 @@ function renderHistory() {
   const el = $("sx-history");
   if (!v || !v.revisions.length) { el.innerHTML = ""; return; }
   const runs = v.runs || [];
+  // 3A.1 C4: binding, lifecycle and evidence are shown separately; nothing is hidden
+  const runHtml = (x) => {
+    const l = runStatusLabel(x);
+    return `<span class="sx-run" data-testid="sx-run-${esc(x.run_id)}"><span class="sx-mono">${esc(x.run_id)}</span>${x.mesh ? ` (${esc(x.mesh.nodes)} nodes)` : ""} · <span class="sx-tag ${l.tone}">${esc(l.text)}</span>${l.problems.length ? ` <small class="sx-issue">${esc(l.problems.join("; "))}</small>` : ""}</span>`;
+  };
+  const listed = new Set(unlistedRuns(runs, v.revisions).map((x) => x.run_id));
   const rows = v.revisions.map((r) => {
-    const rr = runs.filter((x) => x.revision === r.revision);
-    const runTxt = rr.length ? rr.map((x) => `<span class="sx-mono">${esc(x.run_id)}</span> ${esc(x.state)}${x.mesh ? ` (${esc(x.mesh.nodes)} nodes)` : ""} · <span class="sx-tag ${x.current ? "saved" : "hist"}">${x.current ? "current" : "historical"}</span>`).join("; ") : '<span class="sub">unsolved</span>';
+    const rr = runs.filter((x) => x.revision === r.revision && !listed.has(x.run_id));
+    const runTxt = rr.length ? rr.map(runHtml).join("; ") : '<span class="sub">no run · unsolved</span>';
     return `<tr><td>r${esc(r.revision)}</td><td class="sx-mono">${esc(r.proposal_id)}</td><td>${esc(r.journal_seq)}</td><td>${runTxt}</td></tr>`;
   }).join("");
-  el.innerHTML = `<table class="sx-table" data-testid="sx-revisions"><thead><tr><th>Revision</th><th>Reviewed proposal</th><th>Journal</th><th>Solutions (verification command)</th></tr></thead><tbody>${rows}</tbody></table>`;
+  const other = runs.filter((x) => listed.has(x.run_id));
+  const otherRow = other.length ? `<tr data-testid="sx-other-runs"><td>—</td><td colspan="2">Not bound to a saved baseline revision</td><td>${other.map((x) => `${x.revision != null ? `names r${esc(x.revision)}: ` : ""}${runHtml(x)}`).join("; ")}</td></tr>` : "";
+  el.innerHTML = `<table class="sx-table" data-testid="sx-revisions"><thead><tr><th>Revision</th><th>Reviewed proposal</th><th>Journal</th><th>Runs (verification command)</th></tr></thead><tbody>${rows}${otherRow}</tbody></table>`;
 }
 
 function field(label, key, q, units, fieldIssues, origin, extra = "") {
@@ -593,7 +709,9 @@ function renderDefine() {
       ${iss.map((i) => `<small class="sx-issue">${esc(i.message)}</small>`).join("")}</div>`;
   }).join("");
   const general = [...(issues.edges || []), ...(issues.general || []), ...(issues.definition || [])];
-  el.innerHTML = `<div class="sx-card"><div class="sx-caps">Plate · planar steady conduction</div>
+  const lock = S.op ? `${S.op.label}: editing is paused until the server answers.`
+    : applies.uncertain ? "The outcome of Apply and save is unknown: editing is paused until Check save status settles it." : "";
+  el.innerHTML = `${lock ? `<p class="sx-op" role="status" data-testid="sx-op-pending">${esc(lock)}</p>` : ""}<fieldset class="sx-fs"${lock ? " disabled" : ""}><div class="sx-card"><div class="sx-caps">Plate · planar steady conduction</div>
     <p class="sub">One rectangle at (0, 0), no internal generation, no other heat exchange. Enter every value with its unit; ThermalFEA converts to SI and never assumes a missing value.</p>
     <div class="sx-grid2">${field("Width", "width", f.width, UNITS.length, issues, org.width)}${field("Height", "height", f.height, UNITS.length, issues, org.height)}</div>
     ${field("Out-of-plane depth (required)", "depth", f.depth, UNITS.length, issues, org.depth)}
@@ -605,7 +723,7 @@ function renderDefine() {
     <div class="sx-caps">Edges (each needs one condition)</div>${edgeRows}
     ${general.map((i) => `<small class="sx-issue">${esc(i.message)}</small>`).join("")}
     ${field("Mesh target size (linear triangles)", "mesh_size", f.mesh_size, UNITS.length, issues, org.mesh_size)}
-    <div class="row sx-actions"><button type="button" class="p" data-sx-act="preview" data-testid="sx-preview">Preview proposed model</button></div></div>`;
+    <div class="row sx-actions"><button type="button" class="p" data-sx-act="preview" data-testid="sx-preview">Preview proposed model</button></div></div></fieldset>`;
 }
 
 function renderAssistant() {
@@ -626,9 +744,10 @@ function renderAssistant() {
   const scope = S.chat.scope;
   const scopeLine = S.chat.conv
     ? `<p class="sub" data-testid="sx-chat-scope">Context: study <span class="sx-mono">${esc(S.view?.study?.study_key || "")}</span>, saved r${esc(S.chat.revision)} · ${esc(scope?.destination || "")} · proposal-only · ${S.chat.expired ? "<b>expired</b>" : "expires on save, takeover or close"}</p>` : "";
-  const expiredBox = S.chat.expired ? `<div class="sx-banner warn" data-testid="sx-chat-expired"><span class="grow">The assistant context expired (${esc(S.chat.expired.reason)}). Earlier messages stay readable; proposals from it can no longer be reviewed. Export them first if you need them.</span>
-      <button type="button" class="link" data-sx-act="export-json">Download evidence (JSON)</button>
-      <button type="button" class="p" data-sx-act="fresh-chat" data-testid="sx-fresh-chat">Start a fresh conversation</button></div>` : "";
+  // 3A.1 correction: the explanation gets the full row; the actions wrap underneath it
+  const expiredBox = S.chat.expired ? `<div class="sx-banner warn stack" data-testid="sx-chat-expired"><span class="sx-banner-msg">The assistant context expired (${esc(S.chat.expired.reason)}). Earlier messages stay readable; proposals from it can no longer be reviewed. Export them first if you need them.</span>
+      <span class="sx-banner-actions"><button type="button" class="link" data-sx-act="export-json">Download evidence (JSON)</button>
+      <button type="button" class="p" data-sx-act="fresh-chat" data-testid="sx-fresh-chat">Start a fresh conversation</button></span></div>` : "";
   el.innerHTML = `<div class="sx-card"><div class="sx-caps">Assistant · ${esc(path?.label || "unavailable")}</div>${scopeLine}${expiredBox}
     <p class="sub">Proposal-only: the assistant can propose a plate with <span class="sx-mono">propose_plate</span>. It cannot apply, save, approve or solve, and it receives no model values.${path?.key === "offline_fixture" ? " This server uses the offline scripted fixture: it supplies one scripted tool call; ThermalFEA validates it." : ""}</p>
     <div class="sx-chat" data-testid="sx-chat">${items || '<p class="sub">No messages yet.</p>'}</div>
@@ -648,9 +767,8 @@ function renderReview() {
       ${iss.length ? `<ul class="sx-issues" data-testid="sx-review-issues">${iss.map((i) => `<li class="${esc(i.severity)}">${esc(i.field ? `${i.field}: ` : "")}${esc(i.message)}</li>`).join("")}</ul>` : ""}</div>`;
     return;
   }
-  const blockers = applyBlockers({ view: v, dirty: S.dirty, stale: S.stale, busy: S.previewBusy, applying: S.applying });
-  const lostRetry = S.pendingApply?.lost && S.pendingApply.proposal_id === pv.proposal_id;
-  const blocking = blockers.length > 0 && !lostRetry;
+  const blockers = currentBlockers();
+  const blocking = blockers.length > 0;
   const changes = (pv.changes || []).map((c) => `<li>${esc(c)}</li>`).join("") || "<li>No change</li>";
   const issues = (pv.issues || []).map((i) => `<li class="${esc(i.severity)}">${esc(i.field ? `${i.field}: ` : "")}${esc(i.message)}</li>`).join("");
   const edges = (pv.edges || []).map((e) => `<li data-sx-sel="edge:${e.edge}" class="${e.ok ? "" : "error"}">${esc(e.label)}: ${esc(e.condition)} → ${e.members} curve, ${mm(e.length_m)}, area ${e.physical_area_m2 != null ? +e.physical_area_m2.toPrecision(4) : "—"} m²${e.ok ? "" : " — not as intended"}</li>`).join("");
@@ -671,7 +789,7 @@ function renderReview() {
     <details><summary>Assumptions and steady-only placeholders</summary><ul>${assumptions}</ul></details>
     ${(pv.invalidates || []).length ? `<p class="sub">Saving makes ${esc(pv.invalidates.map((r) => r.run_id).join(", "))} historical (kept).</p>` : ""}
     <div class="row sx-actions">
-      <button type="button" data-sx-act="discard" data-testid="sx-discard">Discard</button>
+      <button type="button" data-sx-act="discard" data-testid="sx-discard"${locked() ? " disabled" : ""}>Discard</button>
       <button type="button" class="p" data-sx-act="apply" data-testid="sx-apply" ${blocking ? "disabled" : ""} title="Approve exactly this reviewed model and save one revision (no analysis is started)">Apply and save</button>
     </div></div>`;
 }
@@ -759,6 +877,7 @@ function wire() {
       const a = act.dataset.sxAct;
       ({
         create: createStudy, apply: applySave, discard, preview: () => preview(), send, reconcile,
+        "save-status": saveStatus,
         dismiss: () => banner(null),
         reopen: () => reopen(act.dataset.key, act.textContent.trim() === "Take over"),
         "take-over": () => reopen(S.view?.study?.study_key, true),
@@ -788,6 +907,7 @@ function wire() {
   });
   document.body.addEventListener("input", (ev) => {
     const t = ev.target;
+    if (locked() && t.closest("#sx-define")) return; // interlock: no edit reaches the draft
     if (t.dataset.sxIn) { setQty(t.dataset.sxIn, { value: parseNumber(t.value) }); markEdited(); }
     else if (t.dataset.sxMatname !== undefined) { S.form.material.name = t.value; markEdited(); }
     else if (t.dataset.sxTemp) {
@@ -798,6 +918,7 @@ function wire() {
   });
   document.body.addEventListener("change", (ev) => {
     const t = ev.target;
+    if (locked() && t.closest("#sx-define")) return;
     if (t.dataset.sxUnit) { setQty(t.dataset.sxUnit, { unit: t.value }); markEdited(); }
     else if (t.dataset.sxKind) {
       const e = S.form.edges.find((x) => x.edge === t.dataset.sxKind);

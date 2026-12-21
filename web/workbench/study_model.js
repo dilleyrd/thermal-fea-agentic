@@ -147,15 +147,46 @@ export function createReplyGuard() {
  * requested for an older draft is ignored even if no newer request has been sent yet
  * (inside the debounce interval). ``seq`` is sent as ``draft_seq`` so the server also
  * refuses an older request that arrives after a newer one.
+ *
+ * 3A.1 correction (C1/C3): EVERY request whose reply changes the shown study, draft or
+ * review takes a ticket (preview, adoption, Discard, Apply, reopen, create, close), so one
+ * sequence orders them all: ``accept`` (same draft generation and context, newest ticket)
+ * for draft operations, ``latest`` (newest ticket, any context) for study switches.
  */
 export function createDraftTracker() {
   let gen = 0;
   let seq = 0;
   return {
     get gen() { return gen; },
+    get seq() { return seq; },
     edit() { gen += 1; return gen; },
     ticket(context) { seq += 1; return { gen, seq, context }; },
     accept(ticket, context) { return ticket.gen === gen && ticket.seq === seq && ticket.context === context; },
+    latest(ticket) { return ticket.seq === seq; },
+  };
+}
+
+/**
+ * 3A.1 correction (C3): the outcome of an Apply whose response was lost is unknown. The
+ * draft stays locked until a status check (the SAME operation, identifier and payload) settles
+ * it; it is never silently replaced by a newer edit, approved again or rebased.
+ */
+export function createApplyTracker(randomId) {
+  let pending = null;
+  return {
+    get pending() { return pending; },
+    get uncertain() { return !!pending?.lost; },
+    /** A new Apply of the reviewed proposal (refused while an earlier outcome is unknown). */
+    begin({ proposalId, definition, body, gen, seq }) {
+      if (pending?.lost) return null;
+      pending = { opId: `op-${randomId()}`, proposalId, definition, gen, seq, lost: false };
+      pending.body = { ...body, proposal_id: proposalId, definition, operation_id: pending.opId, draft_seq: seq };
+      return pending;
+    },
+    /** The exact original request, for "Check save status" (never a new Apply). */
+    retryBody() { return pending?.lost ? pending.body : null; },
+    lost() { if (pending) pending.lost = true; },
+    settle() { const p = pending; pending = null; return p; },
   };
 }
 
@@ -163,10 +194,12 @@ export function createDraftTracker() {
  * Why Apply is unavailable (empty list: the shown review may be applied). The review must
  * be current, valid and exactly the displayed draft, with nothing pending.
  */
-export function applyBlockers({ view, dirty, stale, busy, applying }) {
+export function applyBlockers({ view, dirty, stale, busy, applying, uncertain = false, op = null }) {
   const out = [];
   const pv = view?.preview;
   if (!view) return ["No study is open."];
+  if (uncertain) out.push("The outcome of the last save is unknown; use Check save status first.");
+  if (op) out.push(`Waiting for the server (${op}).`);
   if (view.study?.needs_reconcile) out.push("Reconcile the study with the saved file first.");
   if (!pv) out.push("Preview the draft to build a review.");
   if (dirty || stale) out.push("The draft changed after this review; a fresh review is being built.");
@@ -239,7 +272,42 @@ export function modelStateLabel(state) {
     saved_draft: "Saved draft (not confirmed)",
     analyst_confirmed: "Analyst-confirmed, unsolved",
     solved: "Solved revision",
+    evidence_invalid: "Result evidence failed · not solved",
   }[state] || String(state || "");
+}
+
+const BINDING_TEXT = {
+  current: "current revision", historical: "historical", conflict: "identity conflict",
+  unbound: "unbound (no revision recorded)", variant: "variant (not the baseline)",
+};
+const EVIDENCE_TEXT = {
+  verified: "verified results", invalid: "results failed verification",
+  unavailable: "results unavailable", pending: "verification pending",
+  not_applicable: "",
+};
+
+/**
+ * 3A.1 C4: one run's history label. Binding, lifecycle and evidence stay distinct; only a
+ * current run with verified results is "solves this revision". ``tone`` picks the style.
+ */
+export function runStatusLabel(run) {
+  const binding = BINDING_TEXT[run?.binding] || String(run?.binding || "unknown");
+  const life = String(run?.lifecycle || run?.state || "unknown");
+  const ev = EVIDENCE_TEXT[run?.evidence] ?? String(run?.evidence || "");
+  const solves = run?.binding === "current" && run?.evidence === "verified" && life === "complete";
+  const bad = ["conflict", "unbound"].includes(run?.binding) || ["invalid", "unavailable"].includes(run?.evidence);
+  return {
+    text: [binding, life, ev].filter(Boolean).join(" · ") + (solves ? " · solves this revision" : ""),
+    tone: bad ? "bad" : solves ? "saved" : "hist",
+    problems: run?.evidence_problems || [],
+  };
+}
+
+/** Runs not listed under a saved baseline revision (unbound, conflicting or variant). */
+export function unlistedRuns(runs, revisions) {
+  const revs = new Set((revisions || []).map((r) => r.revision));
+  return (runs || []).filter((x) => x.binding === "unbound" || x.binding === "conflict"
+    || x.binding === "variant" || !revs.has(x.revision));
 }
 
 /** Whether the server's error means another tab now owns editing. */

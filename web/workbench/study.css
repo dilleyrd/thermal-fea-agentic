@@ -89,6 +89,8 @@ body.sx { --sx-l: 270px; --sx-r: 420px; }
 .sx .sx-tag.saved { background: #e6eef5; color: #213f57; }
 .sx .sx-tag.stale { background: #fff1cf; color: #6a4a00; }
 .sx .sx-tag.hist { background: #f1ecf7; color: #4f2f72; }
+.sx .sx-tag.bad { background: #fde7e3; color: #8a2414; }
+.sx .sx-run { display: inline; }
 .sx .sx-history { max-height: 28%; overflow: auto; padding: 0 8px 8px; }
 .sx .sx-table { width: 100%; border-collapse: collapse; font-size: 12px; }
 .sx .sx-table th, .sx .sx-table td { text-align: left; padding: 4px 6px; border-bottom: 1px solid var(--line); vertical-align: top; }
@@ -154,3 +156,11 @@ body.sx { --sx-l: 270px; --sx-r: 420px; }
   .sx main#sx-ws { grid-template-columns: 1fr; overflow: auto; }
   .sx #sx-left, .sx #sx-center, .sx #sx-right { min-height: 420px; }
 }
+
+/* 3A.1 correction: a visible interlock while an operation's outcome is pending */
+.sx .sx-fs { border: 0; margin: 0; padding: 0; min-width: 0; }
+.sx .sx-fs[disabled] { opacity: 0.6; }
+.sx .sx-op { margin: 8px 12px; padding: 6px 10px; border-left: 3px solid #b7791f; background: #fff7e6; color: #5c3d00; font-size: 13px; }
+.sx .sx-banner.stack { flex-wrap: wrap; align-items: flex-start; row-gap: 8px; }
+.sx .sx-banner.stack .sx-banner-msg { flex: 1 1 100%; min-width: 0; }
+.sx .sx-banner.stack .sx-banner-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; width: 100%; }
