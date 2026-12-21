@@ -484,6 +484,8 @@ class LiveWorkbenchController:
         #: 2C.2A.1: optional extra check before every outbound call for an imported source
         #: (an Investigation worker stops when the reviewed load changed). None for manual.
         self._source_guard = source_guard
+        #: 3A.1: ``identity -> (code, message) | None`` from the writable study service
+        self._engineering_guard: Callable[[dict[str, Any]], tuple[str, str] | None] | None = None
         self._dispatch_label = dispatch_label
         self._config = config
         self._cache = snapshot_cache
@@ -1234,6 +1236,69 @@ class LiveWorkbenchController:
     # ------------------------------------------------------------------
 
     # ------------------------------------------------------------------ 3A proposals
+    def set_engineering_guard(
+            self, guard: Callable[[dict[str, Any]], tuple[str, str] | None] | None) -> None:
+        """Install the writable study service's scope check (3A.1, R4)."""
+        self._engineering_guard = guard
+
+    def _engineering_disclosure(self, source: SourceContext,
+                                prof: dict[str, Any] | None) -> dict[str, Any]:
+        """What an engineering conversation would send, to whom (shown before consent)."""
+        ident = source.identity or {}
+        settings = (prof or {}).get("settings") or {}
+        return {
+            "destination": ("offline scripted fixture (local, nothing leaves this computer)"
+                            if self._config.is_fixture else "OpenRouter (remote provider)"),
+            "remote": not self._config.is_fixture,
+            "model": settings.get("model"),
+            "profile": (prof or {}).get("name") or (prof or {}).get("profile_id"),
+            "study_key": ident.get("study_key"),
+            "saved_revision": ident.get("revision"),
+            "powers": ["proposal_only"],
+            "allowed_tools": sorted(source.catalog.names),
+            "sent": [
+                "your typed request text",
+                "earlier questions and replies of this conversation (history)",
+                "propose_plate tool arguments and ThermalFEA's validation results",
+                "a header naming the study key and saved revision",
+            ],
+            "may_contain_engineering_values": True,
+            "not_sent": ["the saved model or geometry", "the study title", "file paths",
+                         "credentials", "editing lease or handles"],
+            "cost": ("Each question can make several provider calls, billed to the configured "
+                     "account." if not self._config.is_fixture else "No provider cost."),
+            "expires": "on save, takeover, close, revoke or a model change",
+        }
+
+    @staticmethod
+    def _consent_matches(consent: Any, disclosure: dict[str, Any]) -> bool:
+        return (isinstance(consent, dict) and consent.get("acknowledged") is True
+                and all(consent.get(k) == disclosure[k]
+                        for k in ("study_key", "saved_revision", "model", "destination")))
+
+    def _engineering_problem_locked(self, conv: ConversationState | None,
+                                    source: SourceContext) -> tuple[str, str] | None:
+        """Scope and consent check for a proposal-only source (caller holds the lock)."""
+        if conv is not None and self._conv is not conv:
+            return ("conversation_replaced",
+                    "This assistant conversation is no longer active.")
+        if self._engineering_guard is not None:
+            problem = self._engineering_guard(source.identity or {})
+            if problem is not None:
+                return problem
+        if not self._config.is_fixture:
+            consent = conv.engineering_consent if conv is not None else None
+            if not consent:
+                return ("engineering_consent_required",
+                        "Sending to the remote provider needs your consent first.")
+            prof = self._active_profile or (conv.active_profile if conv else None)
+            model = ((prof or {}).get("settings") or {}).get("model")
+            if model != consent.get("model"):
+                return ("engineering_consent_stale",
+                        "The model profile changed after you approved sending; approve again "
+                        "in a fresh conversation.")
+        return None
+
     def engineering_handle(self, identity: dict[str, Any]) -> str:
         """Register a proposal-only source for one writable study; return its handle."""
         from .workbench_engineering import make_engineering_source
@@ -1352,7 +1417,8 @@ class LiveWorkbenchController:
     # Authorization, Revocation, Stop & Live Event Polling
     # ------------------------------------------------------------------
 
-    def authorize(self, snapshot_handle: str) -> tuple[int, dict[str, Any]]:
+    def authorize(self, snapshot_handle: str,
+                  consent: dict[str, Any] | None = None) -> tuple[int, dict[str, Any]]:
         """Record explicit remote-data consent and start a fresh live conversation (AD-01, C01).
 
         Per AD-01, does NOT probe ``GET /api/v1/key`` or enforce local USD caps as a
@@ -1404,6 +1470,32 @@ class LiveWorkbenchController:
                 ),
             }
 
+        eng_consent: dict[str, Any] | None = None
+        if source.kind == "engineering":
+            # 3A.1 R4: the scope must be current; a remote destination needs the owner's
+            # affirmative decision on exactly this disclosure (the fixture stays local).
+            with self._lock:
+                problem = self._engineering_problem_locked(None, source) if (
+                    self._config.is_fixture) else (
+                    self._engineering_guard(source.identity or {})
+                    if self._engineering_guard is not None else None)
+            if problem is not None:
+                return 409, {"error_code": problem[0], "error": problem[1]}
+            disclosure = self._engineering_disclosure(source, active_prof)
+            if not self._config.is_fixture and not self._consent_matches(consent, disclosure):
+                return 428, {
+                    "error_code": "engineering_consent_required",
+                    "error": ("Review what would be sent to the remote provider and approve it "
+                              "to start a conversation. Nothing was sent."),
+                    "disclosure": disclosure,
+                }
+            eng_consent = {**{k: disclosure[k] for k in (
+                "destination", "remote", "model", "profile", "study_key", "saved_revision",
+                "powers", "allowed_tools", "sent", "not_sent", "expires")},
+                "approved_at_utc": utc_now_iso(),
+                "decision": "not_required_offline_fixture" if self._config.is_fixture
+                else "owner_approved"}
+
         conv_id = f"conv-{secrets.token_urlsafe(12)}"
         consent_utc = utc_now_iso()
         model_id = active_prof["settings"]["model"]
@@ -1419,10 +1511,12 @@ class LiveWorkbenchController:
                 active_profile=copy.deepcopy(active_prof),
                 source_context=source,
             )
+            conv.engineering_consent = eng_consent
             conv.record_used_profile(active_prof)
             self._conv = conv
             return 200, {
                 "authorized": True,
+                **({"engineering_scope": copy.deepcopy(eng_consent)} if eng_consent else {}),
                 "conversation_id": conv_id,
                 "snapshot_handle": entry.handle,
                 "sample_key": entry.sample_key,
@@ -2013,7 +2107,12 @@ class LiveWorkbenchController:
     def _sharing_problem_locked(
         self, conv: ConversationState | None, source: SourceContext, model_id: str
     ) -> tuple[str, str] | None:
-        """Grant check before every outbound call for an imported source (caller holds lock)."""
+        """Grant check before every outbound call for an imported source (caller holds lock).
+
+        3A.1: an engineering source is checked here too (scope and remote consent).
+        """
+        if source.kind == "engineering":
+            return self._engineering_problem_locked(conv, source)
         if source.kind != "import":
             return None
         if conv is None or self._conv is not conv:
@@ -2628,6 +2727,11 @@ class LiveWorkbenchController:
                     }
                 ),
                 "consent_timestamp_utc": consent_utc,
+                **({"engineering_scope": {
+                    **copy.deepcopy(conv.engineering_consent),
+                    "valid_now": self._engineering_problem_locked(conv, src_ctx) is None,
+                    "enforced_by": "server (study scope, lease and revision; remote consent)",
+                }} if src_ctx.kind == "engineering" and conv.engineering_consent else {}),
                 "validation_decisions": [
                     {
                         "question_id": q["question_id"],

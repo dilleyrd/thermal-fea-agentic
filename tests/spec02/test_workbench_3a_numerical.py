@@ -10,6 +10,7 @@ Q = k A dT / L with A = 0.040 x 0.010 m^2, so +/-20 W at k = 50 and +/-10 W at k
 from __future__ import annotations
 
 import copy
+import json
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +18,7 @@ import pytest
 from test_workbench_3a_study import PLATE, call, do_apply, make_service, ok
 
 from thermalfea.study import workbench_verify as wv
+from thermalfea.study.jobs import JobQueue
 from thermalfea.study.record import StudyRecord
 
 
@@ -44,7 +46,19 @@ def _check(run: dict[str, Any], k: float) -> None:
                for r in run["reactions"])
 
 
-def test_a5_two_real_jobs_and_readback_without_solving(tmp_path: Path) -> None:
+def test_a5_two_real_jobs_and_readback_without_solving(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # 3A.1 R3: capture the DURABLE run record (study.json on disk) at dispatch time
+    seen_at_dispatch: list[dict[str, Any]] = []
+    orig_dispatch = JobQueue._dispatch
+
+    def spy(self: JobQueue) -> None:
+        on_disk = json.loads((self.record.root / "study.json").read_text("utf-8"))
+        seen_at_dispatch.extend(copy.deepcopy(r) for r in on_disk["runs"].values()
+                                if r["state"] == "queued")
+        orig_dispatch(self)
+
+    monkeypatch.setattr(JobQueue, "_dispatch", spy)
     svc = make_service(tmp_path / "studies")
     view = ok(call(svc, "create", {"title": "Plate exercise"}))
     key = view["study"]["study_key"]
@@ -97,3 +111,36 @@ def test_a5_two_real_jobs_and_readback_without_solving(tmp_path: Path) -> None:
     assert data["status"] == "confirmed"
     auths = [h for h in data["history"] if h["kind"] == "workbench_verify_authorized"]
     assert [a["revision"] for a in auths] == [1, 2] and all(a["channel"] == "cli" for a in auths)
+    # the first durable record of each job already named its revision before dispatch
+    assert [(r["run_id"], r["revision"]) for r in seen_at_dispatch] == [
+        (r1["run_id"], 1), (r2["run_id"], 2)]
+    # 3A.1: restore k = 50 at r3. Physics equal r1's, but r3 was never authorized or solved.
+    view = ok(call(svc, "reopen", {"study_key": key}))
+    auth = {"study_handle": view["study"]["handle"], "lease": view["lease"]}
+    restored = copy.deepcopy(view["saved"]["definition"])
+    restored["material"]["k"] = {"value": 50, "unit": "W/(m K)"}
+    pv = ok(call(svc, "preview", {**auth, "definition": restored}))["preview"]
+    assert [i["run_id"] for i in pv["invalidates"]] == [r2["run_id"]]
+    r3v = ok(do_apply(svc, auth, pv, "op-a5-r3-apply", rev=2))
+    assert r3v["study"]["saved_revision"] == 3
+    assert r3v["study"]["physical"] == data["runs"][r1["run_id"]]["basis_physical"]
+    assert r3v["study"]["model_state"] == "analyst_confirmed"  # not "solved"
+    assert {r["run_id"]: r["binding"] for r in r3v["runs"]} == {
+        r1["run_id"]: "historical", r2["run_id"]: "historical"}
+    ok(call(svc, "close", auth))
+    reopened = ok(call(svc, "reopen", {"study_key": key}))
+    assert reopened["study"]["model_state"] == "analyst_confirmed"
+    assert [r["revision"] for r in reopened["revisions"]] == [1, 2, 3]
+    assert reopened["revisions"][2]["runs"] == []
+    ok(call(svc, "close", {"study_handle": reopened["study"]["handle"],
+                           "lease": reopened["lease"]}))
+    r3_read = wv.read(path)
+    assert r3_read["saved_revision"] == 3 and r3_read["saved_revision_solved"] is False
+    assert {r["revision"]: r["binding"] for r in r3_read["runs"]} == {1: "historical",
+                                                                      2: "historical"}
+    assert r3_read["jobs_before"] == r3_read["jobs_after"] == 2
+    # repeat authorization of a completed revision returns its run; no new job
+    assert wv.solve(path, 1, authorize=True)["run_id"] == r1["run_id"]
+    assert wv.solve(path, 2, authorize=True)["run_id"] == r2["run_id"]
+    assert wv.solve(path, 3, authorize=False)["status"] == "not_authorized"
+    assert len(StudyRecord.open(path).data["runs"]) == 2

@@ -122,7 +122,7 @@ def _execute(ctx: Any, args: Any, _next_id: Callable[[], str]) -> ToolResult:
     proposal = {"tool": "propose_plate", "tool_version": TOOL_VERSION,
                 "definition": copy.deepcopy(norm["entered"]), "normalized_si": summary,
                 "study_key": ident.get("study_key"), "study_revision": ident.get("revision"),
-                "decisions": []}
+                "scope_id": ident.get("scope_id"), "decisions": []}
     return ToolResult(ok=True, payload=payload, summary="Plate proposal recorded for review",
                       proposal=proposal)
 
@@ -192,4 +192,5 @@ def make_engineering_source(identity: dict[str, Any]) -> Any:
         sample_key="", revision=rev, header=lambda: header,
         summarize_reference=lambda _oid: None,
         reference_source_identity=f"engineering:{key}",
-        identity={"study_key": key, "revision": rev})
+        # scope_id (3A.1) stays server-side: it is not in the header, snapshot or messages
+        identity={"study_key": key, "revision": rev, "scope_id": identity.get("scope_id")})

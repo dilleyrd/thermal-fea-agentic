@@ -91,8 +91,22 @@ def open_assistant(c: Client) -> tuple[dict[str, str], str, str]:
     auth = {"study_handle": view["study"]["handle"], "lease": view["lease"]}
     src = c.ok("/api/study/assistant", auth)
     assert src["mode"] == "proposal_only" and src["saved_revision"] == 0
-    conv = c.ok("/api/live/authorize", {"snapshot_handle": src["snapshot_handle"]})
+    conv = authorize(c, src["snapshot_handle"])
     return auth, src["snapshot_handle"], conv["conversation_id"]
+
+
+def authorize(c: Client, handle: str) -> dict[str, Any]:
+    """Authorize; a remote destination first returns its disclosure (3A.1) for consent."""
+    status, out = c.post("/api/live/authorize", {"snapshot_handle": handle})
+    if status == 428:
+        assert out["error_code"] == "engineering_consent_required"
+        d = out["disclosure"]
+        consent = {"acknowledged": True,
+                   **{k: d[k] for k in ("study_key", "saved_revision", "model", "destination")}}
+        return c.ok("/api/live/authorize", {"snapshot_handle": handle,
+                                            "engineering_consent": consent})
+    assert status == 200, out
+    return out
 
 
 def ask(c: Client, handle: str, conv: str, rid: str, question: str) -> dict[str, Any]:

@@ -32,7 +32,8 @@ import logging
 import re
 import secrets
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -41,11 +42,11 @@ from ..core.errors import ModelError
 from ..model.compare import model_changes
 from ..model.model import Model
 from ..model.serialize import from_json, to_json
-from . import Study, authority, open_study
+from . import Study, authority, open_study, run_identity
 from . import plate_definition as pdef
 from .authority import AuthorityError
 from .jobs import FINAL_STATES
-from .record import SUFFIX, StudyRecord, now, physical_digest
+from .record import SUFFIX, StudyRecord, WriterLock, now, physical_digest
 
 log = logging.getLogger(__name__)
 
@@ -97,8 +98,14 @@ class OpenStudy:
     study: Study
     lease: str
     holder: str
+    writer: WriterLock | None = None
     lock: threading.RLock = field(default_factory=threading.RLock)
     draft: dict[str, Any] = field(default_factory=dict)
+    #: highest draft sequence previewed under the current lease (older replies are refused)
+    draft_seq: int = 0
+    #: server-held assistant scope (study, revision, lease); expires on save/takeover/close
+    assistant_scope: dict[str, Any] | None = None
+    scope_expired: dict[str, Any] | None = None
     assistant: dict[str, Any] | None = None
     preview: dict[str, Any] | None = None
     reopen_check: dict[str, Any] | None = None
@@ -259,6 +266,8 @@ class WritableStudyService:
         self.server_id = secrets.token_hex(4)
         #: test seam: called inside Apply after approval, before the commit (A4 fault tests)
         self.apply_hook: Callable[[str], None] | None = None
+        #: test seam (3A.1): called after a request's lookup, before its serialized section
+        self.lookup_hook: Callable[[OpenStudy, dict[str, Any]], None] | None = None
 
     # ------------------------------------------------------------------ helpers
     def _holder(self) -> str:
@@ -282,6 +291,34 @@ class WritableStudyService:
                 "This study was opened for editing in another tab. Reload or take over editing "
                 "here; nothing from this tab was saved.")
         return ost
+
+    @contextmanager
+    def _held(self, body: dict[str, Any], *, lease: bool = True) -> Iterator[OpenStudy]:
+        """The open study, revalidated inside its serialized section (3A.1, R2).
+
+        The handle and the tab's lease are checked again after the study lock is taken, so
+        a takeover that rotates the lease while a delayed request waits makes that request
+        fail before it can approve, discard, save, reconcile or close anything.
+        """
+        ost = self._get(body, lease=lease)
+        if self.lookup_hook is not None:
+            self.lookup_hook(ost, body)
+        with ost.lock:
+            if self._open.get(ost.handle) is not ost:
+                raise StudyRouteError(404, "study_not_open",
+                                      "This study is not open. Reopen it from the study list.")
+            if lease and body.get("lease") != ost.lease:
+                raise StudyRouteError(
+                    409, "lease_superseded",
+                    "This study was taken over for editing in another tab. Nothing from this "
+                    "tab was saved; reload or take over editing here.")
+            yield ost
+
+    def _expire_scope(self, ost: OpenStudy, reason: str) -> None:
+        if ost.assistant_scope is not None:
+            ost.scope_expired = {"time": now(), "reason": reason,
+                                 "revision": ost.assistant_scope["revision"]}
+        ost.assistant_scope = None
 
     def _writable(self, ost: OpenStudy) -> None:
         if ost.needs_reconcile is not None:
@@ -360,30 +397,40 @@ class WritableStudyService:
 
     def _open_path(self, path: Path, *, take_over: bool) -> tuple[int, dict[str, Any]]:
         with self._lock:
-            for ost in self._open.values():
-                if ost.path == path:
-                    if not take_over:
-                        raise StudyRouteError(
-                            409, "study_open_elsewhere",
-                            "This study is already open for editing in another tab. Take over "
-                            "editing here (the other tab can no longer save) or keep it there.",
-                            study_key=ost.study_id)
-                    with ost.lock:
-                        ost.lease = secrets.token_urlsafe(16)
-                        ost.notices.append({"time": now(), "kind": "lease_taken_over"})
-                        return 200, {"lease": ost.lease, **self._view(ost)}
-            st = open_study(path, actor="analyst", client="workbench")
-            if not st.record.acquire_writer(self._holder()):
-                holder = st.record.writer() or {}
-                st.close()
+            existing = next((o for o in self._open.values() if o.path == path), None)
+        if existing is not None:
+            if not take_over:
                 raise StudyRouteError(
-                    409, "study_locked",
-                    "Another ThermalFEA process is writing this study (for example the "
-                    "verification command). Close it, then reopen here.",
-                    writer_pid=holder.get("pid"))
-            ost = OpenStudy(handle=secrets.token_urlsafe(16), study_id=st.record.data["study_id"],
-                            path=path, study=st, lease=secrets.token_urlsafe(16),
-                            holder=self._holder())
+                    409, "study_open_elsewhere",
+                    "This study is already open for editing in another tab. Take over "
+                    "editing here (the other tab can no longer save) or keep it there.",
+                    study_key=existing.study_id)
+            with existing.lock:
+                if self._open.get(existing.handle) is existing:
+                    existing.lease = secrets.token_urlsafe(16)
+                    existing.draft_seq = 0
+                    self._expire_scope(existing, "editing was taken over in another tab")
+                    existing.notices.append({"time": now(), "kind": "lease_taken_over"})
+                    return 200, {"lease": existing.lease, **self._view(existing)}
+        # 3A.1: claim the writer before any write-capable open (no reconnect or recovery
+        # write happens unless this process owns the study).
+        writer = WriterLock.try_acquire(path, self._holder())
+        if writer is None:
+            holder = WriterLock.holder_info(path) or {}
+            raise StudyRouteError(
+                409, "study_locked",
+                "Another ThermalFEA process is writing this study (for example the "
+                "verification command). Wait for it to finish or close it, then reopen here. "
+                "Nothing was changed.", writer_pid=holder.get("pid"))
+        try:
+            st = open_study(path, actor="analyst", client="workbench")
+        except Exception:
+            writer.release()
+            raise
+        ost = OpenStudy(handle=secrets.token_urlsafe(16), study_id=st.record.data["study_id"],
+                        path=path, study=st, lease=secrets.token_urlsafe(16),
+                        holder=self._holder(), writer=writer)
+        with self._lock:
             self._open[ost.handle] = ost
         try:
             with ost.lock:
@@ -420,20 +467,24 @@ class WritableStudyService:
                 "snapshot": snap}
 
     def close(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        ost = self._get(body, lease=True)
-        self._release(ost)
+        with self._held(body) as ost:
+            self._release(ost)
         return 200, {"closed": True, "writer_released": True}
 
     def _release(self, ost: OpenStudy) -> None:
         with self._lock:
             self._open.pop(ost.handle, None)
         with ost.lock:
+            self._expire_scope(ost, "the study was closed")
             try:
                 ost.study.record.event("workbench_closed", channel=CHANNEL)
             except Exception:  # noqa: BLE001 - closing must still release the writer
                 log.exception("could not record the close event")
-            ost.study.record.release_writer(ost.holder)
-            ost.study.close()
+            try:
+                ost.study.close()
+            finally:
+                if ost.writer is not None:
+                    ost.writer.release()
 
     def shutdown(self) -> None:
         """Release every writer (server shutdown)."""
@@ -451,15 +502,19 @@ class WritableStudyService:
         ost.preview = None
 
     def _runs(self, ost: OpenStudy) -> list[dict[str, Any]]:
-        current = ost.study.session.current_digest()
+        """Runs with their revision binding and lifecycle (shared rule, 3A.1 R3)."""
+        rec = ost.study.record
         out = []
-        for run in ost.study.record.data["runs"].values():
+        for run in rec.data["runs"].values():
+            cls = run_identity.classify_run(rec.data, run, record=rec)
             out.append({
-                "run_id": run["run_id"], "revision": run.get("revision"),
+                "run_id": run["run_id"], "revision": cls["revision"],
                 "label": run.get("label"), "state": run.get("state"),
                 "mesh": run.get("mesh"), "results_run_id": run.get("results_run_id"),
-                "current": run.get("basis_physical") == current,
-                "final": run.get("state") in FINAL_STATES,
+                "binding": cls["binding"], "current": cls["current"],
+                "solves_current": cls["solves_current"],
+                "solution_available": cls["solution_available"],
+                "reasons": cls["reasons"], "final": run.get("state") in FINAL_STATES,
             })
         return out
 
@@ -467,7 +522,7 @@ class WritableStudyService:
         rec = ost.study.record.data
         model, rev, saved = self._saved(ost)
         runs = self._runs(ost)
-        solved_current = any(r["current"] and r["state"] == "complete" for r in runs)
+        solved_current = any(r["solves_current"] for r in runs)
         definition = ost.draft.get("definition")
         origins = compute_origins(definition or {}, saved=saved, saved_revision=rev,
                                   assistant=ost.assistant)
@@ -498,7 +553,7 @@ class WritableStudyService:
                               "proposal_id": r.get("proposal_id"), "journal_seq": seq,
                               "time": r.get("time"),
                               "runs": [x["run_id"] for x in runs if x["revision"] == r["revision"]
-                                       and x["state"] == "complete"]})
+                                       and x["solution_available"]]})
         saved_snapshot = None
         if ost.reopen_check and ost.reopen_check.get("revision") == rev:
             saved_snapshot = ost.reopen_check.get("snapshot")
@@ -513,7 +568,12 @@ class WritableStudyService:
                 "physical": rec["baseline"].get("physical"),
                 "journal_count": len(rec["journal"]), "writer": "held by this editor",
                 "needs_reconcile": copy.deepcopy(ost.needs_reconcile),
+                "draft_seq": ost.draft_seq,
             },
+            "assistant_scope": ({"saved_revision": ost.assistant_scope["revision"],
+                                 "active": True}
+                                if ost.assistant_scope else
+                                {"active": False, "expired": copy.deepcopy(ost.scope_expired)}),
             "saved": {"revision": rev, "definition": copy.deepcopy(saved),
                       "snapshot": saved_snapshot,
                       "check": ({k: v for k, v in ost.reopen_check.items() if k != "snapshot"}
@@ -550,9 +610,17 @@ class WritableStudyService:
                      "complete": not any(i["severity"] == "error" for i in issues)}
 
     def preview(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        ost = self._get(body, lease=True)
-        with ost.lock:
+        seq = body.get("draft_seq")
+        with self._held(body) as ost:
             self._writable(ost)
+            if isinstance(seq, int) and not isinstance(seq, bool):
+                if seq <= ost.draft_seq:
+                    # 3A.1 R1: an older draft never replaces a newer server review
+                    raise StudyRouteError(
+                        409, "stale_draft",
+                        "A newer edit was already sent for review; this older request was "
+                        "ignored and nothing was written.", draft_seq=ost.draft_seq)
+                ost.draft_seq = seq
             return self._preview_locked(ost, body.get("definition"),
                                         source=str(body.get("source") or "direct"))
 
@@ -626,7 +694,9 @@ class WritableStudyService:
             "si": {k: norm[k] for k in ("width_m", "height_m", "depth_m", "mesh_size_m")} | {
                 "k_W_mK": norm["material"]["k_W_mK"],
                 "edges": copy.deepcopy(norm["edges"])},
-            "snapshot": snap, "invalidates": prop["invalidates"],
+            "snapshot": snap,
+            "invalidates": [{"run_id": r["run_id"], "revision": r["revision"]}
+                            for r in self._runs(ost) if r["current"]],
             "authority": prop["authority"],
         }
         if ost.assistant:
@@ -645,8 +715,7 @@ class WritableStudyService:
         ost.preview = None
 
     def discard(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        ost = self._get(body, lease=True)
-        with ost.lock:
+        with self._held(body) as ost:
             self._writable(ost)
             pid = body.get("proposal_id")
             if ost.preview is not None and pid == ost.preview["proposal_id"]:
@@ -661,12 +730,11 @@ class WritableStudyService:
 
     # ------------------------------------------------------------------ apply
     def apply(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        ost = self._get(body, lease=True)
         op_id = body.get("operation_id")
         if not isinstance(op_id, str) or not re.match(r"^[A-Za-z0-9_\-]{8,64}$", op_id):
             raise StudyRouteError(400, "operation_id_required",
                                   "Apply and save needs a client operation ID.")
-        with ost.lock:
+        with self._held(body) as ost:
             self._writable(ost)
             session, record = ost.study.session, ost.study.record
             pid = body.get("proposal_id")
@@ -687,6 +755,9 @@ class WritableStudyService:
                     saved_revision=session.revision())
             args = {"proposal_id": pid, "expected_revision": body.get("expected_revision"),
                     "candidate_hash": body.get("candidate_hash")}
+            if body.get("definition") is not None:
+                # 3A.1 R1: the definition displayed with Apply must be the reviewed one
+                args["definition"] = copy.deepcopy(body.get("definition"))
 
             def run() -> dict[str, Any]:
                 return self._apply_checked(ost, args, op_id)
@@ -704,6 +775,7 @@ class WritableStudyService:
                                       **{k: outcome[k] for k in ("changed",) if k in outcome})
             replayed = bool(outcome.get("replayed_from_ledger"))
             if not replayed:
+                self._expire_scope(ost, f"saved revision r{outcome['revision']}")
                 if ost.assistant:
                     self._link(ost, {"decision": "applied", "native_proposal_id": pid,
                                      "revision": outcome["revision"],
@@ -740,6 +812,11 @@ class WritableStudyService:
             raise AuthorityError("candidate_mismatch",
                                  "the candidate sent with Apply is not the reviewed candidate",
                                  changed=["candidate"])
+        if "definition" in args and not _same(field_values(args["definition"]),
+                                              field_values(prop["args"]["definition"])):
+            raise AuthorityError("candidate_mismatch",
+                                 "the definition shown with Apply is not the reviewed definition; "
+                                 "review the current draft", changed=["definition"])
         if not prop["changed"]:
             raise AuthorityError("no_change", "the proposal does not change the saved model")
         cand = from_json(record.get_model(prop["after_hash"]))
@@ -783,6 +860,7 @@ class WritableStudyService:
         record = ost.study.record
         committed = any(j.get("proposal_id") == pid for j in record.data["journal"])
         if committed:
+            self._expire_scope(ost, f"saved revision r{ost.study.session.revision()}")
             self._reset_draft(ost)
             ost.reopen_check = self._reopen_check(ost)
             return 200, {"applied": True, "recovered": True,
@@ -833,8 +911,7 @@ class WritableStudyService:
         ost.needs_reconcile = None
 
     def reconcile(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        ost = self._get(body, lease=True)
-        with ost.lock:
+        with self._held(body) as ost:
             pending = ost.needs_reconcile
             if pending is None:
                 return 200, {"reconciled": False, **self._view(ost)}
@@ -845,6 +922,8 @@ class WritableStudyService:
                 if not committed:
                     self._settle_failed(ost, pending["proposal_id"], pending["operation_id"],
                                         "reconciled")
+                else:
+                    self._expire_scope(ost, "reconciled to a newer saved revision")
                 ost.needs_reconcile = None
             except Exception as exc:  # noqa: BLE001
                 raise StudyRouteError(500, "reconcile_failed",
@@ -856,19 +935,46 @@ class WritableStudyService:
 
     # ------------------------------------------------------------------ assistant
     def adopt(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        """Load one recorded assistant proposal into the review (server-side lookup)."""
-        ost = self._get(body, lease=True)
+        """Load one recorded assistant proposal into the review (server-side lookup).
+
+        3A.1 R4: the proposal's server-held provenance must match the study, its saved
+        revision and the current assistant scope (lease and conversation context), even
+        when the study key matches. A stale proposal stays inspectable as evidence.
+        """
         cid, apid = body.get("conversation_id"), body.get("proposal_id")
         rec = self._lookup(cid, apid) if (self._lookup and isinstance(cid, str)
                                           and isinstance(apid, str)) else None
         if rec is None:
             raise StudyRouteError(404, "unknown_proposal",
                                   "That assistant proposal is not in this conversation.")
-        if rec.get("study_key") != ost.study_id:
-            raise StudyRouteError(409, "proposal_other_study",
-                                  "That proposal was made for a different study.")
-        with ost.lock:
+        with self._held(body) as ost:
+            if rec.get("study_key") != ost.study_id:
+                raise StudyRouteError(409, "proposal_other_study",
+                                      "That proposal was made for a different study.")
             self._writable(ost)
+            rev = ost.study.session.revision()
+            scope = ost.assistant_scope
+            reason = None
+            if rec.get("study_revision") != rev:
+                reason = (f"it was made for saved r{rec.get('study_revision')}; the study is "
+                          f"now at r{rev}")
+            elif scope is None or rec.get("scope_id") != scope["scope_id"]:
+                reason = ("it was made in an earlier assistant context (the study was saved, "
+                          "taken over or reopened since)")
+            if reason is not None:
+                if self._decide is not None:
+                    try:
+                        self._decide(cid, apid, {"time": now(), "study_key": ost.study_id,
+                                                 "decision": "refused_stale",
+                                                 "saved_revision": rev, "reason": reason})
+                    except Exception:  # noqa: BLE001 - evidence linking never blocks
+                        log.exception("could not link the refusal to the proposal")
+                raise StudyRouteError(
+                    409, "proposal_stale",
+                    f"This proposal can no longer be reviewed: {reason}. It stays in the "
+                    f"Agent Inspector as evidence. Ask the assistant again for a proposal on "
+                    f"saved r{rev}.", proposal_revision=rec.get("study_revision"),
+                    saved_revision=rev)
             ost.assistant = {"proposal_id": apid, "conversation_id": cid,
                              "request_id": rec.get("source_question_id"),
                              "definition": copy.deepcopy(rec["definition"])}
@@ -887,22 +993,56 @@ class WritableStudyService:
 
     def study_identity(self, handle: str) -> dict[str, Any] | None:
         """``{study_key, saved_revision}`` for an open handle (assistant source context)."""
-        with self._lock:
-            ost = self._open.get(handle)
+        ost = self._open.get(handle)
         if ost is None:
             return None
         return {"study_key": ost.study_id, "saved_revision": ost.study.session.revision()}
 
     def assistant_source(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        """A proposal-only assistant source for this study (needs the editing lease)."""
-        ost = self._get(body, lease=True)
-        if self._source_factory is None:
-            raise StudyRouteError(503, "assistant_unavailable",
-                                  "The assistant is not available on this server.")
-        ident = self.study_identity(ost.handle)
-        assert ident is not None
-        return 200, {"snapshot_handle": self._source_factory(ident), **ident,
-                     "mode": "proposal_only"}
+        """A proposal-only assistant source for this study (needs the editing lease).
+
+        3A.1 R4: the source is bound to a server-held scope (study, saved revision, lease).
+        The scope id never reaches the provider; it expires on save, takeover or close.
+        """
+        with self._held(body) as ost:
+            if self._source_factory is None:
+                raise StudyRouteError(503, "assistant_unavailable",
+                                      "The assistant is not available on this server.")
+            self._writable(ost)
+            rev = ost.study.session.revision()
+            scope = {"scope_id": f"scope-{secrets.token_hex(8)}", "revision": rev,
+                     "lease": ost.lease, "created": now()}
+            ost.assistant_scope = scope
+            ost.scope_expired = None
+            ident = {"study_key": ost.study_id, "saved_revision": rev,
+                     "scope_id": scope["scope_id"]}
+        handle = self._source_factory(ident)
+        return 200, {"snapshot_handle": handle, "study_key": ident["study_key"],
+                     "saved_revision": rev, "mode": "proposal_only"}
+
+    def scope_problem(self, identity: dict[str, Any]) -> tuple[str, str] | None:
+        """Why an engineering assistant scope may no longer be used (``None``: valid).
+
+        Checked by the live controller at authorization, admission and before every
+        provider call. Never takes a study lock (no provider I/O happens under one).
+        """
+        sid = identity.get("scope_id") if isinstance(identity, dict) else None
+        with self._lock:
+            items = list(self._open.values())
+        for ost in items:
+            sc = ost.assistant_scope
+            if sc is None or sc["scope_id"] != sid:
+                continue
+            if sc["lease"] != ost.lease:
+                break
+            if ost.study.session.revision() != sc["revision"]:
+                break
+            return None
+        return ("engineering_scope_expired",
+                "The assistant context for this study has expired (a revision was saved, "
+                "editing was taken over or the study was closed). Earlier messages stay "
+                "available for export; start a fresh conversation to ask about the current "
+                "revision. No provider call was made.")
 
     # ------------------------------------------------------------------ routing
     def routes(self) -> dict[str, Callable[[dict[str, Any]], tuple[int, dict[str, Any]]]]:

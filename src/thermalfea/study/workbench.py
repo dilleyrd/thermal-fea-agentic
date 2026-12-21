@@ -384,10 +384,19 @@ def _study_state(
         )
     )
     runs_out: list[dict[str, Any]] = []
+    # 3A.1: editor studies carry revision identity; use the shared binding rule there
+    # (a run of an older revision is historical even when its physics match).
+    bound = (study_data.get("workbench") or {}).get("origin") == "workbench-writable/1"
     for r in raw_runs:
         var = r.get("variant")
         expected_phys = current_digests.get(var)
-        is_current = bool(expected_phys and r.get("basis_physical") == expected_phys)
+        if bound:
+            from .run_identity import classify_run
+
+            binding = classify_run(study_data, r)
+            is_current = binding["current"] and int(binding["revision"] or -1) == baseline_rev
+        else:
+            is_current = bool(expected_phys and r.get("basis_physical") == expected_phys)
         runs_out.append({
             "run_id": r["run_id"],
             "label": r.get("label"),
@@ -396,6 +405,8 @@ def _study_state(
             "state": r.get("state"),
             "progress": r.get("progress"),
             "current": is_current,
+            **({"binding": binding["binding"], "binding_reasons": binding["reasons"]}
+               if bound else {}),
             "error": r.get("error") or r.get("reason"),
             "time": r.get("completed") or r.get("submitted") or r.get("time"),
         })
@@ -1871,6 +1882,7 @@ def create_workbench_server(
         source_factory=live_controller.engineering_handle,
     )
     runner_routes.update(study_service.routes())
+    live_controller.set_engineering_guard(study_service.scope_problem)
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
@@ -2059,8 +2071,10 @@ def create_workbench_server(
                 return
 
             if route == "/api/live/authorize":
+                consent = body.get("engineering_consent")
                 status_code, payload = live_controller.authorize(
                     str(body.get("snapshot_handle") or ""),
+                    consent if isinstance(consent, dict) else None,
                 )
                 self._send_json(status_code, payload)
                 return

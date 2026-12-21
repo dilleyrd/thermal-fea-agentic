@@ -247,6 +247,9 @@ class ConversationState:
     source_context: Any = None
     #: Session-only sharing grant for an imported source (2C.1); None for samples.
     grant: Any = None
+    #: 3A.1: the owner's consent record for a proposal-only engineering source (scope,
+    #: destination, model, data classes); None for other sources.
+    engineering_consent: dict[str, Any] | None = None
     #: 2C.2A: conversation-scoped safe content entries referenced by request records.
     content_store: Any = None
     #: 2C.2A: inspection IDs the engineer chose to include in later questions (ordered).

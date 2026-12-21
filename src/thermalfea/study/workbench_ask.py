@@ -376,9 +376,9 @@ class AskRun:
         blocked: tuple[str, str] | None = None
         with self._lock:
             admitted = not self.cancel_ev.is_set()
-            if admitted and self.source.kind == "import":
+            if admitted and self.source.kind in ("import", "engineering"):
                 # 2C.1: the grant is re-checked before every outbound call, including
-                # continuations after tool results.
+                # continuations after tool results; 3A.1: so is an engineering scope.
                 blocked = ctrl._sharing_problem_locked(self.conv, self.source, self.model_id)
                 admitted = blocked is None
             if admitted:

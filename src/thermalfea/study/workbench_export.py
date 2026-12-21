@@ -559,7 +559,8 @@ def _is_finite_nonneg_num(val: Any) -> bool:
 
 
 #: 3A owner decisions that may be linked to an assistant proposal (application actions).
-_PROPOSAL_DECISIONS = frozenset({"adopted_for_review", "previewed", "applied", "discarded"})
+_PROPOSAL_DECISIONS = frozenset({"adopted_for_review", "previewed", "applied", "discarded",
+                                 "refused_stale"})
 
 
 def validate_investigation_export(doc: Any) -> list[str]:
