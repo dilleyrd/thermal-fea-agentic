@@ -259,8 +259,14 @@ def _study_state(
     *,
     has_stale_assignments: bool = False,
     uncovered_count: int = 0,
+    evidence_record: Any = None,
 ) -> dict[str, Any]:
-    """Build a strictly nonmutating, evidence-backed study and workflow projection (WB-02)."""
+    """Build a strictly nonmutating, evidence-backed study and workflow projection (WB-02).
+
+    ``evidence_record`` (a read-only ``StudyRecord`` view of the same folder) lets editor
+    studies verify each complete run's stored results with the shared header-only check
+    (3A.1 C4); without it a complete run is "recorded complete, verification pending".
+    """
     if study_data is None:
         return {
             "present": False,
@@ -393,7 +399,7 @@ def _study_state(
         if bound:
             from .run_identity import classify_run
 
-            binding = classify_run(study_data, r)
+            binding = classify_run(study_data, r, record=evidence_record)
             is_current = binding["current"] and int(binding["revision"] or -1) == baseline_rev
         else:
             is_current = bool(expected_phys and r.get("basis_physical") == expected_phys)
@@ -405,7 +411,10 @@ def _study_state(
             "state": r.get("state"),
             "progress": r.get("progress"),
             "current": is_current,
-            **({"binding": binding["binding"], "binding_reasons": binding["reasons"]}
+            **({"binding": binding["binding"], "binding_reasons": binding["reasons"],
+                "evidence": binding["evidence"],
+                "evidence_problems": binding["evidence_problems"],
+                "verified": binding["evidence"] == "verified"}
                if bound else {}),
             "error": r.get("error") or r.get("reason"),
             "time": r.get("completed") or r.get("submitted") or r.get("time"),
@@ -677,6 +686,24 @@ def _derive_workflow(
             else "No valid solved result exists for the current baseline revision."
         )
         next_action = "Inspect the error and rerun from the desktop application."
+    elif latest_state == "complete" and latest_baseline is not None and (
+            latest_baseline.get("evidence") not in (None, "verified")):
+        # 3A.1 C4: binding, lifecycle and evidence stay distinct; unverified is not solved
+        active_stage = "solve"
+        tone = "amber"
+        if latest_baseline.get("evidence") == "pending":
+            owner = "Verification pending"
+            headline = "Recorded complete · verification pending"
+            summary = ("The current revision has a run recorded complete; its stored results "
+                       "have not been verified in this view.")
+        else:
+            owner = "Result evidence failed"
+            headline = "Recorded complete · result evidence failed"
+            summary = ("The current revision's run is recorded complete, but its stored "
+                       "results failed verification: "
+                       + "; ".join(latest_baseline.get("evidence_problems") or [])
+                       + ". It is not used as a solution.")
+        next_action = "Inspect the run with the verification read command; nothing was repaired."
     elif latest_state == "complete":
         active_stage = "evaluate"
         if latest_verdict is None or verdict_info is None:
@@ -801,6 +828,9 @@ def _derive_workflow(
         solve_state, solve_note = "current", "Active"
     elif latest_state in _BLOCKED_RUN_STATES:
         solve_state, solve_note = "current", "Blocked"
+    elif latest_state == "complete" and latest_baseline is not None and (
+            latest_baseline.get("evidence") not in (None, "verified")):
+        solve_state, solve_note = "current", "Not verified"
     elif latest_state == "complete":
         solve_state, solve_note = "complete", "Complete"
     elif active_stage == "solve":
@@ -880,6 +910,7 @@ def build_workbench_snapshot(
     model_json: dict[str, Any] | None = None,
     revision: int | None = None,
     source: dict[str, Any] | None = None,
+    evidence_record: Any = None,
 ) -> dict[str, Any]:
     """Export a versioned, JSON-serializable Workbench snapshot from real backend data."""
     ensure_ids(model)
@@ -891,6 +922,8 @@ def build_workbench_snapshot(
         study_data = study.record.data
         if revision is None:
             revision = study.session.revision()
+    if study is not None and evidence_record is None:
+        evidence_record = study.record
 
     facts = api.inspect_geometry(model, built)
     summary = inspect.model_summary(model)
@@ -1590,12 +1623,14 @@ def build_workbench_snapshot(
         contact_uid_by_name,
         has_stale_assignments=has_stale_assignments,
         uncovered_count=uncov_count,
+        evidence_record=evidence_record,
     )
     runs = study_payload["runs"]
     current_complete = [
         r
         for r in runs
         if r.get("current") and r.get("variant") is None and r.get("state") == "complete"
+        and r.get("verified", True)  # 3A.1 C4: editor studies need verified evidence
     ]
     variant_complete = [
         r
@@ -1746,12 +1781,16 @@ def export_study_snapshot(path: str | Path) -> dict[str, Any]:
     p = Path(path).resolve()
     model, model_json, study_data, revision = _read_study_readonly(p)
     built = api.build(model)
+    from .record import StudyRecord
+
     return build_workbench_snapshot(
         model,
         built,
         study_data=study_data,
         model_json=model_json,
         revision=revision,
+        # read-only view of the same folder: results are opened for reading only
+        evidence_record=StudyRecord(p, study_data),
         source={"kind": "tfstudy", "label": p.name, "path": str(p)},
     )
 
@@ -1880,6 +1919,8 @@ def create_workbench_server(
         proposal_lookup=live_controller.proposal_record,
         decision_sink=live_controller.record_proposal_decision,
         source_factory=live_controller.engineering_handle,
+        proposal_authority=live_controller.proposal_authority,
+        require_freshness=True,  # browser writes carry draft_seq and the displayed definition
     )
     runner_routes.update(study_service.routes())
     live_controller.set_engineering_guard(study_service.scope_problem)

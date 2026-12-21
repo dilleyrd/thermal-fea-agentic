@@ -16,21 +16,157 @@ only when every recorded identity agrees with the current saved baseline:
 A run whose identity matches an older revision is *historical* even when its physics match.
 Missing identity is ``unbound`` (legacy record: never current, never relinked) and
 disagreeing identity is ``conflict``. Lifecycle (queued, running, complete, failed ...) is
-reported separately; only a complete run with stored results can solve a revision. Only
-inexpensive metadata (record fields and a file existence check) is used here; result arrays
-are validated on readback (:func:`thermalfea.study.workbench_verify.read_run`).
+reported separately.
+
+Evidence is a third, separate axis (3A.1 correction, C4). A *recorded* complete run solves a
+revision only when its stored results are **verified** by :func:`check_evidence`: the results
+file opens, names the job's own results run ID, reports a complete and converged last step,
+stores a nonempty mesh with an aligned temperature field and a heat-flow reaction for every
+fixed-temperature condition, and the run folder's ``case.tfea`` is byte-identical to the
+recorded case hash with the recorded physical basis. Unreadable, substituted or failed
+evidence never contributes to solved status, while the run keeps its revision binding.
+The check reads only the HDF5 header, dataset shapes and the last convergence flag (never a
+field array) and is cached by file identity, so it is cheap on every editor refresh. Without
+a study record (metadata-only projection) evidence is ``pending``: "recorded complete,
+verification pending", never solved.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
+import os
+import threading
 from typing import Any
 
 from .jobs import results_path
-from .record import StudyRecord
+from .record import StudyRecord, physical_digest
 
 #: binding values
 CURRENT, HISTORICAL, UNBOUND, CONFLICT, VARIANT = (
     "current", "historical", "unbound", "conflict", "variant")
+#: evidence values (separate from binding and lifecycle)
+VERIFIED, INVALID, UNAVAILABLE, PENDING, NOT_APPLICABLE = (
+    "verified", "invalid", "unavailable", "pending", "not_applicable")
+
+#: the required readback checks shared by the editor, the CLI and repeat-solve decisions
+EVIDENCE_CHECKS = ("results_readable", "job_matches_file_run_id", "complete", "converged",
+                   "stored_case_matches_hash", "basis_matches_case", "mesh_nonempty",
+                   "field_aligned", "reactions_present")
+
+_CACHE: dict[tuple[Any, ...], dict[str, Any]] = {}
+_CACHE_LOCK = threading.Lock()
+_CACHE_MAX = 512
+
+
+def _stat_key(path: Any) -> tuple[Any, ...] | None:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    # change time and file index too: a copy that preserves size and mtime is still new
+    return (str(path), st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino)
+
+
+def _header_checks(h5: Any, case_text: str | None, run: dict[str, Any]
+                   ) -> tuple[dict[str, bool], list[str]]:
+    """Header-only checks of one open results file (no field array is read)."""
+    import h5py  # local: keeps this module cheap to import
+
+    checks: dict[str, bool] = dict.fromkeys(EVIDENCE_CHECKS, False)
+    problems: list[str] = []
+    with h5py.File(h5, "r") as f:
+        attrs = f["meta"].attrs
+        int(attrs["schema_version"])
+        checks["results_readable"] = True
+        file_rid = str(attrs["run_id"]) if "run_id" in attrs else ""
+        job_rid = run.get("results_run_id") or ""
+        checks["job_matches_file_run_id"] = bool(file_rid) and bool(job_rid) and (
+            file_rid == job_rid)
+        if not checks["job_matches_file_run_id"]:
+            problems.append("the results file belongs to a different run" if file_rid and job_rid
+                            else "the run or the results file names no results run ID")
+        checks["complete"] = str(attrs.get("status", "")) == "complete"
+        if not checks["complete"]:
+            problems.append(f"the results file status is {str(attrs.get('status', 'unknown'))!r}")
+        conv = f["steps/converged"]
+        n_steps = int(conv.shape[0])
+        checks["converged"] = n_steps > 0 and bool(conv[n_steps - 1])
+        if not checks["converged"]:
+            problems.append("the last stored step did not converge" if n_steps
+                            else "the results file stores no step")
+        n_nodes = int(f["mesh/nodes"].shape[0])
+        n_elems = sum(int(g["conn"].shape[0]) for g in f["mesh/blocks"].values())
+        checks["mesh_nonempty"] = n_nodes > 0 and n_elems > 0
+        if not checks["mesh_nonempty"]:
+            problems.append("the stored mesh is empty")
+        temp = f["steps/fields"].get("T")
+        checks["field_aligned"] = (temp is not None and len(temp.shape) == 2
+                                   and int(temp.shape[0]) == n_steps
+                                   and int(temp.shape[1]) == n_nodes and n_nodes > 0)
+        if not checks["field_aligned"]:
+            problems.append("the stored temperature field does not match the mesh and steps")
+        stored = {str(ds.attrs.get("name")): int(ds.shape[0]) for ds in f["reactions"].values()}
+    case = None
+    if case_text is not None:
+        sha = hashlib.sha256(case_text.encode("utf-8")).hexdigest()[:20]
+        checks["stored_case_matches_hash"] = bool(run.get("case_hash")) and (
+            sha == run.get("case_hash"))
+        try:
+            case = json.loads(case_text)
+        except ValueError:
+            case = None
+    if not checks["stored_case_matches_hash"]:
+        problems.append("the run folder's stored case is missing or is not the recorded case")
+    if case is not None:
+        checks["basis_matches_case"] = bool(run.get("basis_physical")) and (
+            physical_digest(case) == run.get("basis_physical"))
+        fixed = [b.get("name") for b in case.get("bcs") or []
+                 if b.get("type") == "fixed_temperature" and b.get("active", True)]
+        checks["reactions_present"] = bool(fixed) and all(
+            stored.get(str(n)) == n_steps for n in fixed)
+    if not checks["basis_matches_case"]:
+        problems.append("the stored case does not have the run's physical basis")
+    if not checks["reactions_present"]:
+        problems.append("a fixed-temperature reaction is missing from the results")
+    return checks, problems
+
+
+def check_evidence(record: StudyRecord, run: dict[str, Any]) -> dict[str, Any]:
+    """Validate one recorded complete run's stored results (header only, cached).
+
+    Returns ``{"status": verified | invalid | unavailable | not_applicable, "checks",
+    "problems"}``. Never repairs, relinks or writes anything.
+    """
+    if run.get("state") != "complete":
+        return {"status": NOT_APPLICABLE, "checks": {}, "problems": []}
+    path = results_path(record, run) if run.get("results") else None
+    if path is None:
+        return {"status": UNAVAILABLE, "checks": {"results_readable": False},
+                "problems": ["the stored results file is missing"]}
+    case_path = record.run_dir(run["run_id"]) / "case.tfea"
+    key = (_stat_key(path), _stat_key(case_path), run.get("run_id"),
+           run.get("results_run_id"), run.get("case_hash"), run.get("basis_physical"))
+    with _CACHE_LOCK:
+        hit = _CACHE.get(key)
+    if hit is not None:
+        return json.loads(json.dumps(hit))
+    try:
+        case_text = case_path.read_text("utf-8") if case_path.is_file() else None
+    except (OSError, UnicodeDecodeError):
+        case_text = None
+    try:
+        checks, problems = _header_checks(path, case_text, run)
+    except Exception as exc:  # noqa: BLE001 - any unreadable file is invalid evidence
+        checks = dict.fromkeys(EVIDENCE_CHECKS, False)
+        problems = [f"the stored results could not be read ({type(exc).__name__})"]
+    out = {"status": VERIFIED if all(checks.values()) else INVALID,
+           "checks": checks, "problems": problems}
+    with _CACHE_LOCK:
+        if len(_CACHE) >= _CACHE_MAX:
+            _CACHE.clear()
+        _CACHE[key] = out
+    return json.loads(json.dumps(out))
 
 
 def baseline_revisions(data: dict[str, Any]) -> dict[int, dict[str, Any]]:
@@ -69,7 +205,9 @@ def classify_run(data: dict[str, Any], run: dict[str, Any], *,
     run : dict
         One entry of ``data["runs"]``.
     record : StudyRecord, optional
-        When given, the stored results file must exist for a complete run to count.
+        When given, a complete run's stored results are verified (:func:`check_evidence`)
+        and only verified evidence can solve a revision. Without it (metadata-only views)
+        evidence is ``pending`` and nothing is reported as solved.
     """
     reasons: list[str] = []
     lifecycle = run.get("state")
@@ -83,6 +221,10 @@ def classify_run(data: dict[str, Any], run: dict[str, Any], *,
     elif not isinstance(rev, int) or isinstance(rev, bool):
         binding = UNBOUND
         reasons.append("insufficient identity: the run record names no saved revision")
+    elif not run.get("case_hash") or not run.get("basis_physical"):
+        binding = UNBOUND
+        reasons.append(f"insufficient identity: the run names r{rev} but records no case "
+                       "hash or physical basis")
     elif rev not in revs:
         binding = CONFLICT
         reasons.append(f"the run names r{rev}, which is not a saved revision of this study")
@@ -104,18 +246,32 @@ def classify_run(data: dict[str, Any], run: dict[str, Any], *,
             else:
                 binding = HISTORICAL
                 reasons.append(f"solved r{rev}; the current saved revision is r{current}")
-    results_ok = bool(run.get("results")) and bool(run.get("results_run_id"))
-    if record is not None and results_ok:
-        results_ok = results_path(record, run) is not None
     complete = lifecycle == "complete"
-    if complete and not results_ok:
-        reasons.append("complete, but the stored results are unavailable")
-    elif not complete:
+    recorded = bool(run.get("results")) and bool(run.get("results_run_id"))
+    problems: list[str] = []
+    checks: dict[str, bool] = {}
+    if not complete:
+        evidence = NOT_APPLICABLE
         reasons.append(f"lifecycle {lifecycle}: no solution claimed")
+    elif record is None:
+        evidence = PENDING if recorded else UNAVAILABLE
+        reasons.append("recorded complete, verification pending" if recorded else
+                       "complete, but no stored results are recorded")
+    else:
+        ev = check_evidence(record, run)
+        evidence, problems, checks = ev["status"], ev["problems"], ev["checks"]
+        if evidence == UNAVAILABLE:
+            reasons.append("complete, but the stored results are unavailable")
+        elif evidence == INVALID:
+            reasons.append("recorded complete, but the stored results failed verification: "
+                           + "; ".join(problems))
+    results_ok = evidence == VERIFIED
     usable = complete and results_ok and binding in (CURRENT, HISTORICAL)
     return {
         "run_id": run.get("run_id"), "revision": rev if isinstance(rev, int) else None,
         "lifecycle": lifecycle, "binding": binding, "current": binding == CURRENT,
+        "evidence": evidence, "evidence_problems": problems, "evidence_checks": checks,
+        "recorded_complete": complete and recorded,
         "solution_available": usable, "solves_current": usable and binding == CURRENT,
         "results_available": results_ok, "reasons": reasons,
     }
@@ -128,11 +284,22 @@ def classify_runs(data: dict[str, Any], *, record: StudyRecord | None = None
 
 def solved_run_for(data: dict[str, Any], revision: int, *,
                    record: StudyRecord | None = None) -> dict[str, Any] | None:
-    """A complete run with stored results bound to ``revision`` (current or historical)."""
+    """A complete run with VERIFIED stored results bound to ``revision``."""
     for run in (data.get("runs") or {}).values():
         c = classify_run(data, run, record=record)
         if c["revision"] == revision and c["solution_available"]:
             return run
+    return None
+
+
+def invalid_run_for(data: dict[str, Any], revision: int, *,
+                    record: StudyRecord) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """A run bound to ``revision`` recorded complete whose evidence failed (or is missing)."""
+    for run in (data.get("runs") or {}).values():
+        c = classify_run(data, run, record=record)
+        if (c["revision"] == revision and c["binding"] in (CURRENT, HISTORICAL)
+                and c["lifecycle"] == "complete" and c["evidence"] in (INVALID, UNAVAILABLE)):
+            return run, c
     return None
 
 

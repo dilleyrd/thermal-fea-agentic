@@ -1127,6 +1127,10 @@ class LiveWorkbenchController:
                         "continuation_mode": "clear_and_switch",
                         "compatibility": "fresh_thread",
                         "sharing_scope_outcome": "same_source_consent_reused",
+                        **({"engineering_consent": (
+                            "not carried: a study assistant conversation needs a fresh "
+                            "approval for the new profile activation")}
+                           if conv.engineering_consent else {}),
                     }
                     fresh.transitions.append(transition_rec)
                     fresh.emit_conversation_event(
@@ -1160,6 +1164,15 @@ class LiveWorkbenchController:
                             if old_model != new_model
                             else "same_model_settings_updated"
                         ),
+                        **({"engineering_consent": (
+                            "expired: approved for activation "
+                            f"{conv.engineering_consent.get('activation')} of "
+                            f"{conv.engineering_consent.get('profile_id')}; now activation "
+                            f"{self._active_profile_version} of "
+                            f"{target_snapshot['profile_id']} (sending and adoption refused)")}
+                           if conv.engineering_consent
+                           and conv.engineering_consent.get("decision") != (
+                               "not_required_offline_fixture") else {}),
                     }
                     conv.transitions.append(transition_rec)
                     conv.emit_conversation_event(
@@ -1241,8 +1254,21 @@ class LiveWorkbenchController:
         """Install the writable study service's scope check (3A.1, R4)."""
         self._engineering_guard = guard
 
+    #: what an owner's engineering consent is bound to (3A.1 correction, C5): the server
+    #: recomputes these from its own state and the consent must echo every one of them
+    CONSENT_FIELDS = ("study_key", "saved_revision", "destination", "model", "profile_id",
+                      "profile_revision", "activation")
+
+    def _activation_identity_locked(self) -> dict[str, Any]:
+        """The server's active profile identity (caller holds the lock)."""
+        prof = self._active_profile or {}
+        return {"model": (prof.get("settings") or {}).get("model"),
+                "profile_id": prof.get("profile_id"), "profile_revision": prof.get("revision"),
+                "activation": self._active_profile_version}
+
     def _engineering_disclosure(self, source: SourceContext,
-                                prof: dict[str, Any] | None) -> dict[str, Any]:
+                                prof: dict[str, Any] | None,
+                                activation: int | None = None) -> dict[str, Any]:
         """What an engineering conversation would send, to whom (shown before consent)."""
         ident = source.identity or {}
         settings = (prof or {}).get("settings") or {}
@@ -1252,6 +1278,10 @@ class LiveWorkbenchController:
             "remote": not self._config.is_fixture,
             "model": settings.get("model"),
             "profile": (prof or {}).get("name") or (prof or {}).get("profile_id"),
+            "profile_id": (prof or {}).get("profile_id"),
+            "profile_revision": (prof or {}).get("revision"),
+            "activation": activation,
+            "consent_fields": list(self.CONSENT_FIELDS),
             "study_key": ident.get("study_key"),
             "saved_revision": ident.get("revision"),
             "powers": ["proposal_only"],
@@ -1267,14 +1297,14 @@ class LiveWorkbenchController:
                          "credentials", "editing lease or handles"],
             "cost": ("Each question can make several provider calls, billed to the configured "
                      "account." if not self._config.is_fixture else "No provider cost."),
-            "expires": "on save, takeover, close, revoke or a model change",
+            "expires": ("on save, takeover, close, revoke or any profile activation (another "
+                        "profile, model or settings, even with the same model ID)"),
         }
 
-    @staticmethod
-    def _consent_matches(consent: Any, disclosure: dict[str, Any]) -> bool:
+    @classmethod
+    def _consent_matches(cls, consent: Any, disclosure: dict[str, Any]) -> bool:
         return (isinstance(consent, dict) and consent.get("acknowledged") is True
-                and all(consent.get(k) == disclosure[k]
-                        for k in ("study_key", "saved_revision", "model", "destination")))
+                and all(consent.get(k) == disclosure[k] for k in cls.CONSENT_FIELDS))
 
     def _engineering_problem_locked(self, conv: ConversationState | None,
                                     source: SourceContext) -> tuple[str, str] | None:
@@ -1286,18 +1316,43 @@ class LiveWorkbenchController:
             problem = self._engineering_guard(source.identity or {})
             if problem is not None:
                 return problem
+        consent = conv.engineering_consent if conv is not None else None
+        if consent and consent.get("revoked_at_utc"):
+            return ("engineering_consent_revoked",
+                    "Sending for this assistant conversation was revoked. Earlier messages stay "
+                    "available for export; start a fresh conversation to continue. No provider "
+                    "call was made.")
         if not self._config.is_fixture:
-            consent = conv.engineering_consent if conv is not None else None
             if not consent:
                 return ("engineering_consent_required",
                         "Sending to the remote provider needs your consent first.")
-            prof = self._active_profile or (conv.active_profile if conv else None)
-            model = ((prof or {}).get("settings") or {}).get("model")
-            if model != consent.get("model"):
+            # 3A.1 correction (C5): bound to the ACTUAL active profile and its activation,
+            # not to a model string; A -> B (same model) or A -> X -> A both expire it
+            now_ident = self._activation_identity_locked()
+            if self._active_profile is None or any(
+                    consent.get(k) != now_ident[k] for k in now_ident):
                 return ("engineering_consent_stale",
-                        "The model profile changed after you approved sending; approve again "
-                        "in a fresh conversation.")
+                        "The model profile changed after you approved sending (another profile "
+                        "or a new activation, even with the same model ID); approve again in a "
+                        "fresh conversation. No provider call was made.")
         return None
+
+    def proposal_authority(self, conversation_id: str) -> tuple[str, str] | None:
+        """Why proposals of this conversation may no longer be adopted (``None``: valid).
+
+        3A.1 correction (C5): adoption rechecks the same live authorization as dispatch:
+        the conversation is still active, its study scope is current and (remote) its consent
+        matches the active profile activation and is not revoked.
+        """
+        with self._lock:
+            conv = self._conv
+            if conv is None or conv.conversation_id != conversation_id:
+                return ("conversation_replaced",
+                        "the assistant conversation that made it is no longer active")
+            src = conv.source_context
+            if src is None or src.kind != "engineering":
+                return ("not_engineering", "the conversation is not a study assistant")
+            return self._engineering_problem_locked(conv, src)
 
     def engineering_handle(self, identity: dict[str, Any]) -> str:
         """Register a proposal-only source for one writable study; return its handle."""
@@ -1436,6 +1491,7 @@ class LiveWorkbenchController:
 
         with self._lock:
             active_prof = copy.deepcopy(self._active_profile)
+            active_version = self._active_profile_version
         if active_prof is None:
             return 400, {
                 "error_code": "no_active_profile",
@@ -1481,7 +1537,7 @@ class LiveWorkbenchController:
                     if self._engineering_guard is not None else None)
             if problem is not None:
                 return 409, {"error_code": problem[0], "error": problem[1]}
-            disclosure = self._engineering_disclosure(source, active_prof)
+            disclosure = self._engineering_disclosure(source, active_prof, active_version)
             if not self._config.is_fixture and not self._consent_matches(consent, disclosure):
                 return 428, {
                     "error_code": "engineering_consent_required",
@@ -1490,7 +1546,8 @@ class LiveWorkbenchController:
                     "disclosure": disclosure,
                 }
             eng_consent = {**{k: disclosure[k] for k in (
-                "destination", "remote", "model", "profile", "study_key", "saved_revision",
+                "destination", "remote", "model", "profile", "profile_id", "profile_revision",
+                "activation", "study_key", "saved_revision",
                 "powers", "allowed_tools", "sent", "not_sent", "expires")},
                 "approved_at_utc": utc_now_iso(),
                 "decision": "not_required_offline_fixture" if self._config.is_fixture
@@ -1500,6 +1557,10 @@ class LiveWorkbenchController:
         consent_utc = utc_now_iso()
         model_id = active_prof["settings"]["model"]
         with self._lock:
+            if eng_consent is not None and self._active_profile_version != active_version:
+                return 409, {"error_code": "engineering_consent_stale",
+                             "error": ("The model profile changed while you were approving; "
+                                       "review the disclosure again. Nothing was sent.")}
             conv = ConversationState(
                 conversation_id=conv_id,
                 snapshot_handle=entry.handle,
@@ -1765,6 +1826,23 @@ class LiveWorkbenchController:
         with self._lock:
             if self._cancel_event is not None:
                 self._cancel_event.set()
+            eng = self._conv if (
+                self._conv is not None and self._conv.engineering_consent
+                and (conversation_id is None or self._conv.conversation_id == conversation_id)
+            ) else None
+            if eng is not None:
+                # 3A.1 correction (C5): keep the study-assistant record readable (export and
+                # refusal evidence) but expire its consent for dispatch and adoption
+                if not eng.engineering_consent.get("revoked_at_utc"):
+                    eng.engineering_consent["revoked_at_utc"] = utc_now_iso()
+                    eng.emit_conversation_event("engineering_consent_revoked", payload={
+                        "conversation_id": eng.conversation_id})
+                return 200, {
+                    "authorized": False, "engineering_consent_revoked": True,
+                    "conversation_id": eng.conversation_id,
+                    "usage": self._usage_summary_locked(),
+                    "spending": self._spending_dict_locked(),
+                }
             if conversation_id is None or (
                 self._conv and self._conv.conversation_id == conversation_id
             ):

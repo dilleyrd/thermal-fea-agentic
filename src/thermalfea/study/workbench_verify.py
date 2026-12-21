@@ -10,11 +10,14 @@ Two commands, both local and offline (no provider, no browser)::
 writer lock (the browser editor must have released it with **Close study**), records the
 analyst confirmation and an explicit authorization for that revision (channel ``cli``),
 rechecks revision and physical basis at submission, and runs one job through the normal
-``JobQueue`` -> ``study.worker`` path. A complete run for the same revision and basis is
-never repeated. ``read`` never takes the writer lock, never meshes or solves: it reopens each
-completed run's ``case.tfea`` and HDF5 results and reports mesh counts, the interpolated
-temperature at the plate centre, both fixed-temperature reactions and the stored energy
-balance, after checking that the job record and the results file agree.
+``JobQueue`` -> ``study.worker`` path. A run with verified results for the same revision is
+never repeated; a run recorded complete whose stored results fail verification is reported
+(``evidence_invalid``) and neither repaired nor replaced by a new job. ``read`` never takes
+the writer lock, never meshes or solves: it reopens each completed run's ``case.tfea`` and
+HDF5 results and reports mesh counts, the interpolated temperature at the plate centre, both
+fixed-temperature reactions and the stored energy balance. A revision is reported solved only
+when a current run's shared evidence check (:func:`run_identity.check_evidence`) and every
+readback check pass.
 
 The plate is never rebuilt from constants here: the solved case is the saved revision.
 """
@@ -94,7 +97,20 @@ def solve(path: Path, revision: int, *, authorize: bool, wait_s: float = 600.0
             done = run_identity.solved_run_for(data, revision, record=st.record)
             if done is not None:
                 return {"status": "already_solved", "plan": plan, "run_id": done["run_id"],
-                        "message": "this revision was already solved; use the read command"}
+                        "message": "this revision was already solved (verified stored "
+                                   "results); use the read command"}
+            bad = run_identity.invalid_run_for(data, revision, record=st.record)
+            if bad is not None:
+                run_bad, cls = bad
+                return {"status": "evidence_invalid", "plan": plan,
+                        "run_id": run_bad["run_id"],
+                        "evidence": cls["evidence"], "problems": cls["evidence_problems"],
+                        "message": (
+                            f"run {run_bad['run_id']} is recorded complete for r{revision}, "
+                            "but its stored results failed verification ("
+                            + "; ".join(cls["evidence_problems"]) + "). It is not treated "
+                            "as a solution. No job was started and nothing was repaired; "
+                            "inspect it with the read command.")}
             active = run_identity.active_run_for(data, revision)
             if active is not None:
                 return {"status": "in_progress", "plan": plan, "run_id": active["run_id"],
@@ -159,9 +175,12 @@ def read_run(record: StudyRecord, run: dict[str, Any]) -> dict[str, Any]:
     out["checks"] = {
         "complete": res.status == "complete",
         "converged": bool(res.converged[-1]),
-        "job_matches_file_run_id": run.get("results_run_id") == res.run_id,
-        "case_is_saved_revision": run.get("case_hash") == rev_entry.get("model_hash"),
-        "basis_matches_case": run.get("basis_physical") == physical_digest(to_json(case)),
+        "job_matches_file_run_id": bool(run.get("results_run_id")) and bool(res.run_id) and (
+            run.get("results_run_id") == res.run_id),
+        "case_is_saved_revision": bool(run.get("case_hash")) and (
+            run.get("case_hash") == rev_entry.get("model_hash")),
+        "basis_matches_case": bool(run.get("basis_physical")) and (
+            run.get("basis_physical") == physical_digest(to_json(case))),
         "mesh_nonempty": n_nodes > 0 and n_elems > 0,
         "field_aligned": int(temps.shape[0]) == n_nodes,
     }
@@ -208,10 +227,16 @@ def read(path: Path) -> dict[str, Any]:
         r["binding"] = cls["binding"]
         r["current"] = cls["current"]
         r["lifecycle"] = cls["lifecycle"]
-        r["solves_current"] = cls["solves_current"]
+        r["evidence"] = cls["evidence"]
+        r["evidence_problems"] = cls["evidence_problems"]
         r["identity_reasons"] = cls["reasons"]
         r["checks"]["revision_bound"] = cls["binding"] in (run_identity.CURRENT,
                                                             run_identity.HISTORICAL)
+        # 3A.1 C4: verified only when the shared evidence check AND every readback check
+        # pass; a failed or unreadable result never contributes to solved status
+        r["verified"] = (cls["evidence"] == run_identity.VERIFIED and "identity" in r
+                         and bool(r["checks"]) and all(r["checks"].values()))
+        r["solves_current"] = cls["binding"] == run_identity.CURRENT and r["verified"]
         runs.append(r)
     after = len(StudyRecord.open(path).data["runs"])
     saved = run_identity.current_revision(record.data)
@@ -219,25 +244,52 @@ def read(path: Path) -> dict[str, Any]:
             "saved_revision_solved": any(r["solves_current"] for r in runs),
             "revisions": [{"revision": n, "model_hash": e.get("model_hash"),
                            "current": n == saved,
-                           "runs": [r["run_id"] for r in runs if r["revision"] == n]}
+                           "runs": [r["run_id"] for r in runs if r["revision"] == n],
+                           "verified_runs": [r["run_id"] for r in runs
+                                             if r["revision"] == n and r["verified"]]}
                           for n, e in sorted(run_identity.baseline_revisions(
                               record.data).items())],
+            "other_runs": [r["run_id"] for r in runs if r["binding"] in (
+                run_identity.UNBOUND, run_identity.CONFLICT, run_identity.VARIANT)],
             "runs": runs, "jobs_before": before, "jobs_after": after}
 
 
+def _run_label(r: dict[str, Any]) -> str:
+    """Binding, lifecycle and evidence, kept distinct (3A.1 C4)."""
+    ev = {"verified": "verified results", "invalid": "results FAILED verification",
+          "unavailable": "results unavailable", "pending": "verification pending",
+          "not_applicable": "no results claimed"}.get(r.get("evidence"), "evidence unknown")
+    return f"{r.get('binding')} / {r.get('lifecycle') or r.get('state')} / {ev}"
+
+
 def _fmt(report: dict[str, Any]) -> str:
-    lines = [f"Study {report['study_key']}  saved revision r{report['saved_revision']} "
-             f"({'solved' if report.get('saved_revision_solved') else 'unsolved'})  "
+    saved = report["saved_revision"]
+    cur = [r for r in report["runs"] if r.get("binding") == "current"
+           and r.get("lifecycle") == "complete"]
+    if report.get("saved_revision_solved"):
+        state = "solved: verified results"
+    elif any(r.get("evidence") in ("invalid", "unavailable") for r in cur):
+        state = "NOT solved: a run is recorded complete but its results failed verification"
+    else:
+        state = "unsolved"
+    lines = [f"Study {report['study_key']}  saved revision r{saved} ({state})  "
              f"jobs {report['jobs_after']} (no job started by this command)"]
+    by_id = {r["run_id"]: r for r in report["runs"]}
     for rv in report.get("revisions", []):
         lines.append(f"  r{rv['revision']} {'current' if rv['current'] else 'historical'}: "
-                     + (", ".join(rv["runs"]) or "no run"))
+                     + ("; ".join(f"{rid} ({_run_label(by_id[rid])})" for rid in rv["runs"])
+                        or "no run"))
+    for rid in report.get("other_runs", []):
+        r = by_id[rid]
+        lines.append(f"  {rid} (not bound to a saved baseline revision: {_run_label(r)})")
     for r in report["runs"]:
         if "identity" not in r:
-            lines.append(f"  {r['run_id']} r{r['revision']}: {r['state']} (no stored results; "
-                         f"{r.get('binding')})")
+            lines.append(f"  {r['run_id']} r{r['revision']}: {_run_label(r)}"
+                         + (f" - {'; '.join(r['evidence_problems'])}"
+                            if r.get("evidence_problems") else "")
+                         + (f" ({r['error']})" if r.get("error") else ""))
             continue
-        tag = r.get("binding", "historical")
+        tag = _run_label(r)
         lines.append(f"  {r['run_id']}  r{r['revision']} ({tag})  k={r['case']['k_W_mK']:g} "
                      f"W/(m K)  mesh {r['mesh']['nodes']} nodes / {r['mesh']['elements']} "
                      "elements")
@@ -252,8 +304,11 @@ def _fmt(report: dict[str, Any]) -> str:
         bad = [k for k, v in r["checks"].items() if not v]
         lines.append("    identity checks: " + ("all passed" if not bad else
                                                   "FAILED " + ", ".join(bad)))
-        lines.append(f"    file run id {r['identity']['file_run_id']} = job results run id "
-                     f"{r['identity']['job_results_run_id']}")
+        if r.get("evidence_problems"):
+            lines.append("    evidence: " + "; ".join(r["evidence_problems"]))
+        fid, jid = r["identity"]["file_run_id"], r["identity"]["job_results_run_id"]
+        lines.append(f"    file run id {fid} matches job results run id" if fid and fid == jid
+                     else f"    file run id {fid} DIFFERS from job results run id {jid}")
     return "\n".join(lines)
 
 

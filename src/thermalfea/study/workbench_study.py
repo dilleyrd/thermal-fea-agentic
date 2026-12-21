@@ -254,8 +254,16 @@ class WritableStudyService:
                  snapshot_builder: Callable[..., dict[str, Any]],
                  proposal_lookup: Callable[[str, str], dict[str, Any] | None] | None = None,
                  decision_sink: Callable[[str, str, dict[str, Any]], None] | None = None,
-                 source_factory: Callable[[dict[str, Any]], str] | None = None) -> None:
+                 source_factory: Callable[[dict[str, Any]], str] | None = None,
+                 proposal_authority: Callable[[str], tuple[str, str] | None] | None = None,
+                 require_freshness: bool = False) -> None:
         self.root = Path(root)
+        self._authority = proposal_authority
+        #: 3A.1 correction (C1/C3): the HTTP server (browser) sets this. Every browser write
+        #: that changes the draft or review then carries ``draft_seq`` (and Apply the
+        #: displayed ``definition``). In-process callers (tests, scripts) are serial and may
+        #: omit them: their request is then simply the newest (documented compatibility path).
+        self.require_freshness = require_freshness
         self._build_lock = build_lock
         self._snapshot = snapshot_builder
         self._lookup = proposal_lookup
@@ -512,6 +520,8 @@ class WritableStudyService:
                 "label": run.get("label"), "state": run.get("state"),
                 "mesh": run.get("mesh"), "results_run_id": run.get("results_run_id"),
                 "binding": cls["binding"], "current": cls["current"],
+                "lifecycle": cls["lifecycle"], "evidence": cls["evidence"],
+                "evidence_problems": cls["evidence_problems"],
                 "solves_current": cls["solves_current"],
                 "solution_available": cls["solution_available"],
                 "reasons": cls["reasons"], "final": run.get("state") in FINAL_STATES,
@@ -523,6 +533,10 @@ class WritableStudyService:
         model, rev, saved = self._saved(ost)
         runs = self._runs(ost)
         solved_current = any(r["solves_current"] for r in runs)
+        # 3A.1 C4: a current run recorded complete whose evidence failed is shown, never solved
+        failed_current = [r for r in runs if r["binding"] == run_identity.CURRENT
+                          and r["lifecycle"] == "complete"
+                          and r["evidence"] in (run_identity.INVALID, run_identity.UNAVAILABLE)]
         definition = ost.draft.get("definition")
         origins = compute_origins(definition or {}, saved=saved, saved_revision=rev,
                                   assistant=ost.assistant)
@@ -540,7 +554,11 @@ class WritableStudyService:
             pending, step = "define", "Enter the plate or ask the offline assistant, then Preview."
         else:
             pending = "none"
-            step = ("Saved and solved." if solved_current else
+            step = ("Saved and solved (verified results)." if solved_current else
+                    f"Saved, but run {failed_current[0]['run_id']} is recorded complete and its "
+                    "stored results failed verification ("
+                    + "; ".join(failed_current[0]["evidence_problems"]) + "). It is not used "
+                    "as a solution and nothing was repaired." if failed_current else
                     "Saved. Solve this revision with the verification command (not started "
                     "by the browser in 3A), or edit and Preview a new revision.")
         revisions = []
@@ -562,6 +580,7 @@ class WritableStudyService:
                 "handle": ost.handle, "study_key": ost.study_id, "title": rec.get("title"),
                 "origin": ORIGIN, "saved_revision": rev, "status": rec.get("status"),
                 "model_state": ("blank" if rev == 0 else "solved" if solved_current else
+                                "evidence_invalid" if failed_current else
                                 "analyst_confirmed" if rec.get("status") == "confirmed" else
                                 "saved_draft"),
                 "baseline_hash": rec["baseline"]["model_hash"],
@@ -609,18 +628,40 @@ class WritableStudyService:
         return 200, {"issues": issues, "origins": origins,
                      "complete": not any(i["severity"] == "error" for i in issues)}
 
-    def preview(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    def _fresh(self, ost: OpenStudy, body: dict[str, Any], what: str) -> int | None:
+        """Order one editing write against every other (3A.1 R1 and correction C1/C3).
+
+        Preview, adoption, Discard and Apply share one per-lease sequence. A request created
+        before a newer one already reached the server is refused (nothing is written), so a
+        preview delayed in transit can never revive a dismissed draft or replace an adopted
+        review. Call inside the serialized section; commit with :meth:`_advance` only once
+        the request is accepted.
+        """
         seq = body.get("draft_seq")
+        if not isinstance(seq, int) or isinstance(seq, bool):
+            if self.require_freshness:
+                raise StudyRouteError(
+                    400, "draft_seq_required",
+                    f"{what} needs the editor's draft sequence. Reload the editor; nothing "
+                    "was written.")
+            return None
+        if seq <= ost.draft_seq:
+            raise StudyRouteError(
+                409, "stale_draft",
+                f"A newer editing action already reached the server; this older {what} was "
+                "ignored and nothing was written.", draft_seq=ost.draft_seq)
+        return seq
+
+    @staticmethod
+    def _advance(ost: OpenStudy, seq: int | None) -> None:
+        if seq is not None:
+            ost.draft_seq = max(ost.draft_seq, seq)
+
+    def preview(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         with self._held(body) as ost:
             self._writable(ost)
-            if isinstance(seq, int) and not isinstance(seq, bool):
-                if seq <= ost.draft_seq:
-                    # 3A.1 R1: an older draft never replaces a newer server review
-                    raise StudyRouteError(
-                        409, "stale_draft",
-                        "A newer edit was already sent for review; this older request was "
-                        "ignored and nothing was written.", draft_seq=ost.draft_seq)
-                ost.draft_seq = seq
+            seq = self._fresh(ost, body, "review request")
+            self._advance(ost, seq)
             return self._preview_locked(ost, body.get("definition"),
                                         source=str(body.get("source") or "direct"))
 
@@ -718,6 +759,15 @@ class WritableStudyService:
         with self._held(body) as ost:
             self._writable(ost)
             pid = body.get("proposal_id")
+            current = (ost.preview or {}).get("proposal_id")
+            if pid is not None and pid != current:
+                # correction C1/C3: a stale Discard never clears a newer review
+                raise StudyRouteError(
+                    409, "stale_discard",
+                    "That review was already replaced or dismissed; the current review was "
+                    "kept and nothing was changed.", current_proposal_id=current)
+            seq = self._fresh(ost, body, "Discard")
+            self._advance(ost, seq)
             if ost.preview is not None and pid == ost.preview["proposal_id"]:
                 prop = ost.study.record.data["proposals"].get(pid)
                 if prop is not None and prop["status"] == "proposed":
@@ -739,8 +789,16 @@ class WritableStudyService:
             session, record = ost.study.session, ost.study.record
             pid = body.get("proposal_id")
             prior = record.data["operations"].get(op_id)
-            if prior is not None and prior.get("outcome") is not None:
-                # same click retried (lost response): the ledger returns the first outcome
+            replay = prior is not None and prior.get("outcome") is not None
+            if self.require_freshness and body.get("definition") is None:
+                raise StudyRouteError(
+                    400, "definition_required",
+                    "Apply and save needs the definition displayed with the review. Reload "
+                    "the editor; nothing was saved.")
+            # same click retried (lost response): the ledger returns the first outcome even
+            # though its sequence is no longer newer; a new Apply must be the newest action
+            seq = None if replay else self._fresh(ost, body, "Apply and save")
+            if replay:
                 pass
             elif ost.preview is None or pid != ost.preview["proposal_id"]:
                 prop = record.data["proposals"].get(pid) if isinstance(pid, str) else None
@@ -762,6 +820,7 @@ class WritableStudyService:
             def run() -> dict[str, Any]:
                 return self._apply_checked(ost, args, op_id)
 
+            self._advance(ost, seq)
             try:
                 outcome = session.ledger(op_id, APPLY_TOOL, args, run)
             except AuthorityError as exc:  # key reuse or an operation in progress
@@ -946,12 +1005,15 @@ class WritableStudyService:
                                           and isinstance(apid, str)) else None
         if rec is None:
             raise StudyRouteError(404, "unknown_proposal",
-                                  "That assistant proposal is not in this conversation.")
+                                  "That assistant proposal is not in the active assistant "
+                                  "conversation (it may have been replaced by a fresh one). "
+                                  "Nothing was loaded.")
         with self._held(body) as ost:
             if rec.get("study_key") != ost.study_id:
                 raise StudyRouteError(409, "proposal_other_study",
                                       "That proposal was made for a different study.")
             self._writable(ost)
+            seq = self._fresh(ost, body, "proposal review")
             rev = ost.study.session.revision()
             scope = ost.assistant_scope
             reason = None
@@ -961,6 +1023,12 @@ class WritableStudyService:
             elif scope is None or rec.get("scope_id") != scope["scope_id"]:
                 reason = ("it was made in an earlier assistant context (the study was saved, "
                           "taken over or reopened since)")
+            elif self._authority is not None:
+                # correction C5: the same live authorization as dispatch (conversation,
+                # study scope, remote consent bound to the active profile activation)
+                live = self._authority(cid)
+                if live is not None:
+                    reason = f"its assistant authorization is no longer valid ({live[1]})"
             if reason is not None:
                 if self._decide is not None:
                     try:
@@ -975,6 +1043,7 @@ class WritableStudyService:
                     f"Agent Inspector as evidence. Ask the assistant again for a proposal on "
                     f"saved r{rev}.", proposal_revision=rec.get("study_revision"),
                     saved_revision=rev)
+            self._advance(ost, seq)
             ost.assistant = {"proposal_id": apid, "conversation_id": cid,
                              "request_id": rec.get("source_question_id"),
                              "definition": copy.deepcopy(rec["definition"])}

@@ -314,8 +314,19 @@ def test_c4_run_identity_rule_on_small_fixtures(tmp_path: Path) -> None:
         "run-failed": "current", "run-queued": "current", "run-noresults": "current",
         "run-badcase": "conflict", "run-badrev": "conflict"}
     assert [k for k, v in got.items() if v["solves_current"]] == []  # no false solved claim
-    assert got["run-r1ok"]["solution_available"] is True
+    # 3A.1 correction (C4): stub bytes are a cheap METADATA fixture, never a validated success
+    assert got["run-r1ok"]["solution_available"] is False
+    assert got["run-r1ok"]["evidence"] == "invalid" and got["run-r1ok"]["recorded_complete"]
+    assert got["run-noresults"]["evidence"] == "unavailable"
+    assert got["run-queued"]["evidence"] == "not_applicable"
     assert "insufficient identity" in got["run-legacy"]["reasons"][0]
+    # metadata-only (no record): "recorded complete, verification pending", never solved
+    meta = run_identity.classify_run(rec.data, fixtures["run-r1ok"])
+    assert meta["evidence"] == "pending" and meta["solution_available"] is False
+    assert "verification pending" in " ".join(meta["reasons"])
+    # identity values must be present: a revision without case hash or basis is unbound
+    thin = run_identity.classify_run(rec.data, run("run-thin", revision=3), record=rec)
+    assert thin["binding"] == "unbound" and not thin["solves_current"]
     # the editor and the CLI agree; reading never repairs, relinks or starts a job
     with rec.update() as d:
         d["runs"].update(copy.deepcopy(fixtures))
@@ -329,12 +340,16 @@ def test_c4_run_identity_rule_on_small_fixtures(tmp_path: Path) -> None:
     assert v["study"]["model_state"] != "solved"
     assert {r["run_id"]: r["binding"] for r in v["runs"]} == {
         k: b["binding"] for k, b in got.items()}
-    # a genuine current solution flips r3 to solved
+    # a metadata-only "complete" current run with stub results is shown, never solved
+    # (validated success and corrupted evidence use real jobs: test_workbench_3a_numerical)
     with svc._open[v["study"]["handle"]].study.record.update() as d:
         d["runs"]["run-r3ok"] = run("run-r3ok", revision=3, case_hash=revs[3]["model_hash"],
                                     basis_physical=phys[3])
-    assert ok(call(svc, "state", {"study_handle": v["study"]["handle"]}))["study"][
-        "model_state"] == "solved"
+    st = ok(call(svc, "state", {"study_handle": v["study"]["handle"]}))
+    assert st["study"]["model_state"] == "evidence_invalid"
+    r3ok = next(r for r in st["runs"] if r["run_id"] == "run-r3ok")
+    assert (r3ok["binding"], r3ok["lifecycle"], r3ok["evidence"]) == (
+        "current", "complete", "invalid")
     ok(call(svc, "close", {"study_handle": v["study"]["handle"], "lease": v["lease"]}))
 
 

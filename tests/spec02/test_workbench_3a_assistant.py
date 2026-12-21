@@ -44,12 +44,20 @@ def _isolate_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
 
 
 class Client:
+    #: browser writes that carry the editor's draft sequence (3A.1 correction C1/C3)
+    SEQUENCED = ("/api/study/preview", "/api/study/adopt", "/api/study/discard",
+                 "/api/study/apply")
+
     def __init__(self, server: Any) -> None:
         self.server = server
         self.port = server.server_address[1]
         self.token = server.csrf_token
+        self.seq = 0
 
     def post(self, route: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        if route in self.SEQUENCED and "draft_seq" not in body:
+            self.seq += 1  # like the browser: every editing write is newer than the last
+            body = {**body, "draft_seq": self.seq}
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=60)
         raw = json.dumps(body).encode("utf-8")
         conn.request("POST", route, body=raw, headers={
@@ -101,8 +109,7 @@ def authorize(c: Client, handle: str) -> dict[str, Any]:
     if status == 428:
         assert out["error_code"] == "engineering_consent_required"
         d = out["disclosure"]
-        consent = {"acknowledged": True,
-                   **{k: d[k] for k in ("study_key", "saved_revision", "model", "destination")}}
+        consent = {"acknowledged": True, **{k: d[k] for k in d["consent_fields"]}}
         return c.ok("/api/live/authorize", {"snapshot_handle": handle,
                                             "engineering_consent": consent})
     assert status == 200, out
@@ -168,6 +175,7 @@ def test_assistant_proposal_correction_owner_edit_apply_and_export(tmp_path: Pat
         done = c.ok("/api/study/apply", {**auth, "proposal_id": pv3["proposal_id"],
                                          "expected_revision": 0,
                                          "candidate_hash": pv3["candidate_hash"],
+                                         "definition": pv["definition"],
                                          "operation_id": "op-assistant-r1"})
         assert done["revision"] == 1
         # trace: export links the assistant proposal to the owner decisions

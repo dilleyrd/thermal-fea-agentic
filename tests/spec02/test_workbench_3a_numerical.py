@@ -46,6 +46,80 @@ def _check(run: dict[str, Any], k: float) -> None:
                for r in run["reactions"])
 
 
+def _corrupt_current_evidence(path: Path, tmp_path: Path, r1_id: str, r2_id: str) -> None:
+    """Unreadable, empty, substituted and unconverged results for the CURRENT run (r2)."""
+    import shutil
+
+    import h5py
+
+    from thermalfea.study.workbench import export_study_snapshot
+
+    def corrupt(kind: str, f: Path, other: Path) -> None:
+        if kind == "unreadable":
+            f.write_bytes(b"\x89HDF not a results file")
+        elif kind == "empty":
+            f.write_bytes(b"")
+        elif kind == "wrong_run":
+            shutil.copy2(other, f)  # r1's valid file in r2's place
+        else:
+            with h5py.File(f, "r+") as h:
+                conv = h["steps/converged"][()]
+                conv[-1] = False
+                h["steps/converged"][...] = conv
+
+    expected = {"unreadable": "could not be read", "empty": "could not be read",
+                "wrong_run": "belongs to a different run",
+                "unconverged": "did not converge"}
+    for kind, problem in expected.items():
+        p = tmp_path / f"copy-{kind}.tfstudy"
+        shutil.copytree(path, p, ignore=shutil.ignore_patterns("writer.lock"))
+        target = p / "runs" / r2_id / "case.tfea.h5"
+        corrupt(kind, target, p / "runs" / r1_id / "case.tfea.h5")
+        bad_bytes = target.read_bytes()
+        runs_dirs = sorted(x.name for x in (p / "runs").iterdir())
+        report = wv.read(p)
+        by_id = {r["run_id"]: r for r in report["runs"]}
+        bad, good = by_id[r2_id], by_id[r1_id]
+        assert report["saved_revision_solved"] is False, kind
+        assert bad["binding"] == "current" and bad["lifecycle"] == "complete", kind
+        assert bad["evidence"] == "invalid" and bad["verified"] is False, kind
+        assert bad["solves_current"] is False and problem in "; ".join(
+            bad["evidence_problems"]), kind
+        assert good["binding"] == "historical" and good["verified"] is True, kind
+        text = wv._fmt(report)
+        assert "NOT solved" in text and "FAILED verification" in text, kind
+        assert " = " not in text, kind
+        if kind == "wrong_run":
+            assert "DIFFERS from job results run id" in text
+            assert bad["checks"]["job_matches_file_run_id"] is False
+        # repeat authorization: a clear diagnostic, no job, no repair
+        out = wv.solve(p, 2, authorize=True, wait_s=1)
+        assert out["status"] == "evidence_invalid" and out["run_id"] == r2_id, kind
+        assert "No job was started and nothing was repaired" in out["message"]
+        assert wv.main(["solve", "--study", str(p), "--revision", "2", "--authorize"]) == 1
+        assert len(StudyRecord.open(p).data["runs"]) == 2
+        assert sorted(x.name for x in (p / "runs").iterdir()) == runs_dirs
+        assert target.read_bytes() == bad_bytes
+        # the editor and the read-only projection agree: recorded complete, not solved
+        svc = make_service(p.parent)
+        try:
+            view = svc._open_path(p, take_over=False)[1]
+            assert view["study"]["model_state"] == "evidence_invalid", kind
+            r2v = next(r for r in view["runs"] if r["run_id"] == r2_id)
+            assert (r2v["binding"], r2v["evidence"], r2v["solves_current"]) == (
+                "current", "invalid", False)
+            assert view["revisions"][1]["runs"] == [] and "failed verification" in view[
+                "next_step"]
+            ok(call(svc, "close", {"study_handle": view["study"]["handle"],
+                                   "lease": view["lease"]}))
+        finally:
+            svc.shutdown()
+        snap = export_study_snapshot(p)
+        r2s = next(r for r in snap["study"]["runs"] if r["run_id"] == r2_id)
+        assert r2s["current"] is True and r2s["evidence"] == "invalid" and not r2s["verified"]
+        assert "result evidence failed" in snap["study"]["workflow"]["headline"]
+
+
 def test_a5_two_real_jobs_and_readback_without_solving(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # 3A.1 R3: capture the DURABLE run record (study.json on disk) at dispatch time
@@ -107,6 +181,10 @@ def test_a5_two_real_jobs_and_readback_without_solving(
     assert by_rev[1]["mesh"]["nodes"] == by_rev[2]["mesh"]["nodes"]  # same geometry and size
     text = wv._fmt(report)
     assert "historical" in text and "current" in text
+    assert report["saved_revision_solved"] is True and by_rev[2]["verified"] is True
+    assert " = " not in text and "matches job results run id" in text
+    # 3A.1 correction (C4): invalid evidence on disposable copies never certifies r2
+    _corrupt_current_evidence(path, tmp_path, by_rev[1]["run_id"], by_rev[2]["run_id"])
     data = StudyRecord.open(path).data
     assert data["status"] == "confirmed"
     auths = [h for h in data["history"] if h["kind"] == "workbench_verify_authorized"]
