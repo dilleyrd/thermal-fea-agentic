@@ -69,12 +69,17 @@ body.sx { --sx-l: 270px; --sx-r: 420px; }
 .sx .sx-edge.hot { stroke: #bc4228; }
 .sx .sx-edge.cold { stroke: #1762a0; }
 .sx .sx-edge.fix { stroke: #8b5ca8; }
+.sx .sx-edge.equal { stroke: #6f7d88; }
+.sx .sx-edge.unresolved { stroke: #b8c2ca; stroke-dasharray: 3 6; }
+.sx .sx-edge.outdated, .sx .sx-body.outdated { opacity: 0.45; }
+.sx .sx-edge-label.outdated, .sx .sx-edge-label.unresolved { fill: #6c7a86; }
 .sx .sx-edge.ins { stroke: url(#sx-hatch); stroke: #7d93a3; stroke-dasharray: 2 5; }
 .sx .sx-edge.sel { stroke-width: 11; filter: drop-shadow(0 0 4px #f2b13b); }
 .sx .sx-edge.bad { stroke: #e0312b; stroke-dasharray: 8 4; }
 .sx .sx-edge-label { font-size: 13px; font-weight: 650; cursor: pointer; fill: var(--ink); }
 .sx .sx-edge-label.hot { fill: #a73320; }
 .sx .sx-edge-label.cold { fill: #155e95; }
+.sx .sx-edge-label.equal { fill: #4b5862; }
 .sx .sx-dim { stroke: #21475b; stroke-width: 1.4; }
 .sx .sx-dim-label { font-size: 13px; fill: #21475b; }
 .sx .sx-mat-label { font-size: 13px; fill: #33505f; }

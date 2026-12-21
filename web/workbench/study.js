@@ -11,10 +11,12 @@ import {
   EDGE_LABEL,
   UNITS,
   UNIT_TEXT,
+  applyBlockers,
   blankDefinition,
-  createReplyGuard,
+  createDraftTracker,
   definitionForServer,
   edgeConditionText,
+  edgeTemperatureStyles,
   edgesBBox,
   fitTransform,
   formFromDefinition,
@@ -24,6 +26,8 @@ import {
   modelStateLabel,
   originLabel,
   parseNumber,
+  shortCondition,
+  truncate,
 } from "./study_model.js";
 
 const $ = (id) => document.getElementById(id);
@@ -33,12 +37,19 @@ const mm = (m) => (m == null ? "—" : `${+(m * 1000).toPrecision(6)} mm`);
 const S = {
   token: "", status: null, view: null, lease: null,
   form: blankDefinition(), dirty: false, stale: false, selected: null,
-  tab: "define", previewBusy: false, pendingApply: null, notice: null,
-  chat: { handle: null, conv: null, items: [], busy: false, n: 0 },
+  tab: "define", previewBusy: false, pendingApply: null, applying: false, notice: null,
+  chat: { handle: null, conv: null, items: [], busy: false, n: 0, revision: null, expired: null },
   inspector: { open: false, export: null, rid: null, records: {}, call: null },
 };
-const previewGuard = createReplyGuard();
+const drafts = createDraftTracker();
 let previewTimer = null;
+
+/** An editing-context change: replies requested before it can no longer apply (3A.1 R1). */
+function newContext() {
+  drafts.edit();
+  clearTimeout(previewTimer);
+  S.previewBusy = false;
+}
 
 async function api(path, body) {
   try {
@@ -59,7 +70,7 @@ const ctxKey = () => `${S.view?.study?.handle}|${S.lease}`;
 
 // ------------------------------------------------------------------ server views
 function applyView(data, { keepForm = false } = {}) {
-  if (data.lease) S.lease = data.lease;
+  if (data.lease) { S.lease = data.lease; S.leaseLost = false; }
   S.view = data;
   if (!keepForm) {
     const def = data.preview?.definition || data.draft?.definition || data.saved?.definition;
@@ -82,7 +93,11 @@ function banner(html, kind = "info") {
 
 function handleError(res, what) {
   if (isLeaseConflict(res)) {
-    banner(`${esc(res.data.error)} <button type="button" class="link" data-sx-act="take-over">Take over editing here</button>`, "warn");
+    newContext();
+    S.leaseLost = true;
+    expireChat("editing was taken over in another tab");
+    banner(`<span data-testid="sx-lease-lost">${esc(res.data.error)}</span> <button type="button" class="link" data-sx-act="take-over">Take over editing here</button>`, "warn");
+    render();
     return;
   }
   const d = res.data || {};
@@ -118,15 +133,17 @@ async function openStudies() {
 
 async function createStudy() {
   const title = $("sx-new-title")?.value || "Plate exercise";
+  newContext();
   const res = await api("/api/study/create", { title });
   if (!res.ok) return handleError(res, "New study");
   $("sx-dialog").close();
-  resetChat();
+  expireChat("another study was opened");
   applyView(res.data);
   banner(`New study <b>${esc(res.data.study.title)}</b> at revision r0. Enter the plate or ask the offline assistant, then review the proposed model.`);
 }
 
 async function reopen(key, takeOver = false) {
+  newContext();
   let res = await api("/api/study/reopen", { study_key: key, take_over: takeOver });
   if (res.status === 409 && res.data.error_code === "study_open_elsewhere") {
     if (!window.confirm(`${res.data.error}\n\nTake over editing in this tab?`)) return;
@@ -134,7 +151,7 @@ async function reopen(key, takeOver = false) {
   }
   if (!res.ok) return handleError(res, "Reopen");
   if ($("sx-dialog").open) $("sx-dialog").close();
-  resetChat();
+  expireChat(takeOver ? "editing was taken over" : "the study was reopened");
   applyView(res.data);
   const chk = res.data.saved?.check;
   banner(chk && chk.ok === false
@@ -146,22 +163,25 @@ async function reopen(key, takeOver = false) {
 async function closeStudy() {
   if (!S.view) return;
   const key = S.view.study.study_key;
+  newContext();
   const res = await api("/api/study/close", auth());
   if (!res.ok) return handleError(res, "Close study");
   S.view = null;
   S.lease = null;
   S.form = blankDefinition();
-  resetChat();
+  expireChat("the study was closed");
   render();
   banner(`<b>Study closed; writer released.</b> Key <span class="sx-mono" data-testid="sx-closed-key">${esc(key)}</span>. You can now run the verification command, then reopen the study from <b>Studies</b>.`);
 }
 
 // ------------------------------------------------------------------ preview / review
 function markEdited() {
+  drafts.edit(); // 3A.1 R1: any in-flight review is now for an older draft
   S.dirty = true;
   if (S.view?.preview) S.stale = true; // the shown review no longer matches the draft
   renderReview(); // never re-render the form while the owner types
   renderViewport();
+  renderTree();
   clearTimeout(previewTimer);
   previewTimer = setTimeout(() => preview(), 650);
 }
@@ -169,14 +189,18 @@ function markEdited() {
 async function preview(source) {
   if (!S.view) return;
   clearTimeout(previewTimer);
-  const ticket = previewGuard.next(ctxKey());
+  const ticket = drafts.ticket(ctxKey());
   S.previewBusy = true;
   renderReview();
   const src = source || (S.view.draft?.assistant ? "assistant" : "direct");
-  const res = await api("/api/study/preview", { ...auth(), definition: definitionForServer(S.form), source: src });
-  if (!previewGuard.current(ticket, ctxKey())) return; // a newer edit or another study
+  const res = await api("/api/study/preview", { ...auth(), definition: definitionForServer(S.form), source: src, draft_seq: ticket.seq });
+  // a reply (success or error) for an older draft, study, lease or context is ignored
+  if (!drafts.accept(ticket, ctxKey())) return;
   S.previewBusy = false;
-  if (!res.ok) return handleError(res, "Preview");
+  if (!res.ok) {
+    if (res.data?.error_code === "stale_draft") return;
+    return handleError(res, "Preview");
+  }
   const issues = res.data.issues || [];
   applyView(res.data, { keepForm: true });
   S.dirty = false;
@@ -186,27 +210,40 @@ async function preview(source) {
 
 async function applySave() {
   const pv = S.view?.preview;
-  if (!pv || S.stale || S.dirty) return;
+  const retry = S.pendingApply && S.pendingApply.proposal_id === pv?.proposal_id && S.pendingApply.lost;
+  if (!pv || (!retry && applyBlockers({ view: S.view, dirty: S.dirty, stale: S.stale, busy: S.previewBusy, applying: S.applying }).length)) return;
   const opId = S.pendingApply?.proposal_id === pv.proposal_id ? S.pendingApply.opId
     : `op-${crypto.getRandomValues(new Uint32Array(3)).join("-")}`;
-  S.pendingApply = { opId, proposal_id: pv.proposal_id };
+  const definition = S.pendingApply?.proposal_id === pv.proposal_id ? S.pendingApply.definition : definitionForServer(S.form);
+  S.pendingApply = { opId, proposal_id: pv.proposal_id, definition, lost: false };
+  const genAtSave = drafts.gen;
+  S.applying = true;
+  renderReview();
   const res = await api("/api/study/apply", {
     ...auth(), proposal_id: pv.proposal_id, expected_revision: pv.base_revision,
-    candidate_hash: pv.candidate_hash, operation_id: opId,
+    candidate_hash: pv.candidate_hash, definition, operation_id: opId,
   });
+  S.applying = false;
   if (res.status === 0) {
+    S.pendingApply.lost = true;
     banner(`<b>No response from the server.</b> <button type="button" class="link" data-sx-act="apply">Retry the same Apply</button> (the server returns the recorded outcome instead of saving twice).`, "warn");
+    renderReview();
     return;
   }
   S.pendingApply = null;
   if (!res.ok) return handleError(res, "Apply and save");
   S.lastApply = res.data;
-  applyView(res.data);
-  banner(`<b>Saved revision r${esc(res.data.revision)}</b>${res.data.replayed ? " (already saved; recorded outcome returned)" : ""}. Review <span class="sx-mono">${esc(res.data.proposal_id)}</span>, approval <span class="sx-mono">${esc(res.data.approval_id)}</span>, journal entry ${esc(res.data.journal_seq)}. No analysis was started.`, "ok");
+  const editedDuringSave = drafts.gen !== genAtSave;
+  newContext();
+  expireChat(`saved revision r${res.data.revision}`);
+  applyView(res.data, { keepForm: editedDuringSave });
+  banner(`<b>Saved revision r${esc(res.data.revision)}</b>${res.data.replayed ? " (already saved; recorded outcome returned)" : ""}. Review <span class="sx-mono" data-testid="sx-saved-review">${esc(res.data.proposal_id)}</span>, approval <span class="sx-mono" data-testid="sx-saved-approval">${esc(res.data.approval_id)}</span>, journal entry <span data-testid="sx-saved-journal">${esc(res.data.journal_seq)}</span>. No analysis was started.${editedDuringSave ? " Your edits made during the save are kept as an unreviewed draft on the new revision." : ""}`, "ok");
+  if (editedDuringSave) markEdited();
 }
 
 async function discard() {
   const pv = S.view?.preview;
+  newContext();
   const res = await api("/api/study/discard", { ...auth(), proposal_id: pv?.proposal_id });
   if (!res.ok) return handleError(res, "Discard");
   applyView(res.data);
@@ -222,26 +259,72 @@ async function reconcile() {
 
 // ------------------------------------------------------------------ assistant
 function resetChat() {
-  S.chat = { handle: null, conv: null, items: [], busy: false, n: 0 };
+  S.chat = { handle: null, conv: null, items: [], busy: false, n: 0, revision: null, expired: null, scope: null };
   S.inspector.export = null;
   S.inspector.records = {};
 }
 
+/**
+ * 3A.1 R4: the server expires an assistant scope on save, takeover or close. The previous
+ * conversation stays readable and exportable here until the owner starts a fresh one.
+ */
+function expireChat(reason) {
+  if (S.chat.conv && !S.chat.expired) S.chat.expired = { reason };
+  else if (!S.chat.conv) resetChat();
+}
+
+/** Owner decision on what a remote engineering conversation would send (never for the fixture). */
+function confirmConsent(d) {
+  return new Promise((resolve) => {
+    $("sx-dialog-title").textContent = "Send to a remote assistant?";
+    $("sx-dialog-body").innerHTML = `<div class="sx-dialog-sec" data-testid="sx-consent">
+      <p><b>Destination:</b> ${esc(d.destination)} · model <span class="sx-mono">${esc(d.model)}</span>${d.profile ? ` (profile ${esc(d.profile)})` : ""}</p>
+      <p><b>Scope:</b> study <span class="sx-mono">${esc(d.study_key)}</span>, saved revision r${esc(d.saved_revision)} · powers: ${esc((d.powers || []).join(", "))} · tool: <span class="sx-mono">${esc((d.allowed_tools || []).join(", "))}</span></p>
+      <p><b>Sent:</b> ${esc((d.sent || []).join("; "))}. These may contain engineering values.</p>
+      <p><b>Never sent:</b> ${esc((d.not_sent || []).join(", "))}.</p>
+      <p class="sub">${esc(d.cost)} The approval expires ${esc(d.expires)}.</p>
+      <div class="row sx-actions"><button type="button" data-consent="no" data-testid="sx-consent-cancel">Cancel (send nothing)</button><button type="button" class="p" data-consent="yes" data-testid="sx-consent-approve">Approve and send</button></div></div>`;
+    const dlg = $("sx-dialog");
+    const done = (v) => { dlg.removeEventListener("click", onClick); dlg.removeEventListener("close", onClose); if (dlg.open) dlg.close(); resolve(v); };
+    const onClick = (ev) => { const b = ev.target.closest("[data-consent]"); if (b) done(b.dataset.consent === "yes"); };
+    const onClose = () => done(false);
+    dlg.addEventListener("click", onClick);
+    dlg.addEventListener("close", onClose);
+    if (!dlg.open) dlg.showModal();
+  });
+}
+
 async function ensureConversation() {
-  if (S.chat.conv && S.chat.handle) return true;
+  if (S.chat.conv && S.chat.handle && !S.chat.expired) return true;
+  if (S.chat.expired) return false;
   const src = await api("/api/study/assistant", auth());
   if (!src.ok) { handleError(src, "Assistant"); return false; }
-  const conv = await api("/api/live/authorize", { snapshot_handle: src.data.snapshot_handle });
+  let conv = await api("/api/live/authorize", { snapshot_handle: src.data.snapshot_handle });
+  if (conv.status === 428 && conv.data.error_code === "engineering_consent_required") {
+    const d = conv.data.disclosure;
+    if (!(await confirmConsent(d))) { banner("Nothing was sent. The assistant needs your approval for this remote destination.", "info"); return false; }
+    conv = await api("/api/live/authorize", { snapshot_handle: src.data.snapshot_handle, engineering_consent: {
+      acknowledged: true, study_key: d.study_key, saved_revision: d.saved_revision, model: d.model, destination: d.destination } });
+  }
   if (!conv.ok) { handleError(conv, "Assistant"); return false; }
   S.chat.handle = src.data.snapshot_handle;
   S.chat.conv = conv.data.conversation_id;
+  S.chat.revision = src.data.saved_revision;
+  S.chat.scope = conv.data.engineering_scope || null;
   return true;
+}
+
+async function freshConversation() {
+  resetChat();
+  renderAssistant();
+  if (S.inspector.open) renderInspector();
 }
 
 async function send() {
   const box = $("sx-ask");
   const q = box?.value || "";
   if (!q.trim() || S.chat.busy || !S.view) return;
+  if (S.chat.expired) { renderAssistant(); return; }
   S.chat.busy = true;
   S.chat.items.push({ role: "user", text: q });
   box.value = "";
@@ -253,6 +336,9 @@ async function send() {
   S.chat.busy = false;
   if (!res.ok) {
     S.chat.items.push({ role: "error", text: res.data.error || "The assistant request failed." });
+    if (["engineering_scope_expired", "engineering_consent_stale", "engineering_consent_required", "conversation_replaced"].includes(res.data.error_code)) {
+      S.chat.expired = { reason: res.data.error };
+    }
   } else {
     S.chat.items.push({
       role: "assistant", rid, text: res.data.text || "", status: res.data.status,
@@ -266,6 +352,7 @@ async function send() {
 }
 
 async function adopt(apid) {
+  newContext();
   const res = await api("/api/study/adopt", { ...auth(), conversation_id: S.chat.conv, proposal_id: apid });
   if (!res.ok) return handleError(res, "Review proposal");
   applyView(res.data);
@@ -317,7 +404,8 @@ function renderHeader() {
     $("sx-state").textContent = modelStateLabel(v.study.model_state);
   }
   const path = S.status?.config?.execution_path;
-  $("sx-status").textContent = v ? `● Writer ${v.study.writer}` : "● No study open";
+  $("sx-status").textContent = !v ? "● No study open"
+    : S.leaseLost ? "● Editing taken over in another tab · read-only here" : `● Writer ${v.study.writer}`;
   $("sx-foot").textContent = `Assistant: ${path?.label || "unavailable"} · proposal-only (cannot apply, save or solve)`;
 }
 
@@ -350,7 +438,7 @@ function renderTree() {
   el.innerHTML = `
     <div class="sx-group">Study <span class="sx-mono">${esc(v.study.study_key)}</span></div>
     ${item("study", "Study", `saved r${v.study.saved_revision} · ${modelStateLabel(v.study.model_state)}`)}
-    <div class="sx-group">${m?.kind === "proposed" ? "Proposed model (not saved)" : m ? `Saved revision r${v.study.saved_revision}` : "No geometry yet"}</div>
+    <div class="sx-group">${m?.kind === "proposed" ? (S.stale || S.dirty ? "Previous review (out of date)" : "Proposed model (not saved)") : m ? `Saved revision r${v.study.saved_revision}${S.dirty ? " (draft changed)" : ""}` : "No geometry yet"}</div>
     ${m ? item("part", "Plate", `${formatQty(def.width)} × ${formatQty(def.height)} · depth ${formatQty(def.depth)}`) : ""}
     ${m ? item("material", def.material?.name || "Material", `k = ${formatQty(def.material?.k)}`, 'data-testid="sx-node-material"') : ""}
     ${m ? edges : ""}
@@ -407,9 +495,12 @@ function renderViewport() {
       <text x="380" y="240" text-anchor="middle" class="sx-empty">${v ? "the geometry appears here after the server builds the proposed model." : ""}</text>`;
     return;
   }
+  const outdated = m.kind === "proposed" && (S.stale || S.dirty);
   label.innerHTML = m.kind === "proposed"
-    ? `<span class="sx-tag prop">Proposed model · not saved</span> on base r${esc(v.preview.base_revision)}${S.stale ? ' <span class="sx-tag stale">out of date: draft changed</span>' : ""}`
-    : `<span class="sx-tag saved">Saved revision r${esc(v.study.saved_revision)}</span>`;
+    ? (outdated
+      ? `<span class="sx-tag stale" data-testid="sx-view-outdated">Previous review · out of date</span> the draft changed; a fresh review is being built`
+      : `<span class="sx-tag prop">Proposed model · not saved</span> on base r${esc(v.preview.base_revision)}`)
+    : `<span class="sx-tag saved">Saved revision r${esc(v.study.saved_revision)}</span>${S.dirty ? ' <span class="sx-tag stale" data-testid="sx-view-outdated">last saved view · draft has unreviewed changes</span>' : ""}`;
   const savedEdges = m.kind === "proposed" ? v.saved?.check?.edges : null;
   const bbox = edgesBBox([...(m.edges || []), ...(savedEdges || [])]);
   if (!bbox) { svg.innerHTML = ""; return; }
@@ -420,24 +511,34 @@ function renderViewport() {
   if (savedEdges) {
     html += savedEdges.map((e) => (e.points_m || []).map((pts) => `<polyline points="${poly(pts)}" class="sx-saved-outline"/>`).join("")).join("");
   }
-  html += `<rect x="${T.px(x0)}" y="${T.py(y1)}" width="${T.px(x1) - T.px(x0)}" height="${T.py(y0) - T.py(y1)}" class="sx-body ${m.kind}"/>`;
-  const ts = (m.def.edges || []).filter((e) => e.kind === "fixed_temperature").map((e) => Number(e.temperature?.value));
-  const tmax = Math.max(...ts), tmin = Math.min(...ts);
+  html += `<rect x="${T.px(x0)}" y="${T.py(y1)}" width="${T.px(x1) - T.px(x0)}" height="${T.py(y0) - T.py(y1)}" class="sx-body ${m.kind}${outdated ? " outdated" : ""}"/>`;
+  // 3A.1 R5: hot/cold from the server's validated kelvin values, never raw entries
+  const styles = edgeTemperatureStyles(m.edges);
   for (const e of m.edges || []) {
     const de = (m.def.edges || []).find((x) => x.edge === e.edge) || {};
-    const cls = de.kind === "adiabatic" ? "ins" : Number(de.temperature?.value) === tmax && tmax !== tmin ? "hot" : Number(de.temperature?.value) === tmin && tmax !== tmin ? "cold" : "fix";
+    const cls = `${styles[e.edge] || "fix"}${outdated ? " outdated" : ""}`;
+    const kText = e.kind === "fixed_temperature" && typeof e.temperature_K === "number" ? ` (${+e.temperature_K.toFixed(2)} K)` : "";
+    const full = `${EDGE_LABEL[e.edge]} edge · ${edgeConditionText(de)}${kText}${styles[e.edge] === "hot" ? " · hotter" : styles[e.edge] === "cold" ? " · colder" : styles[e.edge] === "equal" ? " · equal temperatures" : ""}`;
     for (const pts of e.points_m || []) {
-      html += `<polyline points="${poly(pts)}" class="sx-edge ${cls}${S.selected === `edge:${e.edge}` ? " sel" : ""}${e.ok ? "" : " bad"}" data-sx-sel="edge:${e.edge}" data-testid="sx-edge-${e.edge}"><title>${esc(EDGE_LABEL[e.edge])} edge · ${esc(edgeConditionText(de))}</title></polyline>`;
+      html += `<polyline points="${poly(pts)}" class="sx-edge ${cls}${S.selected === `edge:${e.edge}` ? " sel" : ""}${e.ok ? "" : " bad"}" data-sx-sel="edge:${e.edge}" data-testid="sx-edge-${e.edge}" data-style="${esc(styles[e.edge] || "")}"><title>${esc(full)}</title></polyline>`;
     }
     const mid = (e.points_m?.[0] || [[0, 0]])[Math.floor(((e.points_m?.[0] || []).length - 1) / 2)] || [0, 0];
-    const off = { left: [-14, 0, "end"], right: [14, 0, "start"], top: [0, -14, "middle"], bottom: [0, 24, "middle"] }[e.edge];
-    html += `<text x="${T.px(mid[0]) + off[0]}" y="${T.py(mid[1]) + off[1]}" text-anchor="${off[2]}" class="sx-edge-label ${cls}" data-sx-sel="edge:${e.edge}">${esc(EDGE_LABEL[e.edge])} · ${esc(edgeConditionText(de))}</text>`;
+    const side = e.edge === "left" || e.edge === "right";
+    const off = { left: [-14, -4, "end"], right: [14, -4, "start"], top: [0, -14, "middle"], bottom: [0, 24, "middle"] }[e.edge];
+    const tx = T.px(mid[0]) + off[0];
+    const ty = T.py(mid[1]) + off[1];
+    const mark = styles[e.edge] === "hot" ? " ▲" : styles[e.edge] === "cold" ? " ▼" : "";
+    html += side
+      ? `<text x="${tx}" y="${ty}" text-anchor="${off[2]}" class="sx-edge-label ${cls}" data-sx-sel="edge:${e.edge}" data-testid="sx-label-${e.edge}"><title>${esc(full)}</title><tspan x="${tx}">${esc(EDGE_LABEL[e.edge])}${mark}</tspan><tspan x="${tx}" dy="16">${esc(truncate(shortCondition(de), 12))}</tspan></text>`
+      : `<text x="${tx}" y="${ty}" text-anchor="${off[2]}" class="sx-edge-label ${cls}" data-sx-sel="edge:${e.edge}" data-testid="sx-label-${e.edge}"><title>${esc(full)}</title>${esc(EDGE_LABEL[e.edge])} · ${esc(truncate(shortCondition(de), 14))}</text>`;
   }
   const ytop = T.py(y1) - 44;
   html += `<line x1="${T.px(x0)}" y1="${ytop}" x2="${T.px(x1)}" y2="${ytop}" class="sx-dim"/><text x="${(T.px(x0) + T.px(x1)) / 2}" y="${ytop - 6}" text-anchor="middle" class="sx-dim-label" data-testid="sx-dim-width">${esc(formatQty(m.def.width))}</text>`;
-  const xl = T.px(x0) - 118;
+  const xl = T.px(x0) - 112;
   html += `<line x1="${xl}" y1="${T.py(y0)}" x2="${xl}" y2="${T.py(y1)}" class="sx-dim"/><text transform="translate(${xl - 8} ${(T.py(y0) + T.py(y1)) / 2}) rotate(-90)" text-anchor="middle" class="sx-dim-label">${esc(formatQty(m.def.height))}</text>`;
-  html += `<text x="${(T.px(x0) + T.px(x1)) / 2}" y="${(T.py(y0) + T.py(y1)) / 2}" text-anchor="middle" class="sx-mat-label">${esc(m.def.material?.name)} · k ${esc(formatQty(m.def.material?.k))}</text>`;
+  const matFull = `${m.def.material?.name || ""} · k ${formatQty(m.def.material?.k)}`;
+  const matMax = Math.max(8, Math.floor((T.px(x1) - T.px(x0) - 16) / 7.5));
+  html += `<text x="${(T.px(x0) + T.px(x1)) / 2}" y="${(T.py(y0) + T.py(y1)) / 2}" text-anchor="middle" class="sx-mat-label" data-testid="sx-mat-label"><title>${esc(matFull)}</title>${esc(truncate(matFull, matMax))}</text>`;
   html += `<text x="380" y="448" text-anchor="middle" class="sx-depth-label">Depth ${esc(formatQty(m.def.depth))} perpendicular to the screen · mesh target ${esc(formatQty(m.def.mesh_size))}${savedEdges ? " · dashed: saved r" + esc(v.study.saved_revision) : ""}</text>`;
   svg.innerHTML = html;
 }
@@ -522,11 +623,17 @@ function renderAssistant() {
       ${att ? `<ul class="sx-attempts">${att}</ul>` : ""}${props}
       ${m.original != null ? `<details class="sx-orig"><summary>Original response (as received)</summary><pre>${esc(m.original)}</pre></details>` : ""}</div>`;
   }).join("");
-  el.innerHTML = `<div class="sx-card"><div class="sx-caps">Assistant · ${esc(path?.label || "unavailable")}</div>
+  const scope = S.chat.scope;
+  const scopeLine = S.chat.conv
+    ? `<p class="sub" data-testid="sx-chat-scope">Context: study <span class="sx-mono">${esc(S.view?.study?.study_key || "")}</span>, saved r${esc(S.chat.revision)} · ${esc(scope?.destination || "")} · proposal-only · ${S.chat.expired ? "<b>expired</b>" : "expires on save, takeover or close"}</p>` : "";
+  const expiredBox = S.chat.expired ? `<div class="sx-banner warn" data-testid="sx-chat-expired"><span class="grow">The assistant context expired (${esc(S.chat.expired.reason)}). Earlier messages stay readable; proposals from it can no longer be reviewed. Export them first if you need them.</span>
+      <button type="button" class="link" data-sx-act="export-json">Download evidence (JSON)</button>
+      <button type="button" class="p" data-sx-act="fresh-chat" data-testid="sx-fresh-chat">Start a fresh conversation</button></div>` : "";
+  el.innerHTML = `<div class="sx-card"><div class="sx-caps">Assistant · ${esc(path?.label || "unavailable")}</div>${scopeLine}${expiredBox}
     <p class="sub">Proposal-only: the assistant can propose a plate with <span class="sx-mono">propose_plate</span>. It cannot apply, save, approve or solve, and it receives no model values.${path?.key === "offline_fixture" ? " This server uses the offline scripted fixture: it supplies one scripted tool call; ThermalFEA validates it." : ""}</p>
     <div class="sx-chat" data-testid="sx-chat">${items || '<p class="sub">No messages yet.</p>'}</div>
     <textarea id="sx-ask" rows="4" placeholder="Describe the plate (dimensions, depth, material k, edge conditions, mesh size)…" data-testid="sx-ask" ${S.view ? "" : "disabled"}></textarea>
-    <div class="row sx-actions"><span class="sub grow">${S.chat.busy ? "Waiting for the assistant…" : ""}</span><button type="button" class="p" data-sx-act="send" data-testid="sx-send" ${S.chat.busy || !S.view ? "disabled" : ""}>Send</button></div></div>`;
+    <div class="row sx-actions"><span class="sub grow">${S.chat.busy ? "Waiting for the assistant…" : ""}</span><button type="button" class="p" data-sx-act="send" data-testid="sx-send" ${S.chat.busy || !S.view || S.chat.expired ? "disabled" : ""}>Send</button></div></div>`;
 }
 
 function renderReview() {
@@ -541,7 +648,9 @@ function renderReview() {
       ${iss.length ? `<ul class="sx-issues" data-testid="sx-review-issues">${iss.map((i) => `<li class="${esc(i.severity)}">${esc(i.field ? `${i.field}: ` : "")}${esc(i.message)}</li>`).join("")}</ul>` : ""}</div>`;
     return;
   }
-  const blocking = pv.blocking || S.stale || S.dirty;
+  const blockers = applyBlockers({ view: v, dirty: S.dirty, stale: S.stale, busy: S.previewBusy, applying: S.applying });
+  const lostRetry = S.pendingApply?.lost && S.pendingApply.proposal_id === pv.proposal_id;
+  const blocking = blockers.length > 0 && !lostRetry;
   const changes = (pv.changes || []).map((c) => `<li>${esc(c)}</li>`).join("") || "<li>No change</li>";
   const issues = (pv.issues || []).map((i) => `<li class="${esc(i.severity)}">${esc(i.field ? `${i.field}: ` : "")}${esc(i.message)}</li>`).join("");
   const edges = (pv.edges || []).map((e) => `<li data-sx-sel="edge:${e.edge}" class="${e.ok ? "" : "error"}">${esc(e.label)}: ${esc(e.condition)} → ${e.members} curve, ${mm(e.length_m)}, area ${e.physical_area_m2 != null ? +e.physical_area_m2.toPrecision(4) : "—"} m²${e.ok ? "" : " — not as intended"}</li>`).join("");
@@ -555,6 +664,7 @@ function renderReview() {
     <div class="sx-kv"><span>Input</span><b>${origin}</b></div>
     <div class="sx-kv"><span>Authority</span><b>${esc(pv.authority?.class)}: the owner approves in this editor</b></div>
     ${S.stale || S.dirty ? '<p class="sx-issue" data-testid="sx-stale">The draft changed after this review was built; the review is refreshing. Apply is disabled until it matches.</p>' : ""}
+    ${blocking ? `<p class="sub" data-testid="sx-apply-why">Apply unavailable: ${esc(blockers.join(" "))}</p>` : ""}
     <div class="sx-caps">What changes</div><ul class="sx-changes" data-testid="sx-changes">${changes}</ul>
     <div class="sx-caps">Resolved edges (built geometry)</div><ul class="sx-edge-list">${edges}</ul>
     ${issues ? `<div class="sx-caps">Validation</div><ul class="sx-issues">${issues}</ul>` : '<p class="sub">Native validation: no findings.</p>'}
@@ -604,6 +714,7 @@ function renderInspector() {
     ${v.preview ? `<div class="sx-kv"><span>Open review</span><b class="sx-mono">${esc(v.preview.proposal_id)}</b></div><div class="sx-kv"><span>Candidate hash</span><b class="sx-mono">${esc(v.preview.candidate_hash)}</b></div>` : ""}
     ${(v.revisions || []).map((r) => `<div class="sx-kv"><span>r${esc(r.revision)}</span><b><span class="sx-mono">${esc(r.proposal_id)}</span> · journal ${esc(r.journal_seq)}</b></div>`).join("")}
     ${S.lastApply ? `<div class="sx-kv"><span>Last Apply</span><b>approval <span class="sx-mono">${esc(S.lastApply.approval_id)}</span> (owner, channel workbench)</b></div>` : ""}
+    <div class="sx-kv"><span>Assistant scope</span><b data-testid="sx-insp-scope">${v.assistant_scope?.active ? `active for saved r${esc(v.assistant_scope.saved_revision)} (server-enforced)` : v.assistant_scope?.expired ? `expired: ${esc(v.assistant_scope.expired.reason)}` : "none"}</b></div>
     <p class="sub">Model instructions are guidance to the assistant; the restrictions below are enforced by the server.</p></div>` : "";
   let conv = '<p class="sub">No assistant conversation in this study yet.</p>';
   if (exp) {
@@ -626,6 +737,7 @@ function renderInspector() {
       <div class="sx-kv"><span>Allowed tools</span><b class="sx-mono">${esc((exp.authority?.tool_allowlist || []).join(", "))}</b></div>
       <div class="sx-kv"><span>Powers (server-enforced)</span><b>${esc((exp.authority?.powers || []).join(", "))}</b></div>
       <div class="sx-kv"><span>Instructions</span><b class="sx-mono">${esc((exp.instructions || []).map((i) => `${i.version} (${i.instruction_id})`).join(", "))}</b></div>
+      ${exp.authority?.engineering_scope ? `<div class="sx-kv"><span>Scope and consent</span><b>${esc(exp.authority.engineering_scope.decision)} · ${esc(exp.authority.engineering_scope.destination)} · r${esc(exp.authority.engineering_scope.saved_revision)} · ${exp.authority.engineering_scope.valid_now ? "valid now" : "expired"}</b></div>` : ""}
       <div class="sx-kv"><span>Denied actions</span><b>${esc((exp.authority?.denied_actions || []).map((d) => d.tool).join(", ") || "none")}</b></div>
       <div class="sx-caps">Proposals and owner decisions</div><ul data-testid="sx-insp-proposals">${props || "<li>none</li>"}</ul>
       <div class="row sx-actions"><button type="button" data-sx-act="export-json" data-testid="sx-export-json">Download export (JSON)</button><button type="button" data-sx-act="export-md">Download export (Markdown)</button></div></div>${qs}`;
@@ -654,6 +766,7 @@ function wire() {
         "inspector-close": () => { S.inspector.open = false; renderInspector(); },
         records: () => loadRecords(act.dataset.rid),
         "export-json": () => downloadExport("json"), "export-md": () => downloadExport("md"),
+        "fresh-chat": freshConversation,
       })[a]?.();
       return;
     }

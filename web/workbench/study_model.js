@@ -141,6 +141,77 @@ export function createReplyGuard() {
   };
 }
 
+/**
+ * 3A.1 R1: draft generation tracker. Every edit or editing-context change (discard, adopt,
+ * save, close, reopen, takeover) advances the generation immediately, so a reply that was
+ * requested for an older draft is ignored even if no newer request has been sent yet
+ * (inside the debounce interval). ``seq`` is sent as ``draft_seq`` so the server also
+ * refuses an older request that arrives after a newer one.
+ */
+export function createDraftTracker() {
+  let gen = 0;
+  let seq = 0;
+  return {
+    get gen() { return gen; },
+    edit() { gen += 1; return gen; },
+    ticket(context) { seq += 1; return { gen, seq, context }; },
+    accept(ticket, context) { return ticket.gen === gen && ticket.seq === seq && ticket.context === context; },
+  };
+}
+
+/**
+ * Why Apply is unavailable (empty list: the shown review may be applied). The review must
+ * be current, valid and exactly the displayed draft, with nothing pending.
+ */
+export function applyBlockers({ view, dirty, stale, busy, applying }) {
+  const out = [];
+  const pv = view?.preview;
+  if (!view) return ["No study is open."];
+  if (view.study?.needs_reconcile) out.push("Reconcile the study with the saved file first.");
+  if (!pv) out.push("Preview the draft to build a review.");
+  if (dirty || stale) out.push("The draft changed after this review; a fresh review is being built.");
+  if (busy) out.push("A review is being built.");
+  if (applying) out.push("A save is in progress.");
+  if (pv && pv.blocking) out.push(pv.unchanged ? "The draft matches the saved revision." : "Fix the highlighted problems first.");
+  return out;
+}
+
+/**
+ * 3A.1 R5: edge styles from the server's validated Kelvin values (never raw entries), so
+ * 100 °C is hotter than 300 K. Equal temperatures share one neutral style; insulation is
+ * distinct; an unresolved value is shown as unresolved.
+ */
+export function edgeTemperatureStyles(edges) {
+  const kelvin = (e) => (typeof e.temperature_K === "number" && Number.isFinite(e.temperature_K) ? e.temperature_K : null);
+  const ts = (edges || []).filter((e) => e.kind === "fixed_temperature").map(kelvin).filter((t) => t !== null);
+  const tmax = Math.max(...ts);
+  const tmin = Math.min(...ts);
+  const out = {};
+  for (const e of edges || []) {
+    const t = kelvin(e);
+    if (e.kind === "adiabatic") out[e.edge] = "ins";
+    else if (e.kind !== "fixed_temperature" || t === null) out[e.edge] = "unresolved";
+    else if (tmax === tmin) out[e.edge] = "equal";
+    else if (t === tmax) out[e.edge] = "hot";
+    else if (t === tmin) out[e.edge] = "cold";
+    else out[e.edge] = "fix";
+  }
+  return out;
+}
+
+/** Shorten a label for the viewport; the full text stays available in a tooltip. */
+export function truncate(text, max) {
+  const s = String(text ?? "");
+  return s.length <= max ? s : `${s.slice(0, Math.max(1, max - 1))}…`;
+}
+
+/** Compact edge condition for the viewport ("400 K", "100 °C", "Insulated", "T missing"). */
+export function shortCondition(e) {
+  if (!e || !e.kind) return "not set";
+  if (e.kind === "adiabatic") return "Insulated";
+  return e.temperature && e.temperature.value !== null && e.temperature.value !== "" ? formatQty(e.temperature) : "T missing";
+}
+
 /** Viewport transform: metres → SVG pixels (y up), fitted with margins, true scale. */
 export function fitTransform(bbox, width, height, margin = 70) {
   const [x0, y0, x1, y1] = bbox;
