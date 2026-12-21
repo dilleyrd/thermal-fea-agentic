@@ -162,9 +162,61 @@ Why physics is not enough: restoring k = 50 at r3 produced a saved model **byte-
 
 ### Verification commands (3A.1 behavior)
 
-- `solve` claims the writer first (a loser changes nothing), returns `already_solved` for a revision with a complete bound run, `in_progress` for a queued or running one, and refuses any revision that is not the current saved baseline. No authorization means no job.
-- `read` reports `binding` (current, historical, unbound, conflict, variant), `lifecycle`, `revision_bound` and the per-revision list, plus whether the current saved revision is solved.
+- `solve` claims the writer first (a loser changes nothing), returns `already_solved` for a revision with a complete bound run whose results are verified, `evidence_invalid` (exit code 1, no job, no repair) when that run's stored results fail verification, `in_progress` for a queued or running one, and refuses any revision that is not the current saved baseline. No authorization means no job.
+- `read` reports `binding` (current, historical, unbound, conflict, variant), `lifecycle`, `evidence`, `verified`, `revision_bound` and the per-revision list, plus whether the current saved revision is solved (verified results only; see the corrective pass below).
 
 ### Owner exercise
 
 The package's *Which plate did I solve?* walkthrough: save r1 from the reviewed fixture proposal, solve r1, save r2 with k = 25 and solve it, then restore k = 50 as r3. Expect **three saved revisions, two jobs**; r1 and r2 historical; r3 *Analyst-confirmed, unsolved*.
+
+## 3A.1 corrective pass (independent review, C4, C1/C3, C5)
+
+An independent review of `3bcf131` found three gaps. Each was reproduced on `3bcf131` before the fix with disposable data (Python scripts, an HTTP fixture server and a real headless-browser race driver).
+
+| Finding (reproduced on `3bcf131`) | Behavior now | Where |
+|---|---|---|
+| **C4.** Unreadable, empty, substituted (another run's) or unconverged results still made the current revision **Solved**: the editor said `solved`, `read` said solved, and repeat `solve` returned `already_solved`. The classifier only checked that the file existed. | Evidence is a third axis, separate from binding and lifecycle. `run_identity.check_evidence` reads only the HDF5 header, dataset shapes and the last convergence flag. It requires a readable file, matching and nonempty job and file run IDs, a complete status, a converged last step, a nonempty mesh with an aligned temperature field, a reaction for every fixed-temperature condition, and the run folder's `case.tfea` matching the recorded case hash and physical basis. It never loads a field array, and results are cached by file stat. Only **verified** evidence can solve a revision; binding is kept when evidence fails. The editor shows *Result evidence failed · not solved*. `read` combines the shared check with every readback check. Repeat `solve` returns `evidence_invalid` with the reason, starts no job and repairs nothing. Without a study record, a view says *recorded complete, verification pending*. History shows binding, lifecycle and evidence for every run, and lists unbound, conflicting and variant runs in their own row. The CLI prints *matches* or *DIFFERS* instead of an equality. | `run_identity.py`, `workbench_verify.py`, `_runs`/`_view`, `workbench._study_state`/`_derive_workflow`, `renderHistory`, `runStatusLabel` |
+| **C1/C3.** A late adoption reply replaced a later 120 mm edit. A held Discard for study A replaced study B. Retrying a lost Apply inside the debounce saved 100 mm and showed it over the typed 120 mm. An old assistant reply or error appeared in a fresh conversation. A preview delayed *before* it reached the server became the active review after Discard or adoption. A stale Discard ID cleared a newer review. | One per-lease sequence orders preview, adoption, Discard and Apply on the server (`_fresh`/`_advance`, `stale_draft`). A request created before a newer one already arrived writes nothing. A Discard naming a review that is no longer current is refused (`stale_discard`) and the newer review is kept. Browser writes over HTTP must carry `draft_seq`, and Apply must carry the displayed `definition` (`draft_seq_required`, `definition_required`). In-process serial callers may omit them, which is the documented compatibility path. In the browser, every view-changing reply takes a ticket from one tracker, so older replies are ignored. While an adoption or Discard is pending, the define pane is disabled and shows *editing is paused until the server answers*. A lost Apply response makes the outcome **unknown**. Editing and Apply stay locked until **Check save status** re-sends the identical operation (same ID, review, definition and sequence). The ledger then returns the recorded save, or makes this one reviewed save once. Edits typed while the save was still in flight are kept as an unreviewed draft on the new revision. A chat reply is bound to its own conversation object. | `WritableStudyService.preview`/`adopt`/`discard`/`apply`; `study_model.createDraftTracker`, `createApplyTracker`; `study.js` `beginOp`, `settleApply`, `saveStatus`, `send` |
+| **C5.** After authorizing with profile A, switching to profile B with the *same model ID* kept the grant: both an already active grant and a stale disclosure submitted after the switch worked. Going A → another model → A revived it. With a proposal recorded at r0, changing the model without clearing the conversation blocked sending, but adoption still succeeded. | Consent is bound to the server's active profile identity: profile ID, profile revision and activation number, plus model, destination, study key and saved revision. The disclosure lists these as `consent_fields`. The server recomputes them at authorization and before every provider call, so any new activation expires the grant, even with the same model or a return to A. Adoption calls `proposal_authority`, the same live check as dispatch (conversation, scope, consent). A failed check is refused as `proposal_stale` and recorded as `refused_stale`, with no candidate and no provider attempt. Revoking a study-assistant conversation keeps its record readable but marks the consent revoked (`engineering_consent_revoked`). Profile transitions in the export state the consent outcome. The offline fixture still needs no consent. | `workbench_live.py` `CONSENT_FIELDS`, `_engineering_problem_locked`, `proposal_authority`, `apply_profile`, `revoke`; `adopt`; consent dialog |
+
+**Presentation.** In the expired-chat banner only, the explanation now has the full row and its two actions wrap underneath.
+
+### What changed for the model (corrective pass)
+
+- Requests, instructions and the tool catalog are unchanged (`workbench-engineering-system/3a`, `propose_plate/1`, proposal-only). Wall and import behavior is unchanged.
+- Enforcement is server-side and is not model guidance. Consent is bound to the profile activation, adoption rechecks live authorization, and a solution needs verified evidence.
+- Records:
+  - `engineering_scope` in exports now carries `profile_id`, `profile_revision` and `activation`.
+  - Settings transitions carry an `engineering_consent` outcome.
+  - A refused adoption is recorded as `refused_stale`, with the original arguments preserved.
+
+### Trace of one corrupted result (reading order)
+
+1. The owner runs `python -m thermalfea.study.workbench_verify read --root FOLDER --key KEY`.
+2. `workbench_verify.read` calls `read_run`, which opens the HDF5 file and catches the error if it cannot be read.
+3. `run_identity.classify_run` then calls `check_evidence` → `_header_checks`. A cached result is reused when the file stat is unchanged.
+4. In `read`, the run counts as verified only if the evidence is `verified` and every readback check passes.
+5. `saved_revision_solved` is then false, and `_fmt` prints *NOT solved … failed verification* along with the problem.
+6. The editor's `_runs` → `_view` (`model_state: evidence_invalid`) → `renderHistory` → `runStatusLabel` show the same verdict.
+
+### Owner exercise (corrective pass)
+
+1. Complete the walkthrough up to r2 solved.
+2. Close the study. In a **copy** of the `.tfstudy` folder, replace `runs/<r2 run>/case.tfea.h5` with the r1 run's file.
+3. Run `read --study COPY`.
+4. Run `solve --study COPY --revision 2 --authorize`.
+5. Reopen the copy's parent folder in the editor with `--studies-root`.
+
+**Expected:**
+- `read` reports *saved revision r2 (NOT solved …)* and *file run id … DIFFERS from job results run id …*. The r2 run stays *current / complete / results FAILED verification*, and r1 stays *historical / complete / verified results*.
+- `solve` returns `evidence_invalid` with exit code 1, and the copy still has two jobs.
+- The editor header reads *Result evidence failed · not solved*.
+
+The original study is unchanged.
+
+### Known limits (corrective pass)
+
+- The evidence check proves that a result is the right file and is complete, converged and aligned. It does not re-derive field values. `read` reports values; their engineering meaning is the owner's judgment.
+- A revision whose recorded run failed verification cannot be re-solved from the CLI. `solve` deliberately refuses (no silent repair). Save a new revision to solve again. A sanctioned re-run is a 3B decision.
+- The interlock pauses editing while an adoption or Discard is pending. Switching studies stays possible, and the late reply is ignored.
+- A Discard of an outdated review is refused when the server already holds a newer one; press Discard again on the current review.
