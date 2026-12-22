@@ -41,7 +41,7 @@ Saved revisions, decisions and jobs survive a restart. Unsaved form values, the 
 4. **Solve → Run r1**, then **View results**. The contour runs from 400 K to 300 K. Probe (50, 20) mm: 350 K. Left heat is +20 W, right −20 W.
 5. In **Define**, change only the conductivity to 25 and save r2. It has no mesh and no solution. **Predict first:** does the center temperature change? Does the heat rate?
 6. Allow the assistant to generate the mesh and prepare the run. Look at Solve: the run is prepared, and nothing has started. Choose **Run r2** yourself.
-7. **Evaluate**: both centers are 350 K, and the heat is +10 and −10 W. With fixed end temperatures the temperature line stays the same, and Q = k·A·ΔT/L halves. The contours use one shared scale. Allow the assistant to read both runs, ask it to compare them, and check its numbers against the table.
+7. **Evaluate**: both centers are 350 K, and the heat is +10 and −10 W. With fixed end temperatures the temperature line stays the same, and Q = k·A·ΔT/L halves. The contours use one shared scale. Allow the assistant to read both runs, ask it to compare them, and check its numbers against the table: left −10 W, right +10 W. Choose **Swap**. The permission ends. Allow both again (r2 is now the baseline) and ask once more: table and assistant both give left +10 W, right −10 W.
 8. Change only the mesh target to 2.5 mm, save r3 and generate its mesh. It has more, smaller triangles. Leave r3 unsolved. This plate's exact solution is linear, so a finer mesh cannot show better accuracy here.
 9. Close the study, stop and restart the launcher, and open the study by name. r1 and r2 still show their own meshes, contours and values. No job starts.
 
@@ -71,7 +71,14 @@ A job never uses the inspection mesh; it makes its own. The two usually match, b
 | Read stored results | yes | no | only the one or two runs you selected |
 | Repair, transfer editing, change permission | yes | no | no |
 
-Permission covers one saved revision and one session. It ends when you save, transfer, close or end it, choose another run in Compare, or change the model profile. The server checks it again before every request. With a remote model you also see, before anything is sent, the destination, the capabilities and what is and is not shared. Node coordinates, triangles and full fields are never sent.
+Permission covers one saved revision and one session. It ends when you save, transfer, close or end it, change the runs or their order in Compare, or change the model profile. The server checks it again before every request. With a remote model you also see, before anything is sent, the destination, the capabilities and what is and is not shared. Node coordinates, triangles and full fields are never sent.
+
+**Sharing results follows the Compare order.** Before you allow two runs, the panel names the baseline and the comparison with revision and run ID. That order is part of the permission: the assistant's change is comparison minus baseline, with the same sign as the table.
+
+- **Swap**, another run, **None**, or a pair that ThermalFEA chooses after *None* ends a permission to read results. Tick the runs again to share the new pair. Reading the same pair again, or drawing another run, changes nothing. A mesh or prepare permission alone does not depend on Compare.
+- You may share one run, or a pair other than the one in the table. The panel then says **Separate selection** and shows what Compare has.
+- This page stops using an ended permission at once and then tells the server. *The server confirmed it* appears only after its reply. If there is no reply, choose **Try to end it again**; a new session cannot start before that.
+- Earlier answers stay readable with their own order and values. A reply that arrives after the end is marked as belonging to the earlier selection.
 
 ## Running a job
 
@@ -110,12 +117,12 @@ Choose the displayed run in Evaluate. Its drawing, dimensions, probe and heat ra
 6. **Generate mesh**: `generateMesh` → `/api/study/mesh` → `NativeOperations.generate_mesh` → `api.build`, `api.mesh` → `workbench_mesh.project`. `study_field.paintSource` draws the arrays from `/api/study/mesh/view`.
 7. **Run rN**: `preparePlan` → `run_prepare`; `runNow` → `run_submit` → `workbench_solve.submit_saved` records the authorization and queues the job (`JobQueue` → `study.worker`). `_start_supervisor` watches it; `watchJob` only reads.
 8. `/api/study/field`, `probe` and `boundary` → `workbench_results` read the stored file after verification.
-9. An allowed assistant request: `allowSession` → `/api/study/assistant` with `grants` → `workbench_engineering._scoped_source`; a tool call → `AskRun._execute` rechecks permission → `NativeOperations.assistant_operation` → the same `generate_mesh`, `run_prepare`, `probe` and `boundary`.
+9. An allowed assistant request: `sharedSelection` fixes the order shown → `allowSession` → `/api/study/assistant` with `grants` → `workbench_engineering._scoped_source`; a tool call → `AskRun._execute` rechecks permission → `NativeOperations.assistant_operation` → the same `generate_mesh`, `run_prepare`, `probe` and `boundary`. Every change of the Compare pair goes through `setPair`; a different pair calls `endPermission` → `/api/live/revoke`.
 10. `/api/study/results` → `workbench_compare.results` → `measure` → `workbench_verify.read_one` → `compare` → `compareTable`. The same reply carries `facts` (`_solution_facts`), which `withSolutionFacts` puts into the open study.
 
 ## Tests
 
-`tests/spec02/test_workbench_3b_operations.py` (native meshes, authorized jobs, faults, stored results), `test_workbench_3b_assistant.py` (permission, consent, refusals, equal numbers) and `test_workbench_3b.mjs` (drawing, picking, scale, permission panel). The 3A.2 behavior stays covered by `test_workbench_3a2.py` and `test_workbench_3a2.mjs`.
+`tests/spec02/test_workbench_3b_operations.py` (native meshes, authorized jobs, faults, stored results), `test_workbench_3b_assistant.py` (permission, consent, refusals, equal numbers) `test_workbench_3b_b1.py` (comparison order and withdrawal) and `test_workbench_3b.mjs` (drawing, picking, scale, permission panel). `tests/browser/workbench_compare_scope.mjs` checks the order in a real browser. The 3A.2 behavior stays covered by `test_workbench_3a2.py` and `test_workbench_3a2.mjs`.
 
 ## Known limits
 
