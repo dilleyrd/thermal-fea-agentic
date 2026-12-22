@@ -19,6 +19,9 @@ fixed-temperature reactions and the stored energy balance. A revision is reporte
 when a current run's shared evidence check (:func:`run_identity.check_evidence`) and every
 readback check pass.
 
+``--root`` defaults to the Workbench's own studies folder (``THERMALFEA_STUDIES_ROOT`` when
+set, else the user config folder), so the command shown in the Solve stage needs no path.
+
 The plate is never rebuilt from constants here: the solved case is the saved revision.
 """
 
@@ -37,15 +40,17 @@ from . import analyst, open_study, run_identity
 from . import plate_definition as pdef
 from .jobs import results_path
 from .record import SUFFIX, StudyRecord, WriterLock, now, physical_digest
-from .workbench_study import ORIGIN
+from .workbench_study import ORIGIN, default_studies_root
 
 
 def find_study(root: Path | None, key: str | None, study: Path | None) -> Path:
     """The study folder from ``--study`` or from ``--root`` and a study key."""
     if study is not None:
         return study
-    if root is None or not key:
-        raise ModelError("give --study FOLDER, or --root FOLDER and --key STUDY_KEY")
+    if not key:
+        raise ModelError("give --study FOLDER, or --key STUDY_KEY (with --root FOLDER when "
+                         "the study is not in the Workbench's default folder)")
+    root = root or default_studies_root()
     for p in sorted(Path(root).glob(f"*{SUFFIX}")):
         try:
             data = StudyRecord.open(p).data
@@ -210,34 +215,40 @@ def read_run(record: StudyRecord, run: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def read_one(record: StudyRecord, src: dict[str, Any]) -> dict[str, Any]:
+    """Readback of one run with its binding, lifecycle and evidence verdict.
+
+    Shared by the ``read`` command and the Workbench's Evaluate stage (3A.2).
+    """
+    try:
+        r = read_run(record, src)
+    except Exception as exc:  # noqa: BLE001 - report unreadable evidence, never repair
+        r = {"run_id": src.get("run_id"), "revision": src.get("revision"),
+             "state": src.get("state"),
+             "checks": {"complete": False, "results_readable": False},
+             "error": f"stored results could not be read ({type(exc).__name__})"}
+    cls = run_identity.classify_run(record.data, src, record=record)
+    r["binding"] = cls["binding"]
+    r["current"] = cls["current"]
+    r["lifecycle"] = cls["lifecycle"]
+    r["evidence"] = cls["evidence"]
+    r["evidence_problems"] = cls["evidence_problems"]
+    r["identity_reasons"] = cls["reasons"]
+    r["checks"]["revision_bound"] = cls["binding"] in (run_identity.CURRENT,
+                                                       run_identity.HISTORICAL)
+    # 3A.1 C4: verified only when the shared evidence check AND every readback check
+    # pass; a failed or unreadable result never contributes to solved status
+    r["verified"] = (cls["evidence"] == run_identity.VERIFIED and "identity" in r
+                     and bool(r["checks"]) and all(r["checks"].values()))
+    r["solves_current"] = cls["binding"] == run_identity.CURRENT and r["verified"]
+    return r
+
+
 def read(path: Path) -> dict[str, Any]:
     """Read every run of the study (read-only: no writer lock, no mesh, no solve)."""
     record = StudyRecord.open(path)
     before = len(record.data["runs"])
-    runs = []
-    for src in record.data["runs"].values():
-        try:
-            r = read_run(record, src)
-        except Exception as exc:  # noqa: BLE001 - report unreadable evidence, never repair
-            r = {"run_id": src.get("run_id"), "revision": src.get("revision"),
-                 "state": src.get("state"),
-                 "checks": {"complete": False, "results_readable": False},
-                 "error": f"stored results could not be read ({type(exc).__name__})"}
-        cls = run_identity.classify_run(record.data, src, record=record)
-        r["binding"] = cls["binding"]
-        r["current"] = cls["current"]
-        r["lifecycle"] = cls["lifecycle"]
-        r["evidence"] = cls["evidence"]
-        r["evidence_problems"] = cls["evidence_problems"]
-        r["identity_reasons"] = cls["reasons"]
-        r["checks"]["revision_bound"] = cls["binding"] in (run_identity.CURRENT,
-                                                            run_identity.HISTORICAL)
-        # 3A.1 C4: verified only when the shared evidence check AND every readback check
-        # pass; a failed or unreadable result never contributes to solved status
-        r["verified"] = (cls["evidence"] == run_identity.VERIFIED and "identity" in r
-                         and bool(r["checks"]) and all(r["checks"].values()))
-        r["solves_current"] = cls["binding"] == run_identity.CURRENT and r["verified"]
-        runs.append(r)
+    runs = [read_one(record, src) for src in record.data["runs"].values()]
     after = len(StudyRecord.open(path).data["runs"])
     saved = run_identity.current_revision(record.data)
     return {"study_key": record.data["study_id"], "saved_revision": saved,
@@ -318,7 +329,8 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="cmd", required=True)
     for name in ("solve", "read"):
         p = sub.add_parser(name)
-        p.add_argument("--root", type=Path, help="the editor's study folder")
+        p.add_argument("--root", type=Path, help="the Workbench's studies folder (default: its own "
+                       "default folder, or THERMALFEA_STUDIES_ROOT)")
         p.add_argument("--key", help="study key shown in the editor (study-...)")
         p.add_argument("--study", type=Path, help="a study folder (instead of --root/--key)")
         p.add_argument("--json", action="store_true", help="print JSON")

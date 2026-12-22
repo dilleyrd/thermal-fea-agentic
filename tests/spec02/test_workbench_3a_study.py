@@ -209,7 +209,12 @@ def test_a3_discard_apply_once_stale_preview_stale_tab_and_retry(tmp_path: Path)
     assert status == 409 and body["error_code"] == "lease_superseded"
     status, body = call(svc, "reopen", {"study_key": view["study"]["study_key"]})
     assert status == 409 and body["error_code"] == "study_open_elsewhere"
+    # 3A.2: the previous tab's unsaved review does not transfer with editing
+    assert taken["preview"] is None and taken["draft"]["definition"] is None
     auth = {**auth, "lease": taken["lease"]}
+    status, body = do_apply(svc, auth, pv, "op-not-transferred")
+    assert status == 409 and body["proposal_status"] == "superseded"
+    pv = ok(call(svc, "preview", {**auth, "definition": PLATE}))["preview"]
     req = {**auth, "proposal_id": pv["proposal_id"], "expected_revision": 0,
            "candidate_hash": pv["candidate_hash"], "operation_id": "op-apply-r1"}
     first = ok(call(svc, "apply", req))

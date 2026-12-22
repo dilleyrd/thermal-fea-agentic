@@ -28,6 +28,8 @@ verification command (:mod:`thermalfea.study.workbench_verify`).
 from __future__ import annotations
 
 import copy
+import hashlib
+import hmac
 import logging
 import re
 import secrets
@@ -62,10 +64,22 @@ ORIGIN_FIELDS: tuple[str, ...] = (
 _TITLE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _\-\.\(\)]{0,59}$")
 
 
-def default_studies_root() -> Path:
-    """``%APPDATA%\\ThermalFEA\\workbench-studies`` (or XDG config) for editor studies."""
+_KEY = re.compile(r"^study-[0-9a-f]{6,40}$")
+#: 3A.2: optional studies folder shared by the launcher, the server and the verifier
+ROOT_ENV = "THERMALFEA_STUDIES_ROOT"
+
+
+def default_studies_root(*, env: bool = True) -> Path:
+    """The folder of editor studies: ``THERMALFEA_STUDIES_ROOT`` when set, else
+    ``%APPDATA%\\ThermalFEA\\workbench-studies`` (or the XDG config folder).
+
+    The server and the verification command resolve it the same way, so the command shown
+    in the Solve stage never carries a path. ``env=False`` ignores the variable.
+    """
     import os
 
+    if env and os.environ.get(ROOT_ENV):
+        return Path(os.environ[ROOT_ENV])
     if os.name == "nt":
         base = os.environ.get("APPDATA") or os.environ.get("LOCALAPPDATA")
         root = Path(base) if base else (Path.home() / "AppData" / "Roaming")
@@ -160,6 +174,47 @@ def compute_origins(definition: dict[str, Any], *, saved: dict[str, Any] | None,
             out[f] = {"source": "missing"}
         else:
             out[f] = {"source": "owner"}
+    return out
+
+
+_CHANGE_LABELS = (("width", "Width", "width_m"), ("height", "Height", "height_m"),
+                  ("depth", "Depth", "depth_m"), ("mesh_size", "Mesh target", "mesh_size_m"))
+
+
+def definition_changes(saved: dict[str, Any] | None, norm: dict[str, Any]
+                       ) -> list[dict[str, Any]]:
+    """Engineering differences of a validated candidate from the saved revision (3A.2).
+
+    Compared in SI, so 0.1 m and 100 mm are the same width; shown as the entered values with
+    their units. Empty for the first revision (nothing to compare with).
+    """
+    old, _issues = pdef.validate_definition(saved) if saved else (None, [])
+    if old is None:
+        return []
+    out: list[dict[str, Any]] = []
+
+    def add(field_: str, label: str, a: Any, b: Any, x: Any, y: Any) -> None:
+        same = (abs(a - b) <= 1e-9 * max(abs(a), abs(b)) if isinstance(a, float)
+                and isinstance(b, float) else a == b)
+        if not same:
+            out.append({"field": field_, "label": label, "old": x, "new": y})
+
+    oe, ne = old["entered"], norm["entered"]
+    for key, label, si in _CHANGE_LABELS:
+        add(key, label, float(old[si]), float(norm[si]), oe[key], ne[key])
+    add("material.name", "Material", old["material"]["name"], norm["material"]["name"],
+        old["material"]["name"], norm["material"]["name"])
+    add("material.k", "Conductivity", float(old["material"]["k_W_mK"]),
+        float(norm["material"]["k_W_mK"]), oe["material"]["k"], ne["material"]["k"])
+    old_edges = {e["edge"]: e for e in oe["edges"]}
+    new_edges = {e["edge"]: e for e in ne["edges"]}
+    for edge in pdef.EDGES:
+        a, b = old["edges"][edge], norm["edges"][edge]
+        same = a["kind"] == b["kind"] and (a["kind"] != "fixed_temperature" or abs(
+            a["T_K"] - b["T_K"]) <= 1e-9 * max(abs(a["T_K"]), abs(b["T_K"]), 1.0))
+        if not same:
+            out.append({"field": f"edges.{edge}", "label": f"{pdef.EDGE_LABEL[edge]} edge",
+                        "old": old_edges[edge], "new": new_edges[edge]})
     return out
 
 
@@ -271,6 +326,9 @@ class WritableStudyService:
         self._source_factory = source_factory
         self._lock = threading.RLock()
         self._open: dict[str, OpenStudy] = {}
+        self._secret = secrets.token_bytes(16)
+        #: 3A.2: named read-only sources of this server (labels and local links, no paths)
+        self.read_only_sources: list[dict[str, str]] = []
         self.server_id = secrets.token_hex(4)
         #: test seam: called inside Apply after approval, before the commit (A4 fault tests)
         self.apply_hook: Callable[[str], None] | None = None
@@ -359,21 +417,67 @@ class WritableStudyService:
         return out
 
     # ------------------------------------------------------------------ listing
+    @staticmethod
+    def _owns(ost: OpenStudy, body: dict[str, Any]) -> bool:
+        """Whether the requesting tab holds this study's current lease."""
+        lease = body.get("lease")
+        return (body.get("study_handle") == ost.handle and isinstance(lease, str)
+                and hmac.compare_digest(lease, ost.lease))
+
+    def _transfer_token(self, ost: OpenStudy) -> str:
+        """Opaque proof of WHICH ownership a transfer confirmation was shown for (3A.2).
+
+        Bound to the current lease without revealing it: if editing changes hands after the
+        warning was displayed, the old confirmation no longer matches and is refused.
+        """
+        return hmac.new(self._secret, f"{ost.handle}|{ost.lease}".encode(),
+                        hashlib.sha256).hexdigest()[:32]
+
+    @staticmethod
+    def _solution_status(data: dict[str, Any], rev: int) -> str:
+        """Metadata only: a recorded complete run is verified on open, never assumed solved."""
+        if rev == 0:
+            return "blank"
+        cls = [run_identity.classify_run(data, r) for r in (data.get("runs") or {}).values()]
+        current = [c for c in cls if c["binding"] == run_identity.CURRENT]
+        if any(c["recorded_complete"] for c in current):
+            return "check_on_open"
+        if any(c["lifecycle"] in ("queued", "running") for c in current):
+            return "running"
+        return "unsolved"
+
     def list_studies(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        """Studies created by this editor in the configured folder (keys, never paths)."""
+        """Studies created by this editor in the configured folder (keys, never paths).
+
+        3A.2: ``access`` is derived for the requesting tab from its presented handle and
+        lease: ``current_tab``, ``available``, ``other_tab`` (this server) or
+        ``other_process``. Another tab's lease is never disclosed.
+        """
         studies = []
         for p, data in self._scan():
-            revs = [r["revision"] for r in data["revisions"] if r.get("variant") is None]
+            revs = {r["revision"]: r for r in data["revisions"] if r.get("variant") is None}
+            rev = max(revs, default=0)
             rec = StudyRecord(p, data)
             with self._lock:
-                open_here = any(o.study_id == data["study_id"] for o in self._open.values())
+                ost = next((o for o in self._open.values()
+                            if o.study_id == data["study_id"]), None)
+            elsewhere = ost is None and rec.writer() is not None
+            access = ("available" if ost is None and not elsewhere else
+                      "other_process" if ost is None else
+                      "current_tab" if self._owns(ost, body) else "other_tab")
+            saved_at = (revs.get(rev) or {}).get("time") if rev else None
             studies.append({
                 "study_key": data["study_id"], "title": data.get("title"),
-                "saved_revision": max(revs, default=0), "status": data.get("status"),
-                "runs": len(data.get("runs") or {}), "open_here": open_here,
-                "writer_held_elsewhere": (rec.writer() is not None and not open_here),
+                "saved_revision": rev, "status": data.get("status"),
+                "runs": len(data.get("runs") or {}), "open_here": ost is not None,
+                "writer_held_elsewhere": elsewhere, "access": access,
+                "solution": self._solution_status(data, rev),
+                "time": saved_at or data.get("created"),
+                "time_basis": "last saved" if saved_at else "created",
             })
-        return 200, {"folder_label": self.root.name, "studies": studies}
+        studies.sort(key=lambda x: -float(x["time"] or 0.0))
+        return 200, {"folder_label": self.root.name, "studies": studies,
+                     "read_only_sources": copy.deepcopy(self.read_only_sources)}
 
     # ------------------------------------------------------------------ open/close
     def create(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
@@ -401,23 +505,40 @@ class WritableStudyService:
         if not isinstance(key, str) or not match:
             raise StudyRouteError(404, "unknown_study",
                                   "No study created by this editor has that key.")
-        return self._open_path(match[0], take_over=bool(body.get("take_over")))
+        return self._open_path(match[0], take_over=bool(body.get("take_over")), body=body)
 
-    def _open_path(self, path: Path, *, take_over: bool) -> tuple[int, dict[str, Any]]:
+    def _open_path(self, path: Path, *, take_over: bool,
+                   body: dict[str, Any] | None = None) -> tuple[int, dict[str, Any]]:
+        body = body or {}
         with self._lock:
             existing = next((o for o in self._open.values() if o.path == path), None)
         if existing is not None:
-            if not take_over:
-                raise StudyRouteError(
-                    409, "study_open_elsewhere",
-                    "This study is already open for editing in another tab. Take over "
-                    "editing here (the other tab can no longer save) or keep it there.",
-                    study_key=existing.study_id)
             with existing.lock:
+                if self._open.get(existing.handle) is existing and self._owns(existing, body):
+                    # 3A.2: the tab returns to its own study; nothing changes hands
+                    return 200, {"lease": existing.lease, "returned": True,
+                                 **self._view(existing)}
+                token = self._transfer_token(existing)
+                shown = body.get("transfer_token")
+                stale = take_over and (shown is not None or self.require_freshness) and (
+                    shown != token)
+                if not take_over or stale:
+                    raise StudyRouteError(
+                        409, "study_open_elsewhere",
+                        ("Editing changed hands after this warning was shown. " if stale and
+                         shown is not None else "")
+                        + "This study is already open for editing in another tab. Transfer "
+                        "editing here (the other tab can no longer save) or keep it there.",
+                        study_key=existing.study_id, title=existing.study.record.data.get("title"),
+                        saved_revision=existing.study.session.revision(),
+                        unsaved_review=existing.preview is not None, transfer_token=token)
                 if self._open.get(existing.handle) is existing:
                     existing.lease = secrets.token_urlsafe(16)
                     existing.draft_seq = 0
                     self._expire_scope(existing, "editing was taken over in another tab")
+                    # 3A.2: the previous tab's unsaved work does not transfer
+                    self._supersede_preview(existing, "editing was transferred to another tab")
+                    self._reset_draft(existing)
                     existing.notices.append({"time": now(), "kind": "lease_taken_over"})
                     return 200, {"lease": existing.lease, **self._view(existing)}
         # 3A.1: claim the writer before any write-capable open (no reconnect or recovery
@@ -476,8 +597,58 @@ class WritableStudyService:
 
     def close(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         with self._held(body) as ost:
+            handoff = {"study_key": ost.study_id, "title": ost.study.record.data.get("title"),
+                       "external_solve": self._external_solve(ost, self._runs(ost))}
             self._release(ost)
-        return 200, {"closed": True, "writer_released": True}
+        return 200, {"closed": True, "writer_released": True, **handoff}
+
+    def _external_solve(self, ost: OpenStudy, runs: list[dict[str, Any]]) -> dict[str, Any]:
+        """The explicit external step for the saved revision (3A.2; text only, never run).
+
+        The command is composed from a validated study key and an integer revision. Titles
+        and folders are never interpolated; the verifier resolves the default folder itself
+        and ``needs_root`` says when the owner must set ``THERMALFEA_STUDIES_ROOT`` first.
+        """
+        rev = ost.study.session.revision()
+        cur = [r for r in runs if r["binding"] == run_identity.CURRENT]
+        why = None
+        if rev == 0:
+            why = "Save a revision first; the study is still blank."
+        elif not _KEY.match(ost.study_id):
+            why = "This study's key cannot be used in a command."
+        elif any(r["solves_current"] for r in cur):
+            why = f"r{rev} already has verified results; nothing needs to be solved."
+        elif any(r["lifecycle"] in ("queued", "running") for r in cur):
+            why = f"A job for r{rev} is already queued or running."
+        elif any(r["evidence"] in (run_identity.INVALID, run_identity.UNAVAILABLE) for r in cur):
+            why = (f"r{rev} has a recorded run whose stored results failed verification. It is "
+                   "neither repaired nor re-solved; save a new revision to solve again.")
+        same = self.root.resolve() == default_studies_root(env=False).resolve()
+        return {
+            "revision": rev, "eligible": why is None, "reason": why,
+            "needs_root": not same, "root_variable": ROOT_ENV,
+            "command": None if why is not None else (
+                ".\\.venv\\Scripts\\python.exe -m thermalfea.study.workbench_verify solve "
+                f"--key '{ost.study_id}' --revision {int(rev)} --authorize"),
+        }
+
+    def results(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """Stored measurements of up to two runs of this open study (3A.2 Evaluate).
+
+        Runs are named by their identifiers and resolved inside this study only. Read-only:
+        a fresh native readback, no lock, no job and no write.
+        """
+        from . import workbench_compare
+
+        ost = self._get(body, lease=False)
+        picks = {}
+        for side in ("baseline", "comparison"):
+            v = body.get(side)
+            if v is not None and (not isinstance(v, str) or not re.match(
+                    r"^[A-Za-z0-9_\-]{1,64}$", v)):
+                raise StudyRouteError(400, "invalid_run", "Choose a run from this study's list.")
+            picks[side] = v or None
+        return 200, workbench_compare.results(ost.path, **picks)
 
     def _release(self, ost: OpenStudy) -> None:
         with self._lock:
@@ -547,11 +718,11 @@ class WritableStudyService:
             pending, step = "reconcile", "Reconcile the study with the saved file."
         elif ost.preview is not None:
             pending = "review"
-            step = ("Review the proposed model, then Apply and save or Discard."
+            step = ("Review the plate, then accept or discard it."
                     if not ost.preview["blocking"] else
-                    "Fix the highlighted problems; the proposal cannot be applied.")
+                    "Fix the highlighted problems; this plate cannot be saved.")
         elif rev == 0:
-            pending, step = "define", "Enter the plate or ask the offline assistant, then Preview."
+            pending, step = "define", "Enter the plate or ask the assistant."
         else:
             pending = "none"
             step = ("Saved and solved (verified results)." if solved_current else
@@ -559,8 +730,8 @@ class WritableStudyService:
                     "stored results failed verification ("
                     + "; ".join(failed_current[0]["evidence_problems"]) + "). It is not used "
                     "as a solution and nothing was repaired." if failed_current else
-                    "Saved. Solve this revision with the verification command (not started "
-                    "by the browser in 3A), or edit and Preview a new revision.")
+                    f"Saved r{rev}, unsolved. Go to Solve for the external step, or edit to "
+                    "prepare a new revision.")
         revisions = []
         for r in rec["revisions"]:
             if r.get("variant") is not None:
@@ -604,9 +775,51 @@ class WritableStudyService:
                           "proposal_id", "conversation_id", "request_id")}
                           if ost.assistant else None)},
             "preview": copy.deepcopy(ost.preview),
+            "external_solve": self._external_solve(ost, runs),
+            "timeline": self._timeline(rec),
             "pending_action": pending, "next_step": step,
             "notices": copy.deepcopy(ost.notices[-5:]),
         }
+
+    @staticmethod
+    def _timeline(rec: dict[str, Any]) -> list[dict[str, Any]]:
+        """Who did what, from the records saved with the study (3A.2; survives reopen).
+
+        Existing manifest records only: the reviews that were approved or came from an
+        assistant proposal, owner approvals, command-line run authorizations and jobs.
+        """
+        approved = {a["proposal_id"] for a in rec["approvals"]}
+        rev_of = {r.get("proposal_id"): r["revision"] for r in rec["revisions"]
+                  if r.get("variant") is None and r.get("proposal_id")}
+        out: list[dict[str, Any]] = []
+        for p in rec["proposals"].values():
+            if p.get("tool") != PROPOSAL_TOOL:
+                continue
+            org = (p.get("args") or {}).get("origin") or {}
+            if p["id"] not in approved and not org.get("proposal_id"):
+                continue
+            out.append({
+                "time": p.get("created"), "event": "review_built",
+                "actor": "application (automatic)" if org.get("built_by") == "application"
+                else "owner", "review": p["id"], "status": p.get("status"),
+                "source": "assistant proposal" if org.get("proposal_id") else "direct entry",
+                "assistant_proposal": org.get("proposal_id"),
+                "owner_corrections": org.get("owner_corrections") or []})
+        for a in rec["approvals"]:
+            out.append({"time": a.get("time"), "event": "approved", "actor": "owner",
+                        "source": f"channel {a.get('channel')}", "approval": a["id"],
+                        "review": a["proposal_id"], "revision": rev_of.get(a["proposal_id"])})
+        for h in rec["history"]:
+            if h.get("kind") == "workbench_verify_authorized":
+                out.append({"time": h.get("time"), "event": "run_authorized", "actor": "owner",
+                            "source": f"channel {h.get('channel')}",
+                            "revision": h.get("revision"), "operation": h.get("operation_id")})
+        for r in (rec.get("runs") or {}).values():
+            out.append({"time": r.get("ended") or r.get("submitted"),
+                        "event": f"job_{r.get('state')}", "actor": "local solver",
+                        "source": "native worker", "run": r["run_id"],
+                        "revision": r.get("revision")})
+        return sorted(out, key=lambda x: float(x["time"] or 0.0))[-60:]
 
     def state(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         ost = self._get(body, lease=False)
@@ -662,11 +875,18 @@ class WritableStudyService:
             self._writable(ost)
             seq = self._fresh(ost, body, "review request")
             self._advance(ost, seq)
+            if (ost.assistant and "assistant_proposal_id" in body
+                    and body["assistant_proposal_id"] != ost.assistant["proposal_id"]):
+                # 3A.2: the owner's own draft outran an adoption it never showed; the draft
+                # is not a correction of that proposal
+                self._link(ost, {"decision": "kept_owner_draft", "actor": "owner",
+                                 "reason": "the owner edited before the proposal was shown"})
+                ost.assistant = None
             return self._preview_locked(ost, body.get("definition"),
                                         source=str(body.get("source") or "direct"))
 
-    def _preview_locked(self, ost: OpenStudy, definition: Any, *, source: str
-                        ) -> tuple[int, dict[str, Any]]:
+    def _preview_locked(self, ost: OpenStudy, definition: Any, *, source: str,
+                        built_by: str = "owner") -> tuple[int, dict[str, Any]]:
         from .. import api
 
         session = ost.study.session
@@ -685,6 +905,7 @@ class WritableStudyService:
             cand = from_json(copy.deepcopy(cand_json))
             if physical_digest(cand_json) == session.current_digest():
                 self._supersede_preview(ost, "the draft matches the saved revision")
+                ost.draft["source"] = "saved"  # nothing unsaved is left
                 return 200, {"ok": False, "issues": [
                     {"field": None, "code": "no_change", "severity": "info",
                      "message": f"The draft matches saved revision r{rev}; nothing to save."}],
@@ -702,6 +923,8 @@ class WritableStudyService:
         if ost.assistant:
             origin_info.update({k: ost.assistant[k] for k in (
                 "proposal_id", "conversation_id", "request_id")})
+            origin_info["adoption"] = ost.assistant.get("adoption", "owner")
+            origin_info["built_by"] = built_by  # who caused THIS preview (3A.2)
             origin_info["owner_corrections"] = sorted(
                 f for f, o in origins.items() if o["source"] == "owner_correction")
         data = copy.deepcopy(cand_json)
@@ -727,6 +950,7 @@ class WritableStudyService:
             "candidate_hash": prop["after_hash"], "candidate_physical": prop["after_physical"],
             "base_revision": prop["base_revision"], "base_physical": prop["base_physical"],
             "title": prop["title"], "changes": changes,
+            "definition_changes": definition_changes(saved, norm),
             "changed": prop["changed"], "impact": prop["impact"],
             "issues": all_issues, "blocking": bool(blocking) or not prop["changed"],
             "unchanged": not prop["changed"], "assumptions": assumptions,
@@ -741,7 +965,8 @@ class WritableStudyService:
             "authority": prop["authority"],
         }
         if ost.assistant:
-            self._link(ost, {"decision": "previewed", "native_proposal_id": prop["id"],
+            self._link(ost, {"decision": "previewed", "actor": built_by,
+                             "native_proposal_id": prop["id"],
                              "owner_corrections": origin_info["owner_corrections"],
                              "base_revision": rev})
         return 200, {"ok": True, **self._view(ost)}
@@ -774,7 +999,8 @@ class WritableStudyService:
                     ost.study.session.reject(pid, channel=CHANNEL,
                                              reason="discarded in the browser editor")
             if ost.assistant:
-                self._link(ost, {"decision": "discarded", "native_proposal_id": pid})
+                self._link(ost, {"decision": "discarded", "actor": "owner",
+                                 "native_proposal_id": pid})
             self._reset_draft(ost)
             return 200, {"discarded": pid, **self._view(ost)}
 
@@ -836,7 +1062,8 @@ class WritableStudyService:
             if not replayed:
                 self._expire_scope(ost, f"saved revision r{outcome['revision']}")
                 if ost.assistant:
-                    self._link(ost, {"decision": "applied", "native_proposal_id": pid,
+                    self._link(ost, {"decision": "applied", "actor": "owner",
+                                     "native_proposal_id": pid,
                                      "revision": outcome["revision"],
                                      "approval_id": outcome.get("approval_id"),
                                      "journal_seq": outcome.get("journal_seq")})
@@ -993,13 +1220,58 @@ class WritableStudyService:
             return 200, {"reconciled": True, "committed": committed, **self._view(ost)}
 
     # ------------------------------------------------------------------ assistant
+    @staticmethod
+    def _auto_problem(ost: OpenStudy, rec: dict[str, Any], rev: int) -> str | None:
+        """Why a proposal may not be previewed automatically (3A.2 §4; ``None``: it may)."""
+        if rev != 0:
+            return "the study already has a saved revision"
+        if ost.preview is not None:
+            return "another review is already open"
+        if ost.draft.get("definition") is not None:
+            return "the study already has a draft"
+        if rec.get("question_proposal_count") != 1:
+            return "the reply contains more than one proposal"
+        if rec.get("question_status") != "answer_ready":
+            return "the reply is not a completed answer"
+        return None
+
+    def _decision(self, cid: str, apid: str, ost: OpenStudy, **decision: Any) -> None:
+        """Record an application or owner decision on a proposal (never blocks the action)."""
+        if self._decide is None:
+            return
+        try:
+            self._decide(cid, apid, {"time": now(), "study_key": ost.study_id, **decision})
+        except Exception:  # noqa: BLE001 - evidence linking never blocks
+            log.exception("could not link the decision to the assistant proposal")
+
+    def keep_draft(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """The owner keeps their own work instead of a proposal (recorded; nothing changes)."""
+        cid, apid = body.get("conversation_id"), body.get("proposal_id")
+        with self._held(body) as ost:
+            rec = self._lookup(cid, apid) if (self._lookup and isinstance(cid, str)
+                                              and isinstance(apid, str)) else None
+            if rec is None or rec.get("study_key") != ost.study_id:
+                raise StudyRouteError(404, "unknown_proposal",
+                                      "That assistant proposal is not in the active "
+                                      "conversation.")
+            self._decision(cid, apid, ost, decision="kept_owner_draft", actor="owner",
+                           reason="the owner kept their own draft")
+        return 200, {"kept": True}
+
     def adopt(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         """Load one recorded assistant proposal into the review (server-side lookup).
 
         3A.1 R4: the proposal's server-held provenance must match the study, its saved
         revision and the current assistant scope (lease and conversation context), even
         when the study key matches. A stale proposal stays inspectable as evidence.
+
+        3A.2 §4: ``auto`` marks the application's automatic preview. Its sequence was
+        reserved when the owner sent the request, so any later owner action outranks it, and
+        :meth:`_auto_problem` rechecks here that the study is still a clean blank r0. For an
+        owner's explicit choice, ``expected_review`` names the review the browser showed; a
+        different one is never replaced.
         """
+        auto = body.get("auto") is True
         cid, apid = body.get("conversation_id"), body.get("proposal_id")
         rec = self._lookup(cid, apid) if (self._lookup and isinstance(cid, str)
                                           and isinstance(apid, str)) else None
@@ -1013,7 +1285,14 @@ class WritableStudyService:
                 raise StudyRouteError(409, "proposal_other_study",
                                       "That proposal was made for a different study.")
             self._writable(ost)
-            seq = self._fresh(ost, body, "proposal review")
+            try:
+                seq = self._fresh(ost, body, "proposal review")
+            except StudyRouteError as exc:
+                if auto and exc.code == "stale_draft":
+                    self._decision(cid, apid, ost, decision="auto_preview_refused",
+                                   actor="application",
+                                   reason="a newer owner action already reached the server")
+                raise
             rev = ost.study.session.revision()
             scope = ost.assistant_scope
             reason = None
@@ -1030,26 +1309,39 @@ class WritableStudyService:
                 if live is not None:
                     reason = f"its assistant authorization is no longer valid ({live[1]})"
             if reason is not None:
-                if self._decide is not None:
-                    try:
-                        self._decide(cid, apid, {"time": now(), "study_key": ost.study_id,
-                                                 "decision": "refused_stale",
-                                                 "saved_revision": rev, "reason": reason})
-                    except Exception:  # noqa: BLE001 - evidence linking never blocks
-                        log.exception("could not link the refusal to the proposal")
+                self._decision(cid, apid, ost, decision="refused_stale", actor="application",
+                               saved_revision=rev, reason=reason)
                 raise StudyRouteError(
                     409, "proposal_stale",
                     f"This proposal can no longer be reviewed: {reason}. It stays in the "
                     f"Agent Inspector as evidence. Ask the assistant again for a proposal on "
                     f"saved r{rev}.", proposal_revision=rec.get("study_revision"),
                     saved_revision=rev)
+            why = self._auto_problem(ost, rec, rev) if auto else None
+            if why is not None:
+                self._decision(cid, apid, ost, decision="auto_preview_refused",
+                               actor="application", reason=why)
+                raise StudyRouteError(409, "auto_preview_refused",
+                                      f"The proposal was not previewed automatically: {why}. "
+                                      "Your work was kept.")
+            current = (ost.preview or {}).get("proposal_id")
+            if not auto and "expected_review" in body and body["expected_review"] != current:
+                raise StudyRouteError(409, "review_changed",
+                                      "The open review changed after this choice was shown; it "
+                                      "was kept. Compare again before replacing it.",
+                                      current_proposal_id=current)
             self._advance(ost, seq)
             ost.assistant = {"proposal_id": apid, "conversation_id": cid,
                              "request_id": rec.get("source_question_id"),
+                             "adoption": "automatic" if auto else "owner",
                              "definition": copy.deepcopy(rec["definition"])}
-            self._link(ost, {"decision": "adopted_for_review"})
+            self._link(ost, {"decision": "auto_previewed", "actor": "application",
+                             "reason": "one valid proposal, requested in a blank r0 study with "
+                                       "no owner edits since the request"} if auto else
+                       {"decision": "adopted_for_review", "actor": "owner"})
             return self._preview_locked(ost, copy.deepcopy(rec["definition"]),
-                                        source="assistant")
+                                        source="assistant",
+                                        built_by="application" if auto else "owner")
 
     def _link(self, ost: OpenStudy, decision: dict[str, Any]) -> None:
         if not ost.assistant or self._decide is None:
@@ -1132,4 +1424,5 @@ class WritableStudyService:
             ("close", self.close), ("state", self.state), ("check", self.check),
             ("preview", self.preview), ("discard", self.discard), ("apply", self.apply),
             ("reconcile", self.reconcile), ("adopt", self.adopt),
+            ("keep-draft", self.keep_draft), ("results", self.results),
             ("assistant", self.assistant_source))}

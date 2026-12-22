@@ -1368,7 +1368,18 @@ class LiveWorkbenchController:
             if conv is None or conv.conversation_id != conversation_id:
                 return None
             rec = conv.proposals_by_id.get(proposal_id)
-            return copy.deepcopy(rec) if rec is not None else None
+            if rec is None:
+                return None
+            out = copy.deepcopy(rec)
+            # 3A.2: facts for the server's auto-preview rule (never chosen among several,
+            # never from a clarification)
+            q = next((x for x in conv.questions
+                      if x.request_id == rec.get("source_question_id")), None)
+            out["question_proposal_count"] = sum(
+                1 for r in conv.proposals_by_id.values()
+                if r.get("source_question_id") == rec.get("source_question_id"))
+            out["question_status"] = getattr(q, "status", None)
+            return out
 
     def record_proposal_decision(self, conversation_id: str, proposal_id: str,
                                  decision: dict[str, Any]) -> None:

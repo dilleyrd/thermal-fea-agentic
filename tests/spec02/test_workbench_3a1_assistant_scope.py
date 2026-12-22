@@ -170,7 +170,11 @@ def test_c5_takeover_and_profile_change_block_dispatch(tmp_path: Path) -> None:
         # explicit takeover in another tab rotates the lease and expires the scope
         src2 = c.ok("/api/study/assistant", auth)
         conv2 = authorize(c, src2["snapshot_handle"])["conversation_id"]
-        c.ok("/api/study/reopen", {"study_key": view["study"]["study_key"], "take_over": True})
+        key = view["study"]["study_key"]
+        status, warn = c.post("/api/study/reopen", {"study_key": key})  # 3A.2: warned first
+        assert status == 409 and warn["error_code"] == "study_open_elsewhere"
+        c.ok("/api/study/reopen", {"study_key": key, "take_over": True,
+                                   "transfer_token": warn["transfer_token"]})
         status, out = c.post("/api/live/ask", {"conversation_id": conv2,
                                                "snapshot_handle": src2["snapshot_handle"],
                                                "request_id": "q3", "question": "Hello"})

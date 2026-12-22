@@ -1819,6 +1819,7 @@ def create_workbench_server(
     suite_store_path: Path | None = None,
     catalog_fetcher: Callable[[], list[dict[str, str]]] | None | str = "default",
     studies_root: Path | None = None,
+    read_only_label: str | None = None,
 ) -> _ReusableTCPServer:
     """Create a localhost-only stdlib HTTP server for ``web/workbench`` and Workbench APIs.
 
@@ -1827,6 +1828,7 @@ def create_workbench_server(
     the real OpenRouter catalog lookup for live configurations and to none (offline) for the
     simulated fixture; pass a callable or None to override. ``studies_root`` (default: the
     user config folder) is the only place where the 3A editor creates writable studies.
+    ``read_only_label`` names the model or study given at launch (a file name, never a path).
     """
     static_root = (web_dir or _repo_web_dir()).resolve()
     samples_payload = available_samples or []
@@ -1922,6 +1924,11 @@ def create_workbench_server(
         proposal_authority=live_controller.proposal_authority,
         require_freshness=True,  # browser writes carry draft_seq and the displayed definition
     )
+    study_service.read_only_sources = (
+        [{"kind": "file", "label": read_only_label, "href": "/"}] if read_only_label else
+        [{"kind": "example", "label": f"{x.get('label') or x['key']} example",
+          "href": f"/?sample={urllib.parse.quote(str(x['key']))}"}
+         for x in samples_payload if x.get("key")])
     runner_routes.update(study_service.routes())
     live_controller.set_engineering_guard(study_service.scope_problem)
 
@@ -2300,6 +2307,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Folder where the 3A editor creates writable local studies (default: user "
              "config folder). Imported models and studies always stay read-only.",
     )
+    parser.add_argument(
+        "--studies",
+        action="store_true",
+        help="Print and open the local studies page (study.html) instead of the read-only "
+             "viewer.",
+    )
     args = parser.parse_args(argv)
 
     is_sample_mode = not (args.model or args.study)
@@ -2340,6 +2353,7 @@ def main(argv: list[str] | None = None) -> int:
             live_transport=live_tr,
             runner_output_root=Path(args.runner_output_root) if args.runner_output_root else None,
             studies_root=Path(args.studies_root) if args.studies_root else None,
+            read_only_label=None if is_sample_mode else Path(args.model or args.study).name,
         )
         host, port = server.server_address[:2]
         url = (
@@ -2347,6 +2361,8 @@ def main(argv: list[str] | None = None) -> int:
             if is_sample_mode
             else f"http://{host}:{port}/"
         )
+        if args.studies:
+            url = f"http://{host}:{port}/study.html"
         mode_note = (
             "read-only + OFFLINE LIVE TEST FIXTURE (no network)"
             if args.live_fixture

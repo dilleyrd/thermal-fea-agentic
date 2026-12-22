@@ -206,9 +206,16 @@ def test_c2_stale_tab_cannot_mutate_after_takeover_between_lookup_and_mutation(
     b = taken["b"]
     auth_b = {"study_handle": b["study"]["handle"], "lease": b["lease"]}
     data = disk(svc, view)
-    assert data["proposals"][pv["proposal_id"]]["status"] == "proposed"  # not discarded by A
-    assert counts(data)["approvals"] == 0
-    done = ok(do_apply(svc, auth_b, b["preview"], "op-c2-b-saves"))
+    # 3A.2: A's unsaved review ended with the transfer (never discarded or saved by A)
+    assert data["proposals"][pv["proposal_id"]]["status"] == "superseded"
+    assert b["preview"] is None and counts(data)["approvals"] == 0
+    pb = ok(call(svc, "preview", {**auth_b, "definition": PLATE}))["preview"]
+    for route in ("discard", "apply"):  # A cannot touch B's own review either
+        status, body = call(svc, route, {**auth_a, "proposal_id": pb["proposal_id"],
+                                         "expected_revision": 0, "operation_id": "op-c2-late",
+                                         "candidate_hash": pb["candidate_hash"]})
+        assert status == 409 and body["error_code"] == "lease_superseded"
+    done = ok(do_apply(svc, auth_b, pb, "op-c2-b-saves"))
     assert done["revision"] == 1
     assert svc.study_identity(auth_b["study_handle"]) is not None  # A did not close B
 
