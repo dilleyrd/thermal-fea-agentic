@@ -233,9 +233,9 @@ body.sx { --sx-l: 252px; --sx-r: 404px; }
 .sx .sx-pick select { flex: 1; min-width: 0; padding: 5px; border: 1px solid #c4d1db; border-radius: 6px; font: inherit; }
 
 /* Evaluate: the comparison is the main content, the drawing its reference */
-.sx #sx-center.evaluate .sx-drawing { flex: 0 1 38%; }
+.sx #sx-center.evaluate .sx-drawing { flex: 0 1 56%; }
 .sx #sx-center.evaluate :is(.sx-edge-label, .sx-dim-label, .sx-mat-label, .sx-depth-label) { font-size: 16px; }
-.sx .sx-lower { flex: 1 1 62%; min-height: 0; overflow: auto; border-top: 1px solid var(--line); padding: 0 10px 8px; }
+.sx .sx-lower { flex: 1 1 44%; min-height: 0; overflow: auto; border-top: 1px solid var(--line); padding: 0 10px 8px; }
 .sx .sx-table td small, .sx .sx-table th small { display: block; color: var(--muted); font-weight: 400; }
 .sx .sx-table [data-sx-sel] { cursor: pointer; }
 .sx .sx-table tr.sel td { background: #fff6dd; }
@@ -259,3 +259,41 @@ body.sx { --sx-l: 252px; --sx-r: 404px; }
 .sx .sx-timeline small { display: block; color: var(--muted); }
 @media (max-width: 1240px) { body.sx { --sx-l: 220px; --sx-r: 360px; } .sx .sx-mode { display: none; } }
 @media (min-width: 1700px) { body.sx { --sx-l: 320px; --sx-r: 480px; } }
+
+/* ---------------------------------------------------------------- 3B native mesh, run and field */
+.sx .canvas-bar { flex-wrap: wrap; row-gap: 4px; }
+.sx .canvas-bar .sx-view-label { flex: 1 1 auto; min-width: 0; }
+.sx .sx-tools { display: flex; gap: 4px; flex: none; }
+.sx .sx-tools button { padding: 3px 9px; font-size: 12.5px; }
+.sx :is(.sx-tools, .sx-seg) button.sel { background: var(--accent-tint); border-color: var(--accent); color: var(--accent-dark); font-weight: 650; }
+.sx .sx-drawing { position: relative; }
+.sx #sx-canvas { position: absolute; pointer-events: none; }
+.sx #sx-svg { position: relative; min-width: 0; flex: 1; }
+.sx #sx-svg.over { background: none; }
+.sx .sx-body.clear { fill: transparent; stroke: none; }
+.sx .sx-legend { flex: 0 0 108px; padding: 8px 4px 4px 10px; font-size: 12px; display: flex; flex-direction: column; gap: 6px; min-height: 0; }
+.sx .sx-legend-body { display: flex; gap: 8px; flex: 1 1 auto; min-height: 60px; max-height: 260px; }
+.sx .sx-legend i { width: 16px; border: 1px solid #6c7a86; border-radius: 2px; }
+.sx .sx-legend ol { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; justify-content: space-between; font-variant-numeric: tabular-nums; font-size: 13px; }
+.sx .sx-legend small { color: var(--muted); font-size: 12px; }
+.sx .sx-seg-node { fill: #fff; stroke: #0b263c; stroke-width: 1.4; }
+.sx .sx-mark { stroke: #0b263c; stroke-width: 2; }
+.sx .sx-mark-halo { fill: #ffffffcc; stroke: #0b263c; stroke-width: 1.5; }
+.sx .sx-mark-text { font-size: 15px; font-weight: 700; fill: #0b263c; stroke: #fff; stroke-width: 4; paint-order: stroke; }
+.sx .sx-seg { display: flex; gap: 4px; margin: 6px 0; }
+.sx .sx-seg button { flex: 1; padding: 5px 6px; font-size: 13px; }
+.sx .sx-probe { gap: 6px; align-items: center; }
+.sx .sx-probe label { display: flex; gap: 4px; align-items: center; font-size: 13px; }
+.sx .sx-probe input { width: 74px; padding: 5px 6px; border: 1px solid #c4d1db; border-radius: 6px; font: inherit; }
+.sx .sx-probe select { padding: 4px; border: 1px solid #c4d1db; border-radius: 6px; font: inherit; }
+.sx .sx-reading { min-height: 20px; }
+.sx .sx-reading b { font-size: 16px; font-variant-numeric: tabular-nums; }
+.sx .sx-reading small { display: block; }
+.sx .sx-meshacts { margin: 8px 0 2px; }
+.sx .sx-job.work { border-color: #9fd4d1; }
+.sx .sx-job.ok { border-color: #8fcfa9; }
+.sx .sx-job.bad { border-color: #e2a69c; }
+.sx .sx-cli { padding: 0 4px 10px; }
+.sx .sx-group > .sx-node { width: 100%; }
+.sx .sx-check { display: flex; gap: 8px; align-items: flex-start; padding: 3px 0; font-size: 13px; }
+.sx .sx-check input { margin-top: 2px; }

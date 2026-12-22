@@ -53,9 +53,11 @@
     </section>
 
     <section id="sx-center" aria-label="Engineering viewport">
-      <div class="top row canvas-bar"><span id="sx-view-label" class="sx-view-label" data-testid="sx-view-label"></span></div>
+      <div class="top row canvas-bar"><span id="sx-view-label" class="sx-view-label" data-testid="sx-view-label"></span><span id="sx-tools" class="sx-tools" role="group" aria-label="Drawing" data-testid="sx-tools" hidden></span></div>
       <div id="sx-drawing" class="sx-drawing">
+        <canvas id="sx-canvas" data-testid="sx-canvas" aria-hidden="true" hidden></canvas>
         <svg id="sx-svg" viewBox="0 0 760 460" role="group" aria-label="Plate drawing" data-testid="sx-svg"></svg>
+        <div id="sx-legend" class="sx-legend" data-testid="sx-legend" hidden></div>
       </div>
       <div id="sx-lower" class="sx-lower" data-testid="sx-lower" hidden></div>
     </section>

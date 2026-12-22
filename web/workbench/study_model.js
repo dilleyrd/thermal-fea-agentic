@@ -333,7 +333,7 @@ export function hasUnsaved({ view, dirty, busy }) {
 }
 
 /** The parts of a study view that say which runs and revisions are solved (one reading). */
-const factsOf = (v) => ({ reading: v.reading, runs: v.runs, revisions: v.revisions, external_solve: v.external_solve, model_state: v.study.model_state });
+const factsOf = (v) => ({ reading: v.reading, runs: v.runs, revisions: v.revisions, external_solve: v.external_solve, jobs: v.jobs, model_state: v.study.model_state });
 
 /**
  * R1: put one accepted stored-results reading into the open study. Only solution facts
@@ -344,7 +344,8 @@ export function withSolutionFacts(view, facts) {
   if (!facts || facts.saved_revision !== view.study.saved_revision) return { view, problem: "revision" };
   if (facts.reading < (view.reading || 0)) return { view, problem: "older" };
   const { reading, runs, revisions, external_solve, model_state } = facts;
-  return { view: { ...view, reading, runs, revisions, external_solve, unconfirmed: false, study: { ...view.study, model_state } }, problem: null };
+  const jobs = facts.jobs || view.jobs;
+  return { view: { ...view, reading, runs, revisions, external_solve, jobs, unconfirmed: false, study: { ...view.study, model_state } }, problem: null };
 }
 
 /** A view reply that carries an older reading of the same study and revision keeps the newer one. */
@@ -360,10 +361,40 @@ export const unconfirmedCurrent = (view) => !!view?.unconfirmed && (view.runs ||
 /** Runs as shown: after a failed read, recorded results await verification again. */
 export const shownRuns = (view) => (view?.runs || []).map((r) => (view.unconfirmed && complete(r) && r.evidence === "verified" ? { ...r, evidence: "pending" } : r));
 
+/** The queued or running job of this study, from the recorded state (3B). */
+export const activeJob = (view) => (view?.jobs?.active ? view.jobs.job : null);
+
+const PHASE = {
+  queued: ["Waiting to start", "work"], active: ["Running", "work"], cancelling: ["Stopping", "work"],
+  verifying: ["Calculation finished, verifying the stored results", "work"], verified: ["Solved, results verified", "ok"],
+  unusable: ["Finished, but its stored results failed verification", "bad"], failed: ["Failed", "bad"], cancelled: ["Cancelled", "none"],
+  timeout: ["Stopped at the time limit", "bad"], interrupted: ["Interrupted", "bad"],
+};
+const STEP = { load: "reading the saved plate", build: "building the plate", mesh: "meshing", solve: "solving" };
+/** Words for a recorded job phase. No percentage is ever invented. */
+export function jobText(job) {
+  const [text, tone] = PHASE[job?.phase] || [String(job?.phase || "Unknown"), "none"];
+  const step = job?.phase === "active" && job.stage ? STEP[job.stage] || String(job.stage) : "";
+  return { text: step ? `${text}: ${step}` : text, tone };
+}
+export const seconds = (s) => (typeof s === "number" && Number.isFinite(s) ? (s < 1 ? `${s.toFixed(2)} s` : s < 10 ? `${s.toFixed(1)} s` : `${Math.round(s)} s`) : "—");
+
+/** "Inspection mesh · r1 · unsolved" or "Run mesh · r1 · historical · 1a2b3c4d". */
+export function sourceLabel(src, view, what) {
+  if (!src) return "";
+  if (src.kind === "inspection") {
+    const open = view?.study?.saved_revision === src.revision && !["solved", "evidence_invalid"].includes(view.study.model_state) && !unconfirmedCurrent(view);
+    return `Inspection mesh · r${src.revision}${open ? " · unsolved" : ""}`;
+  }
+  return `${what || "Run mesh"} · r${src.revision} · ${src.current ? "current" : "historical"} · ${shortRun(src.run_id)}`;
+}
+export const shortRun = (id) => String(id || "").replace(/^run-/, "").slice(0, 8);
+
 /** One revision's line in the Explorer: revision binding kept separate from its results. */
 export function revisionStatus(view, r) {
   const runs = (view.runs || []).filter((x) => x.revision === r.revision);
-  const sol = view.unconfirmed && runs.some(complete) ? "not confirmed" : runs.some((x) => x.solution_available) ? "verified results"
+  const live = activeJob(view);
+  const sol = live && live.revision === r.revision ? "job running" : view.unconfirmed && runs.some(complete) ? "not confirmed" : runs.some((x) => x.solution_available) ? "verified results"
     : runs.length ? "unusable results" : "unsolved";
   return `${r.revision === view.study.saved_revision ? "current" : "historical"} · ${sol}`;
 }
@@ -383,6 +414,8 @@ export function draftStatus({ view, dirty, busy, uncertain }) {
 export function solutionStatus(view) {
   const s = view?.study?.model_state;
   if (!view || s === "blank") return { text: "No solution", tone: "none" };
+  const job = activeJob(view);
+  if (job && job.revision === view.study.saved_revision) return { text: `r${job.revision} ${job.phase === "queued" ? "queued" : job.phase === "verifying" ? "verifying" : job.phase === "cancelling" ? "stopping" : "running"}`, tone: "prop" };
   if (unconfirmedCurrent(view)) return { text: `r${view.study.saved_revision} status not confirmed`, tone: "warn" };
   if (s === "solved") return { text: `r${view.study.saved_revision} solved`, tone: "ok" };
   if (s === "evidence_invalid") return { text: `r${view.study.saved_revision} results failed verification`, tone: "bad" };
@@ -405,7 +438,7 @@ export function stageInfo({ view, dirty, busy, uncertain, handoff }) {
     review: uncertain ? { note: "Check save status", attention: true, ready: true }
       : dirty || busy ? { note: "Updating", ready: true }
         : pv ? { note: pv.blocking ? "Needs attention" : "Your decision", attention: true, ready: true } : { note: "Nothing to review" },
-    solve: !rev ? { note: "Save a revision first" } : unconfirmedCurrent(view) ? { note: "Status not confirmed", attention: true, ready: true } : st === "solved" ? { note: `r${rev} solved`, ready: true }
+    solve: !rev ? { note: "Save a revision first" } : activeJob(view) ? { note: solutionStatus(view).text, attention: true, ready: true } : unconfirmedCurrent(view) ? { note: "Status not confirmed", attention: true, ready: true } : st === "solved" ? { note: `r${rev} solved`, ready: true }
       : st === "evidence_invalid" ? { note: "Results failed", attention: true, ready: true } : { note: `r${rev} unsolved`, attention: true, ready: true },
     evaluate: view.unconfirmed ? { note: "Read again", attention: true, ready: true } : n ? { note: n === 1 ? "1 verified run" : `${n} verified runs`, ready: true } : { note: "No verified run" },
   };
