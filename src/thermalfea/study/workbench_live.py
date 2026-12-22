@@ -1855,7 +1855,10 @@ class LiveWorkbenchController:
                     "spending": self._spending_dict_locked(),
                 }
         with self._lock:
-            if self._cancel_event is not None:
+            # B1: a late request to end an earlier conversation never stops the current one
+            if self._cancel_event is not None and (
+                    conversation_id is None or self._conv is None
+                    or self._conv.conversation_id == conversation_id):
                 self._cancel_event.set()
             eng = self._conv if (
                 self._conv is not None and self._conv.engineering_consent

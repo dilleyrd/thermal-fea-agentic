@@ -6,8 +6,8 @@ import { test } from "node:test";
 import {
   clampView, elementFacts, fieldScale, heatColor, legendTicks, locateTriangle, rasterField, scaleOf, uniqueSides, zoomAt, zoomTransform,
 } from "../../web/workbench/study_field.js";
-import { activeJob, jobText, solutionStatus } from "../../web/workbench/study_model.js";
-import { grantHtml, operationCard } from "../../web/workbench/study_views.js";
+import { activeJob, jobText, pairKey, sharedSelection, solutionStatus } from "../../web/workbench/study_model.js";
+import { expiredHtml, grantHtml, operationCard } from "../../web/workbench/study_views.js";
 
 // two triangles on a 2 x 1 rectangle with native ids and an asymmetric field
 const A = { nodes_m: [[0, 0], [2, 0], [2, 1], [0, 1]], triangles: [[0, 1, 2], [0, 2, 3]], element_ids: [41, 97], min_angle_deg: [26.565, 26.565], aspect_ratio: [2.236, 2.236], temperature_K: [300, 340, 400, 310] };
@@ -93,4 +93,35 @@ test("an active job shows as running, not as solved or unsolved", () => {
   assert.equal(activeJob(v)?.run_id, "run-1");
   assert.doesNotMatch(solutionStatus(v).text, /solved/);
   assert.equal(jobText(job).text, "Running: solving");
+});
+
+test("B1: shared runs follow the Compare order, or are named as a separate selection", () => {
+  const runs = view().runs, [a, b, c] = runs.map((r) => r.run_id);
+  assert.deepEqual(sharedSelection([a, b], { baseline: b, comparison: a }, runs), { order: [b, a], relation: "compare" });
+  assert.deepEqual(sharedSelection([b, a], { baseline: a, comparison: b }, runs), { order: [a, b], relation: "compare" });
+  assert.deepEqual(sharedSelection([c, a], { baseline: a, comparison: b }, runs), { order: [a, c], relation: "separate" });
+  assert.deepEqual(sharedSelection([a], { baseline: a, comparison: b }, runs), { order: [a], relation: "separate" });
+  assert.deepEqual(sharedSelection([a], { baseline: "", comparison: a }, runs), { order: [a], relation: "compare" });
+  assert.deepEqual(sharedSelection([b, a], { baseline: "", comparison: "" }, runs), { order: [a, b], relation: "unset" });
+  assert.notEqual(pairKey({ baseline: a, comparison: b }), pairKey({ baseline: b, comparison: a }));
+  assert.notEqual(pairKey({ baseline: a }), pairKey({ comparison: a }));
+});
+
+test("B1: the permission panel names baseline and comparison with revision and full run", () => {
+  const want = { mesh: false, prepare: false, runs: ["run-aaaa1111", "run-bbbb2222"] };
+  const html = grantHtml({ view: view(), want, picks: { baseline: "run-bbbb2222", comparison: "run-aaaa1111" }, chat: {}, clean: true });
+  assert.match(html, /data-order="run-bbbb2222 run-aaaa1111" data-relation="compare"/);
+  assert.match(html, /Baseline.*r2 · .*run-bbbb2222.*Comparison.*r1 · .*run-aaaa1111/s);
+  const one = grantHtml({ view: view(), want: { ...want, runs: ["run-aaaa1111"] }, picks: { baseline: "run-aaaa1111", comparison: "run-bbbb2222" }, chat: {}, clean: true });
+  assert.match(one, /Separate selection/);
+  assert.match(one, /Only the run listed here is shared/);
+});
+
+test("B1: an unconfirmed end is not presented as confirmed", () => {
+  const chat = (server) => ({ conv: "c", grants: { results: ["run-aaaa1111", "run-bbbb2222"] }, expired: { reason: "x", server } });
+  assert.match(expiredHtml(chat("pending"), view().runs), /Ending it on the server.*sx-fresh-chat"? disabled/s);
+  const failed = expiredHtml(chat("failed"), view().runs);
+  assert.match(failed, /has not confirmed/);
+  assert.doesNotMatch(failed, /The server confirmed|Start a new session/);
+  assert.match(expiredHtml(chat("ended"), view().runs), /covered r1 · .*\(baseline\) and r2 · .*\(comparison\).*The server confirmed it/s);
 });

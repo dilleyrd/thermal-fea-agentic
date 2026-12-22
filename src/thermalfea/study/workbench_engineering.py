@@ -283,7 +283,8 @@ def scoped_powers(grants: dict[str, Any]) -> list[str]:
         out.append("prepare a run and read job status")
     if grants.get("results"):
         out.append("read stored results of " + " and ".join(
-            f"r{r['revision']} ({r['run_id']})" for r in grants["results"]))
+            f"r{r['revision']} ({r['run_id']})" + (f" as {r['role']}" if r.get("role") else "")
+            for r in grants["results"]))
     return out
 
 

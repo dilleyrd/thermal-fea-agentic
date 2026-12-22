@@ -43,13 +43,15 @@ import {
   unconfirmedCurrent,
   withSolutionFacts,
   activeJob,
+  pairKey,
+  sharedSelection,
   sourceLabel,
 } from "./study_model.js";
 import { elementFacts, fieldScale, heatCss, kelvin, legendTicks, locateTriangle, paintSource, scaleOf, zoomAt, zoomTransform } from "./study_field.js";
 import {
   btn, compareTable, esc, evaluateHtml, icon, inspectHtml, kv, mono, reviewHtml, runsTable, solveHtml, stageNav, studiesHtml,
   timelineHtml, whenText,
-  grantHtml, operationCard,
+  expiredHtml, grantHtml, operationCard,
 } from "./study_views.js";
 
 const $ = (id) => document.getElementById(id);
@@ -399,10 +401,25 @@ async function copyCommand() {
 }
 
 // ------------------------------------------------------------------ stored results
+/**
+ * B1: the one way the ordered Compare pair changes (Swap, either selector, None, or the
+ * server's choice when nothing is selected). The displayed contour is separate. Shared
+ * results belong to the pair the owner saw, so a different pair or order ends that permission;
+ * reading the same pair again does not. `settled: false`: the server will choose the pair.
+ */
+function setPair(next, { settled = true } = {}) {
+  S.evaluate.picks = { baseline: next.baseline || "", comparison: next.comparison || "" };
+  const chat = S.chat;
+  if (!settled || !chat.grants?.results?.length || chat.expired) return;
+  const now = pairKey(S.evaluate.picks);
+  if (chat.pair == null) chat.pair = now; // Compare had not been read when one run was shared
+  else if (chat.pair !== now) endPermission("the runs or their order changed in Compare");
+}
+
 async function loadResults(picks = null) {
   const E = S.evaluate;
   if (!S.view) return;
-  if (picks) E.picks = picks;
+  if (picks) setPair(picks);
   else clearShown(); // a visit or Read again verifies the displayed run again too
   const readKey = () => `${ctxKey()}|r${S.view?.study?.saved_revision}`; // a reading belongs to one revision
   const t = reads.next(readKey());
@@ -421,7 +438,7 @@ async function loadResults(picks = null) {
   if (put && !put.problem) {
     S.view = put.view; // R1: header, stages, History and Solve take the same verdict as the comparison
     E.results = res.data;
-    if (!explicit) E.picks = { baseline: res.data.baseline?.run_id || "", comparison: res.data.comparison?.run_id || "" };
+    if (!explicit) setPair({ baseline: res.data.baseline?.run_id, comparison: res.data.comparison?.run_id });
   } else { // no verdict was obtained: that is neither "solved" nor "failed verification"
     S.view = { ...S.view, unconfirmed: true };
     E.results = null;
@@ -654,7 +671,7 @@ function watchJob() {
 
 function viewResults() {
   const job = S.view?.jobs?.job;
-  if (job?.phase === "verified") { S.show.run = job.run_id; S.evaluate.picks = { baseline: "", comparison: "" }; }
+  if (job?.phase === "verified") { S.show.run = job.run_id; setPair({}, { settled: false }); }
   setStage("evaluate");
 }
 
@@ -800,7 +817,7 @@ async function reconcile() {
 
 // ------------------------------------------------------------------ assistant
 function resetChat() {
-  S.chat = { handle: null, conv: null, items: [], busy: false, n: 0, revision: null, expired: null, scope: null, grants: null };
+  S.chat = { handle: null, conv: null, items: [], busy: false, n: 0, revision: null, expired: null, scope: null, grants: null, pair: null, ending: null };
   S.inspector.export = null;
   S.inspector.records = {};
   S.askText = "";
@@ -854,8 +871,12 @@ async function ensureConversation(chat) {
   if (chat.conv && chat.handle && !chat.expired) return true;
   if (chat.expired) return false;
   const src = await api("/api/study/assistant", { ...auth(), ...(chat.grants ? { grants: chat.grants } : {}) });
-  if (S.chat !== chat) return false;
+  if (S.chat !== chat || chat.expired) return false; // ended meanwhile: nothing was authorized
   if (!src.ok) { handleError(src, "Assistant"); return false; }
+  if (chat.grants && JSON.stringify((src.data.grants?.results || []).map((r) => r.run_id)) !== JSON.stringify(chat.grants.results)) {
+    banner("The server did not confirm the runs and order you allowed. Nothing was shared.", "error");
+    return false;
+  }
   let conv = await api("/api/live/authorize", { snapshot_handle: src.data.snapshot_handle });
   if (S.chat !== chat) return false;
   if (conv.status === 428 && conv.data.error_code === "engineering_consent_required") {
@@ -874,10 +895,14 @@ async function ensureConversation(chat) {
   chat.conv = conv.data.conversation_id;
   chat.revision = src.data.saved_revision;
   chat.scope = conv.data.engineering_scope || null;
+  if (chat.expired) { await endPermission(); return false; } // B1: ended while it was being set up
   return true;
 }
 
 async function freshConversation() {
+  const old = S.chat;
+  if (old.expired?.server && !(await endPermission())) return; // stays visible until confirmed
+  if (S.chat !== old) return;
   await captureEvidence("a fresh conversation was started");
   resetChat();
   renderAssistant();
@@ -888,36 +913,46 @@ async function freshConversation() {
 async function allowSession() {
   const want = S.want, E = S.evaluate.picks;
   if (S.chat.busy || !(want.mesh || want.prepare || want.runs.length)) return;
-  const rev = (id) => (S.view.runs || []).find((r) => r.run_id === id)?.revision ?? 0;
-  const runs = [...want.runs].sort((a, b) => (b === E.baseline) - (a === E.baseline) || (a === E.comparison) - (b === E.comparison) || rev(a) - rev(b));
+  const { order: runs, relation } = sharedSelection(want.runs, E, S.view.runs); // as shown to the owner
   await captureEvidence("a new permission was given");
   resetChat();
+  if (relation === "unset" && runs.length === 2) setPair({ baseline: runs[0], comparison: runs[1] });
   const chat = S.chat;
   chat.grants = { mesh: want.mesh, prepare: want.prepare, results: runs };
+  chat.pair = pairKey(S.evaluate.picks) === "|" ? null : pairKey(S.evaluate.picks);
   chat.busy = true;
   render();
   const ok = await ensureConversation(chat);
   chat.busy = false;
   if (S.chat !== chat) return;
-  if (ok) S.want = { mesh: false, prepare: false, runs: [] };
-  else resetChat();
+  if (ok || chat.expired) S.want = { mesh: false, prepare: false, runs: [] };
+  else if (!chat.conv) {
+    resetChat();
+    if (chat.expired) banner("The selection in Compare changed before the assistant session started. Nothing was shared. Check the runs and allow again.", "info");
+  }
   render();
 }
 
-/** The owner ends the session's permission (on the server first, then here). */
+/**
+ * End the session's permission: at once in this page, then on the server. True only when the
+ * server confirmed it. After a failure the page stays blocked and the same call tries again.
+ */
 async function endPermission(reason = "you ended its permission") {
   const chat = S.chat;
-  if (!chat.conv || chat.expired) return;
-  chat.expired = { reason };
+  if (chat.expired && !chat.expired.server) return true; // ended by a save, transfer or close
+  if (chat.ending) return chat.ending;
+  chat.expired = { reason: chat.expired?.reason || reason, server: "pending" };
   render();
-  await api("/api/live/revoke", { conversation_id: chat.conv });
-  if (S.inspector.open) loadInspector();
-}
-
-/** Results were shared for a selection of runs: another selection needs a new permission. */
-function selectionChanged() {
-  const shared = S.chat.grants?.results || [], now = [S.evaluate.picks.baseline, S.evaluate.picks.comparison].filter(Boolean);
-  if (shared.length && now.some((id) => !shared.includes(id))) endPermission("you selected another run");
+  if (!chat.conv) return false; // still being set up: ensureConversation() finishes this
+  chat.ending = api("/api/live/revoke", { conversation_id: chat.conv }).then((res) => {
+    const done = res.ok && res.data.authorized === false;
+    chat.expired.server = done ? "ended" : "failed";
+    chat.ending = null;
+    render();
+    if (S.inspector.open) loadInspector();
+    return done;
+  });
+  return chat.ending;
 }
 
 /** Take the mesh, prepared run and jobs an assistant request changed; never the owner's draft. */
@@ -961,7 +996,7 @@ async function send() {
   if (S.chat !== chat) return;
   if (!res.ok) {
     chat.items.push({ role: "error", text: res.data.error || "The assistant request failed." });
-    if (["engineering_scope_expired", "engineering_consent_stale", "engineering_consent_required", "engineering_consent_revoked", "conversation_replaced"].includes(res.data.error_code)) {
+    if (["engineering_scope_expired", "engineering_consent_stale", "engineering_consent_required", "engineering_consent_revoked", "conversation_replaced"].includes(res.data.error_code) && !chat.expired) {
       chat.expired = { reason: res.data.error };
     }
   } else {
@@ -971,7 +1006,8 @@ async function send() {
       proposals: res.data.proposals || [], operations: res.data.operations || [], attempts: (res.data.activity || []).filter((a) => a.kind === "tool"),
     };
     chat.items.push(item);
-    const d = autoPreviewDecision({ ticket: reserved, fresh: !!reserved && drafts.accept(reserved, ctxKey()), status: item.status, proposals: item.proposals });
+    item.late = !!chat.expired; // B1: kept as evidence, never presented as the current answer
+    const d = item.late ? { auto: false, reason: "" } : autoPreviewDecision({ ticket: reserved, fresh: !!reserved && drafts.accept(reserved, ctxKey()), status: item.status, proposals: item.proposals });
     item.note = d.reason;
     if (d.auto) await autoPreview(reserved, item);
     if (item.operations.length) await refreshNative();
@@ -1535,15 +1571,16 @@ function renderAssistant() {
     if (m.role === "user") return `<div class="sx-msg user">${esc(m.text)}</div>`;
     if (m.role === "error") return `<div class="sx-msg err" role="alert">${esc(m.text)}</div>`;
     const cards = (m.proposals || []).map((p) => proposalCard(m, p)).join("");
-    const done = (m.operations || []).map(operationCard).join("");
+    const done = (m.operations || []).map((o) => operationCard(o, { late: m.late })).join("");
     const reply = `<div class="sx-md">${renderSafeMarkdown(m.text)}</div>`;
     const raw = `<details class="sx-orig"><summary>View execution details</summary>${(m.attempts || []).length ? `<ul class="sx-plain">${m.attempts.map((a) => `<li>${mono(a.tool)}: ${esc(a.outcome)}, ${esc(a.description)}</li>`).join("")}</ul>` : ""}${m.original != null ? `<div class="sx-caps">Original response, unchanged</div><pre>${esc(m.original)}</pre>` : ""}</details>`;
-    return `<div class="sx-msg bot" data-testid="sx-reply">${cards ? `${cards}<details data-testid="sx-reply-text"><summary>Assistant's reply</summary>${reply}</details>` : `${m.note ? `<p class="sub">${esc(m.note)}</p>` : ""}${reply}${done}`}${raw}</div>`;
+    const late = m.late ? '<p class="sx-note" data-testid="sx-late">This reply arrived after its permission ended. It belongs to the earlier selection, not to what Compare shows now.</p>' : "";
+    return `<div class="sx-msg bot" data-testid="sx-reply">${late}${cards ? `${cards}<details data-testid="sx-reply-text"><summary>Assistant's reply</summary>${reply}</details>` : `${m.note ? `<p class="sub">${esc(m.note)}</p>` : ""}${reply}${done}`}${raw}</div>`;
   }).join("");
-  const expired = S.chat.expired ? `<div class="sx-note" data-testid="sx-chat-expired">This assistant session ended because ${esc(S.chat.expired.reason)}. Earlier messages stay readable. <div class="row">${btn("export-json", "Download evidence", { cls: "link" })}${btn("fresh-chat", "Start a new session", { cls: "p", id: "sx-fresh-chat" })}</div></div>` : "";
+  const expired = S.chat.expired ? expiredHtml(S.chat, S.view?.runs) : "";
   const scoped = !!S.chat.grants;
   const intro = scoped ? (path?.key === "offline_fixture" ? "Offline scripted assistant. Nothing leaves this computer." : "") : `${path?.key === "offline_fixture" ? "Offline scripted assistant: it always proposes the same example plate. " : ""}It can only propose. You review and save.`;
-  const grants = S.view && !S.leaseLost ? grantHtml({ view: S.view, want: S.want, chat: S.chat, clean: cleanSaved(), busy: S.chat.busy }) : "";
+  const grants = S.view && !S.leaseLost ? grantHtml({ view: S.view, want: S.want, picks: S.evaluate.picks, chat: S.chat, clean: cleanSaved(), busy: S.chat.busy }) : "";
   el.innerHTML = `<p class="sub sx-pad0">${intro}</p>${grants}
     <div class="sx-chat" data-testid="sx-chat">${items}</div>${S.chat.busy ? '<p class="sub" role="status">Waiting for the assistant. You can keep working.</p>' : ""}${expired}`;
 }
@@ -1660,7 +1697,7 @@ function wire() {
         records: () => loadRecords(act.dataset.rid),
         "export-json": () => downloadExport("json"), "export-md": () => downloadExport("md"),
         "captured-json": () => saveFile("json", S.captured[act.dataset.k].json), "captured-md": () => saveFile("md", null, S.captured[act.dataset.k].md),
-        "fresh-chat": freshConversation, allow: allowSession, revoke: () => endPermission(), "change-grants": async () => { await endPermission("you changed its permission"); await freshConversation(); },
+        "fresh-chat": freshConversation, allow: allowSession, revoke: () => endPermission(), "change-grants": async () => { if (await endPermission("you changed its permission")) await freshConversation(); },
         "show-view": () => showView(act.dataset.run, act.dataset.view),
       })[a]?.();
       return;
@@ -1710,7 +1747,7 @@ function wire() {
       document.querySelector(`[data-sx-grant="${k}"]`)?.focus();
       return;
     }
-    if (t.dataset.sxPick) { loadResults({ ...S.evaluate.picks, [t.dataset.sxPick]: t.value }); selectionChanged(); return; }
+    if (t.dataset.sxPick) { loadResults({ ...S.evaluate.picks, [t.dataset.sxPick]: t.value }); return; }
     if (locked() && t.closest("#sx-define")) return;
     if (t.dataset.sxUnit) { setQty(t.dataset.sxUnit, { unit: t.value }); markEdited(); }
     else if (t.dataset.sxKind) {

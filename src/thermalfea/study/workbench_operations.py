@@ -492,8 +492,12 @@ class NativeOperations:
                 raise StudyRouteError(409, why[0], why[1])
         if not (raw.get("mesh") or raw.get("prepare") or runs):
             return None
+        # B1: with two runs the owner's order is part of the permission, by name
+        roles = ("baseline", "comparison") if len(runs) == 2 else (None,)
         return {"mesh": bool(raw.get("mesh")), "prepare": bool(raw.get("prepare")),
-                "results": [{"run_id": r, "revision": usable[r]["revision"]} for r in runs]}
+                "results": [{"run_id": r, "revision": usable[r]["revision"],
+                             **({"role": role} if role else {})}
+                            for r, role in zip(runs, roles, strict=False)]}
 
     def assistant_operation(self, scope_id: str, name: str, args: dict[str, Any],
                             initiator: dict[str, Any]) -> dict[str, Any]:
@@ -556,7 +560,12 @@ class NativeOperations:
             if not set(ids) <= live:
                 raise StudyRouteError(409, "run_not_usable", "A selected run's stored results "
                                       "failed verification; no value was returned.")
-            return wres.compact_compare(ost.path, ids)
+            out = wres.compact_compare(ost.path, ids)
+            if [out[r["role"]]["run_id"] for r in grants["results"] if "role" in r] != (
+                    ids if len(ids) == 2 else []):
+                raise StudyRouteError(409, "comparison_order", "The comparison did not follow "
+                                      "the order the owner allowed; no value was returned.")
+            return out
         need(rid in runs, f"read run {rid!r}" if isinstance(rid, str) else "read that run")
         req = {**body, "run_id": rid, **{k: args.get(k) for k in ("x", "y", "edge")}}
         if name == "probe_temperature":

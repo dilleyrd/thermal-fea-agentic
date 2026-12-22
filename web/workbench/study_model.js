@@ -522,3 +522,18 @@ export function formatMeasure(value, row, { signed = false } = {}) {
   const plus = (signed || (row?.unit === "W" && row?.group === "measured")) && !text.startsWith("−") && Number(text) !== 0;
   return `${plus ? "+" : ""}${text}${unit ? ` ${unit}` : ""}`;
 }
+
+/** The ordered Compare pair as one comparable value. */
+export const pairKey = (p) => `${p?.baseline || ""}|${p?.comparison || ""}`;
+
+/**
+ * B1: how one or two shared runs relate to the Compare pair. `order` is baseline first and is
+ * exactly what the permission carries; `relation` is "compare" (same runs and order as the
+ * table), "unset" (nothing chosen in Compare yet) or "separate" (a selection of its own).
+ */
+export function sharedSelection(ids, picks, runs) {
+  const at = (id) => (runs || []).findIndex((r) => r.run_id === id), rev = (id) => (runs || [])[at(id)]?.revision ?? 0;
+  const pair = [picks?.baseline, picks?.comparison].filter(Boolean);
+  const inPair = pair.length === ids.length && pair.every((id) => ids.includes(id));
+  return { order: inPair ? pair : [...ids].sort((a, b) => rev(a) - rev(b) || at(a) - at(b)), relation: inPair ? "compare" : pair.length ? "separate" : "unset" };
+}

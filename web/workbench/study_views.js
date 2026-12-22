@@ -6,7 +6,7 @@
  */
 
 import {
-  EDGES, EDGE_LABEL, STAGES, activeJob, eligibleRuns, fieldText, formatMeasure, jobText, listSolutionText, plateSummary, runStatusLabel, seconds, shortRun,
+  EDGES, EDGE_LABEL, STAGES, activeJob, sharedSelection, eligibleRuns, fieldText, formatMeasure, jobText, listSolutionText, plateSummary, runStatusLabel, seconds, shortRun,
   shownRuns, sourceLabel, studyAccess, unconfirmedCurrent,
 } from "./study_model.js";
 import { kelvin } from "./study_field.js";
@@ -294,12 +294,33 @@ export function timelineHtml(rows) {
 }
 
 // ------------------------------------------------------------------ assistant permission (3B)
+const named = (id, runs) => { const r = (runs || []).find((x) => x.run_id === id); return `r${esc(r?.revision ?? "?")} · ${mono(id)}`; };
+const pairText = (picks, runs) => { const [a, b] = [picks?.baseline, picks?.comparison]; return a && b ? `${named(a, runs)} (baseline) and ${named(b, runs)} (comparison)` : a || b ? `only ${named(a || b, runs)}` : "no run"; };
+
+/** B1: which shared run is the baseline, and whether that is what the Compare table shows. */
+function sharedHtml({ order, relation }, picks, runs) {
+  const two = order.length === 2;
+  const rows = two ? `${kv("Baseline", named(order[0], runs))}${kv("Comparison", named(order[1], runs))}` : kv("Run", named(order[0], runs));
+  const note = relation === "separate" ? `<b>Separate selection.</b> The Compare table shows ${pairText(picks, runs)}.${two ? " The assistant's change is still comparison minus baseline as listed here." : " Only the run listed here is shared, for its own measurements."}`
+    : two ? `${relation === "compare" ? "Same runs and order as the Compare table." : "Compare will use this pair, older revision first."} Change is comparison minus baseline.` : "This run's own measurements, without a comparison.";
+  return `<div data-testid="sx-shared" data-order="${esc(order.join(" "))}" data-relation="${relation}">${rows}<p class="sub">${note}</p></div>`;
+}
+
+/** An ended session: why, what it covered, and whether the server has confirmed the end. */
+export function expiredHtml(chat, runs) {
+  const { reason, server } = chat.expired, ids = chat.grants?.results || [];
+  const was = ids.length === 2 ? ` It covered ${pairText({ baseline: ids[0], comparison: ids[1] }, runs)}.` : ids.length ? ` It covered ${named(ids[0], runs)}.` : "";
+  const failed = server === "failed", state = server === "pending" ? "Ending it on the server…" : failed ? "<b>The server has not confirmed the end of this permission.</b> This page no longer uses it." : server === "ended" ? "The server confirmed it." : "";
+  return `<div class="sx-note" data-testid="sx-chat-expired" data-server="${esc(server || "")}">This assistant session ended because ${esc(reason)}.${was} <span role="status" data-testid="sx-end-state">${state}</span> Earlier messages stay readable. <div class="row">${btn("export-json", "Download evidence", { cls: "link" })}${failed ? btn("revoke", "Try to end it again", { cls: "p", id: "sx-revoke-again" }) : btn("fresh-chat", "Start a new session", { cls: "p", id: "sx-fresh-chat", attrs: server === "pending" ? "disabled" : "" })}</div></div>`;
+}
+
 /** What the owner may allow for this session. Nothing is preselected; sending is separate. */
-export function grantHtml({ view, want, chat, clean, busy }) {
+export function grantHtml({ view, want, picks, chat, clean, busy }) {
   const g = chat?.grants, runs = eligibleRuns(view), saved = view.study.saved_revision;
   const names = g ? [g.mesh && "generate the inspection mesh", g.prepare && "prepare a run and read job status", g.results?.length && `read the results of ${g.results.map((id) => { const r = (view.runs || []).find((x) => x.run_id === id); return r ? `r${r.revision}` : "a run"; }).join(" and ")}`].filter(Boolean) : [];
   if (g && chat.conv && !chat.expired) return `<div class="sx-card" data-testid="sx-scope"><b>Allowed for saved r${esc(chat.revision)}</b>
     <p>The assistant may ${esc(names.join("; "))}, or propose a plate. It cannot start or cancel a job, save, approve or repair.</p>
+    ${g.results?.length ? sharedHtml({ ...sharedSelection(g.results, picks, view.runs), order: g.results }, picks, view.runs) : ""}
     <div class="row">${btn("change-grants", "Change permission", { id: "sx-change-grants", attrs: busy ? "disabled" : "" })}${btn("revoke", "End permission", { id: "sx-revoke", attrs: busy ? "disabled" : "" })}</div></div>`;
   if (!saved || (chat?.expired && chat.conv)) return "";
   const box = (k, label, on, off, why = "") => `<label class="sx-check"><input type="checkbox" data-sx-grant="${esc(k)}" data-testid="sx-grant-${esc(k)}" ${on ? "checked" : ""} ${off ? "disabled" : ""}> <span>${label}${off && why ? ` <small class="sub">${esc(why)}</small>` : ""}</span></label>`;
@@ -307,20 +328,20 @@ export function grantHtml({ view, want, chat, clean, busy }) {
   return `<details class="sx-card" data-testid="sx-grants"${any ? " open" : ""}><summary>Allow more for saved r${esc(saved)}</summary>
     ${box("mesh", "Generate the inspection mesh and read its counts and element shape", want.mesh, !clean, "Save or discard your changes first.")}
     ${box("prepare", "Prepare a run for your decision and read job status", want.prepare, !clean, "Save or discard your changes first.")}
-    ${runs.length ? `<p class="sub">Read stored temperatures and heat rates of up to two runs:</p>${runs.map((r) => box(`run:${r.run_id}`, `r${esc(r.revision)} · <span class="sx-mono">${esc(shortRun(r.run_id))}</span>`, want.runs.includes(r.run_id), !want.runs.includes(r.run_id) && want.runs.length >= 2)).join("")}` : '<p class="sub">Results can be shared once a run is verified.</p>'}
-    <p class="sub">Only what you select is used. The permission ends when you save, transfer or close the study, end it, change the selected runs or change the model profile. Starting a job always stays with you.</p>
+    ${runs.length ? `<p class="sub">Read stored temperatures and heat rates of up to two runs:</p>${runs.map((r) => box(`run:${r.run_id}`, `r${esc(r.revision)} · <span class="sx-mono">${esc(shortRun(r.run_id))}</span>`, want.runs.includes(r.run_id), !want.runs.includes(r.run_id) && want.runs.length >= 2)).join("")}${want.runs.length ? sharedHtml(sharedSelection(want.runs, picks, view.runs), picks, view.runs) : ""}` : '<p class="sub">Results can be shared once a run is verified.</p>'}
+    <p class="sub">Only what you select is used. The permission ends when you save, transfer or close the study, end it, change the runs or their order in Compare, or change the model profile. Starting a job always stays with you.</p>
     <div class="row">${btn("allow", chat?.conv ? "Allow and start a new session" : "Allow and start session", { cls: "p", id: "sx-allow", attrs: any && !busy ? "" : "disabled" })}</div></details>`;
 }
 
 /** One ThermalFEA operation the assistant asked for: what was done, by whom, where to look. */
-export function operationCard(op) {
+export function operationCard(op, { late = false } = {}) {
   const r = op.result || {}, card = (html) => `<div class="sx-prop-card" data-testid="sx-op-card" data-tool="${esc(op.tool)}" data-outcome="${esc(op.outcome)}">${html}</div>`;
   if (op.outcome === "refused") return card(`<b>ThermalFEA refused this request.</b> ${esc(op.error)}`);
   const rev = `r${esc(op.study_revision)}`;
   if (op.tool === "generate_mesh") return card(`<b>Inspection mesh of ${rev} ${op.outcome === "reused" ? "reused" : "generated"} by ThermalFEA</b> · ${esc(r.mesh?.triangles)} triangles · not a solution ${btn("stage-inspect", "Open mesh", { cls: "link" })}`);
   if (op.tool === "prepare_solve") return card(`<b>${r.status === "prepared" ? `Run of ${rev} prepared` : esc(r.message)}</b>${r.status === "prepared" ? " · not started, your decision" : ""} ${btn("stage-solve", "Open Solve", { cls: "link" })}`);
   if (op.tool === "read_job_status") return card(`Job status read from the study record ${btn("stage-solve", "Open Solve", { cls: "link" })}`);
-  if (op.tool === "show_result_view") return card(`<b>r${esc(r.source?.revision)} ${esc(r.view)}</b> ${btn("show-view", "Show it", { cls: "link", id: "sx-op-card-show", attrs: `data-run="${esc(r.source?.run_id)}" data-view="${esc(r.view)}"` })}`);
-  const from = op.tool === "compare_runs" ? [r.baseline, r.comparison].filter(Boolean).map((x) => `r${esc(x.revision)}`).join(" and ") : `r${esc(r.source?.revision)}`;
+  if (op.tool === "show_result_view") return card(`<b>r${esc(r.source?.revision)} ${esc(r.view)}</b> ${late ? "" : btn("show-view", "Show it", { cls: "link", id: "sx-op-card-show", attrs: `data-run="${esc(r.source?.run_id)}" data-view="${esc(r.view)}"` })}`);
+  const from = op.tool === "compare_runs" ? (r.baseline ? `r${esc(r.baseline.revision)} (baseline) and r${esc(r.comparison?.revision)} (comparison)` : `r${esc(r.comparison?.revision)}`) : `r${esc(r.source?.revision)}`;
   return card(`Read by ThermalFEA from the stored results of ${from} ${btn("stage-evaluate", "Open Evaluate", { cls: "link" })}`);
 }
