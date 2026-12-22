@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -23,9 +24,21 @@ from typing import Any
 from ..core.errors import ModelError
 from . import authority
 from .authority import AuthorityError
-from .record import StudyRecord, _atomic_write_text, _pid_alive, new_id, now, physical_digest
+from .record import (
+    StudyRecord,
+    _atomic_write_text,
+    _pid_alive,
+    _process_created,
+    new_id,
+    now,
+    physical_digest,
+)
 
 FINAL_STATES = ("complete", "failed", "cancelled", "timeout", "interrupted")
+#: Default time a worker gets to stop by itself after a cancellation request [s].
+CANCEL_GRACE_S = 10.0
+#: A process whose creation differs from the recorded start by more than this [s] reuses the pid.
+_PID_MATCH_S = 5.0
 
 
 def worker_command(job_path: Path) -> list[str]:
@@ -155,21 +168,49 @@ class JobQueue:
             log = open(run_dir / "worker.stdout", "wb")  # noqa: SIM115 (owned by the process)
             flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
             env = dict(os.environ, OMP_NUM_THREADS=os.environ.get("OMP_NUM_THREADS", "1"))
-            proc = subprocess.Popen(
-                worker_command(run_dir / "job.json"), stdout=log, stderr=subprocess.STDOUT,
-                cwd=str(run_dir), creationflags=flags, env=env,
-            )
-            log.close()
+            try:
+                proc = subprocess.Popen(
+                    worker_command(run_dir / "job.json"), stdout=log, stderr=subprocess.STDOUT,
+                    cwd=str(run_dir), creationflags=flags, env=env,
+                )
+            except OSError as exc:  # never leave a job queued that can no longer start
+                self._set(run["run_id"], state="failed", ended=now(),
+                          error=f"the worker could not be started ({type(exc).__name__})",
+                          error_type=type(exc).__name__)
+                continue
+            finally:
+                log.close()
             self._procs[run["run_id"]] = proc
             self._started[run["run_id"]] = self.clock()
             self._set(run["run_id"], state="running", pid=proc.pid, started=now())
+
+    def elapsed_s(self, run: dict[str, Any]) -> float:
+        """Time since the worker started [s].
+
+        A job started by this process uses the monotonic clock. After a reconnect the durable
+        start time counts, so reopening a study never gives a job a fresh time limit (3B).
+        """
+        run_id = run["run_id"]
+        if run_id in self._started:
+            return self.clock() - self._started[run_id]
+        return max(0.0, now() - float(run["started"])) if run.get("started") else 0.0
+
+    @staticmethod
+    def _orphan_alive(run: dict[str, Any]) -> bool:
+        """Whether a worker started by an earlier process still runs (not a reused pid)."""
+        pid = int(run.get("pid") or -1)
+        if not _pid_alive(pid):
+            return False
+        created = _process_created(pid)
+        return created is None or run.get("started") is None or abs(
+            created - float(run["started"])) <= _PID_MATCH_S
 
     def _charge_wall_time(self, run_id: str) -> None:
         """Count a finished run's elapsed time against the study's wall-time allowance."""
         run = self.record.data["runs"][run_id]
         elapsed = run.get("elapsed_s")
         if elapsed is None:
-            elapsed = self.clock() - self._started.get(run_id, self.clock())
+            elapsed = self.elapsed_s(run)
         with self.record.update() as data:
             used = data.setdefault("budget", {}).setdefault("used", {})
             used["wall_time_s"] = used.get("wall_time_s", 0.0) + float(elapsed)
@@ -233,9 +274,8 @@ class JobQueue:
                         st = {}
                         time.sleep(0.01)
             proc = self._procs.get(run_id)
-            alive = proc.poll() is None if proc is not None else _pid_alive(
-                int(run.get("pid") or -1))
-            elapsed = self.clock() - self._started.get(run_id, self.clock())
+            alive = proc.poll() is None if proc is not None else self._orphan_alive(run)
+            elapsed = self.elapsed_s(run)
             if alive and run["state"] == "running" and elapsed > run["wall_time_s"]:
                 self._terminate(run_id)
                 self._set(run_id, state="timeout", ended=now(),
@@ -260,7 +300,8 @@ class JobQueue:
                           results="case.tfea.h5" if (
                               self.record.run_dir(run_id) / "case.tfea.h5").exists() else None)
                 self._dispatch()
-            elif st:
+            elif st and (st.get("progress"), st.get("stage")) != (
+                    run.get("progress"), run.get("stage")):
                 self._set(run_id, progress=st.get("progress"), stage=st.get("stage"))
             return dict(self.record.data["runs"][run_id])
 
@@ -280,8 +321,12 @@ class JobQueue:
                 if r["state"] in ("queued", "running")]
 
     # -------------------------------------------------------------- control
-    def cancel(self, run_id: str, *, grace_s: float = 10.0) -> dict[str, Any]:
-        """Request cooperative cancellation; queued runs are cancelled immediately."""
+    def request_cancel(self, run_id: str) -> dict[str, Any]:
+        """Ask a worker to stop without waiting; a queued run is cancelled immediately.
+
+        The request time is recorded once, so a supervisor (also after a reconnect) knows
+        when the grace period ends. A run that already finished is returned unchanged.
+        """
         with self._lock:
             run = self.record.data["runs"].get(run_id)
             if run is None:
@@ -292,17 +337,47 @@ class JobQueue:
             if run["state"] != "running":
                 return dict(run)
             (self.record.run_dir(run_id) / "cancel").write_text("cancel", "utf-8")
+            if run.get("cancel_requested") is None:
+                self._set(run_id, cancel_requested=now())
+            return dict(self.record.data["runs"][run_id])
+
+    def force_cancel(self, run_id: str) -> dict[str, Any]:
+        """Terminate a worker that ignored its cancellation request."""
+        with self._lock:
+            run = self.status(run_id)  # a result that arrived first is authoritative
+            if run["state"] in FINAL_STATES:
+                return run
+            self._terminate(run_id)
+            self._set(run_id, state="cancelled", ended=now(),
+                      reason="terminated after the cancellation grace period")
+            self._dispatch()
+            return dict(self.record.data["runs"][run_id])
+
+    def supervise(self, *, grace_s: float = CANCEL_GRACE_S) -> list[str]:
+        """One bounded monitoring step for every active run; returns the runs still active.
+
+        Applies completion, the time limit and overdue cancellations without any client
+        polling. The caller repeats it and serializes it with other writes to the record.
+        """
+        for run_id in self.active():
+            run = self.status(run_id)
+            asked = run.get("cancel_requested")
+            if run["state"] == "running" and asked is not None and now() - asked > grace_s:
+                self.force_cancel(run_id)
+        return self.active()
+
+    def cancel(self, run_id: str, *, grace_s: float = CANCEL_GRACE_S) -> dict[str, Any]:
+        """Request cancellation and wait for it (see :meth:`request_cancel`)."""
+        run = self.request_cancel(run_id)
+        if run["state"] in FINAL_STATES:
+            return run
         deadline = time.monotonic() + grace_s
         while time.monotonic() < deadline:
             run = self.status(run_id)
             if run["state"] in FINAL_STATES:
                 return run
             time.sleep(0.1)
-        with self._lock:
-            self._terminate(run_id)
-            self._set(run_id, state="cancelled", ended=now(),
-                      reason="terminated after the cancellation grace period")
-            return dict(self.record.data["runs"][run_id])
+        return self.force_cancel(run_id)
 
     def cancel_all(self, reason: str) -> list[str]:
         """Stop new dispatch and cancel every queued or running job."""
@@ -320,12 +395,46 @@ class JobQueue:
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 pass
+        elif proc is None:
+            # a worker reattached after a restart: only a process whose creation time proves
+            # it is this run's worker is ever stopped
+            run = self.record.data["runs"][run_id]
+            pid = int(run.get("pid") or -1)
+            if self._orphan_alive(run) and _process_created(pid) is not None:
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except OSError:
+                    pass
 
     def reconnect(self) -> list[dict[str, Any]]:
         """After a restart: reattach to live workers and settle orphaned runs."""
         out = []
         for run_id in list(self.active()):
             out.append(self.status(run_id))
+        return out
+
+    def settle_unstarted(self, reason: str) -> list[str]:
+        """Settle queued runs whose dispatcher is gone (they are never started later)."""
+        out = []
+        with self._lock:
+            for run_id in self.active():
+                if (self.record.data["runs"][run_id]["state"] == "queued"
+                        and run_id not in self._procs):
+                    self._set(run_id, state="interrupted", ended=now(), reason=reason)
+                    out.append(run_id)
+        return out
+
+    def interrupt_all(self, reason: str) -> list[str]:
+        """Stop every active run for a shutdown and record why (a finished one is kept)."""
+        out = []
+        with self._lock:
+            for run_id in self.active():
+                run = self.status(run_id)
+                if run["state"] in FINAL_STATES:
+                    continue
+                self._terminate(run_id)
+                self._set(run_id, state="interrupted", ended=now(), reason=reason)
+                out.append(run_id)
         return out
 
     def shutdown(self) -> None:

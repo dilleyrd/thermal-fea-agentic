@@ -21,8 +21,9 @@ Authority (the application, not the browser or the model, decides):
 * a failed save reloads the durable revision, invalidates the attempt's proposal and
   approval, and blocks further writes if the outcome cannot be reconciled.
 
-No solve is started here. Run artifacts in 3A come only from the explicit offline
-verification command (:mod:`thermalfea.study.workbench_verify`).
+3B adds inspection meshes, owner-authorized local jobs and verified graphical results in
+:mod:`thermalfea.study.workbench_operations`. The offline command
+(:mod:`thermalfea.study.workbench_verify`) stays an independent alternative.
 """
 
 from __future__ import annotations
@@ -49,6 +50,8 @@ from . import plate_definition as pdef
 from .authority import AuthorityError
 from .jobs import FINAL_STATES
 from .record import SUFFIX, StudyRecord, WriterLock, now, physical_digest
+from .workbench_operations import NativeOperations, StudyRouteError
+from .workbench_solve import AUTHORIZATION_EVENTS
 
 log = logging.getLogger(__name__)
 
@@ -89,19 +92,6 @@ def default_studies_root(*, env: bool = True) -> Path:
     return root / "thermalfea" / "workbench-studies"
 
 
-class StudyRouteError(Exception):
-    """A refused study request (HTTP status, error code, safe message, details)."""
-
-    def __init__(self, status: int, code: str, message: str, **details: Any) -> None:
-        super().__init__(message)
-        self.status = status
-        self.code = code
-        self.details = details
-
-    def payload(self) -> dict[str, Any]:
-        return {"error_code": self.code, "error": str(self), **self.details}
-
-
 @dataclass
 class OpenStudy:
     """One writable study held open by this server."""
@@ -127,6 +117,15 @@ class OpenStudy:
     #: 3A.2 R1: stamps each evidence reading sent to the browser, so an older one never wins
     reading: int = 0
     notices: list[dict[str, Any]] = field(default_factory=list)
+    #: 3B: the one inspection mesh (memory only), its busy marker, generation and log
+    mesh: dict[str, Any] | None = None
+    mesh_op: dict[str, Any] | None = None
+    mesh_gen: int = 0
+    mesh_dropped: dict[str, Any] | None = None
+    mesh_log: list[dict[str, Any]] = field(default_factory=list)
+    #: 3B: the prepared, not yet authorized run and the thread watching active jobs
+    run_plan: dict[str, Any] | None = None
+    supervisor: threading.Thread | None = None
 
 
 def field_values(definition: dict[str, Any] | None) -> dict[str, Any]:
@@ -286,7 +285,7 @@ def edge_report(model: Model, built: Any, norm: dict[str, Any]) -> tuple[list[di
     return edges, issues
 
 
-class WritableStudyService:
+class WritableStudyService(NativeOperations):
     """Create, review, save and reopen writable local studies (one server process).
 
     Parameters
@@ -541,6 +540,7 @@ class WritableStudyService:
                     # 3A.2: the previous tab's unsaved work does not transfer
                     self._supersede_preview(existing, "editing was transferred to another tab")
                     self._reset_draft(existing)
+                    self._clear_native(existing, "editing was transferred to another tab")
                     existing.notices.append({"time": now(), "kind": "lease_taken_over"})
                     return 200, {"lease": existing.lease, **self._view(existing)}
         # 3A.1: claim the writer before any write-capable open (no reconnect or recovery
@@ -569,6 +569,7 @@ class WritableStudyService:
                                        revision=ost.study.session.revision())
                 self._reset_draft(ost)
                 ost.reopen_check = self._reopen_check(ost)
+                self._attach_jobs(ost)
         except Exception:
             self._release(ost)
             raise
@@ -599,6 +600,7 @@ class WritableStudyService:
 
     def close(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         with self._held(body) as ost:
+            self._no_job(ost, "Close study")
             handoff = {"study_key": ost.study_id, "title": ost.study.record.data.get("title"),
                        "external_solve": self._external_solve(ost, self._runs(ost))}
             self._release(ost)
@@ -677,6 +679,12 @@ class WritableStudyService:
             self._open.pop(ost.handle, None)
         with ost.lock:
             self._expire_scope(ost, "the study was closed")
+            self._clear_native(ost, "the study was closed")
+            try:
+                # Close refuses while a job runs, so this is a server shutdown (3B)
+                ost.study.jobs.interrupt_all("the Workbench server was stopped")
+            except Exception:  # noqa: BLE001 - closing must still release the writer
+                log.exception("could not record the interrupted job")
             try:
                 ost.study.record.event("workbench_closed", channel=CHANNEL)
             except Exception:  # noqa: BLE001 - closing must still release the writer
@@ -764,7 +772,7 @@ class WritableStudyService:
                             "analyst_confirmed" if rec.get("status") == "confirmed" else
                             "saved_draft"),
             "runs": runs, "revisions": revisions,
-            "external_solve": self._external_solve(ost, runs),
+            "external_solve": self._external_solve(ost, runs), "jobs": self.job_state(ost),
         }
 
     def _view(self, ost: OpenStudy) -> dict[str, Any]:
@@ -796,7 +804,7 @@ class WritableStudyService:
                     "stored results failed verification ("
                     + "; ".join(failed_current[0]["evidence_problems"]) + "). It is not used "
                     "as a solution and nothing was repaired." if failed_current else
-                    f"Saved r{rev}, unsolved. Go to Solve for the external step, or edit to "
+                    f"Saved r{rev}, unsolved. Prepare a run in Solve, or edit to "
                     "prepare a new revision.")
         saved_snapshot = None
         if ost.reopen_check and ost.reopen_check.get("revision") == rev:
@@ -813,7 +821,8 @@ class WritableStudyService:
                 "draft_seq": ost.draft_seq,
             },
             "assistant_scope": ({"saved_revision": ost.assistant_scope["revision"],
-                                 "active": True}
+                                 "active": True,
+                                 "grants": copy.deepcopy(ost.assistant_scope.get("grants"))}
                                 if ost.assistant_scope else
                                 {"active": False, "expired": copy.deepcopy(ost.scope_expired)}),
             "saved": {"revision": rev, "definition": copy.deepcopy(saved),
@@ -827,7 +836,8 @@ class WritableStudyService:
                           "proposal_id", "conversation_id", "request_id")}
                           if ost.assistant else None)},
             "preview": copy.deepcopy(ost.preview),
-            "external_solve": facts["external_solve"],
+            "external_solve": facts["external_solve"], "jobs": facts["jobs"],
+            "inspection": self.mesh_state(ost), "run_plan": self.public_plan(ost),
             "timeline": self._timeline(rec),
             "pending_action": pending, "next_step": step,
             "notices": copy.deepcopy(ost.notices[-5:]),
@@ -838,7 +848,7 @@ class WritableStudyService:
         """Who did what, from the records saved with the study (3A.2; survives reopen).
 
         Existing manifest records only: the reviews that were approved or came from an
-        assistant proposal, owner approvals, command-line run authorizations and jobs.
+        assistant proposal, owner approvals, run authorizations (browser and command line) and jobs.
         """
         approved = {a["proposal_id"] for a in rec["approvals"]}
         rev_of = {r.get("proposal_id"): r["revision"] for r in rec["revisions"]
@@ -862,9 +872,10 @@ class WritableStudyService:
                         "source": f"channel {a.get('channel')}", "approval": a["id"],
                         "review": a["proposal_id"], "revision": rev_of.get(a["proposal_id"])})
         for h in rec["history"]:
-            if h.get("kind") == "workbench_verify_authorized":
+            if h.get("kind") in AUTHORIZATION_EVENTS:
                 out.append({"time": h.get("time"), "event": "run_authorized", "actor": "owner",
                             "source": f"channel {h.get('channel')}",
+                            "prepared_by": (h.get("prepared_by") or {}).get("kind"),
                             "revision": h.get("revision"), "operation": h.get("operation_id")})
         for r in (rec.get("runs") or {}).values():
             out.append({"time": r.get("ended") or r.get("submitted"),
@@ -925,6 +936,7 @@ class WritableStudyService:
     def preview(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         with self._held(body) as ost:
             self._writable(ost)
+            self._no_job(ost, "Editing")
             seq = self._fresh(ost, body, "review request")
             self._advance(ost, seq)
             if (ost.assistant and "assistant_proposal_id" in body
@@ -942,6 +954,7 @@ class WritableStudyService:
         from .. import api
 
         session = ost.study.session
+        self._clear_native(ost, "the draft changed")
         base_model, rev, saved = self._saved(ost)
         ost.draft = {"definition": copy.deepcopy(definition) if isinstance(definition, dict)
                      else None, "source": source if source in ("direct", "assistant") else
@@ -1035,6 +1048,7 @@ class WritableStudyService:
     def discard(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         with self._held(body) as ost:
             self._writable(ost)
+            self._no_job(ost, "Discard")
             pid = body.get("proposal_id")
             current = (ost.preview or {}).get("proposal_id")
             if pid is not None and pid != current:
@@ -1068,6 +1082,8 @@ class WritableStudyService:
             pid = body.get("proposal_id")
             prior = record.data["operations"].get(op_id)
             replay = prior is not None and prior.get("outcome") is not None
+            if not replay:
+                self._no_job(ost, "Apply and save")
             if self.require_freshness and body.get("definition") is None:
                 raise StudyRouteError(
                     400, "definition_required",
@@ -1120,6 +1136,7 @@ class WritableStudyService:
                                      "approval_id": outcome.get("approval_id"),
                                      "journal_seq": outcome.get("journal_seq")})
                 self._reset_draft(ost)
+                self._clear_native(ost, f"r{outcome['revision']} was saved")
                 ost.reopen_check = self._reopen_check(ost)
             return 200, {"applied": True, "replayed": replayed,
                          "revision": outcome["revision"], "proposal_id": pid,
@@ -1200,6 +1217,7 @@ class WritableStudyService:
         if committed:
             self._expire_scope(ost, f"saved revision r{ost.study.session.revision()}")
             self._reset_draft(ost)
+            self._clear_native(ost, "a revision was saved")
             ost.reopen_check = self._reopen_check(ost)
             return 200, {"applied": True, "recovered": True,
                          "revision": ost.study.session.revision(), **self._view(ost)}
@@ -1250,6 +1268,7 @@ class WritableStudyService:
 
     def reconcile(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         with self._held(body) as ost:
+            self._no_job(ost, "Reconcile")
             pending = ost.needs_reconcile
             if pending is None:
                 return 200, {"reconciled": False, **self._view(ost)}
@@ -1268,6 +1287,7 @@ class WritableStudyService:
                                       "The study still cannot be reconciled. Check the disk "
                                       "and try again.") from exc
             self._reset_draft(ost)
+            self._clear_native(ost, "the study was reconciled")
             ost.reopen_check = self._reopen_check(ost)
             return 200, {"reconciled": True, "committed": committed, **self._view(ost)}
 
@@ -1337,6 +1357,7 @@ class WritableStudyService:
                 raise StudyRouteError(409, "proposal_other_study",
                                       "That proposal was made for a different study.")
             self._writable(ost)
+            self._no_job(ost, "Reviewing a proposal")
             try:
                 seq = self._fresh(ost, body, "proposal review")
             except StudyRouteError as exc:
@@ -1412,7 +1433,10 @@ class WritableStudyService:
         return {"study_key": ost.study_id, "saved_revision": ost.study.session.revision()}
 
     def assistant_source(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        """A proposal-only assistant source for this study (needs the editing lease).
+        """An assistant source for this study (needs the editing lease).
+
+        Proposal-only unless the owner's request names ``grants`` (3B): generate the
+        inspection mesh, prepare a run and read status, or read one or two selected runs.
 
         3A.1 R4: the source is bound to a server-held scope (study, saved revision, lease).
         The scope id never reaches the provider; it expires on save, takeover or close.
@@ -1423,15 +1447,17 @@ class WritableStudyService:
                                       "The assistant is not available on this server.")
             self._writable(ost)
             rev = ost.study.session.revision()
+            grants = self.scope_grants(ost, body)
             scope = {"scope_id": f"scope-{secrets.token_hex(8)}", "revision": rev,
-                     "lease": ost.lease, "created": now()}
+                     "lease": ost.lease, "created": now(), "grants": grants}
             ost.assistant_scope = scope
             ost.scope_expired = None
             ident = {"study_key": ost.study_id, "saved_revision": rev,
-                     "scope_id": scope["scope_id"]}
+                     "scope_id": scope["scope_id"], **({"grants": grants} if grants else {})}
         handle = self._source_factory(ident)
         return 200, {"snapshot_handle": handle, "study_key": ident["study_key"],
-                     "saved_revision": rev, "mode": "proposal_only"}
+                     "saved_revision": rev, "grants": grants,
+                     "mode": "scoped" if grants else "proposal_only"}
 
     def scope_problem(self, identity: dict[str, Any]) -> tuple[str, str] | None:
         """Why an engineering assistant scope may no longer be used (``None``: valid).
@@ -1477,4 +1503,8 @@ class WritableStudyService:
             ("preview", self.preview), ("discard", self.discard), ("apply", self.apply),
             ("reconcile", self.reconcile), ("adopt", self.adopt),
             ("keep-draft", self.keep_draft), ("results", self.results),
-            ("assistant", self.assistant_source))}
+            ("assistant", self.assistant_source), ("mesh", self.generate_mesh),
+            ("mesh/view", self.mesh_view), ("run/prepare", self.run_prepare),
+            ("run/submit", self.run_submit), ("run/status", self.run_status),
+            ("run/cancel", self.run_cancel), ("field", self.field), ("probe", self.probe),
+            ("boundary", self.boundary))}

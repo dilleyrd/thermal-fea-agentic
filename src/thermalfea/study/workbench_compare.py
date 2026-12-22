@@ -84,7 +84,7 @@ def measure(record: StudyRecord, run_id: str) -> dict[str, Any]:
     by_condition = {e["condition"]: e for e in edges}
     return {
         **entry, "case": r["case"], "mesh": {k: r["mesh"][k] for k in ("nodes", "elements")},
-        "probe": r["probe"],
+        "probe": r["probe"], "field": r["field"],
         "reactions": [{**x, "edge": by_condition.get(x["source"], {}).get("edge"),
                        "boundary": by_condition.get(x["source"])} for x in r["reactions"]],
         "insulated": [e["label"] for e in edges if e["kind"] == "adiabatic"],

@@ -36,11 +36,10 @@ from typing import Any
 
 from ..core.errors import ModelError
 from ..model.serialize import from_json, to_json
-from . import analyst, open_study, run_identity
+from . import open_study, run_identity, workbench_solve
 from . import plate_definition as pdef
 from .jobs import results_path
 from .record import SUFFIX, StudyRecord, WriterLock, now, physical_digest
-from .workbench_study import ORIGIN, default_studies_root
 
 
 def find_study(root: Path | None, key: str | None, study: Path | None) -> Path:
@@ -50,7 +49,10 @@ def find_study(root: Path | None, key: str | None, study: Path | None) -> Path:
     if not key:
         raise ModelError("give --study FOLDER, or --key STUDY_KEY (with --root FOLDER when "
                          "the study is not in the Workbench's default folder)")
-    root = root or default_studies_root()
+    if root is None:
+        from .workbench_study import default_studies_root  # imports this module (3B)
+
+        root = default_studies_root()
     for p in sorted(Path(root).glob(f"*{SUFFIX}")):
         try:
             data = StudyRecord.open(p).data
@@ -71,6 +73,8 @@ def _revision_entry(data: dict[str, Any], revision: int) -> dict[str, Any]:
 def solve(path: Path, revision: int, *, authorize: bool, wait_s: float = 600.0
           ) -> dict[str, Any]:
     """Explicitly solve one saved revision once (see module docstring)."""
+    from .workbench_study import ORIGIN
+
     data = StudyRecord.open(path).data
     if (data.get("workbench") or {}).get("origin") != ORIGIN:
         raise ModelError("this command only solves studies created by the browser editor")
@@ -99,47 +103,25 @@ def solve(path: Path, revision: int, *, authorize: bool, wait_s: float = 600.0
         try:
             data = st.record.data
             entry = _revision_entry(data, revision)
-            done = run_identity.solved_run_for(data, revision, record=st.record)
-            if done is not None:
-                return {"status": "already_solved", "plan": plan, "run_id": done["run_id"],
-                        "message": "this revision was already solved (verified stored "
-                                   "results); use the read command"}
-            bad = run_identity.invalid_run_for(data, revision, record=st.record)
-            if bad is not None:
-                run_bad, cls = bad
-                return {"status": "evidence_invalid", "plan": plan,
-                        "run_id": run_bad["run_id"],
-                        "evidence": cls["evidence"], "problems": cls["evidence_problems"],
-                        "message": (
-                            f"run {run_bad['run_id']} is recorded complete for r{revision}, "
-                            "but its stored results failed verification ("
-                            + "; ".join(cls["evidence_problems"]) + "). It is not treated "
-                            "as a solution. No job was started and nothing was repaired; "
-                            "inspect it with the read command.")}
-            active = run_identity.active_run_for(data, revision)
-            if active is not None:
-                return {"status": "in_progress", "plan": plan, "run_id": active["run_id"],
-                        "message": "a job for this revision is already queued or running"}
-            # recheck revision, saved model and basis under the writer, at submission
-            if (st.session.revision() != revision or st.session.current_digest() != basis
-                    or data["baseline"].get("model_hash") != entry["model_hash"]):
-                raise ModelError(
-                    f"r{revision} is no longer the saved baseline (now "
-                    f"r{st.session.revision()}); only the current revision can be solved. "
-                    "Nothing was run.")
-            if data.get("status") == "draft":
-                analyst.confirm_model(st.session, channel="cli")
+            prior = workbench_solve.recorded_outcome(st.record, revision)
+            if prior is not None:
+                text = {
+                    "already_solved": "this revision was already solved (verified stored "
+                                      "results); use the read command",
+                    "in_progress": "a job for this revision is already queued or running",
+                    "evidence_invalid": (
+                        f"run {prior['run_id']} is recorded complete for r{revision}, but its "
+                        "stored results failed verification ("
+                        + "; ".join(prior.get("problems") or []) + "). It is not treated as a "
+                        "solution. No job was started and nothing was repaired; inspect it with "
+                        "the read command.")}[prior["status"]]
+                return {"plan": plan, **prior, "message": text}
+            # revision, saved model and basis are rechecked under the writer, at submission
             op_id = f"verify-r{revision}-{basis[:16]}"
-            st.record.event("workbench_verify_authorized", channel="cli", revision=revision,
-                            basis_physical=basis, model_hash=entry["model_hash"],
-                            operation_id=op_id)
-            model, rev_now = st.session.snapshot()
-            case = to_json(model)
-            if physical_digest(case) != basis or rev_now != revision:
-                raise ModelError("the saved model changed during submission; nothing was run")
-            run = st.jobs.submit(case, label=f"3A verification r{revision}",
-                                 basis_physical=basis, operation_id=op_id,
-                                 purpose="3A offline numerical check", revision=revision)
+            run = workbench_solve.submit_saved(
+                st, revision=revision, model_hash=entry["model_hash"], basis=basis,
+                channel="cli", event=workbench_solve.CLI_EVENT, operation_id=op_id,
+                label=f"3A verification r{revision}", purpose="3A offline numerical check")
             run = st.jobs.wait(run["run_id"], timeout=wait_s)
             return {"status": run["state"], "plan": plan, "run_id": run["run_id"],
                     "operation_id": op_id, "case_hash": run.get("case_hash"),
@@ -191,6 +173,7 @@ def read_run(record: StudyRecord, run: dict[str, Any]) -> dict[str, Any]:
     }
     out["mesh"] = {"nodes": n_nodes, "elements": n_elems,
                    "job_reported": run.get("mesh")}
+    out["field"] = {"T_min_K": float(temps.min()), "T_max_K": float(temps.max())}
     g = next(x for x in to_json(case)["geometry"] if x.get("type") == "rectangle")
     probe = (g["x"] + g["width"] / 2.0, g["y"] + g["height"] / 2.0)
     out["probe"] = {"point_m": list(probe), "T_K": value_at(res, -1, probe, "T"),

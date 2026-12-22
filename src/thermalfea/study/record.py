@@ -407,3 +407,29 @@ def _pid_alive(pid: int) -> bool:
     except OSError:
         return False
     return True
+
+
+def _process_created(pid: int) -> float | None:
+    """Creation time [s since the epoch] of a process, or ``None`` where it is unknown.
+
+    Tells a job's own worker from an unrelated process that later received the same pid.
+    """
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        k32 = ctypes.windll.kernel32
+        handle = k32.OpenProcess(0x1000, False, pid)  # QUERY_LIMITED_INFO
+        if not handle:
+            return None
+        times = [wintypes.FILETIME() for _ in range(4)]
+        ok = k32.GetProcessTimes(handle, *(ctypes.byref(t) for t in times))
+        k32.CloseHandle(handle)
+        if not ok:
+            return None
+        ticks = (times[0].dwHighDateTime << 32) + times[0].dwLowDateTime
+        return ticks / 1e7 - 11644473600.0  # 100 ns since 1601 -> s since 1970
+    try:
+        return os.stat(f"/proc/{pid}").st_ctime
+    except OSError:
+        return None

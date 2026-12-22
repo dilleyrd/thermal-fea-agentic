@@ -1,0 +1,174 @@
+"""Submission of one saved revision, shared by the browser and the command line (3B).
+
+The verification command (:mod:`thermalfea.study.workbench_verify`) and the Workbench's
+**Run rN** action start a job through the same two functions:
+
+* :func:`recorded_outcome` answers "is there already a job or result for this revision?"
+  from the shared run binding and evidence rule, so nothing is ever solved twice by accident;
+* :func:`submit_saved` rechecks revision, saved model and physical basis under the held
+  writer, records the analyst confirmation and the owner's authorization with its channel,
+  and calls ``JobQueue.submit`` with the explicit revision, operation id and basis.
+
+:func:`plan` describes that one job for the owner's decision and starts nothing.
+:func:`job_view` reports a recorded run truthfully: a worker that finished is not "solved"
+until its stored results are verified.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from ..core.errors import ModelError
+from ..model.serialize import to_json
+from . import analyst, authority, run_identity
+from .jobs import FINAL_STATES
+from .record import StudyRecord, digest, physical_digest
+
+#: Time limit of one browser-authorized job [s]; also bounded by the study's remaining time.
+RUN_WALL_TIME_S = 600.0
+CLI_EVENT, RUN_EVENT = "workbench_verify_authorized", "workbench_run_authorized"
+AUTHORIZATION_EVENTS = (CLI_EVENT, RUN_EVENT)
+#: Settled attempts that may be followed by a new, explicitly authorized one.
+RETRYABLE = ("failed", "cancelled", "timeout", "interrupted")
+
+
+def recorded_outcome(record: StudyRecord, revision: int) -> dict[str, Any] | None:
+    """What the study already records for ``revision``, or ``None`` if a job may start.
+
+    ``status`` is ``already_solved``, ``evidence_invalid`` or ``in_progress``.
+    """
+    data = record.data
+    done = run_identity.solved_run_for(data, revision, record=record)
+    if done is not None:
+        return {"status": "already_solved", "run_id": done["run_id"]}
+    bad = run_identity.invalid_run_for(data, revision, record=record)
+    if bad is not None:
+        return {"status": "evidence_invalid", "run_id": bad[0]["run_id"],
+                "evidence": bad[1]["evidence"], "problems": bad[1]["evidence_problems"]}
+    active = run_identity.active_run_for(data, revision)
+    if active is not None:
+        return {"status": "in_progress", "run_id": active["run_id"]}
+    return None
+
+
+def submit_saved(st: Any, *, revision: int, model_hash: str, basis: str, channel: str,
+                 event: str, operation_id: str, label: str, purpose: str,
+                 wall_time_s: float | None = None, **facts: Any) -> dict[str, Any]:
+    """Authorize and start exactly one job for the saved baseline ``revision``.
+
+    The caller holds the study's writer. ``operation_id`` identifies the owner's decision:
+    repeating it records no second authorization and returns the same job.
+    """
+    data = st.record.data
+    prior = next((r for r in data["runs"].values()
+                  if r.get("operation_id") == operation_id), None)
+    if prior is not None:
+        return prior
+    if (st.session.revision() != revision or st.session.current_digest() != basis
+            or data["baseline"].get("model_hash") != model_hash):
+        raise ModelError(
+            f"r{revision} is no longer the saved baseline (now r{st.session.revision()}); only "
+            "the current revision can be solved. Nothing was run.")
+    model, rev_now = st.session.snapshot()
+    case = to_json(model)
+    if physical_digest(case) != basis or rev_now != revision:
+        raise ModelError("the saved model changed during submission; nothing was run")
+    if data.get("status") == "draft":
+        analyst.confirm_model(st.session, channel=channel)
+    if not any(h.get("kind") == event and h.get("operation_id") == operation_id
+               for h in st.record.data["history"]):
+        st.record.event(event, channel=channel, revision=revision, basis_physical=basis,
+                        model_hash=model_hash, operation_id=operation_id, **facts)
+    return st.jobs.submit(case, label=label, basis_physical=basis, operation_id=operation_id,
+                          purpose=purpose, revision=revision, wall_time_s=wall_time_s)
+
+
+# ------------------------------------------------------------------ the browser's one decision
+def attempts(data: dict[str, Any], revision: int) -> list[dict[str, Any]]:
+    """Every recorded baseline run of ``revision``, oldest first."""
+    return sorted((r for r in (data.get("runs") or {}).values()
+                   if r.get("variant") is None and r.get("revision") == revision),
+                  key=lambda r: r.get("submitted") or 0.0)
+
+
+def plan(record: StudyRecord, *, revision: int, norm: dict[str, Any], definition: dict[str, Any],
+         edges: list[dict[str, Any]], problems: list[dict[str, Any]],
+         wall_time_s: float = RUN_WALL_TIME_S) -> dict[str, Any]:
+    """The exact job the owner may authorize (a description; nothing is started or written).
+
+    ``problems`` are blocking preflight findings (``code``, ``message``, ``stage``) already
+    known to the caller; budget problems are added here.
+    """
+    data = record.data
+    base = data["baseline"]
+    past = attempts(data, revision)
+    n = len(past) + 1
+    budget = authority.budget_state(record)
+    problems = list(problems)
+    left = budget["remaining"]
+    if budget["stopped"]:
+        problems.append({"code": "study_stopped", "stage": "solve",
+                         "message": "New jobs are stopped for this study: "
+                                    f"{budget['stopped']['reason']}."})
+    elif left["solve_attempts"] < 1 or left["wall_time_s"] <= 0:
+        problems.append({"code": "budget_exhausted", "stage": "solve",
+                         "message": "This study has no solve attempts or solve time left."})
+    limit = max(0.0, min(float(wall_time_s), float(left["wall_time_s"])))
+    out = {
+        "study_key": data["study_id"], "title": data.get("title"), "revision": revision,
+        "attempt": n, "model_hash": base["model_hash"], "basis_physical": base.get("physical"),
+        "operation_id": f"wb-r{revision}-{str(base.get('physical'))[:16]}-a{n}",
+        "settings": {
+            "width_m": norm["width_m"], "height_m": norm["height_m"], "depth_m": norm["depth_m"],
+            "mesh_target_m": norm["mesh_size_m"], "material": norm["material"]["name"],
+            "k_W_mK": norm["material"]["k_W_mK"],
+            "edges": [{"edge": e["edge"], "label": e["label"], "kind": e["kind"],
+                       "temperature_K": e["temperature_K"]} for e in edges],
+            "element_type": "linear triangle (T3)", "analysis": "steady planar conduction",
+            "execution": "one local worker process on this computer",
+            "meshing": "the worker builds and meshes the saved plate itself; an inspection mesh "
+                       "is never used"},
+        "definition": definition, "wall_time_s": limit,
+        "attempts_left": int(left["solve_attempts"]),
+        "previous_attempts": [{"run_id": r["run_id"], "state": r["state"]} for r in past],
+        "problems": problems, "ready": not problems,
+    }
+    out["plan_digest"] = digest({k: out[k] for k in (
+        "study_key", "revision", "attempt", "model_hash", "basis_physical", "settings",
+        "wall_time_s")})
+    return out
+
+
+def job_view(record: StudyRecord, jobs: Any, run: dict[str, Any]) -> dict[str, Any]:
+    """One recorded run as a job: phase, native stage, measured time, reason (no percentages).
+
+    ``phase`` is ``queued``, ``active``, ``cancelling``, ``verifying`` (the worker finished
+    and its results are not verified yet), ``verified``, ``unusable`` (recorded complete, but
+    the stored results failed verification) or the recorded final state.
+    """
+    state = run.get("state")
+    cls = run_identity.classify_run(record.data, run, record=record)
+    if state == "running":
+        phase = ("verifying" if run.get("stage") == "done" else
+                 "cancelling" if run.get("cancel_requested") is not None else "active")
+    elif state == "complete":
+        phase = "verified" if cls["evidence"] == run_identity.VERIFIED else "unusable"
+    else:
+        phase = {"queued": "queued"}.get(str(state), str(state))
+    final = state in FINAL_STATES
+    elapsed = run.get("elapsed_s") if final else jobs.elapsed_s(run)
+    if elapsed is None and run.get("started") and run.get("ended"):
+        elapsed = float(run["ended"]) - float(run["started"])
+    auth = next((h for h in record.data["history"] if h.get("kind") in AUTHORIZATION_EVENTS
+                 and h.get("operation_id") == run.get("operation_id")), {})
+    return {
+        "run_id": run["run_id"], "revision": run.get("revision"), "phase": phase, "final": final,
+        "state": state, "stage": run.get("stage"), "elapsed_s": elapsed,
+        "wall_time_s": run.get("wall_time_s"), "submitted": run.get("submitted"),
+        "ended": run.get("ended"), "operation_id": run.get("operation_id"),
+        "channel": auth.get("channel"), "cancel_requested": run.get("cancel_requested"),
+        "reason": run.get("reason") or run.get("error")
+        or ("; ".join(cls["evidence_problems"]) or None),
+        "mesh": run.get("mesh"), "results_run_id": run.get("results_run_id"),
+        "current": cls["current"], "evidence": cls["evidence"],
+    }
