@@ -3899,3 +3899,6 @@ body.insp-wide .agent-inspector {
   padding-left: 16px;
   font-size: 12px;
 }
+
+/* 3A.2: the way back to the owner's own studies must be readable on the dark header */
+.app-header .study-link { color: #d9eef3; font-size: 13px; white-space: nowrap; }

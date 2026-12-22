@@ -349,11 +349,28 @@ def test_a5_a6_a8_stored_comparison_on_real_jobs(tmp_path: Path) -> None:
     none = ok(call(svc, "results", {**auth, "baseline": "run-nope", "comparison": run[1]}))
     assert none["baseline"]["eligible"] is False and "no run" in none["baseline"]["reasons"][0]
     assert all(r["delta"] is None for r in none["rows"])
+    # A8: a real third job on a wider, deeper plate measures different physical quantities
+    big = plate(k=25, width={"value": 120, "unit": "mm"}, depth={"value": 20, "unit": "mm"})
+    pv = ok(call(svc, "preview", {**auth, "definition": big}))["preview"]
+    assert {c["field"] for c in pv["definition_changes"]} == {"width", "depth"}
+    ok(do_apply(svc, auth, pv, "op-pair-r3", rev=2))
     ok(call(svc, "close", auth))
-    _incompatible_and_damaged(path, tmp_path, run)
+    assert wv.solve(path, 3, authorize=True)["status"] == "complete"
+    third = wc.results(path)
+    assert (third["baseline"]["revision"], third["comparison"]["revision"]) == (2, 3)
+    rows = {r["id"]: r for r in third["rows"]}
+    assert rows["T_center"]["delta"] is None and "different physical point" in rows[
+        "T_center"]["withheld"]
+    assert rows["T_center"]["comparison_point_m"] == pytest.approx([0.06, 0.02])
+    assert rows["Q:Left condition"]["delta"] is None and "area differs" in rows[
+        "Q:Left condition"]["withheld"]
+    # k A dT / L = 25 x 0.04 x 0.02 x 100 / 0.12 W, still read from the stored reaction
+    assert rows["Q:Left condition"]["comparison"] == pytest.approx(50 / 3, abs=1e-3)
+    assert "cannot be attributed" in third["attribution"]
+    _damaged_and_partial(path, tmp_path, run)
 
 
-def _incompatible_and_damaged(path: Path, tmp_path: Path, run: dict[int, str]) -> None:
+def _damaged_and_partial(path: Path, tmp_path: Path, run: dict[int, str]) -> None:
     import h5py
 
     # A8: a damaged field excludes only that run; its binding and completion stay visible
@@ -368,36 +385,22 @@ def _incompatible_and_damaged(path: Path, tmp_path: Path, run: dict[int, str]) -
     f.write_bytes(bytes(raw))
     out = wc.results(p, run[1], run[2])
     bad = out["comparison"]
-    assert (bad["binding"], bad["recorded_complete"], bad["eligible"]) == ("current", True, False)
+    assert (bad["binding"], bad["recorded_complete"], bad["eligible"]) == (
+        "historical", True, False)
     assert "could not be decoded" in " ".join(bad["reasons"]) and "probe" not in bad
     assert not any(x.startswith("solved r") for x in bad["reasons"])
     assert out["baseline"]["eligible"] is True
     assert all(r["comparison"] is None and r["delta"] is None for r in out["rows"])
-    auto = wc.results(p)  # never substituted silently for the damaged run
-    assert auto["comparison"]["run_id"] == run[1] and auto["baseline"] is None
+    auto = wc.results(p)  # the default selection skips it; an explicit one never does
+    assert run[2] not in (auto["baseline"]["run_id"], auto["comparison"]["run_id"])
     f.write_bytes(good)
     assert wc.results(p, run[1], run[2])["comparison"]["eligible"] is True
-    # A8: incompatible measurement sources (edited projections of two real readbacks)
+    # a condition that exists in only one case (edited projection of a real readback)
     rec = StudyRecord.open(path)
     a, b = wc.measure(rec, run[1]), wc.measure(rec, run[2])
-    wider = copy.deepcopy(b)
-    wider["case"]["width_m"] = 0.12
-    wider["probe"]["point_m"] = [0.06, 0.02]
-    out = wc.compare(a, wider)
-    rows = {r["id"]: r for r in out["rows"]}
-    assert rows["T_center"]["delta"] is None and "different physical point" in rows[
-        "T_center"]["withheld"]
-    assert rows["Q:Left condition"]["delta"] is not None  # same edge extent
-    assert "cannot be attributed" in out["attribution"]
-    deeper = copy.deepcopy(b)
-    for x in deeper["reactions"]:
-        x["boundary"]["area_m2"] *= 2
-    rows = {r["id"]: r for r in wc.compare(a, deeper)["rows"]}
-    assert rows["Q:Left condition"]["delta"] is None
-    assert "area differs" in rows["Q:Left condition"]["withheld"]
     single = copy.deepcopy(b)
     single["reactions"] = single["reactions"][:1]
     rows = {r["id"]: r for r in wc.compare(a, single)["rows"]}
     assert rows["Q:Right condition"]["comparison"] is None
     assert "only one of the two" in rows["Q:Right condition"]["withheld"]
-    assert len(StudyRecord.open(path).data["runs"]) == 2
+    assert len(StudyRecord.open(path).data["runs"]) == 3
