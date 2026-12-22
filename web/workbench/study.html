@@ -3,74 +3,83 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>ThermalFEA Study editor</title>
+  <title>ThermalFEA Workbench · Studies</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230b263c'/%3E%3Cpolygon points='5,6 27,6 24,12 16,12 9,26 5,26 12,12 5,12' fill='%233eded0'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="styles.css">
   <link rel="stylesheet" href="study.css">
 </head>
 <body class="sx">
+  <svg width="0" height="0" class="sx-symbols" aria-hidden="true"><defs>
+    <symbol id="tfea-box" viewBox="0 0 24 24"><path d="M12 2L2 7v11l10 5 10-5V7z M2 7l10 5 10-5 M12 12v11" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="tfea-layers" viewBox="0 0 24 24"><path d="M2 7l10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="tfea-heat" viewBox="0 0 24 24"><path d="M6 21c5-7-5-7 0-17m6 17c5-7-5-7 0-17m6 17c5-7-5-7 0-17" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="tfea-therm" viewBox="0 0 24 24"><path d="M10 14V5a3 3 0 0 1 6 0v9a5 5 0 1 1-6 0M13 17V9 M4 6h2M4 10h2M4 14h2" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="tfea-ins" viewBox="0 0 24 24"><path d="M2 16h20M3 14l4-6m2 6 4-6m2 6 4-6" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="tfea-mesh" viewBox="0 0 24 24"><path d="M3 4h18v16H3z M3 4l9 16 9-16M3 20l9-16 9 16M3 12h18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="tfea-evaluate" viewBox="0 0 24 24"><path d="M3 3v18h18M7 16v-4m5 4V5m5 11V9" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="tfea-target" viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-16 0 8 8 0 1 1 16 0M12 1v6m0 10v6M1 12h6m10 0h6" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="tfea-hist" viewBox="0 0 24 24"><path d="M3 5v6h6M3 11a9 9 0 1 1 2 7M12 7v6l3 2" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="tfea-eye" viewBox="0 0 24 24"><path d="M2 12Q12-4 22 12Q12 28 2 12M15 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="tfea-down" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="tfea-right" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+  </defs></svg>
   <header class="app-header">
-    <div class="brand">
-      <i class="mark" aria-hidden="true"></i>
-      <strong>ThermalFEA</strong>
-      <span class="optional">Study editor</span>
-    </div>
-    <div class="source-controls">
-      <span id="sx-title" class="source-pill" data-testid="sx-title">No study open</span>
-      <span id="sx-rev" class="rev-badge" data-testid="sx-rev" hidden></span>
-      <span id="sx-state" class="sx-state" data-testid="sx-state" hidden></span>
-      <span class="sx-writable" title="This editor changes only studies it created, in the server's study folder. Imported models and studies stay read-only.">Writable local study</span>
+    <div class="brand"><i class="mark" aria-hidden="true"></i><strong>ThermalFEA</strong></div>
+    <div class="source-controls sx-facts">
+      <span id="sx-title" class="sx-title" data-testid="sx-title">No study open</span>
+      <span id="sx-access" class="sx-chip" data-testid="sx-access" hidden></span>
+      <span id="sx-rev" class="sx-chip" data-testid="sx-rev" hidden></span>
+      <span id="sx-draft" class="sx-chip" data-testid="sx-draft" role="status" hidden></span>
+      <span id="sx-state" class="sx-chip" data-testid="sx-state" hidden></span>
     </div>
     <div class="grow"></div>
     <div class="header-actions">
+      <span id="sx-mode" class="sx-mode" data-testid="sx-mode"></span>
       <button id="sx-studies" type="button" data-testid="sx-studies">Studies</button>
-      <button id="sx-close" type="button" data-testid="sx-close" hidden title="Release the study's writer lock (needed before the verification command)">Close study</button>
+      <button id="sx-close" type="button" data-testid="sx-close" hidden>Close study</button>
       <button id="sx-inspector-btn" type="button" data-testid="sx-inspector-btn">Agent Inspector</button>
-      <a class="sx-link" href="/" title="Read-only Workbench: sample walls and imported models (Inspect)">Workbench ↗</a>
     </div>
   </header>
 
+  <nav id="sx-stages" class="sx-stages" aria-label="Study stages" data-testid="sx-stages"></nav>
   <div id="sx-banner" class="sx-banner" role="status" data-testid="sx-banner" hidden></div>
 
   <main id="sx-ws">
-    <section id="sx-left" aria-label="Model explorer">
-      <div class="top row"><h3>Model explorer</h3></div>
+    <section id="sx-left" aria-label="Model Explorer">
+      <div class="top row"><h3>Model Explorer</h3></div>
       <div id="sx-tree" class="tree scroll" data-testid="sx-tree"></div>
-      <div class="sx-props-head">Object inspector</div>
+      <div class="sx-props-head">Selection</div>
       <div id="sx-props" class="sx-props" data-testid="sx-props"></div>
     </section>
 
     <section id="sx-center" aria-label="Engineering viewport">
-      <div class="top row canvas-bar">
-        <span id="sx-view-label" class="sx-view-label" data-testid="sx-view-label">Blank study</span>
-        <div class="grow"></div>
-        <span id="sx-next" class="sx-next" data-testid="sx-next"></span>
-      </div>
+      <div class="top row canvas-bar"><span id="sx-view-label" class="sx-view-label" data-testid="sx-view-label"></span></div>
       <div id="sx-drawing" class="sx-drawing">
-        <svg id="sx-svg" viewBox="0 0 760 460" role="img" aria-label="Plate geometry viewport" data-testid="sx-svg"></svg>
+        <svg id="sx-svg" viewBox="0 0 760 460" role="group" aria-label="Plate drawing" data-testid="sx-svg"></svg>
       </div>
-      <div id="sx-history" class="sx-history" data-testid="sx-history"></div>
+      <div id="sx-lower" class="sx-lower" data-testid="sx-lower" hidden></div>
     </section>
 
-    <section id="sx-right" aria-label="Definition and review">
-      <div class="sx-tabs" role="tablist" aria-label="Input method">
-        <button type="button" role="tab" data-sx-tab="define" aria-selected="true" class="sel">Define</button>
-        <button type="button" role="tab" data-sx-tab="assistant" aria-selected="false">Assistant</button>
+    <section id="sx-right" aria-label="Task panel">
+      <div id="sx-tabs" class="sx-tabs" role="tablist" aria-label="Input method">
+        <button type="button" role="tab" data-sx-tab="define" aria-selected="true" class="sel">Direct entry</button>
+        <button type="button" role="tab" data-sx-tab="assistant" aria-selected="false" data-testid="sx-tab-assistant">Assistant</button>
       </div>
-      <div id="sx-right-scroll" class="scroll sx-right-scroll">
+      <div id="sx-recovery" data-testid="sx-recovery" hidden></div>
+      <div id="sx-status-strip" class="sx-strip" role="status" data-testid="sx-status-strip" hidden></div>
+      <div id="sx-right-scroll" class="scroll sx-right-scroll" tabindex="-1">
         <div id="sx-define" data-testid="sx-define"></div>
         <div id="sx-assistant" data-testid="sx-assistant" hidden></div>
-        <div id="sx-review" data-testid="sx-review"></div>
+        <div id="sx-inspect" data-testid="sx-inspect" hidden></div>
+        <div id="sx-review" data-testid="sx-review" hidden></div>
+        <div id="sx-solve" data-testid="sx-solve" hidden></div>
+        <div id="sx-evaluate" data-testid="sx-evaluate" hidden></div>
       </div>
+      <div id="sx-actions" class="sx-footer" data-testid="sx-actions"></div>
     </section>
 
     <aside id="sx-inspector" class="sx-inspector" aria-label="Agent Inspector" data-testid="sx-inspector" hidden></aside>
   </main>
-
-  <footer class="foot">
-    <b id="sx-status">● Connecting…</b>
-    <span id="sx-foot" class="grow"></span>
-  </footer>
 
   <dialog id="sx-dialog" aria-labelledby="sx-dialog-title">
     <div class="row top modal-head">
@@ -78,6 +87,11 @@
       <button id="sx-dialog-close" type="button" class="plain right" aria-label="Close">✕</button>
     </div>
     <div id="sx-dialog-body"></div>
+  </dialog>
+  <dialog id="sx-confirm" aria-labelledby="sx-confirm-title" data-testid="sx-confirm">
+    <div class="row top modal-head"><h2 id="sx-confirm-title"></h2></div>
+    <div id="sx-confirm-body" class="sx-dialog-sec"></div>
+    <div id="sx-confirm-actions" class="row sx-footer"></div>
   </dialog>
 
   <script type="module" src="study.js"></script>

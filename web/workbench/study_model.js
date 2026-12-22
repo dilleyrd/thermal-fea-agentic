@@ -163,6 +163,8 @@ export function createDraftTracker() {
     ticket(context) { seq += 1; return { gen, seq, context }; },
     accept(ticket, context) { return ticket.gen === gen && ticket.seq === seq && ticket.context === context; },
     latest(ticket) { return ticket.seq === seq; },
+    /** Continue above the server's sequence after this tab resumes its own lease (3A.2). */
+    floor(n) { if (Number.isInteger(n) && n > seq) seq = n; },
   };
 }
 
@@ -187,6 +189,8 @@ export function createApplyTracker(randomId) {
     retryBody() { return pending?.lost ? pending.body : null; },
     lost() { if (pending) pending.lost = true; },
     settle() { const p = pending; pending = null; return p; },
+    /** 3A.2: an unresolved save stays recoverable when this tab reloads its own study. */
+    restore(p) { if (p?.opId && p.body) pending = { ...p, lost: true }; },
   };
 }
 
@@ -198,11 +202,11 @@ export function applyBlockers({ view, dirty, stale, busy, applying, uncertain = 
   const out = [];
   const pv = view?.preview;
   if (!view) return ["No study is open."];
-  if (uncertain) out.push("The outcome of the last save is unknown; use Check save status first.");
+  if (uncertain) out.push("The outcome of the last save is unknown. Check save status first.");
   if (op) out.push(`Waiting for the server (${op}).`);
   if (view.study?.needs_reconcile) out.push("Reconcile the study with the saved file first.");
-  if (!pv) out.push("Preview the draft to build a review.");
-  if (dirty || stale) out.push("The draft changed after this review; a fresh review is being built.");
+  if (!pv) out.push("Prepare a plate in Define first.");
+  if (dirty || stale) out.push("The draft changed after this review; a fresh one is being built.");
   if (busy) out.push("A review is being built.");
   if (applying) out.push("A save is in progress.");
   if (pv && pv.blocking) out.push(pv.unchanged ? "The draft matches the saved revision." : "Fix the highlighted problems first.");
@@ -246,11 +250,11 @@ export function shortCondition(e) {
 }
 
 /** Viewport transform: metres → SVG pixels (y up), fitted with margins, true scale. */
-export function fitTransform(bbox, width, height, margin = 70) {
+export function fitTransform(bbox, width, height, margin = 70, marginY = margin) {
   const [x0, y0, x1, y1] = bbox;
   const w = Math.max(x1 - x0, 1e-9);
   const h = Math.max(y1 - y0, 1e-9);
-  const s = Math.min((width - 2 * margin) / w, (height - 2 * margin) / h);
+  const s = Math.min((width - 2 * margin) / w, (height - 2 * marginY) / h);
   const ox = (width - s * w) / 2 - s * x0;
   const oy = (height + s * h) / 2 + s * y0;
   return { s, px: (x) => ox + s * x, py: (y) => oy - s * y };
@@ -313,4 +317,136 @@ export function unlistedRuns(runs, revisions) {
 /** Whether the server's error means another tab now owns editing. */
 export function isLeaseConflict(res) {
   return res?.status === 409 && res?.data?.error_code === "lease_superseded";
+}
+
+// ---------------------------------------------------------------- 3A.2: five-stage Workbench
+export const STAGES = [["define", "Define"], ["inspect", "Inspect"], ["review", "Review"], ["solve", "Solve"], ["evaluate", "Evaluate"]];
+
+/** Runs whose stored measurements may be read (bound to a revision and verified). */
+export const eligibleRuns = (view) => (view?.runs || []).filter((r) => r.solution_available);
+
+/** Whether leaving would give up owner work, including a draft that is not complete yet. */
+export function hasUnsaved({ view, dirty, busy }) {
+  return !!view && (!!dirty || !!busy || !!view.preview || (view.draft?.source !== "saved" && view.draft?.definition != null));
+}
+
+/** Draft status, independent of the saved revision and of any solution. */
+export function draftStatus({ view, dirty, busy, uncertain }) {
+  if (!view) return { text: "", tone: "none" };
+  if (uncertain) return { text: "Save outcome unknown", tone: "warn" };
+  if (dirty || busy) return { text: "Unsaved edits", tone: "warn" };
+  if (view.preview) return view.preview.blocking && !view.preview.unchanged
+    ? { text: "Unsaved · needs attention", tone: "warn" } : { text: "Unsaved · ready for review", tone: "prop" };
+  if (hasUnsaved({ view })) return { text: "Unsaved draft", tone: "warn" };
+  return { text: "No unsaved changes", tone: "none" };
+}
+
+/** Solution status of the CURRENT saved revision only. */
+export function solutionStatus(view) {
+  const s = view?.study?.model_state;
+  if (!view || s === "blank") return { text: "No solution", tone: "none" };
+  if (s === "solved") return { text: `r${view.study.saved_revision} solved`, tone: "ok" };
+  if (s === "evidence_invalid") return { text: `r${view.study.saved_revision} results failed verification`, tone: "bad" };
+  return { text: `r${view.study.saved_revision} unsolved`, tone: "warn" };
+}
+
+/** Readiness and a short next action or blocking reason for each stage (never an authority). */
+export function stageInfo({ view, dirty, busy, uncertain, handoff }) {
+  const rev = view?.study?.saved_revision ?? 0;
+  const pv = view?.preview;
+  const n = eligibleRuns(view).length;
+  if (!view) {
+    return { define: { note: "Open a study" }, inspect: { note: "Open a study" }, review: { note: "Open a study" },
+      solve: handoff ? { note: `r${handoff.external_solve?.revision}: run the command`, attention: true } : { note: "Open a study" }, evaluate: { note: "Open a study" } };
+  }
+  const st = view.study.model_state;
+  return {
+    define: { note: dirty || pv ? "Draft in progress" : rev ? `r${rev} saved` : "Enter the plate", ready: true },
+    inspect: pv ? { note: "Unsaved plate", ready: true } : rev ? { note: `Saved r${rev}`, ready: true } : { note: "Nothing built yet" },
+    review: uncertain ? { note: "Check save status", attention: true, ready: true }
+      : dirty || busy ? { note: "Updating", ready: true }
+        : pv ? { note: pv.blocking ? "Needs attention" : "Your decision", attention: true, ready: true } : { note: "Nothing to review" },
+    solve: !rev ? { note: "Save a revision first" } : st === "solved" ? { note: `r${rev} solved`, ready: true }
+      : st === "evidence_invalid" ? { note: "Results failed", attention: true, ready: true } : { note: `r${rev} unsolved`, attention: true, ready: true },
+    evaluate: n ? { note: n === 1 ? "1 verified run" : `${n} verified runs`, ready: true } : { note: "No verified run" },
+  };
+}
+
+/** §4: only a clean blank r0 study may receive an automatic preview. */
+export function cleanBlank({ view, dirty, busy }) {
+  return !!view && view.study?.saved_revision === 0 && !view.preview && !dirty && !busy && view.draft?.definition == null;
+}
+
+/**
+ * Whether a completed reply's proposal is previewed automatically. ``ticket`` was reserved at
+ * send (null when the study was not a clean blank r0 then); ``fresh`` says no owner action,
+ * study change or lease change happened since. The server rechecks all of this.
+ */
+export function autoPreviewDecision({ ticket, fresh, status, proposals }) {
+  const n = (proposals || []).length;
+  if (!n) return { auto: false, reason: null };
+  if (n > 1) return { auto: false, reason: "The reply contains more than one proposal. Choose one to preview." };
+  if (status !== "answer_ready") return { auto: false, reason: "The assistant asked a question, so nothing was previewed." };
+  if (!ticket) return { auto: false, reason: "This study already has your work or a saved revision, so nothing was replaced." };
+  if (!fresh) return { auto: false, reason: "You changed the draft after sending the request. Your draft was kept." };
+  return { auto: true, reason: null };
+}
+
+const DEF_FIELDS = [["width", "Width"], ["height", "Height"], ["depth", "Depth"], ["material.name", "Material"],
+  ["material.k", "Conductivity"], ["edges.left", "Left edge"], ["edges.right", "Right edge"],
+  ["edges.bottom", "Bottom edge"], ["edges.top", "Top edge"], ["mesh_size", "Mesh target"]];
+
+/** Text of one definition field as entered, with its unit. */
+export function fieldText(def, key) {
+  if (key === "material.name") return def?.material?.name || "—";
+  if (key === "material.k") return formatQty(def?.material?.k);
+  if (key.startsWith("edges.")) return edgeConditionText((def?.edges || []).find((e) => e.edge === key.slice(6)));
+  return formatQty(def?.[key]);
+}
+
+/** Entered values that differ between the owner's draft and a proposal (display only). */
+export function proposalDifferences(draft, proposal) {
+  return DEF_FIELDS.map(([key, label]) => ({ key, label, draft: fieldText(draft, key), proposal: fieldText(proposal, key) }))
+    .filter((r) => r.draft !== r.proposal);
+}
+
+/** The four summary lines of a plate, from the validated candidate's entered values. */
+export function plateSummary(def) {
+  if (!def) return [];
+  const w = def.width, h = def.height;
+  const size = w?.unit === h?.unit ? `${w?.value} × ${h?.value} ${UNIT_TEXT[w?.unit] || w?.unit}` : `${formatQty(w)} × ${formatQty(h)}`;
+  const edges = EDGES.map((e) => [EDGE_LABEL[e], edgeConditionText((def.edges || []).find((x) => x.edge === e))]);
+  const ins = edges.filter(([, t]) => t === "Insulated").map(([l]) => l);
+  const insText = ins.length === 4 ? "All edges insulated" : ins.length ? `${ins.map((l, i) => (i ? l.toLowerCase() : l)).join(" and ")} insulated` : "";
+  return [`${size} · Depth ${formatQty(def.depth)}`, `${def.material?.name || "—"} · k = ${formatQty(def.material?.k)}`,
+    [...edges.filter(([, t]) => t !== "Insulated").map(([l, t]) => `${l} ${t}`), insText].filter(Boolean).join(" · "),
+    `Linear triangles · Target ${formatQty(def.mesh_size)}`];
+}
+
+/** One study's access and contextual action in the Studies list. */
+export function studyAccess(s) {
+  return {
+    current_tab: { text: "Open in this tab", action: "Return to study", act: "return" },
+    available: { text: "Available", action: "Open", act: "open" },
+    other_tab: { text: "Being edited in another tab", action: "Transfer editing…", act: "transfer" },
+    other_process: { text: "In use by another ThermalFEA process", action: "Refresh", act: "refresh" },
+  }[s?.access] || { text: "Unknown", action: "Refresh", act: "refresh" };
+}
+
+/** Metadata-only solution text: a recorded run is never called solved from the list. */
+export function listSolutionText(s) {
+  return { blank: "Blank", unsolved: "Unsolved", check_on_open: "Check on open", running: "Job running" }[s?.solution] || "Unknown";
+}
+
+/** Display one stored value; rounding happens here only, never before a difference. */
+export function formatMeasure(value, row, { signed = false } = {}) {
+  if (typeof value !== "number" || !Number.isFinite(value)) return "—";
+  let v = value, unit = row?.unit || "", text;
+  if (unit === "m") { v *= 1000; unit = "mm"; }
+  if (row?.group === "check") text = v === 0 ? "0" : v.toExponential(2);
+  else if (row?.group === "measured") text = (Math.abs(v) < 5e-4 ? 0 : v).toFixed(3);
+  else text = String(+v.toPrecision(7));
+  text = text.replaceAll("-", "−");
+  const plus = (signed || (row?.unit === "W" && row?.group === "measured")) && !text.startsWith("−") && Number(text) !== 0;
+  return `${plus ? "+" : ""}${text}${unit ? ` ${unit}` : ""}`;
 }

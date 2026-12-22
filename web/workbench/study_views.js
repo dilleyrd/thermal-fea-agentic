@@ -1,0 +1,195 @@
+/**
+ * HTML builders of the five-stage Workbench (3A.2). Pure: state in, markup out, no DOM.
+ *
+ * Every engineering value comes from a server view: the validated candidate, the saved
+ * revision or a stored readback. Titles, names and replies are escaped.
+ */
+
+import {
+  EDGE_LABEL, STAGES, fieldText, formatMeasure, listSolutionText, plateSummary, runStatusLabel, studyAccess,
+} from "./study_model.js";
+
+export const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+export const icon = (id) => `<svg class="sx-ico" viewBox="0 0 24 24" aria-hidden="true"><use href="#tfea-${id}"/></svg>`;
+export const mono = (s) => `<span class="sx-mono">${esc(s)}</span>`;
+export const kv = (k, v) => `<div class="sx-kv"><span>${esc(k)}</span><b>${v}</b></div>`;
+const btn = (act, text, { cls = "", attrs = "", id = "" } = {}) => `<button type="button" class="${cls}" data-sx-act="${act}"${id ? ` data-testid="${id}"` : ""} ${attrs}>${text}</button>`;
+export { btn };
+
+export function whenText(t) {
+  if (!t) return "";
+  return new Date(t * 1000).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+}
+
+export function stageNav(info, current) {
+  return STAGES.map(([id, label], i) => {
+    const s = info[id] || {};
+    return `<button type="button" class="sx-stage${id === current ? " sel" : ""}${s.attention ? " attention" : ""}${s.ready ? "" : " idle"}" data-sx-stage="${id}" data-testid="sx-stage-${id}" ${id === current ? 'aria-current="step"' : ""}><b>${i + 1} ${label}</b><small>${esc(s.note || "")}</small></button>`;
+  }).join("");
+}
+
+/** Studies: new, local studies (newest first) and a separate read-only area. */
+export function studiesHtml({ studies, sources, folder, currentKey, unsaved }) {
+  const dup = {};
+  for (const s of studies) dup[s.title] = (dup[s.title] || 0) + 1;
+  const rows = studies.map((s) => {
+    const a = studyAccess(s);
+    return `<tr data-testid="sx-study-${esc(s.study_key)}" class="${s.study_key === currentKey ? "sel" : ""}">
+      <td><b class="sx-elide" title="${esc(s.title)}">${esc(s.title)}</b>${dup[s.title] > 1 ? `<small>${mono(s.study_key)}</small>` : ""}</td>
+      <td>${s.saved_revision ? `r${esc(s.saved_revision)}` : "r0 · blank"}</td><td>${esc(listSolutionText(s))}</td>
+      <td>${esc(whenText(s.time))}<small>${esc(s.time_basis)}</small></td>
+      <td>${esc(a.text)}${s.access === "other_process" ? "<small>Close it there, or let the solve finish, then refresh.</small>" : ""}${s.access === "current_tab" && unsaved ? "<small>has unsaved work</small>" : ""}</td>
+      <td>${btn(a.act === "refresh" ? "studies" : "open-study", esc(a.action), { cls: a.act === "transfer" || a.act === "refresh" ? "" : "p", id: `sx-open-${esc(s.study_key)}`, attrs: `data-key="${esc(s.study_key)}" data-how="${a.act}"` })}
+      <details><summary>Details</summary><small>Key ${mono(s.study_key)}<br>${esc(s.runs)} recorded job(s)</small></details></td></tr>`;
+  }).join("");
+  const src = (sources || []).map((x) => `<li><a href="${esc(x.href)}" target="_blank" rel="noopener">View ${esc(x.label)} · read-only ↗</a></li>`).join("");
+  return `<section class="sx-dialog-sec"><h3>New study</h3>
+      <div class="row"><label for="sx-new-title">Title</label><input id="sx-new-title" type="text" value="Plate exercise" maxlength="60" data-testid="sx-new-title">${btn("create", "New study", { cls: "p", id: "sx-create" })}</div>
+      <small class="sub">Letters, digits, spaces and _ - . ( ). Creates a blank local study; nothing is built or solved.</small></section>
+    <section class="sx-dialog-sec"><h3>Recent studies</h3>
+      ${rows ? `<table class="sx-table sx-studies" data-testid="sx-study-list"><thead><tr><th>Study</th><th>Saved</th><th>Solution</th><th>Date</th><th>Access</th><th>Action</th></tr></thead><tbody>${rows}</tbody></table>` : '<p class="sub">No local studies yet.</p>'}
+      <small class="sub">Stored in the folder “${esc(folder)}” chosen at launch.</small></section>
+    <section class="sx-dialog-sec" data-testid="sx-readonly"><h3>Examples and read-only inspection</h3>
+      ${src ? `<ul class="sx-plain">${src}</ul>` : ""}
+      <small class="sub">To inspect another file, launch with ${mono("scripts\\workbench.ps1 -Model FILE.tfea")} or ${mono("-Study FOLDER.tfstudy")}. It opens read-only and never becomes an editable study.</small></section>`;
+}
+
+/** Where the current values came from, naming the actor (application or owner). */
+export function sourceText(pv) {
+  const o = pv.origin || {};
+  if (!o.proposal_id) return "Entered by you";
+  const fixes = Object.entries(pv.origins || {}).filter(([, x]) => x.source === "owner_correction");
+  const how = o.built_by !== "application" ? o.adoption === "automatic" ? "then updated by you" : "previewed at your request" : "previewed automatically by ThermalFEA";
+  return `Proposed by the assistant, ${how}${fixes.length ? `. You changed ${fixes.map(([k, x]) => `${CHANGE_LABEL[k] || k} (proposed ${fieldValue(k, x.assistant_value)})`).join(", ")}` : ""}`;
+}
+const CHANGE_LABEL = { width: "width", height: "height", depth: "depth", "material.name": "material", "material.k": "conductivity",
+  "edges.left": "left edge", "edges.right": "right edge", "edges.bottom": "bottom edge", "edges.top": "top edge", mesh_size: "mesh target" };
+/** Text of one field value given on its own (not inside a definition). */
+export function fieldValue(key, value) {
+  if (key === "material.name") return String(value ?? "—");
+  if (key === "material.k") return fieldText({ material: { k: value } }, key);
+  if (key.startsWith("edges.")) return fieldText({ edges: [{ ...value, edge: key.slice(6) }] }, key);
+  return fieldText({ [key]: value }, key);
+}
+
+/** The one review surface for direct entry and assistant proposals. */
+export function reviewHtml({ view, updating, blockers, issues, lastApply }) {
+  const pv = view.preview;
+  const list = (xs) => `<ul class="sx-issues" data-testid="sx-review-issues">${xs.map((i) => `<li class="${esc(i.severity)}">${esc(i.message)}</li>`).join("")}</ul>`;
+  if (!pv) {
+    const saved = lastApply && lastApply.revision === view.study.saved_revision;
+    return `<div class="sx-card" data-testid="sx-review-empty">${saved ? `<h3 data-testid="sx-saved">Saved r${esc(lastApply.revision)}</h3><p>You accepted this plate. No analysis was started.</p>
+      <details><summary>View execution details</summary>${kv("Review", `<span class="sx-mono" data-testid="sx-saved-review">${esc(lastApply.proposal_id)}</span>`)}${kv("Owner approval", `<span class="sx-mono" data-testid="sx-saved-approval">${esc(lastApply.approval_id)}</span>`)}${kv("Journal entry", `<span data-testid="sx-saved-journal">${esc(lastApply.journal_seq)}</span>`)}${lastApply.replayed ? kv("Outcome", "recorded save returned; not saved twice") : ""}</details>`
+      : `<h3>Nothing to review</h3><p>${updating ? "The plate is being checked." : issues.length ? "The draft is not complete yet:" : view.study.saved_revision ? `The draft matches saved r${esc(view.study.saved_revision)}. Change a value in Define to prepare a new revision.` : "Enter the plate in Define, directly or with the assistant."}</p>`}
+      ${issues.length ? list(issues) : ""}</div>`;
+  }
+  const rev = pv.base_revision;
+  const bad = (pv.issues || []).length;
+  const head = updating ? "Updating the review" : pv.unchanged ? `Matches saved r${rev}` : pv.blocking ? "Plate needs attention" : "Plate ready for review";
+  const ch = (pv.definition_changes || []).map((c) => `<tr><td>${esc(c.label)}</td><td>${esc(fieldValue(c.field, c.old))}</td><td>→</td><td><b>${esc(fieldValue(c.field, c.new))}</b></td></tr>`).join("");
+  const hist = (pv.invalidates || []).map((r) => `r${r.revision}`);
+  const details = `<details data-testid="sx-exec-details"><summary>View execution details</summary>
+      ${kv("Native review", `<span class="sx-mono" data-testid="sx-proposal-id">${esc(pv.proposal_id)}</span>`)}${kv("Candidate", mono(pv.candidate_hash))}${pv.origin?.proposal_id ? kv("Assistant proposal", mono(pv.origin.proposal_id)) : ""}
+      <div class="sx-caps">Native model changes</div><ul class="sx-changes" data-testid="sx-native-changes">${(pv.changes || []).map((c) => `<li>${esc(c)}</li>`).join("")}</ul>
+      <div class="sx-caps">Assumptions</div><ul class="sx-changes">${(pv.assumptions || []).map((a) => `<li>${esc(a.subject)}: ${esc(typeof a.value === "number" ? +a.value.toPrecision(6) : a.value)}${a.unit ? ` ${esc(a.unit)}` : ""}</li>`).join("")}</ul></details>`;
+  return `<div class="sx-card review${updating ? " outdated" : ""}" data-testid="sx-review-card">
+    <h3 data-testid="sx-review-status">${esc(head)}</h3><p class="sub">Unsaved · Based on r${esc(rev)}</p>
+    ${ch ? `<div class="sx-caps">Change from r${esc(rev)}</div><table class="sx-table sx-diff" data-testid="sx-changes"><tbody>${ch}</tbody></table>` : ""}
+    ${ch ? '<div class="sx-caps">Whole plate</div>' : ""}<ul class="sx-plain sx-summary" data-testid="sx-summary">${plateSummary(pv.definition).map((l) => `<li>${esc(l)}</li>`).join("")}</ul>
+    <p class="sub" data-testid="sx-source">${esc(sourceText(pv))}.</p>
+    ${bad ? list(pv.issues) : '<p class="sub" data-testid="sx-validated">Checked by ThermalFEA: complete values, and each edge resolved once on the built geometry.</p>'}
+    ${hist.length ? `<p class="sx-note" data-testid="sx-impact">Saving makes ${esc([...new Set(hist)].join(", "))} historical. Its stored results stay available, and the new revision starts unsolved.</p>` : ""}
+    ${blockers.length && !pv.unchanged ? `<p class="sub" data-testid="sx-apply-why">Cannot save yet: ${esc(blockers.join(" "))}</p>` : ""}
+    ${details}</div>`;
+}
+
+/** Geometry, properties and findings of what is drawn (draft or saved). */
+export function inspectHtml({ model, view, selected, mesh }) {
+  if (!model) return '<div class="sx-card"><h3>Nothing built yet</h3><p>Define a plate first. Its built geometry appears here for inspection.</p></div>';
+  const area = (e) => (e.physical_area_m2 != null ? `${+e.physical_area_m2.toPrecision(6)} m²` : "—");
+  const rows = (model.edges || []).map((e) => `<tr data-sx-sel="edge:${esc(e.edge)}" class="${selected === `edge:${e.edge}` ? "sel" : ""}" tabindex="0"><td>${esc(EDGE_LABEL[e.edge])}</td><td>${esc(fieldText(model.def, `edges.${e.edge}`))}</td><td>${+(e.length_m * 1000).toPrecision(6)} mm</td><td>${area(e)}</td><td>${e.ok ? "Resolved" : '<b class="sx-bad">Problem</b>'}</td></tr>`).join("");
+  const finds = model.kind === "proposed" ? view.preview?.issues || [] : view.saved?.check?.issues || [];
+  return `<div class="sx-card" data-testid="sx-inspect-card"><h3>${model.kind === "proposed" ? `Unsaved plate, based on r${esc(view.preview.base_revision)}` : `Saved r${esc(view.study.saved_revision)}`}</h3>
+    <ul class="sx-plain sx-summary">${plateSummary(model.def).map((l) => `<li>${esc(l)}</li>`).join("")}</ul>
+    <div class="sx-caps">Edges on the built geometry</div>
+    <table class="sx-table" data-testid="sx-edge-table"><thead><tr><th>Edge</th><th>Condition</th><th>Length</th><th>Heat-flow area</th><th>Check</th></tr></thead><tbody>${rows}</tbody></table>
+    <small class="sub">Heat-flow area is edge length × depth.</small>
+    <div class="sx-caps">Findings</div>${finds.length ? `<ul class="sx-issues">${finds.map((i) => `<li class="${esc(i.severity)}">${esc(i.message)}</li>`).join("")}</ul>` : "<p>No findings.</p>"}
+    <div class="sx-caps">Mesh</div>${kv("Target size (setting)", esc(fieldText(model.def, "mesh_size")))}
+    ${mesh ? kv(`Actual mesh of ${esc(mesh.run_id)} (r${esc(mesh.revision)})`, `${esc(mesh.nodes)} nodes · ${esc(mesh.elements)} triangles`) : kv("Actual mesh", "none until this revision has a verified run")}</div>`;
+}
+
+export function runsTable(view) {
+  const rows = (view.runs || []).map((x) => {
+    const l = runStatusLabel(x);
+    return `<tr data-testid="sx-run-${esc(x.run_id)}"><td>${x.revision != null ? `r${esc(x.revision)}` : "—"}</td><td>${mono(x.run_id)}</td><td><span class="sx-tag ${l.tone}">${esc(l.text)}</span>${l.problems.length ? `<small class="sx-issue">${esc(l.problems.join("; "))}</small>` : ""}</td></tr>`;
+  }).join("");
+  return rows ? `<table class="sx-table" data-testid="sx-runs"><thead><tr><th>Revision</th><th>Job</th><th>Status</th></tr></thead><tbody>${rows}</tbody></table>` : '<p class="sub">No recorded jobs.</p>';
+}
+
+/** The explicit external step. Text only: nothing here can start a job. */
+export function solveHtml({ view, handoff, unsaved, copied, refreshed }) {
+  const x = view ? view.external_solve : handoff?.external_solve;
+  if (!x) return '<div class="sx-card"><h3>No study open</h3><p>Open a study to see its saved revision and jobs.</p></div>';
+  const def = view ? view.saved?.definition : handoff.definition;
+  const title = view ? view.study.title : handoff.title;
+  const cmd = x.command ? `<div class="sx-caps">Command</div>
+      ${x.needs_root ? `<p>This server uses its own studies folder. In the new window, first paste the line starting with ${mono(`$env:${x.root_variable} =`)} that the launcher printed.</p>` : ""}
+      <pre class="sx-command" tabindex="0" data-testid="sx-command">${esc(x.command)}</pre>
+      <div class="row">${btn("copy-command", "Copy command", { id: "sx-copy" })}<span role="status" class="sub" data-testid="sx-copied">${esc(copied || "")}</span></div>` : "";
+  const steps = x.command ? `<ol class="sx-steps"><li>${view ? "Close the study here, so the command may write its result." : "<b>Study closed.</b> The command may now write its result."}</li>
+      <li>Open PowerShell in the ThermalFEA folder and run the command. ${mono("--authorize")} is your authorization for this one job.</li><li>Reopen the study here.</li></ol>` : "";
+  return `<div class="sx-card" data-testid="sx-solve-card"><h3>${x.eligible ? "External solve required" : view?.study.model_state === "solved" ? `r${esc(x.revision)} is solved` : "No solve available"}</h3>
+      <p><b class="sx-elide" title="${esc(title)}">${esc(title)}</b> · saved r${esc(x.revision)}</p>
+      ${x.reason ? `<p data-testid="sx-solve-reason">${esc(x.reason)}</p>` : ""}
+      ${def && x.revision ? `<ul class="sx-plain sx-summary" data-testid="sx-solve-settings">${plateSummary(def).map((l) => `<li>${esc(l)}</li>`).join("")}</ul>` : ""}
+      ${view && unsaved && x.eligible ? '<p class="sx-note" data-testid="sx-solve-blocked">You have unsaved work. Save or discard it first: only a saved revision can be solved.</p>' : ""}
+      ${steps}${cmd}${refreshed ? `<p role="status" data-testid="sx-refreshed">${esc(refreshed)}</p>` : ""}</div>
+    ${view ? `<div class="sx-card"><div class="sx-caps">Known jobs</div>${runsTable(view)}</div>` : ""}`;
+}
+
+const pt = (p) => (p ? `(${p.map((v) => +(v * 1000).toPrecision(6)).join(", ")}) mm` : "");
+
+/** Run selectors, attribution, exclusions and the trace of each stored value. */
+export function evaluateHtml({ results, busy, error, picks }) {
+  if (busy && !results) return '<div class="sx-card" role="status">Reading stored results…</div>';
+  if (error) return `<div class="sx-card" data-testid="sx-eval-error"><h3>Stored results could not be read</h3><p>${esc(error)}</p>${btn("refresh-results", "Try again")}</div>`;
+  if (!results) return '<div class="sx-card"><h3>No study open</h3></div>';
+  const ok = results.runs.filter((r) => r.eligible);
+  const out = results.runs.filter((r) => !r.eligible);
+  const excluded = out.length ? `<div class="sx-card" data-testid="sx-excluded"><div class="sx-caps">Not available for comparison</div><ul class="sx-plain">${out.map((r) => `<li><b>${r.revision != null ? `r${esc(r.revision)}` : "No revision"}</b> ${mono(r.run_id)} · ${esc(r.binding)} · recorded ${esc(r.lifecycle)}<small class="sx-issue">${esc(r.reasons.join("; "))}</small></li>`).join("")}</ul></div>` : "";
+  if (!ok.length) return `<div class="sx-card" data-testid="sx-eval-empty"><h3>No measurements yet</h3><p>${results.saved_revision ? "No run of this study has verified stored results. Solve a saved revision first." : "Save a plate, then solve it."}</p>${btn("stage-solve", "Go to Solve", { cls: "p" })}</div>${excluded}`;
+  const sel = (side, label) => `<label class="sx-pick"><span>${label}</span><select data-sx-pick="${side}" data-testid="sx-pick-${side}"><option value="">None</option>${results.runs.map((r) => `<option value="${esc(r.run_id)}"${picks[side] === r.run_id ? " selected" : ""}${r.eligible || picks[side] === r.run_id ? "" : " disabled"}>r${esc(r.revision ?? "?")} · ${r.current ? "current" : esc(r.binding)} · ${esc(r.run_id)}${r.eligible ? "" : " · unavailable"}</option>`).join("")}</select></label>`;
+  const trace = [["Baseline", results.baseline], ["Comparison", results.comparison]].filter(([, r]) => r?.eligible).map(([name, r]) => `<details data-testid="sx-trace-${name.toLowerCase()}"><summary>${name}: r${esc(r.revision)} sources</summary>
+      ${kv("Study", mono(r.identity.study_key))}${kv("Saved revision", `r${esc(r.identity.revision)} · ${esc(r.binding)}`)}${kv("Job", mono(r.identity.job_run_id))}${kv("Job results ID", mono(r.identity.job_results_run_id))}${kv("File run ID", mono(r.identity.file_run_id))}${kv("Evidence", esc(r.identity.evidence))}
+      ${kv("Temperature", `plate center ${pt(r.probe.point_m)}, ${esc(r.probe.method)}`)}
+      ${r.reactions.map((q) => kv(q.source, `${esc(q.method)}, ${esc(q.aggregation)}, ${esc(q.sign)}${q.boundary ? `; ${+(q.boundary.length_m * 1000).toPrecision(6)} mm, ${+q.boundary.area_m2.toPrecision(6)} m²` : ""}`)).join("")}
+      ${r.insulated.length ? kv("Insulated (condition, not measured)", esc(r.insulated.join(", "))) : ""}</details>`).join("");
+  const problem = ["baseline", "comparison"].filter((s) => results[s] && !results[s].eligible).map((s) => `<p class="sx-note" data-testid="sx-unusable-${s}"><b>${s === "baseline" ? "Baseline" : "Comparison"} ${results[s].revision != null ? `r${esc(results[s].revision)}` : ""} is not usable.</b> ${esc((results[s].reasons || []).join("; "))}. No other run was used in its place.</p>`).join("");
+  return `<div class="sx-card" data-testid="sx-eval-card"><h3>Compare stored runs</h3>${sel("baseline", "Baseline")}${sel("comparison", "Comparison")}
+      <div class="row">${btn("swap", "Swap", { id: "sx-swap" })}${btn("refresh-results", "Read again")}<span class="sub" role="status">${busy ? "Reading stored results…" : ""}</span></div>
+      ${problem}${results.attribution ? `<p data-testid="sx-attribution">${esc(results.attribution)}</p>` : ok.length === 1 ? '<p class="sub">One verified run is available. A comparison needs two.</p>' : ""}
+      <small class="sub">Change is comparison minus baseline, computed before rounding. Heat is positive into the solid and covers the whole named edge.</small></div>
+    <div class="sx-card"><div class="sx-caps">Where each value comes from</div>${trace}</div>${excluded}`;
+}
+
+export function compareTable({ results, busy, selected }) {
+  if (!results || !results.rows.length) return busy ? "" : '<p class="sub sx-pad">Choose a verified run to read its measurements.</p>';
+  const head = (r) => (r?.eligible ? `r${esc(r.revision)} <small>${r.current ? "current" : "historical"}</small>` : "—");
+  const body = [["measured", "Stored measurements"], ["check", "Energy check"], ["input", "Inputs"], ["mesh", "Actual mesh"]].map(([g, title]) => {
+    const rows = results.rows.filter((r) => r.group === g);
+    return `<tr class="sx-rowgroup"><th colspan="4">${title}</th></tr>${rows.map((r) => {
+      const where = r.id === "T_center" ? `<small>${esc([...new Set([pt(r.baseline_point_m), pt(r.comparison_point_m)].filter(Boolean))].join(" and "))}</small>` : "";
+      const s = r.edge ? `edge:${r.edge}` : null;
+      return `<tr data-testid="sx-row-${esc(r.id)}" ${s ? `data-sx-sel="${s}" tabindex="0"` : ""} class="${s && selected === s ? "sel" : ""}"><td>${esc(r.label)}${where}</td><td title="${esc(r.baseline ?? "")}">${formatMeasure(r.baseline, r)}</td><td title="${esc(r.comparison ?? "")}">${formatMeasure(r.comparison, r)}</td><td title="${esc(r.delta ?? "")}">${r.withheld ? `<span class="sx-withheld">not compared<small>${esc(r.withheld)}</small></span>` : r.delta == null ? "—" : `<b>${formatMeasure(r.delta, r, { signed: true })}</b>`}</td></tr>`;
+    }).join("")}`;
+  }).join("");
+  return `<table class="sx-table sx-compare" data-testid="sx-compare"><thead><tr><th>Quantity</th><th>Baseline ${head(results.baseline)}</th><th>Comparison ${head(results.comparison)}</th><th>Change</th></tr></thead><tbody>${body}</tbody></table>`;
+}
+
+const EVENT = { review_built: "Plate previewed", approved: "Accepted and saved", run_authorized: "Solve authorized", job_complete: "Job recorded complete", job_failed: "Job failed", job_queued: "Job queued", job_running: "Job running" };
+/** The study's own decision record; it survives closing, reopening and a restart. */
+export function timelineHtml(rows) {
+  const li = (rows || []).map((t) => `<li><b>${esc(EVENT[t.event] || t.event)}</b>${t.revision != null ? ` · r${esc(t.revision)}` : ""} · ${esc(t.actor)} <small>${esc(t.source)}${[t.assistant_proposal, t.review, t.approval, t.operation, t.run].filter(Boolean).map((i) => ` · ${mono(i)}`).join("")}${t.owner_corrections?.length ? ` · owner changed ${esc(t.owner_corrections.join(", "))}` : ""}${t.time ? ` · ${esc(whenText(t.time))}` : ""}</small></li>`).join("");
+  return li ? `<ol class="sx-plain sx-timeline" data-testid="sx-timeline">${li}</ol>` : '<p class="sub">No saved decisions yet.</p>';
+}
