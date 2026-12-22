@@ -1931,6 +1931,7 @@ def create_workbench_server(
          for x in samples_payload if x.get("key")])
     runner_routes.update(study_service.routes())
     live_controller.set_engineering_guard(study_service.scope_problem)
+    live_controller.set_engineering_operations(study_service.assistant_operation)
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002

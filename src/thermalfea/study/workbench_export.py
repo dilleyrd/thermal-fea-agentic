@@ -402,6 +402,8 @@ def build_investigation_export(
         doc["source"] = copy.deepcopy(source_override)
         # An imported inspection never claims the wall solver or series-resistance model.
         doc["environment"]["solver_backend"] = (
+            "none (study assistant; no solver executed in this conversation)"
+            if (extra_sections or {}).get("native_operations") is not None else
             "none (proposal-only assistant; no solver executed in this conversation)"
             if source_override.get("source_kind") == "engineering_study"
             else "none (read-only inspection; no solver executed)")
@@ -797,6 +799,26 @@ def validate_investigation_export(doc: Any) -> list[str]:
                 for a in q.get("attempts") or [] if isinstance(a, dict)
             ):
                 errors.append(f"Question {qid}: proposal {pid!r} has no matching ok attempt.")
+    # 6e. 3B native operations of an owner-scoped session (optional and additive).
+    op_ids: set[str] = set()
+    raw_ops = doc.get("native_operations")
+    if raw_ops is not None and not isinstance(raw_ops, list):
+        errors.append("Section 'native_operations' must be a list when present.")
+        raw_ops = []
+    by_q = {str(q.get("question_id")): q for q in questions if isinstance(q, dict)} if (
+        isinstance(questions, list)) else {}
+    for i, op in enumerate(raw_ops or []):
+        oid = str(op.get("native_operation_id") or "") if isinstance(op, dict) else ""
+        if not oid or oid in op_ids:
+            errors.append(f"native_operations[{i}] has a missing or repeated identifier.")
+            continue
+        op_ids.add(oid)
+        q = by_q.get(str(op.get("source_question_id"))) or {}
+        if not any(a.get("native_operation_id") == oid and a.get("tool") == op.get("tool")
+                   for a in q.get("attempts") or [] if isinstance(a, dict)):
+            errors.append(f"native_operations[{i}] {oid!r} has no matching tool attempt.")
+        if op.get("outcome") == "refused" and op.get("result") is not None:
+            errors.append(f"native_operations[{i}] was refused but carries a result.")
     # 6c. 2C.2A.2 evidence visibility links (optional; older records have none).
     for q in questions if isinstance(questions, list) else []:
         if not isinstance(q, dict):
@@ -1663,6 +1685,24 @@ def render_investigation_markdown(doc: dict[str, Any]) -> str:
                     f"| {_md_escape_cell(decs)} |")
         else:
             lines.append("_No assistant proposals recorded._")
+        lines.append("")
+    ops = doc.get("native_operations")
+    if ops is not None:
+        lines += ["### ThermalFEA operations requested by the assistant", ""]
+        if ops:
+            lines += ["| Operation | Question | Attempt | Tool | Revision | Outcome "
+                      "| Computed by |", "| --- | --- | ---: | --- | --- | --- | --- |"]
+            for op in ops:
+                outcome = str(op.get("outcome")) + (
+                    f" ({op.get('error_code')})" if op.get("error_code") else "")
+                lines.append(
+                    f"| `{_md_escape_cell(op.get('native_operation_id'))}` "
+                    f"| `{_md_escape_cell(op.get('source_question_id'))}` "
+                    f"| {op.get('source_attempt_index')} | `{_md_escape_cell(op.get('tool'))}` "
+                    f"| r{op.get('study_revision')} | {_md_escape_cell(outcome)} "
+                    f"| {_md_escape_cell(op.get('computed_by'))} |")
+        else:
+            lines.append("_No operations requested._")
         lines.append("")
     sharing = doc.get("sharing")
     if sharing is not None:

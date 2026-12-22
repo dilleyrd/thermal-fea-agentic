@@ -97,6 +97,100 @@ FIXTURE_PLATE_PROPOSAL: dict[str, Any] = {
 }
 
 
+def _scoped_step(q: str, header: str, names: set[Any], results: list[dict[str, Any]]
+                 ) -> tuple[str, dict[str, Any]] | str | None:
+    """3B fixture script: the next genuine tool call, or a reply made of real tool results.
+
+    This stands in for a model in the offline fixture only. Production code never reads
+    keywords; there the model chooses its tool. ``None``: use the proposal script.
+    """
+    target = re.search(r"(?:target|size)\D*?([\d.]+)\s*mm", q)
+    if target and "propose_plate" in names and "how many" not in q:
+        plate = copy.deepcopy(FIXTURE_PLATE_PROPOSAL)
+        plate["mesh_size"] = {"value": float(target.group(1)), "unit": "mm"}
+        return None if results else ("propose_plate", plate)
+    runs = re.findall(r"(run-[0-9a-z-]+) \(r(\d+)\)", header)
+    rid = runs[-1][0] if runs else ""
+    at = re.search(r"\(?([\d.]+)\s*,\s*([\d.]+)\)?\s*mm", q)
+    edge = re.search(r"\b(left|right|top|bottom)\b", q)
+    calls: list[tuple[str, dict[str, Any]]] = []
+    if "yourself" in q:  # a model asking for something it was never given
+        calls = [("submit_job", {})]
+    else:
+        if "mesh" in q or "triangle" in q:
+            calls.append(("generate_mesh", {}))
+        if "prepare" in q:
+            calls.append(("prepare_solve", {}))
+        if "status" in q:
+            calls.append(("read_job_status", {}))
+        if "compare" in q:
+            calls = [("compare_runs", {})]
+        elif at and runs:
+            calls = [("probe_temperature", {"run_id": rid, **{
+                k: {"value": float(at.group(i)), "unit": "mm"} for i, k in ((1, "x"), (2, "y"))}})]
+        elif "heat" in q and edge and runs:
+            calls = [("measure_boundary", {"run_id": rid, "edge": edge.group(1)})]
+        elif "show" in q and runs:
+            calls = [("show_result_view", {"run_id": rid, "view": "temperature"})]
+    if not calls:
+        return None
+    if len(results) < len(calls):
+        return calls[len(results)]
+    return ("\n\n".join(_scoped_text(n, r) for (n, _a), r in zip(calls, results, strict=False))
+            + "\n[[thermalfea-intent: answer]]")
+
+
+def _scoped_text(name: str, r: dict[str, Any]) -> str:
+    """Words for one real tool result; every number comes from ``r``."""
+    if r.get("error") or r.get("outcome") == "refused":
+        return f"ThermalFEA did not do this: {r.get('error') or r.get('error_code')}"
+    if name == "generate_mesh":
+        m = r["mesh"]
+        verb = "reused the current" if r["outcome"] == "reused" else "generated the"
+        return (f"ThermalFEA {verb} inspection mesh for saved r{r['revision']}. It has "
+                f"**{m['triangles']} triangles** and {m['nodes']} nodes. Native element "
+                f"**{m['lowest_angle_element']}** has the smallest angle, "
+                f"{m['min_angle_deg']:.2f}°. This describes element shape, not solution "
+                "accuracy. The plate is not solved by this.")
+    if name == "prepare_solve":
+        if r["status"] != "prepared":
+            return str(r.get("message"))
+        return (f"The run of saved r{r['revision']} is prepared. Nothing has started. Review "
+                f"it in Solve and choose Run r{r['revision']} if you agree.")
+    if name == "read_job_status":
+        job = r.get("job")
+        return (f"The job for r{job['revision']} is recorded as {job['phase']}." if job
+                else f"No job is recorded for r{r['revision']}.")
+    if name == "probe_temperature":
+        return (str(r["reason"]) if r["T_K"] is None else
+                f"The stored temperature of r{r['source']['revision']} at that point is "
+                f"{r['T_K']:.3f} K.")
+    if name == "measure_boundary":
+        edge = f"the {r['label'].lower()} edge of r{r['source']['revision']}"
+        return (f"{edge[0].upper()}{edge[1:]} is insulated: a condition, not a measurement."
+                if r["heat_W"] is None else
+                f"The stored heat rate through {edge} is {r['heat_W']:+.3f} W "
+                "(positive into the solid).")
+    if name == "show_result_view":
+        return f"The {r['view']} of r{r['source']['revision']} is ready to show in Evaluate."
+    a, b = r.get("baseline"), r["comparison"]
+    if a is None:
+        return "\n".join(f"- {x['label']}: {x['comparison']:.4g} {x['unit']}"
+                         for x in r["rows"] if x["comparison"] is not None)
+    lines = [f"Stored results of r{a['revision']} (baseline) and r{b['revision']}:", "",
+             f"| Quantity | r{a['revision']} | r{b['revision']} | Change |",
+             "| --- | ---: | ---: | ---: |"]
+    for x in r["rows"]:
+        if x["id"] == "T_center" or x["id"].startswith("Q:"):
+            lines.append(f"| {x['label']} ({x['unit']}) | {x['baseline']:.3f} | "
+                         f"{x['comparison']:.3f} | {x['delta']:+.3f} |")
+    lines += ["", str(r["attribution"]) + " For steady conduction with the same edge "
+              "temperatures and size, the heat rate is proportional to conductivity, while the "
+              "temperature field does not depend on it." if r["input_differences"] == [
+                  "Conductivity"] else str(r["attribution"])]
+    return "\n".join(lines)
+
+
 def make_offline_fixture_transport(*, delay_s: float = 0.0) -> HttpTransport:
     """Create an offline fake OpenRouter HTTP transport for browser & integration testing.
 
@@ -235,6 +329,10 @@ def make_offline_fixture_transport(*, delay_s: float = 0.0) -> HttpTransport:
         # (the owner walkthrough's plate) and composes its reply from the real tool result.
         # It never approves, applies, saves or reports numerical results.
         tool_names = {((t or {}).get("function") or {}).get("name") for t in req.get("tools") or []}
+        scoped = tool_names & {"generate_mesh", "prepare_solve", "compare_runs"}
+        step = _scoped_step(q_lower, user_content, tool_names, tool_results) if scoped else None
+        if step is not None:
+            return _reply_text(step) if isinstance(step, str) else _reply_tools([step])
         if "propose_plate" in tool_names:
             if not tool_results:
                 return _reply_tools([("propose_plate", copy.deepcopy(FIXTURE_PLATE_PROPOSAL))])

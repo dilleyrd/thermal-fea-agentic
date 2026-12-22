@@ -172,6 +172,8 @@ class QuestionRecord:
     responses: list[dict[str, Any]] = field(default_factory=list)
     #: 3A: proposals recorded by proposal-only engineering tools (never applied here).
     proposals: list[dict[str, Any]] = field(default_factory=list)
+    #: 3B: ThermalFEA operations a scoped engineering tool did or was refused.
+    operations: list[dict[str, Any]] = field(default_factory=list)
 
     def emit(
         self,

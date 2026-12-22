@@ -22,6 +22,7 @@ index) comes from the frozen :class:`~thermalfea.study.workbench_source.SourceCo
 from __future__ import annotations
 
 import copy
+import dataclasses
 import json
 import secrets
 import threading
@@ -41,6 +42,7 @@ from .workbench_requests import (
     settle_request,
 )
 from .workbench_source import SourceContext
+from .workbench_tools import ToolResult
 from .workbench_trace import (
     arg_rules_from_schemas,
     build_sanitized_tool_attempt,
@@ -1250,6 +1252,7 @@ class AskRun:
         evidence: dict[str, Any] | None = None
         inspection: dict[str, Any] | None = None
         proposal: dict[str, Any] | None = None
+        operation: dict[str, Any] | None = None
         if tc.parse_error:
             ok = False
             tool_result: dict[str, Any] = {"error": tc.parse_error}
@@ -1277,10 +1280,11 @@ class AskRun:
                     call_id=tc.call_id,
                     payload={"tool": tc.name},
                 )
-            res = spec.execute(self.source, tc.arguments, self._next_calc_id)
+            res = self._execute(spec, tc, inv_idx, att_idx)
             ok, tool_result, summary = res.ok, res.payload, res.summary
             evidence, inspection = res.evidence, res.inspection
             proposal = res.proposal if ok else None
+            operation = res.operation
             if inspection is not None and ok:
                 iid = self._next_inspection_id()
                 inspection = {"inspection_id": iid, **inspection}
@@ -1326,6 +1330,9 @@ class AskRun:
                     att_record[key] = [str(x["id"]) for x in items
                                        if isinstance(x, dict) and "id" in x]
         with self._lock:
+            if operation is not None:
+                self._record_operation(tc, inv_idx, att_idx, spec, operation, t_tool_ms)
+                att_record["native_operation_id"] = qrec.operations[-1]["native_operation_id"]
             qrec.attempts.append(att_record)
             act = {
                 "kind": "tool",
@@ -1378,6 +1385,51 @@ class AskRun:
         if not ok:
             self._note_failure(tc, att_record, tool_result)
         return None
+
+    def _execute(self, spec: Any, tc: Any, inv_idx: int, att_idx: int) -> Any:
+        """Run one validated tool; a scoped operation needs its authorization now (3B)."""
+        ctrl = self.ctrl
+        if spec.authority_class != "owner_scoped_operation":
+            return spec.execute(self.source, tc.arguments, self._next_calc_id)
+        with self._lock:
+            problem = ctrl._engineering_problem_locked(ctrl._conv, self.source) if (
+                ctrl._conv is not None and ctrl._conv.conversation_id == self.conversation_id
+            ) else ("conversation_replaced", "This assistant conversation is no longer active.")
+            if problem is not None and ctrl._conv is not None:
+                ctrl._conv.denied_actions.append({
+                    "ts_utc": utc_now_iso(), "request_id": self.req_id, "tool": tc.name,
+                    "reason": problem[0]})
+        if problem is not None:
+            return ToolResult(
+                ok=False, summary=f"{tc.name} refused: {problem[0]}",
+                payload={"outcome": "refused", "error_code": problem[0], "error": problem[1]},
+                operation={"tool": tc.name, "outcome": "refused", "error_code": problem[0],
+                           "error": problem[1], "result": None})
+        who = {"kind": "assistant", "conversation_id": self.conversation_id,
+               "question_id": self.req_id, "attempt_index": att_idx,
+               "invocation_index": inv_idx, "call_id": tc.call_id,
+               "catalog_id": self.source.catalog.catalog_id, "tool_version": spec.version}
+        run = self.source.operations
+        ctx = dataclasses.replace(self.source, operations=lambda n, a: run(n, a, who))
+        return spec.execute(ctx, tc.arguments, self._next_calc_id)
+
+    def _record_operation(self, tc: Any, inv_idx: int, att_idx: int, spec: Any,
+                          operation: dict[str, Any], elapsed_ms: float) -> None:
+        """Keep one native operation, done or refused (caller holds the lock)."""
+        ident = self.source.identity
+        rec = {
+            "native_operation_id": f"nop-{secrets.token_hex(5)}", **copy.deepcopy(operation),
+            "tool_version": spec.version, "catalog_id": self.source.catalog.catalog_id,
+            "study_key": ident.get("study_key"), "study_revision": ident.get("revision"),
+            "arguments": copy.deepcopy(tc.arguments) if isinstance(tc.arguments, dict) else None,
+            "authorization": {"kind": "owner_scoped_session",
+                              "grants": copy.deepcopy(ident.get("grants"))},
+            "computed_by": "ThermalFEA", "elapsed_ms": elapsed_ms, "ts_utc": utc_now_iso(),
+            "source_question_id": self.req_id, "source_question_order": self.qrec.order,
+            "source_attempt_index": att_idx, "source_invocation_index": inv_idx,
+            "call_id": tc.call_id,
+        }
+        self.qrec.operations.append(rec)
 
     def _record_success(
         self,
@@ -1853,6 +1905,8 @@ class AskRun:
             if self.source.kind == "engineering":
                 out["proposals"] = copy.deepcopy(qrec.proposals)
                 out["source_kind"] = "engineering"
+                if qrec.operations:
+                    out["operations"] = copy.deepcopy(qrec.operations)
             out["trace"] = trace
             out["usage_totals"] = ctrl._usage_summary_locked()
             out["spending"] = ctrl._spending_dict_locked()

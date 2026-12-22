@@ -60,6 +60,9 @@ class SourceContext:
     index: Any = None
     projection: Any = None
     identity: dict[str, Any] = field(default_factory=dict)
+    #: 3B: ``(name, args, initiator) -> result`` for the operations the owner allowed; the
+    #: study service checks the scope again. ``None``: this source has no such tools.
+    operations: Callable[[str, dict[str, Any], dict[str, Any]], dict[str, Any]] | None = None
 
     @property
     def is_wall(self) -> bool:

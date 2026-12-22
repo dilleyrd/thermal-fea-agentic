@@ -41,6 +41,8 @@ class ToolResult:
     inspection: dict[str, Any] | None = None
     #: 3A: a typed proposal for owner review (proposal-only engineering tools).
     proposal: dict[str, Any] | None = None
+    #: 3B: one ThermalFEA operation done or refused for a scoped tool (recorded either way).
+    operation: dict[str, Any] | None = None
 
 
 Executor = Callable[[Any, Any, Callable[[], str]], ToolResult]

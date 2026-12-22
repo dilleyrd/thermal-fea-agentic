@@ -486,6 +486,7 @@ class LiveWorkbenchController:
         self._source_guard = source_guard
         #: 3A.1: ``identity -> (code, message) | None`` from the writable study service
         self._engineering_guard: Callable[[dict[str, Any]], tuple[str, str] | None] | None = None
+        self._engineering_operations: Callable[..., dict[str, Any]] | None = None
         self._dispatch_label = dispatch_label
         self._config = config
         self._cache = snapshot_cache
@@ -1266,13 +1267,17 @@ class LiveWorkbenchController:
                 "profile_id": prof.get("profile_id"), "profile_revision": prof.get("revision"),
                 "activation": self._active_profile_version}
 
+    def set_engineering_operations(self, run: Callable[..., dict[str, Any]]) -> None:
+        """Install the study service's scoped operations (3B)."""
+        self._engineering_operations = run
+
     def _engineering_disclosure(self, source: SourceContext,
                                 prof: dict[str, Any] | None,
                                 activation: int | None = None) -> dict[str, Any]:
         """What an engineering conversation would send, to whom (shown before consent)."""
         ident = source.identity or {}
         settings = (prof or {}).get("settings") or {}
-        return {
+        out = {
             "destination": ("offline scripted fixture (local, nothing leaves this computer)"
                             if self._config.is_fixture else "OpenRouter (remote provider)"),
             "remote": not self._config.is_fixture,
@@ -1300,11 +1305,18 @@ class LiveWorkbenchController:
             "expires": ("on save, takeover, close, revoke or any profile activation (another "
                         "profile, model or settings, even with the same model ID)"),
         }
+        if ident.get("grants"):
+            from .workbench_engineering import scoped_disclosure
+
+            out.update(scoped_disclosure(ident, sorted(source.catalog.names)))
+            out["consent_fields"] = [*self.CONSENT_FIELDS, "scope_digest"]
+        return out
 
     @classmethod
     def _consent_matches(cls, consent: Any, disclosure: dict[str, Any]) -> bool:
         return (isinstance(consent, dict) and consent.get("acknowledged") is True
-                and all(consent.get(k) == disclosure[k] for k in cls.CONSENT_FIELDS))
+                and all(consent.get(k) == disclosure[k]
+                        for k in disclosure.get("consent_fields", cls.CONSENT_FIELDS)))
 
     def _engineering_problem_locked(self, conv: ConversationState | None,
                                     source: SourceContext) -> tuple[str, str] | None:
@@ -1322,7 +1334,8 @@ class LiveWorkbenchController:
                     "Sending for this assistant conversation was revoked. Earlier messages stay "
                     "available for export; start a fresh conversation to continue. No provider "
                     "call was made.")
-        if not self._config.is_fixture:
+        scoped = conv is not None and bool((source.identity or {}).get("grants"))
+        if not self._config.is_fixture or scoped:
             if not consent:
                 return ("engineering_consent_required",
                         "Sending to the remote provider needs your consent first.")
@@ -1358,7 +1371,11 @@ class LiveWorkbenchController:
         """Register a proposal-only source for one writable study; return its handle."""
         from .workbench_engineering import make_engineering_source
 
-        source = make_engineering_source(identity)
+        run = self._engineering_operations
+        scope_id = identity.get("scope_id")
+        source = make_engineering_source(
+            identity, None if run is None else lambda name, args, who: run(
+                scope_id, name, args, who))
         return self._cache.put_source(copy.deepcopy(source.snapshot), source)
 
     def proposal_record(self, conversation_id: str, proposal_id: str) -> dict[str, Any] | None:
@@ -1560,9 +1577,12 @@ class LiveWorkbenchController:
                 "destination", "remote", "model", "profile", "profile_id", "profile_revision",
                 "activation", "study_key", "saved_revision",
                 "powers", "allowed_tools", "sent", "not_sent", "expires")},
+                **{k: disclosure[k] for k in ("grants", "scope_digest") if k in disclosure},
                 "approved_at_utc": utc_now_iso(),
-                "decision": "not_required_offline_fixture" if self._config.is_fixture
-                else "owner_approved"}
+                # a scoped session always rests on the owner's own choice of capabilities
+                "decision": ("owner_approved" if not self._config.is_fixture else
+                             "owner_allowed_capabilities" if "grants" in disclosure else
+                             "not_required_offline_fixture")}
 
         conv_id = f"conv-{secrets.token_urlsafe(12)}"
         consent_utc = utc_now_iso()
@@ -2552,6 +2572,7 @@ class LiveWorkbenchController:
             evidence_out: list[dict[str, Any]] = []
             inspections_out: list[dict[str, Any]] = []
             proposals_out: list[dict[str, Any]] = []
+            operations_out: list[dict[str, Any]] = []
             per_inv_usage: list[dict[str, Any]] = []
             per_q_usage: list[dict[str, Any]] = []
 
@@ -2761,6 +2782,7 @@ class LiveWorkbenchController:
                 })
                 for ins in q.inspections:
                     inspections_out.append(copy.deepcopy(ins))
+                operations_out.extend(copy.deepcopy(q.operations))
                 for prop in q.proposals:
                     proposals_out.append(copy.deepcopy(
                         conv.proposals_by_id.get(prop["proposal_id"], prop)))
@@ -2794,7 +2816,9 @@ class LiveWorkbenchController:
 
             active_st = (self._active_profile or conv.active_profile)["settings"]
             authority_data = {
-                "powers": ["proposal_only"] if src_ctx.kind == "engineering" else ["read_only"],
+                "powers": (["read_only"] if src_ctx.kind != "engineering" else
+                           list((conv.engineering_consent or {}).get("powers")
+                                or ["proposal_only"])),
                 "tool_allowlist": sorted(src_ctx.catalog.names),
                 "consent_scope": (
                     {
@@ -2883,32 +2907,45 @@ class LiveWorkbenchController:
                 ],
             }
         if src_ctx.kind == "engineering":
-            from .workbench_engineering import ENGINEERING_INSTRUCTION_VERSION
+            from .workbench_engineering import (
+                ENGINEERING_INSTRUCTION_VERSION,
+                SCOPED_INSTRUCTION_VERSION,
+            )
 
             ident = dict(src_ctx.identity)
+            scoped = bool(ident.get("grants"))
             import_export = {
                 "tool_catalog": src_ctx.catalog.public_snapshot(),
                 "instruction_template_id": (
-                    "thermalfea.study.workbench_engineering.ENGINEERING_SYSTEM_PROMPT"),
-                "instruction_version": ENGINEERING_INSTRUCTION_VERSION,
+                    "thermalfea.study.workbench_engineering."
+                    + ("SCOPED_SYSTEM_PROMPT" if scoped else "ENGINEERING_SYSTEM_PROMPT")),
+                "instruction_version": (SCOPED_INSTRUCTION_VERSION if scoped else
+                                        ENGINEERING_INSTRUCTION_VERSION),
                 "source_override": {
                     "source_kind": "engineering_study",
                     "sample_key": None,
                     "source_identity": f"engineering:{ident.get('study_key')}",
                     "study_key": ident.get("study_key"),
                     "revision": ident.get("revision"),
-                    "withheld": ["study folder and path", "study title", "model values",
+                    "withheld": ["study folder and path", "study title",
+                                 "node coordinates, triangles and full fields" if scoped else
+                                 "model values",
                                  "writer, lease and operation identifiers"],
                     "reconstruction_instructions": (
                         "Each proposal's decisions name the native review (prop-...), approval, "
                         "journal entry and saved revision in the study record "
                         "(study.json); the study record holds no transcript."),
                 },
-                "extra_sections": {"proposals": proposals_out},
+                "extra_sections": {"proposals": proposals_out, **(
+                    {"native_operations": operations_out} if scoped else {})},
                 "extra_limitations": [
                     "Assistant proposals are typed definitions for owner review. The "
                     "assistant cannot apply, approve, save or solve; every saved revision is "
                     "an owner decision recorded in the study.",
+                    *(["Native operations were computed by ThermalFEA for this session. An "
+                       "inspection mesh is temporary and is lost on close or restart; job "
+                       "authorizations and run results are kept in the study record."]
+                      if scoped else []),
                 ],
             }
         # 2C.2A: the safe content entries referenced by the exported request records.
