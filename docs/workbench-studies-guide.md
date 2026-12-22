@@ -51,7 +51,8 @@ Saved revisions, decisions and jobs survive a restart. Unsaved form values, the 
 - **Automatic preview** happens only when all of these hold: the study is a clean, blank r0; the reply is a completed answer with exactly one valid proposal; and you did nothing to the draft since sending. Its place in the edit order is reserved when you press Send, so a later edit of yours always wins, in the browser and on the server. Otherwise the proposal stays beside your work with the reason, **Keep my draft** and **Compare with my draft**.
 - **Review** shows values from the validated candidate, not from the assistant's prose. Changes are compared in SI units, so 0.1 m and 100 mm are the same.
 - **Agent Inspector** separates *Decisions saved with the study* (who previewed, approved, authorized and solved; survives a restart) from the assistant session (original request, arguments, replies; this server session only). Sessions that end are kept in the page until you close or reload it. Download what you need.
-- **Evaluate** reads each run's own case, field and named reactions with the same function as the `read` command, and verifies them again on every visit. A difference is withheld, with the reason, when the center is at another point, an edge's length or heat-flow area differs, or an edge has a fixed temperature in only one case. Insulated edges are conditions, not measured zeros. The drawing beside the table is the saved geometry, not a run's mesh or field.
+- **Evaluate** reads each run's own case, field and named reactions with the same function as the `read` command, and verifies them again on every visit. A difference is withheld, with the reason, when the center is at another point, an edge's length or heat-flow area differs, or an edge has a fixed temperature in only one case. For heat rates through different areas this is a comparison convention of this plate workflow, not a physical limit: total heat can still be compared in a design trade, so both values stay visible. Insulated edges are conditions, not measured zeros. The drawing beside the table is the saved geometry, not a run's mesh or field.
+- **Read again** gives one verdict to the whole study. The comparison, header, stage strip, History and Solve guidance change together, for every recorded run and not only the two selected. A result that *failed verification* was read and rejected. *Not confirmed* means the read itself did not succeed, so nothing is known until you read again. Reading never changes your draft, review, saved revisions or jobs.
 - **Recovery** (*Check save status*, *Reconcile*) stays visible on every stage until it is settled. You cannot leave a study before that.
 
 ## Trace of one plate request
@@ -62,11 +63,11 @@ Saved revisions, decisions and jobs survive a restart. Unsaved form values, the 
 4. `WritableStudyService.adopt` rechecks order (`_fresh`), scope, consent and `_auto_problem`, then `_preview_locked` builds the geometry and a native proposal.
 5. `study_views.reviewHtml` shows it. **Accept and save** → `applySave` → `WritableStudyService.apply` → `_apply_checked` grants the owner approval and commits r1.
 6. `_external_solve` composes the command. `workbench_verify.solve` authorizes and runs the job (`JobQueue` → `study.worker`).
-7. `/api/study/results` → `workbench_compare.results` → `measure` → `workbench_verify.read_one` → `compare` → `compareTable`.
+7. `/api/study/results` → `workbench_compare.results` → `measure` → `workbench_verify.read_one` → `compare` → `compareTable`. The same reply carries `facts` (`_solution_facts`), which `withSolutionFacts` puts into the open study.
 
 ## Tests
 
-`tests/spec02/test_workbench_3a2.py` (ownership, transfer, automatic preview, handoff text, comparison on three real jobs, damaged and incompatible sources) and `test_workbench_3a2.mjs` (stage, draft, preview and display rules).
+`tests/spec02/test_workbench_3a2.py` (ownership, transfer, automatic preview, handoff text, comparison on three real jobs, damaged and incompatible sources, one verdict for every surface) and `test_workbench_3a2.mjs` (stage, draft, preview and display rules).
 
 ## Known limits
 
