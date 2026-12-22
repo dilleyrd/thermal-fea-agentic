@@ -404,3 +404,96 @@ def _damaged_and_partial(path: Path, tmp_path: Path, run: dict[int, str]) -> Non
     assert rows["Q:Right condition"]["comparison"] is None
     assert "only one of the two" in rows["Q:Right condition"]["withheld"]
     assert len(StudyRecord.open(path).data["runs"]) == 3
+
+
+# ------------------------------------------------------------------ R1 one verdict everywhere
+def _damage(f: Path) -> bytes:
+    import h5py
+
+    good = f.read_bytes()
+    with h5py.File(f, "r") as h:
+        info = h["steps/fields/T"].id.get_chunk_info_by_coord((0, 0))
+    raw = bytearray(good)
+    raw[int(info.byte_offset) + int(info.size) // 2] ^= 0xFF
+    f.write_bytes(bytes(raw))
+    return good
+
+
+def test_r1_open_session_reading_carries_one_verdict_for_every_surface(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    svc, view, path = _solved_pair(tmp_path)
+    auth = {"study_handle": view["study"]["handle"], "lease": view["lease"]}
+    ok(call(svc, "preview", {**auth, "definition": plate(k=30), "draft_seq": 7}))
+    ost = svc._open[auth["study_handle"]]
+    draft = (ost.draft_seq, ost.preview["proposal_id"], ost.lease)
+    before = (path / "study.json").read_bytes()
+
+    def read(**kw: Any) -> tuple[dict[str, Any], dict[str, Any], dict[int, dict[str, Any]]]:
+        out = ok(call(svc, "results", {**auth, **kw}))
+        f = out["facts"]
+        runs = {r["revision"]: r for r in f["runs"]}
+        assert {r["run_id"]: r["solution_available"] for r in f["runs"]} == {
+            e["run_id"]: e["eligible"] for e in out["runs"]}
+        return out, f, runs
+
+    out, f0, runs = read()
+    ids = {n: r["run_id"] for n, r in runs.items()}
+    picks = {"baseline": ids[1], "comparison": ids[2]}
+    assert f0["model_state"] == "solved" and f0["saved_revision"] == 2
+    files = {n: path / "runs" / i / "case.tfea.h5" for n, i in ids.items()}
+
+    good = _damage(files[2])  # the CURRENT run, while the study stays open
+    out, f, runs = read(**picks)
+    assert f["model_state"] == "evidence_invalid" and f["reading"] > f0["reading"]
+    assert (runs[2]["binding"], runs[2]["lifecycle"], runs[2]["evidence"]) == (
+        "current", "complete", "invalid")
+    assert runs[1]["solution_available"] and out["baseline"]["eligible"]
+    assert out["comparison"]["run_id"] == ids[2] and not out["comparison"]["eligible"]
+    assert all(r["comparison"] is None and r["delta"] is None for r in out["rows"])
+    assert f["external_solve"]["command"] is None
+    assert "failed verification" in f["external_solve"]["reason"]
+    assert [r["runs"] for r in f["revisions"]] == [[ids[1]], []]
+    # the study view agrees with the reading, and is stamped as newer
+    v = ok(call(svc, "state", auth))
+    assert v["study"]["model_state"] == "evidence_invalid" and v["reading"] > f["reading"]
+
+    files[2].write_bytes(good)
+    assert read(**picks)[1]["model_state"] == "solved"
+    good = _damage(files[1])  # inverse: only the historical run is unusable
+    out, f, runs = read(**picks)
+    assert f["model_state"] == "solved" and not runs[1]["solution_available"]
+    assert not out["baseline"]["eligible"] and out["comparison"]["eligible"]
+    files[1].write_bytes(good)
+
+    # a full readback that fails after the shared check passed withdraws the run everywhere
+    real = wv.read_one
+    monkeypatch.setattr(wv, "read_one", lambda rec, src: {
+        **real(rec, src), **({"verified": False, "error": "injected readback failure"}
+                             if src["run_id"] == ids[2] else {})})
+    out, f, runs = read(**picks)
+    assert f["model_state"] == "evidence_invalid"
+    assert runs[2]["evidence_problems"] == ["injected readback failure"]
+    monkeypatch.setattr(wv, "read_one", real)
+
+    # a file that keeps changing during the reading is refused, never given two verdicts
+    monkeypatch.setattr(wc, "results", lambda p, **kw: {
+        "saved_revision": 2, "baseline": None, "comparison": None,
+        "runs": [{"run_id": i, "eligible": False} for i in ids.values()]})
+    st, bad = call(svc, "results", auth)
+    assert st == 409 and bad["error_code"] == "results_changing" and "facts" not in bad
+    monkeypatch.undo()
+
+    # reading saved nothing and left the owner's draft, review, sequence and lease alone
+    assert (path / "study.json").read_bytes() == before
+    assert (ost.draft_seq, ost.preview["proposal_id"], ost.lease) == draft
+
+    # another valid run of the same revision still solves it
+    shutil.copytree(path / "runs" / ids[2], path / "runs" / "run-same-rev")
+    with ost.study.record.update() as d:
+        d["runs"]["run-same-rev"] = {**d["runs"][ids[2]], "run_id": "run-same-rev"}
+    _damage(files[2])
+    out = ok(call(svc, "results", {**auth, **picks}))
+    assert out["comparison"]["eligible"] is False  # the chosen run is not substituted
+    assert out["facts"]["model_state"] == "solved"
+    assert out["facts"]["external_solve"]["command"] is None
+    ok(call(svc, "close", auth))

@@ -6,7 +6,7 @@
  */
 
 import {
-  EDGE_LABEL, STAGES, fieldText, formatMeasure, listSolutionText, plateSummary, runStatusLabel, studyAccess,
+  EDGE_LABEL, STAGES, fieldText, formatMeasure, listSolutionText, plateSummary, runStatusLabel, shownRuns, studyAccess, unconfirmedCurrent,
 } from "./study_model.js";
 
 export const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
@@ -120,7 +120,7 @@ export function inspectHtml({ model, view, selected, mesh }) {
 }
 
 export function runsTable(view) {
-  const rows = (view.runs || []).map((x) => {
+  const rows = shownRuns(view).map((x) => {
     const l = runStatusLabel(x);
     return `<tr data-testid="sx-run-${esc(x.run_id)}"><td>${x.revision != null ? `r${esc(x.revision)}` : "—"}</td><td>${mono(x.run_id)}</td><td><span class="sx-tag ${l.tone}">${esc(l.text)}</span>${l.problems.length ? `<small class="sx-issue">${esc(l.problems.join("; "))}</small>` : ""}</td></tr>`;
   }).join("");
@@ -131,6 +131,9 @@ export function runsTable(view) {
 export function solveHtml({ view, handoff, unsaved, copied, refreshed }) {
   const x = view ? view.external_solve : handoff?.external_solve;
   if (!x) return '<div class="sx-card"><h3>No study open</h3><p>Open a study to see its saved revision and jobs.</p></div>';
+  if (unconfirmedCurrent(view)) return `<div class="sx-card" data-testid="sx-solve-card"><h3>Solution status not confirmed</h3>
+      <p>r${esc(x.revision)} has a recorded job, but its stored results could not be read just now. Read again in Evaluate before deciding whether a solve is needed.</p></div>
+    <div class="sx-card"><div class="sx-caps">Known jobs</div>${runsTable(view)}</div>`;
   const def = view ? view.saved?.definition : handoff.definition;
   const title = view ? view.study.title : handoff.title;
   const cmd = x.command ? `<div class="sx-caps">Command</div>
@@ -153,7 +156,7 @@ const pt = (p) => (p ? `(${p.map((v) => +(v * 1000).toPrecision(6)).join(", ")})
 /** Run selectors, attribution, exclusions and the trace of each stored value. */
 export function evaluateHtml({ results, busy, error, picks }) {
   if (busy && !results) return '<div class="sx-card" role="status">Reading stored results…</div>';
-  if (error) return `<div class="sx-card" data-testid="sx-eval-error"><h3>Stored results could not be read</h3><p>${esc(error)}</p>${btn("refresh-results", "Try again")}</div>`;
+  if (error) return `<div class="sx-card" data-testid="sx-eval-error"><h3>Stored results could not be read</h3><p>${esc(error)}</p><p>The solution status of this study is not confirmed until a read succeeds. Nothing was changed.</p>${btn("refresh-results", "Read again")}</div>`;
   if (!results) return '<div class="sx-card"><h3>No study open</h3></div>';
   const ok = results.runs.filter((r) => r.eligible);
   const out = results.runs.filter((r) => !r.eligible);
@@ -173,7 +176,8 @@ export function evaluateHtml({ results, busy, error, picks }) {
     <div class="sx-card"><div class="sx-caps">Where each value comes from</div>${trace}</div>${excluded}`;
 }
 
-export function compareTable({ results, busy, selected }) {
+export function compareTable({ results, busy, error, selected }) {
+  if (error) return '<p class="sub sx-pad">No measurements are shown until a read succeeds.</p>';
   if (!results || !results.rows.length) return busy ? "" : '<p class="sub sx-pad">Choose a verified run to read its measurements.</p>';
   const head = (r) => (r?.eligible ? `r${esc(r.revision)} <small>${r.current ? "current" : "historical"}</small>` : "—");
   const body = [["measured", "Stored measurements"], ["check", "Energy check"], ["input", "Inputs"], ["mesh", "Actual mesh"]].map(([g, title]) => {

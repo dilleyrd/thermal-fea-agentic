@@ -5,7 +5,7 @@ import { test } from "node:test";
 
 import {
   autoPreviewDecision, blankDefinition, cleanBlank, createApplyTracker, createDraftTracker, definitionForServer, draftStatus,
-  formatMeasure, hasUnsaved, listSolutionText, plateSummary, proposalDifferences, solutionStatus, stageInfo, studyAccess,
+  formatMeasure, createReplyGuard, hasUnsaved, keepNewerReading, listSolutionText, plateSummary, proposalDifferences, revisionStatus, solutionStatus, stageInfo, studyAccess, withSolutionFacts,
 } from "../../web/workbench/study_model.js";
 import { compareTable, evaluateHtml, reviewHtml, solveHtml, sourceText, studiesHtml, timelineHtml } from "../../web/workbench/study_views.js";
 
@@ -131,4 +131,60 @@ test("the durable timeline separates application, owner and solver", () => {
     { event: "approved", actor: "owner", source: "channel workbench", revision: 1 }, { event: "run_authorized", actor: "owner", source: "channel cli", revision: 1 }, { event: "job_complete", actor: "local solver", source: "native worker" }]);
   assert.match(html, /Plate previewed<\/b> · application \(automatic\)/);
   assert.match(html, /Solve authorized<\/b> · r1 · owner <small>channel cli/);
+});
+
+// ---------------------------------------------------------------- R1: one verdict everywhere
+const RUN = (id, revision, ok, x = {}) => ({ run_id: id, revision, binding: revision === 2 ? "current" : "historical", lifecycle: "complete", evidence: ok ? "verified" : "invalid", evidence_problems: ok ? [] : ["damaged"], solution_available: ok, solves_current: ok && revision === 2, ...x });
+const openR2 = () => ({ ...view(2, { study: { model_state: "solved", handle: "h" }, runs: [RUN("a", 1, true), RUN("b", 2, true)], revisions: [{ revision: 1 }, { revision: 2 }] }), reading: 5, external_solve: { revision: 2, eligible: false, reason: "r2 already has verified results." }, preview: { proposal_id: "p" }, assistant_scope: { active: true } });
+const facts = (reading, runs, model_state, rev = 2) => ({ reading, saved_revision: rev, runs, revisions: [{ revision: 1 }, { revision: 2 }], model_state, external_solve: { revision: 2, eligible: false, reason: model_state === "solved" ? "r2 already has verified results." : "r2 has a recorded run whose stored results failed verification." } });
+const answers = (v) => [solutionStatus(v).text, stageInfo({ view: v }).solve.note, stageInfo({ view: v }).evaluate.note, revisionStatus(v, { revision: 2 }), revisionStatus(v, { revision: 1 }), /<h3>([^<]*)/.exec(solveHtml({ view: v }))[1]];
+
+test("R1: one accepted reading updates header, stages, History and Solve together, and back", () => {
+  const v0 = openR2();
+  assert.deepEqual(answers(v0), ["r2 solved", "r2 solved", "2 verified runs", "current · verified results", "historical · verified results", "r2 is solved"]);
+  const bad = withSolutionFacts(v0, facts(6, [RUN("a", 1, true), RUN("b", 2, false)], "evidence_invalid"));
+  assert.equal(bad.problem, null);
+  assert.deepEqual(answers(bad.view), ["r2 results failed verification", "Results failed", "1 verified run", "current · unusable results", "historical · verified results", "No solve available"]);
+  assert.equal(bad.view.preview, v0.preview); // editor state is not replaced
+  assert.equal(bad.view.assistant_scope, v0.assistant_scope);
+  assert.equal(bad.view.draft, v0.draft);
+  const back = withSolutionFacts(bad.view, facts(7, v0.runs, "solved"));
+  assert.deepEqual(answers(back.view), answers(v0));
+});
+
+test("R1: an unusable historical run leaves the current solution; another valid current run still counts", () => {
+  const inverse = withSolutionFacts(openR2(), facts(6, [RUN("a", 1, false), RUN("b", 2, true)], "solved")).view;
+  assert.deepEqual(answers(inverse).slice(0, 5), ["r2 solved", "r2 solved", "1 verified run", "current · verified results", "historical · unusable results"]);
+  const twin = withSolutionFacts(openR2(), facts(6, [RUN("b", 2, false), RUN("c", 2, true)], "solved")).view;
+  assert.equal(solutionStatus(twin).text, "r2 solved");
+  assert.equal(revisionStatus(twin, { revision: 2 }), "current · verified results");
+});
+
+test("R1: a failed read is not confirmed, never solved and never a rejection", () => {
+  const v = { ...openR2(), unconfirmed: true };
+  assert.deepEqual(answers(v), ["r2 status not confirmed", "Status not confirmed", "Read again", "current · not confirmed", "historical · not confirmed", "Solution status not confirmed"]);
+  assert.match(solveHtml({ view: v }), /verification pending/);
+  assert.doesNotMatch(solveHtml({ view: v }), /solves this revision|failed verification/);
+  const unsolved = { ...view(3, { runs: [RUN("a", 1, true)] }), unconfirmed: true };
+  assert.equal(solutionStatus(unsolved).text, "r3 unsolved"); // no recorded run: nothing to confirm
+  assert.equal(withSolutionFacts(v, facts(6, v.runs, "solved")).view.unconfirmed, false);
+});
+
+test("R1: older readings, other revisions and superseded requests never win", () => {
+  const newer = withSolutionFacts(openR2(), facts(9, [RUN("a", 1, true), RUN("b", 2, false)], "evidence_invalid")).view;
+  const old = withSolutionFacts(newer, facts(8, openR2().runs, "solved"));
+  assert.equal(old.problem, "older");
+  assert.equal(old.view, newer);
+  assert.equal(withSolutionFacts(newer, facts(10, [], "solved", 3)).problem, "revision");
+  assert.equal(withSolutionFacts(newer, undefined).problem, "revision");
+  // a delayed view reply (for example a review) keeps the newer verdict but its own review
+  const late = { ...openR2(), reading: 7, preview: { proposal_id: "q" } };
+  const kept = keepNewerReading(newer, late);
+  assert.equal(solutionStatus(kept).text, "r2 results failed verification");
+  assert.equal(kept.preview.proposal_id, "q");
+  assert.equal(keepNewerReading(newer, { ...late, study: { ...late.study, saved_revision: 3 } }).reading, 7);
+  const g = createReplyGuard();
+  const t1 = g.next("h|r2"), t2 = g.next("h|r2");
+  assert.equal(g.newest(t1), false);
+  assert.equal(g.newest(t2) && !g.current(t2, "h|r3"), true); // crossed a save: read again
 });

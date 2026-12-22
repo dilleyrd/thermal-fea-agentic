@@ -34,10 +34,14 @@ import {
   cleanBlank,
   draftStatus,
   hasUnsaved,
+  keepNewerReading,
   plateSummary,
   proposalDifferences,
+  revisionStatus,
   solutionStatus,
   stageInfo,
+  unconfirmedCurrent,
+  withSolutionFacts,
 } from "./study_model.js";
 import {
   btn, compareTable, esc, evaluateHtml, icon, inspectHtml, kv, mono, reviewHtml, runsTable, solveHtml, stageNav, studiesHtml,
@@ -170,7 +174,9 @@ function takeStash() {
 function applyView(data, { keepForm = false } = {}) {
   if (data.lease) { S.lease = data.lease; S.leaseLost = false; }
   if (S.view?.study?.study_key !== data.study?.study_key) { S.selected = null; S.evaluate.results = null; S.evaluate.picks = { baseline: "", comparison: "" }; S.lastApply = null; S.lastIssues = []; }
-  S.view = data;
+  S.view = keepNewerReading(S.view, data);
+  const reread = !!S.evaluate.results && S.stage === "evaluate"; // shown numbers follow the study
+  S.evaluate.results = null;
   S.handoff = null;
   if (S.selected?.startsWith("edge:") && !shownModel()) S.selected = null; // no geometry: no stale selection
   if (!keepForm) {
@@ -184,7 +190,8 @@ function applyView(data, { keepForm = false } = {}) {
     u.searchParams.set("study", S.view.study.study_key);
     window.history.replaceState(null, "", u);
   }
-  render();
+  if (reread) loadResults();
+  else render();
 }
 
 function banner(html, kind = "info") {
@@ -345,18 +352,30 @@ async function loadResults(picks = null) {
   const E = S.evaluate;
   if (!S.view) return;
   if (picks) E.picks = picks;
-  const t = reads.next(ctxKey());
+  const readKey = () => `${ctxKey()}|r${S.view?.study?.saved_revision}`; // a reading belongs to one revision
+  const t = reads.next(readKey());
   E.busy = true;
   E.error = null;
   if (E.results) E.results = { ...E.results, rows: [], attribution: null }; // never show unverified numbers
   render();
   const explicit = E.picks.baseline || E.picks.comparison;
   const res = await api("/api/study/results", { study_handle: S.view.study.handle, ...(explicit ? { baseline: E.picks.baseline || null, comparison: E.picks.comparison || null } : {}) });
-  if (!reads.current(t, ctxKey())) return;
+  if (!reads.newest(t)) return; // a newer reading was requested; it will settle the panel
+  const again = () => { E.busy = false; E.results = null; if (S.view && S.stage === "evaluate") loadResults(); else render(); };
+  if (!reads.current(t, readKey())) return again(); // the study, lease or revision changed meanwhile
+  const put = res.ok ? withSolutionFacts(S.view, res.data.facts) : null;
+  if (put?.problem === "older") return again();
   E.busy = false;
-  E.results = res.ok ? res.data : null;
-  E.error = res.ok ? null : res.data.error || "The request failed.";
-  if (res.ok && !explicit) E.picks = { baseline: res.data.baseline?.run_id || "", comparison: res.data.comparison?.run_id || "" };
+  if (put && !put.problem) {
+    S.view = put.view; // R1: header, stages, History and Solve take the same verdict as the comparison
+    E.results = res.data;
+    if (!explicit) E.picks = { baseline: res.data.baseline?.run_id || "", comparison: res.data.comparison?.run_id || "" };
+  } else { // no verdict was obtained: that is neither "solved" nor "failed verification"
+    S.view = { ...S.view, unconfirmed: true };
+    E.results = null;
+    E.error = put ? "The saved revision on the server differs from the one shown here. Settle the pending save, then read again."
+      : res.status === 0 ? "The server did not answer." : res.data.error || "The request failed.";
+  }
   render();
 }
 
@@ -747,7 +766,7 @@ function renderPanels() {
   const v = S.view;
   const none = '<div class="sx-card"><h3>No study open</h3><p>Open or create a study from Studies.</p></div>';
   const actual = (() => { // an identified, verified run of exactly what is drawn
-    const r = v && !v.preview && !S.dirty ? (v.runs || []).find((x) => x.solves_current && x.mesh) : null;
+    const r = v && !v.preview && !S.dirty && !v.unconfirmed ? (v.runs || []).find((x) => x.solves_current && x.mesh) : null;
     return r ? { run_id: r.run_id, revision: r.revision, ...r.mesh } : null;
   })();
   keepOpen("sx-inspect", () => show("sx-inspect", S.stage === "inspect", v ? inspectHtml({ model: shownModel(), view: v, selected: S.selected, mesh: actual }) : none));
@@ -812,7 +831,7 @@ function renderActions() {
   else if (S.stage === "review" && v.preview) {
     html = `${btn("discard", "Discard", { id: "sx-discard", attrs: off(locked() || S.applying || S.leaseLost) })}${btn("stage-edit", "Edit", { id: "sx-edit" })}${btn("apply", S.applying ? "Saving…" : "Accept and save", { cls: "p", id: "sx-apply", attrs: off(currentBlockers().length || S.leaseLost) })}`;
   } else if (S.stage === "review") html = `${btn("stage-edit", "Go to Define")}${v.study.saved_revision && !unsaved() ? btn("stage-solve", "Go to Solve", { cls: "p" }) : ""}`;
-  else if (S.stage === "solve" && v) html = v.external_solve?.eligible ? btn("close-solve", "Close for external solve", { cls: "p", id: "sx-close-solve", attrs: off(unsaved() || applies.uncertain || S.leaseLost) }) : v.study.model_state === "solved" ? btn("stage-evaluate", "Go to Evaluate", { cls: "p" }) : btn("stage-define", "Go to Define");
+  else if (S.stage === "solve" && v) html = unconfirmedCurrent(v) ? btn("stage-evaluate", "Go to Evaluate", { cls: "p" }) : v.external_solve?.eligible ? btn("close-solve", "Close for external solve", { cls: "p", id: "sx-close-solve", attrs: off(unsaved() || applies.uncertain || S.leaseLost) }) : v.study.model_state === "solved" ? btn("stage-evaluate", "Go to Evaluate", { cls: "p" }) : btn("stage-define", "Go to Define");
   else if (S.stage === "solve") html = `${btn("refresh-handoff", "Refresh", { id: "sx-refresh" })}${btn("open-after", `Open ${esc(S.handoff.title)}`, { cls: "p sx-elide", id: "sx-open-after" })}`;
   else if (S.stage === "evaluate") html = btn("stage-define", "Prepare a new revision");
   $("sx-actions").dataset.kind = "buttons";
@@ -847,14 +866,6 @@ function shownModel() {
   return null;
 }
 
-const revStatus = (r) => { // one revision's line in the Explorer: solution kept separate from history
-  const v = S.view;
-  const cur = r.revision === v.study.saved_revision;
-  const runs = (v.runs || []).filter((x) => x.revision === r.revision);
-  const sol = runs.some((x) => x.solution_available) ? "verified results" : runs.length ? "unusable results" : "unsolved";
-  return `${cur ? "current" : "historical"} · ${sol}`;
-};
-
 function renderTree() {
   const v = S.view;
   const el = $("sx-tree");
@@ -865,7 +876,7 @@ function renderTree() {
   const group = (id, label, html) => { const shut = !!S.collapsed[id]; return `<div class="sx-group"><button type="button" data-sx-group="${id}" aria-expanded="${!shut}" data-testid="sx-group-${id}">${icon(shut ? "right" : "down")}${esc(label)}</button>${shut ? "" : html}</div>`; };
   const edges = def ? EDGES.map((e) => { const ed = (def.edges || []).find((x) => x.edge === e); return item(`edge:${e}`, ed?.kind === "adiabatic" ? "ins" : "therm", `${EDGE_LABEL[e]} edge`, edgeConditionText(ed), `sx-node-edge-${e}`); }).join("") : "";
   const what = m?.kind === "proposed" ? S.stale || S.dirty ? "Previous plate, out of date" : "Unsaved plate" : m ? `Saved r${v.study.saved_revision}` : "Nothing built yet";
-  const history = [...v.revisions].reverse().map((r) => item(`rev:${r.revision}`, r.revision === v.study.saved_revision ? "eye" : "hist", `r${r.revision}`, revStatus(r), `sx-node-rev-${r.revision}`)).join("");
+  const history = [...v.revisions].reverse().map((r) => item(`rev:${r.revision}`, r.revision === v.study.saved_revision ? "eye" : "hist", `r${r.revision}`, revisionStatus(v, r), `sx-node-rev-${r.revision}`)).join("");
   el.innerHTML = `<p class="sx-tree-what" data-testid="sx-tree-what">${esc(what)}</p>${m ? group("model", "Geometry and material", item("part", "box", "Plate", `${formatQty(def.width)} × ${formatQty(def.height)}`) + item("material", "layers", def.material?.name || "Material", `k ${formatQty(def.material?.k)}`, "sx-node-material")) + group("bc", "Boundary conditions", edges) + group("mesh", "Mesh settings", item("mesh", "mesh", "Target size", formatQty(def.mesh_size))) : ""}${history ? group("history", "History", history) : ""}`;
 }
 
@@ -894,7 +905,7 @@ function renderProps() {
     const r = v.revisions.find((x) => `rev:${x.revision}` === sel);
     if (r) {
       const runs = (v.runs || []).filter((x) => x.revision === r.revision);
-      html = `<h4>Revision r${esc(r.revision)}</h4>${kv("Status", esc(revStatus(r)))}${kv("Saved", esc(whenText(r.time)))}${kv("Journal entry", esc(r.journal_seq))}${runs.map((x) => kv("Job", mono(x.run_id))).join("")}${r.revision !== v.study.saved_revision ? `<small class="sub">The drawing still shows ${m?.kind === "proposed" ? "your unsaved plate" : `saved r${esc(v.study.saved_revision)}`}.</small>` : ""}`;
+      html = `<h4>Revision r${esc(r.revision)}</h4>${kv("Status", esc(revisionStatus(v, r)))}${kv("Saved", esc(whenText(r.time)))}${kv("Journal entry", esc(r.journal_seq))}${runs.map((x) => kv("Job", mono(x.run_id))).join("")}${r.revision !== v.study.saved_revision ? `<small class="sub">The drawing still shows ${m?.kind === "proposed" ? "your unsaved plate" : `saved r${esc(v.study.saved_revision)}`}.</small>` : ""}`;
     }
   }
   el.innerHTML = html || '<p class="sub">Select an item in the Explorer or an edge in the drawing.</p>';

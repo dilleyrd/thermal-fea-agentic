@@ -138,6 +138,8 @@ export function createReplyGuard() {
     current(ticket, context) {
       return ticket.gen === gen && ticket.context === context;
     },
+    /** Whether this is the latest request, whatever happened to its context meanwhile. */
+    newest(ticket) { return ticket.gen === gen; },
   };
 }
 
@@ -330,6 +332,42 @@ export function hasUnsaved({ view, dirty, busy }) {
   return !!view && (!!dirty || !!busy || !!view.preview || (view.draft?.source !== "saved" && view.draft?.definition != null));
 }
 
+/** The parts of a study view that say which runs and revisions are solved (one reading). */
+const factsOf = (v) => ({ reading: v.reading, runs: v.runs, revisions: v.revisions, external_solve: v.external_solve, model_state: v.study.model_state });
+
+/**
+ * R1: put one accepted stored-results reading into the open study. Only solution facts
+ * change; the draft, review, sequence, scope, lease and selection are kept. ``problem``:
+ * ``older`` (a newer reading is already shown) or ``revision`` (another saved revision).
+ */
+export function withSolutionFacts(view, facts) {
+  if (!facts || facts.saved_revision !== view.study.saved_revision) return { view, problem: "revision" };
+  if (facts.reading < (view.reading || 0)) return { view, problem: "older" };
+  const { reading, runs, revisions, external_solve, model_state } = facts;
+  return { view: { ...view, reading, runs, revisions, external_solve, unconfirmed: false, study: { ...view.study, model_state } }, problem: null };
+}
+
+/** A view reply that carries an older reading of the same study and revision keeps the newer one. */
+export function keepNewerReading(prev, next) {
+  if (!prev || prev.study?.handle !== next.study?.handle || prev.study?.saved_revision !== next.study?.saved_revision || !(prev.reading > next.reading)) return next;
+  const { model_state, ...rest } = factsOf(prev);
+  return { ...next, ...rest, unconfirmed: prev.unconfirmed, study: { ...next.study, model_state } };
+}
+
+const complete = (r) => (r.lifecycle || r.state) === "complete";
+/** The current revision has a recorded result whose status could not be read just now. */
+export const unconfirmedCurrent = (view) => !!view?.unconfirmed && (view.runs || []).some((r) => r.binding === "current" && complete(r));
+/** Runs as shown: after a failed read, recorded results await verification again. */
+export const shownRuns = (view) => (view?.runs || []).map((r) => (view.unconfirmed && complete(r) && r.evidence === "verified" ? { ...r, evidence: "pending" } : r));
+
+/** One revision's line in the Explorer: revision binding kept separate from its results. */
+export function revisionStatus(view, r) {
+  const runs = (view.runs || []).filter((x) => x.revision === r.revision);
+  const sol = view.unconfirmed && runs.some(complete) ? "not confirmed" : runs.some((x) => x.solution_available) ? "verified results"
+    : runs.length ? "unusable results" : "unsolved";
+  return `${r.revision === view.study.saved_revision ? "current" : "historical"} · ${sol}`;
+}
+
 /** Draft status, independent of the saved revision and of any solution. */
 export function draftStatus({ view, dirty, busy, uncertain }) {
   if (!view) return { text: "", tone: "none" };
@@ -345,6 +383,7 @@ export function draftStatus({ view, dirty, busy, uncertain }) {
 export function solutionStatus(view) {
   const s = view?.study?.model_state;
   if (!view || s === "blank") return { text: "No solution", tone: "none" };
+  if (unconfirmedCurrent(view)) return { text: `r${view.study.saved_revision} status not confirmed`, tone: "warn" };
   if (s === "solved") return { text: `r${view.study.saved_revision} solved`, tone: "ok" };
   if (s === "evidence_invalid") return { text: `r${view.study.saved_revision} results failed verification`, tone: "bad" };
   return { text: `r${view.study.saved_revision} unsolved`, tone: "warn" };
@@ -366,9 +405,9 @@ export function stageInfo({ view, dirty, busy, uncertain, handoff }) {
     review: uncertain ? { note: "Check save status", attention: true, ready: true }
       : dirty || busy ? { note: "Updating", ready: true }
         : pv ? { note: pv.blocking ? "Needs attention" : "Your decision", attention: true, ready: true } : { note: "Nothing to review" },
-    solve: !rev ? { note: "Save a revision first" } : st === "solved" ? { note: `r${rev} solved`, ready: true }
+    solve: !rev ? { note: "Save a revision first" } : unconfirmedCurrent(view) ? { note: "Status not confirmed", attention: true, ready: true } : st === "solved" ? { note: `r${rev} solved`, ready: true }
       : st === "evidence_invalid" ? { note: "Results failed", attention: true, ready: true } : { note: `r${rev} unsolved`, attention: true, ready: true },
-    evaluate: n ? { note: n === 1 ? "1 verified run" : `${n} verified runs`, ready: true } : { note: "No verified run" },
+    evaluate: view.unconfirmed ? { note: "Read again", attention: true, ready: true } : n ? { note: n === 1 ? "1 verified run" : `${n} verified runs`, ready: true } : { note: "No verified run" },
   };
 }
 

@@ -196,6 +196,10 @@ def results(path: Path, baseline: str | None = None, comparison: str | None = No
         baseline = eligible[-2]["run_id"] if len(eligible) > 1 else None
     a = measure(record, baseline) if baseline else None
     b = measure(record, comparison) if comparison else None
+    # a full readback that failed also withdraws the run from the list (R1: one verdict)
+    failed = {x["run_id"]: x["reasons"] for x in (a, b) if x and not x["eligible"]}
+    entries = [{**e, "eligible": False, "reasons": failed[e["run_id"]]}
+               if e["eligible"] and e["run_id"] in failed else e for e in entries]
     return {"study_key": record.data.get("study_id"),
             "saved_revision": run_identity.current_revision(record.data),
             "jobs": len(entries), "runs": entries, "baseline": a, "comparison": b,

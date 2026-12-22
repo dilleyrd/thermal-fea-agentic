@@ -124,6 +124,8 @@ class OpenStudy:
     preview: dict[str, Any] | None = None
     reopen_check: dict[str, Any] | None = None
     needs_reconcile: dict[str, Any] | None = None
+    #: 3A.2 R1: stamps each evidence reading sent to the browser, so an older one never wins
+    reading: int = 0
     notices: list[dict[str, Any]] = field(default_factory=list)
 
 
@@ -636,7 +638,12 @@ class WritableStudyService:
         """Stored measurements of up to two runs of this open study (3A.2 Evaluate).
 
         Runs are named by their identifiers and resolved inside this study only. Read-only:
-        a fresh native readback, no lock, no job and no write.
+        a fresh native readback, no job and no write.
+
+        R1: ``facts`` carries the study's own status for the same reading (every run, the
+        current solution, revisions and Solve guidance), so the browser can update all its
+        surfaces together. If a stored file changes while it is being read, the reading is
+        repeated; it is refused rather than returned with two different verdicts.
         """
         from . import workbench_compare
 
@@ -648,7 +655,22 @@ class WritableStudyService:
                     r"^[A-Za-z0-9_\-]{1,64}$", v)):
                 raise StudyRouteError(400, "invalid_run", "Choose a run from this study's list.")
             picks[side] = v or None
-        return 200, workbench_compare.results(ost.path, **picks)
+        for _attempt in range(3):
+            out = workbench_compare.results(ost.path, **picks)
+            verdict = {e["run_id"]: e["eligible"] for e in out["runs"]}
+            withdrawn = {x["run_id"]: x["reasons"] for x in (out["baseline"], out["comparison"])
+                         if x and not x["eligible"]}
+            with ost.lock:
+                if self._open.get(ost.handle) is not ost:
+                    raise StudyRouteError(404, "study_not_open",
+                                          "This study is not open. Reopen it from the study list.")
+                facts = self._solution_facts(ost, self._runs(ost, withdrawn))
+            if facts["saved_revision"] == out["saved_revision"] and verdict == {
+                    r["run_id"]: r["solution_available"] for r in facts["runs"]}:
+                return 200, {**out, "facts": facts}
+        raise StudyRouteError(409, "results_changing",
+                              "The stored results changed while they were being read. "
+                              "Read again.")
 
     def _release(self, ost: OpenStudy) -> None:
         with self._lock:
@@ -680,12 +702,21 @@ class WritableStudyService:
         ost.assistant = None
         ost.preview = None
 
-    def _runs(self, ost: OpenStudy) -> list[dict[str, Any]]:
-        """Runs with their revision binding and lifecycle (shared rule, 3A.1 R3)."""
+    def _runs(self, ost: OpenStudy, withdrawn: dict[str, list[str]] | None = None
+              ) -> list[dict[str, Any]]:
+        """Runs with their revision binding and lifecycle (shared rule, 3A.1 R3).
+
+        ``withdrawn`` names runs whose full readback just failed although the shared evidence
+        check passed; they keep binding and lifecycle but are not usable.
+        """
         rec = ost.study.record
         out = []
         for run in rec.data["runs"].values():
             cls = run_identity.classify_run(rec.data, run, record=rec)
+            if withdrawn and cls["solution_available"] and run["run_id"] in withdrawn:
+                cls = {**cls, "evidence": run_identity.INVALID, "solves_current": False,
+                       "solution_available": False,
+                       "evidence_problems": withdrawn[run["run_id"]]}
             out.append({
                 "run_id": run["run_id"], "revision": cls["revision"],
                 "label": run.get("label"), "state": run.get("state"),
@@ -699,15 +730,50 @@ class WritableStudyService:
             })
         return out
 
+    @staticmethod
+    def _failed_current(runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """3A.1 C4: current runs recorded complete whose evidence failed (never solved)."""
+        return [r for r in runs if r["binding"] == run_identity.CURRENT
+                and r["lifecycle"] == "complete"
+                and r["evidence"] in (run_identity.INVALID, run_identity.UNAVAILABLE)]
+
+    def _solution_facts(self, ost: OpenStudy, runs: list[dict[str, Any]]) -> dict[str, Any]:
+        """Everything that answers "is this revision solved?", from one set of verdicts (R1).
+
+        Shared by the study view and the results reading. Call under the study's lock.
+        """
+        rec = ost.study.record.data
+        rev = ost.study.session.revision()
+        revisions = []
+        for r in rec["revisions"]:
+            if r.get("variant") is not None:
+                continue
+            seq = next((j["seq"] for j in rec["journal"]
+                        if j.get("proposal_id") == r.get("proposal_id")), None)
+            revisions.append({"revision": r["revision"], "model_hash": r["model_hash"],
+                              "proposal_id": r.get("proposal_id"), "journal_seq": seq,
+                              "time": r.get("time"),
+                              "runs": [x["run_id"] for x in runs if x["revision"] == r["revision"]
+                                       and x["solution_available"]]})
+        ost.reading += 1
+        return {
+            "reading": ost.reading, "saved_revision": rev,
+            "model_state": ("blank" if rev == 0 else
+                            "solved" if any(r["solves_current"] for r in runs) else
+                            "evidence_invalid" if self._failed_current(runs) else
+                            "analyst_confirmed" if rec.get("status") == "confirmed" else
+                            "saved_draft"),
+            "runs": runs, "revisions": revisions,
+            "external_solve": self._external_solve(ost, runs),
+        }
+
     def _view(self, ost: OpenStudy) -> dict[str, Any]:
         rec = ost.study.record.data
         model, rev, saved = self._saved(ost)
         runs = self._runs(ost)
-        solved_current = any(r["solves_current"] for r in runs)
-        # 3A.1 C4: a current run recorded complete whose evidence failed is shown, never solved
-        failed_current = [r for r in runs if r["binding"] == run_identity.CURRENT
-                          and r["lifecycle"] == "complete"
-                          and r["evidence"] in (run_identity.INVALID, run_identity.UNAVAILABLE)]
+        facts = self._solution_facts(ost, runs)
+        solved_current = facts["model_state"] == "solved"
+        failed_current = self._failed_current(runs)
         definition = ost.draft.get("definition")
         origins = compute_origins(definition or {}, saved=saved, saved_revision=rev,
                                   assistant=ost.assistant)
@@ -732,17 +798,6 @@ class WritableStudyService:
                     "as a solution and nothing was repaired." if failed_current else
                     f"Saved r{rev}, unsolved. Go to Solve for the external step, or edit to "
                     "prepare a new revision.")
-        revisions = []
-        for r in rec["revisions"]:
-            if r.get("variant") is not None:
-                continue
-            seq = next((j["seq"] for j in rec["journal"]
-                        if j.get("proposal_id") == r.get("proposal_id")), None)
-            revisions.append({"revision": r["revision"], "model_hash": r["model_hash"],
-                              "proposal_id": r.get("proposal_id"), "journal_seq": seq,
-                              "time": r.get("time"),
-                              "runs": [x["run_id"] for x in runs if x["revision"] == r["revision"]
-                                       and x["solution_available"]]})
         saved_snapshot = None
         if ost.reopen_check and ost.reopen_check.get("revision") == rev:
             saved_snapshot = ost.reopen_check.get("snapshot")
@@ -750,10 +805,7 @@ class WritableStudyService:
             "study": {
                 "handle": ost.handle, "study_key": ost.study_id, "title": rec.get("title"),
                 "origin": ORIGIN, "saved_revision": rev, "status": rec.get("status"),
-                "model_state": ("blank" if rev == 0 else "solved" if solved_current else
-                                "evidence_invalid" if failed_current else
-                                "analyst_confirmed" if rec.get("status") == "confirmed" else
-                                "saved_draft"),
+                "model_state": facts["model_state"],
                 "baseline_hash": rec["baseline"]["model_hash"],
                 "physical": rec["baseline"].get("physical"),
                 "journal_count": len(rec["journal"]), "writer": "held by this editor",
@@ -768,14 +820,14 @@ class WritableStudyService:
                       "snapshot": saved_snapshot,
                       "check": ({k: v for k, v in ost.reopen_check.items() if k != "snapshot"}
                                 if ost.reopen_check else None)},
-            "revisions": revisions, "runs": runs,
+            "reading": facts["reading"], "revisions": facts["revisions"], "runs": runs,
             "draft": {"definition": copy.deepcopy(definition), "source": ost.draft.get("source"),
                       "origins": origins, "issues": draft_issues,
                       "assistant": ({k: ost.assistant[k] for k in (
                           "proposal_id", "conversation_id", "request_id")}
                           if ost.assistant else None)},
             "preview": copy.deepcopy(ost.preview),
-            "external_solve": self._external_solve(ost, runs),
+            "external_solve": facts["external_solve"],
             "timeline": self._timeline(rec),
             "pending_action": pending, "next_step": step,
             "notices": copy.deepcopy(ost.notices[-5:]),
