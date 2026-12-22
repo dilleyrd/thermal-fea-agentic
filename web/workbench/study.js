@@ -510,7 +510,7 @@ async function loadHeat() {
 }
 
 // ------------------------------------------------------------------ inspection mesh (3B)
-const cleanSaved = () => !!S.view && !S.leaseLost && !S.view.preview && !S.dirty && !S.previewBusy && S.view.study.saved_revision > 0;
+const cleanSaved = () => !!S.view && !S.leaseLost && !applies.uncertain && !S.view.study.needs_reconcile && !S.view.preview && !S.dirty && !S.previewBusy && S.view.study.saved_revision > 0;
 
 async function generateMesh() {
   if (!cleanSaved() || S.mesh.busy) return;
@@ -895,7 +895,7 @@ async function allowSession() {
   const chat = S.chat;
   chat.grants = { mesh: want.mesh, prepare: want.prepare, results: runs };
   chat.busy = true;
-  renderTask();
+  render();
   const ok = await ensureConversation(chat);
   chat.busy = false;
   if (S.chat !== chat) return;
@@ -909,7 +909,7 @@ async function endPermission(reason = "you ended its permission") {
   const chat = S.chat;
   if (!chat.conv || chat.expired) return;
   chat.expired = { reason };
-  renderTask();
+  render();
   await api("/api/live/revoke", { conversation_id: chat.conv });
   if (S.inspector.open) loadInspector();
 }
@@ -1102,7 +1102,7 @@ function renderPanels() {
   show("sx-assistant", !main);
   const v = S.view;
   const none = '<div class="sx-card"><h3>No study open</h3><p>Open or create a study from Studies.</p></div>';
-  keepOpen("sx-inspect", () => show("sx-inspect", S.stage === "inspect" && main, v ? inspectHtml({ model: shownModel(), view: v, selected: S.selected, mesh: { busy: S.mesh.busy, error: S.mesh.error, dirty: S.dirty || S.previewBusy, arrays: !!S.mesh.data } }) : none));
+  keepOpen("sx-inspect", () => show("sx-inspect", S.stage === "inspect" && main, v ? inspectHtml({ model: shownModel(), view: v, selected: S.selected, mesh: { busy: S.mesh.busy, error: S.mesh.error, dirty: S.dirty || S.previewBusy, arrays: !!S.mesh.data, hold: S.leaseLost ? "Editing moved to another tab, so no mesh can be generated here." : applies.uncertain ? "The outcome of your save is unknown. Check it before generating a mesh." : v?.study.needs_reconcile ? "The last save is not confirmed on disk. Reconcile it before generating a mesh." : "" } }) : none));
   keepOpen("sx-review", () => show("sx-review", S.stage === "review", v ? reviewHtml({ view: v, updating: S.dirty || S.stale || S.previewBusy, blockers: currentBlockers(), issues: S.lastIssues || [], lastApply: S.lastApply }) : none));
   keepOpen("sx-solve", () => show("sx-solve", S.stage === "solve" && (main || !v), solveHtml({ view: v, handoff: S.handoff, unsaved: unsaved() || applies.uncertain, copied: S.copied, refreshed: S.refreshed, run: S.run })));
   const E = S.evaluate;
@@ -1198,7 +1198,7 @@ function renderComposer() {
   }
   const ticked = S.want.mesh || S.want.prepare || S.want.runs.length > 0; // decide first
   const stop = S.chat.busy || !S.view || !!S.chat.expired || S.leaseLost || ticked;
-  $("sx-ask").placeholder = S.chat.grants || S.stage !== "define" ? "Ask about this plate's mesh, run or results. Allow what it may use above." : "Describe the plate: size, depth, conductivity, edge conditions and mesh target.";
+  $("sx-ask").placeholder = S.chat.grants ? "Ask about what you allowed for this plate." : S.stage !== "define" ? "Ask about this plate's mesh, run or results. Allow what it may use above." : "Describe the plate: size, depth, conductivity, edge conditions and mesh target.";
   if ($("sx-ask").value !== (S.askText || "")) $("sx-ask").value = S.askText || "";
   el.querySelector('[data-testid="sx-send"]').disabled = stop;
 }
@@ -1588,7 +1588,7 @@ function renderInspector() {
     <p class="sub">These records survive closing, reopening and a restart.</p>${timelineHtml(v.timeline)}
     <details><summary>Study identifiers</summary>${kv("Study key", mono(v.study.study_key))}${kv("Saved revision", `r${esc(v.study.saved_revision)}`)}${v.preview ? kv("Open review", mono(v.preview.proposal_id)) + kv("Candidate", mono(v.preview.candidate_hash)) : ""}${(v.revisions || []).map((r) => kv(`r${r.revision}`, `${mono(r.proposal_id)} · journal ${esc(r.journal_seq)}`)).join("")}</details>
     <details><summary>Recorded jobs</summary>${runsTable(v)}</details>
-    <div class="sx-kv"><span>Assistant scope</span><b data-testid="sx-insp-scope">${v.assistant_scope?.active ? `active for saved r${esc(v.assistant_scope.saved_revision)}` : v.assistant_scope?.expired ? `ended: ${esc(v.assistant_scope.expired.reason)}` : "none"}</b></div></div>` : "";
+    <div class="sx-kv"><span>Assistant scope</span><b data-testid="sx-insp-scope">${S.chat.conv ? (S.chat.expired ? `ended: ${esc(S.chat.expired.reason)}` : `active for saved r${esc(S.chat.revision)}`) : v.assistant_scope?.active ? `active for saved r${esc(v.assistant_scope.saved_revision)}` : v.assistant_scope?.expired ? `ended: ${esc(v.assistant_scope.expired.reason)}` : "none"}</b></div></div>` : "";
   const kept = S.captured.length ? `<div class="sx-card" data-testid="sx-captured"><div class="sx-caps">Earlier sessions kept in this page</div>
     <p class="sub">Kept until this page is closed or reloaded. Download what you need.</p>${S.captured.map((c, k) => `<div class="row"><span class="grow">${esc(c.title)} r${esc(c.revision)}: ${esc(c.reason)}</span>${btn("captured-json", "JSON", { cls: "link", attrs: `data-k="${k}"` })}${btn("captured-md", "Markdown", { cls: "link", attrs: `data-k="${k}"` })}</div>`).join("")}</div>` : "";
   let conv = '<p class="sub">No assistant session yet.</p>';
@@ -1660,7 +1660,7 @@ function wire() {
         records: () => loadRecords(act.dataset.rid),
         "export-json": () => downloadExport("json"), "export-md": () => downloadExport("md"),
         "captured-json": () => saveFile("json", S.captured[act.dataset.k].json), "captured-md": () => saveFile("md", null, S.captured[act.dataset.k].md),
-        "fresh-chat": freshConversation, allow: allowSession, revoke: () => endPermission(),
+        "fresh-chat": freshConversation, allow: allowSession, revoke: () => endPermission(), "change-grants": async () => { await endPermission("you changed its permission"); await freshConversation(); },
         "show-view": () => showView(act.dataset.run, act.dataset.view),
       })[a]?.();
       return;
@@ -1706,7 +1706,7 @@ function wire() {
       const k = t.dataset.sxGrant;
       if (k.startsWith("run:")) S.want.runs = t.checked ? [...S.want.runs, k.slice(4)].slice(0, 2) : S.want.runs.filter((id) => id !== k.slice(4));
       else S.want[k] = t.checked;
-      renderTask();
+      render();
       document.querySelector(`[data-sx-grant="${k}"]`)?.focus();
       return;
     }

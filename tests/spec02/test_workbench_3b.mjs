@@ -82,7 +82,7 @@ test("the permission panel preselects nothing and blocks a mesh of unsaved work"
 
 test("operation cards name ThermalFEA, never a started job, and escape refusals", () => {
   const op = (tool, result, x = {}) => ({ tool, outcome: "completed", study_revision: 2, result, ...x });
-  assert.match(operationCard(op("generate_mesh", { mesh: { triangles: 402 } }, { outcome: "reused" })), /reused by ThermalFEA.*402 triangles · unsolved/);
+  assert.match(operationCard(op("generate_mesh", { mesh: { triangles: 402 } }, { outcome: "reused" })), /reused by ThermalFEA.*402 triangles · not a solution/);
   assert.match(operationCard(op("prepare_solve", { status: "prepared" })), /not started, your decision/);
   assert.match(operationCard(op("probe_temperature", null, { outcome: "refused", error: "<b>no</b>" })), /refused this request.*&lt;b&gt;/);
 });
