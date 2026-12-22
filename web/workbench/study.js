@@ -236,6 +236,11 @@ async function enter(res, message, previous) {
   render();
 }
 
+/** The switch did not happen: a draft whose check was interrupted is checked again. */
+function stayed() {
+  if (S.view && S.dirty && !S.leaseLost) markEdited();
+}
+
 async function createStudy() {
   const title = $("sx-new-title")?.value || "Plate exercise";
   if (!(await mayLeave("Creating a new study"))) return;
@@ -244,7 +249,7 @@ async function createStudy() {
   const t = drafts.ticket("study");
   const res = await api("/api/study/create", { title });
   if (!drafts.latest(t)) return; // a newer study action superseded this reply
-  if (!res.ok) return handleError(res, "New study");
+  if (!res.ok) { stayed(); return handleError(res, "New study"); }
   await enter(res, `Created <b>${esc(res.data.study.title)}</b>. Enter the plate, or ask the assistant.`, previous);
 }
 
@@ -264,12 +269,12 @@ async function openStudy(key, how) {
       html: `<p><b>${esc(d.title)}</b> (saved r${esc(d.saved_revision)}) is being edited in another tab.</p><ul><li>That tab can no longer save.</li><li>Its assistant session ends.</li><li>Unsaved changes there do not transfer${d.unsaved_review ? ". <b>It has an unsaved plate now.</b>" : "."}</li></ul>`,
       actions: [["cancel", "Cancel", "p"], ["transfer", "Transfer editing"]],
     });
-    if (go !== "transfer") { if (!S.view) openStudies(); return false; }
+    if (go !== "transfer") { stayed(); if (!S.view) openStudies(); return false; }
     t = drafts.ticket("study");
     res = await api("/api/study/reopen", { study_key: key, take_over: true, transfer_token: d.transfer_token });
     if (!drafts.latest(t)) return false;
   }
-  if (!res.ok) { handleError(res, "Open study"); if (res.data?.error_code === "study_locked") openStudies(); return false; }
+  if (!res.ok) { stayed(); handleError(res, "Open study"); if (res.data?.error_code === "study_locked") openStudies(); return false; }
   const chk = res.data.saved?.check;
   const rev = res.data.study.saved_revision;
   await enter(res, chk && chk.ok === false
@@ -287,7 +292,7 @@ async function closeStudy({ forSolve = false } = {}) {
   const t = drafts.ticket("study");
   const res = await api("/api/study/close", auth());
   if (!drafts.latest(t)) return;
-  if (!res.ok) return handleError(res, "Close study");
+  if (!res.ok) { stayed(); return handleError(res, "Close study"); }
   leaveContext();
   await captureEvidence("the study was closed");
   S.view = null;
