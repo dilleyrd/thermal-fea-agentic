@@ -72,8 +72,10 @@ def _load_builtin() -> None:
     """Import the module that registers the built-in element types (once)."""
     global _builtin_loaded
     if not _builtin_loaded:
-        _builtin_loaded = True
         from . import elements  # noqa: F401  (registers on import)
+
+        # only now: another thread that arrives earlier waits for the same import to finish
+        _builtin_loaded = True
 
 
 def register_element(et: ElementType) -> None:

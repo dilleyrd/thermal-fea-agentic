@@ -15,7 +15,7 @@ one: it shows orchestration and permissions, not the quality of a live model.
 | A2 | `accept.mjs`, sections `drawings` (drilled contact, crowded 120 x 1 mm strip, signs, units, zoom, coincident conditions, selection both ways) and `lost` (missing target, repair by the owner) |
 | A3 | `accept.mjs`, section `definitions`: rule in words against the stored rule, technical details, explicit and empty selections, unfinished text kept. `tests/spec02/test_workbench_3d.py`: rules, partial descriptions, states |
 | A4 | `accept.mjs`, sections `results` (100 mm run beside a 75 mm model, probe outside, measurements before and after a display change) and `fields` (nodal and per element, extrema, uniform field, image files). `numbers.json` of `visual.mjs` equal in both checkouts |
-| A5 | `accept.mjs`, sections `evidence` and `groups`; `wb3c/ledger_correction.mjs`: shortened and extra histories, recovery, used-up limits, timeout charge, preserved stop, old plan refused, incomplete group refused, portable copy |
+| A5 | `accept.mjs`, sections `evidence` and `groups`; `wb3c/ledger_correction.mjs`: shortened and extra histories, recovery, used-up limits, timeout charge, preserved stop, old plan refused, incomplete group refused, portable copy. A preserved stop, an old plan and the portable copy are proved by `tests/spec02/test_workbench_3c_correction.py` |
 | A6 | `wb3c/walkthrough.mjs` (owner scenario), `ledger_plate.mjs` (plate benchmark, comparison order and access), `runner_zip.mjs`, `ledger_files.mjs` (imports leave the source unchanged), the full Python and Node suites |
 
 A passing check does not show that a picture is legible. The screenshots were opened and read as well.
@@ -42,9 +42,16 @@ are drawn thicker than before.
 
 The ledger keeps 218 PASS and 9 EXCLUDED, and 8 of the PASS rows state a difference from the desktop.
 
-## Fault found and repaired at the shared source
+## Faults found and repaired at the shared source
 
-`workbench_compare.results()` listed runs in the order of their random identifiers. The page takes
+Both were present at `99f45fa`.
+
+**Order of runs.** `workbench_compare.results()` listed runs in the order of their random identifiers. The page takes
 the last one as the newest. After a second solve, Evaluate could therefore open the older run. The
-label named the shown run correctly. The list is now ordered by revision and finish time. The fault
-was present at `99f45fa`. Test: `test_runs_are_listed_oldest_first_whatever_their_identifiers`.
+label named the shown run correctly. The list is now ordered by revision and finish time.
+Test: `test_runs_are_listed_oldest_first_whatever_their_identifiers`.
+
+**Element types after a start.** `core/registry.py` said that the built-in element types were loaded
+before their import had finished. A second request in that moment was refused with "unknown element
+type 'Q4'". The mark is now set after the import. No element or number changed. Test:
+`tests/unit/test_registry_threads.py`.
