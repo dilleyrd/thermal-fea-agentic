@@ -458,11 +458,7 @@ class StudySession:
             if variant is None:
                 new_rev = self.store.commit(prop["base_revision"], after, prop["title"])
             else:
-                new_rev = prop["base_revision"] + 1
-                with self.record.update() as data:
-                    var = data["variants"][variant]
-                    var.update(model_hash=prop["after_hash"], revision=new_rev,
-                               physical=prop["after_physical"])
+                new_rev = prop["base_revision"] + 1  # moved with its journal entry below
             entry = {
                 "seq": len(self.record.data["journal"]) + 1,
                 "kind": "operation",
@@ -521,6 +517,10 @@ class StudySession:
             if variant is None:
                 data["baseline"]["model_hash"] = prop["after_hash"]
                 data["baseline"]["physical"] = prop["after_physical"]
+            else:
+                data["variants"][variant].update(
+                    model_hash=prop["after_hash"], revision=new_rev,
+                    physical=prop["after_physical"])
             for other in data["proposals"].values():
                 if (other["status"] == "proposed" and other["variant"] == variant
                         and other["id"] != proposal_id):

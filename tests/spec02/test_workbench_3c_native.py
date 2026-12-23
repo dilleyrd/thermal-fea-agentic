@@ -334,3 +334,46 @@ def test_variants_template_and_checks(tab: Tab) -> None:
     assert view["native"]["dirty"]
     assert tab.save() == 1
     assert sorted(heat(tab, tab.run()).values()) == pytest.approx([-20.0, 20.0], rel=1e-9)
+
+
+def dxf(width: float, height: float) -> bytes:
+    import io
+
+    ezdxf = pytest.importorskip("ezdxf")
+    doc = ezdxf.new()
+    doc.header["$INSUNITS"] = 4  # mm
+    doc.modelspace().add_lwpolyline(
+        [(0, 0), (width, 0), (width, height), (0, height)], close=True)
+    out = io.StringIO()
+    doc.write(out)
+    return out.getvalue().encode("utf-8")
+
+
+def test_imported_geometry_survives_the_portable_round_trip(tab: Tab, tmp_path: Path) -> None:
+    up = tab.call("files/upload", {"name": "plate.dxf", "data_base64": base64.b64encode(
+        dxf(80, 20)).decode()})["asset"]
+    seen = tab.call("files/geometry-preview", {"asset": up["id"], "scale": 0.001})
+    assert seen["ok"] and seen["bbox_m"] == pytest.approx([0, 0, 0.08, 0.02], abs=1e-6)
+    assert seen["curves"]
+    tab.edit({"op": "import_geometry", "asset": up["id"], "id": "cad", "scale": 0.001},
+             {"op": "add_material", "name": "Solid", "fields": {
+                 "k": {"value": 50, "unit": "W/(m·K)"}}},
+             {"op": "add_part", "name": "Plate", "target": {"geometry": ["cad"]},
+              "material": "Solid", "thickness": mm(10)},
+             *({"op": "add_load", "kind": "fixed_temperature", "name": n, "target": {
+                 "part": "Plate", "status": "exterior", "x": [x, x], "unit": "mm"},
+                 "fields": {"T": kelvin(t)}} for n, x, t in (("Hot", 0, 400), ("Cold", 80, 300))),
+             {"op": "set_mesh", "fields": {"global_size": mm(4)}})
+    tab.save()
+    rid = tab.run()
+    # Q = k A dT / L = 50 * (0.02 * 0.01) * 100 / 0.08
+    assert heat(tab, rid)["Hot"] == pytest.approx(12.5, rel=1e-9)
+    zipped = tab.call("export/portable", {"include_results": True})["file"]["data_base64"]
+    tab.svc.shutdown()
+    other = Tab(tmp_path / "elsewhere")
+    asset = other.call("files/upload", {"name": "c.zip", "data_base64": zipped})["asset"]["id"]
+    view = other.call("files/new-from", {"source": "asset", "id": asset})
+    assert view["missing_assets"] == [] and view["study"]["model_state"] == "solved"
+    assert heat(other, view["runs"][0]["run_id"])["Hot"] == pytest.approx(12.5, rel=1e-9)
+    assert other.call("model")["model"]["build"]["ok"]
+    other.svc.shutdown()

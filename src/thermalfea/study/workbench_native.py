@@ -14,6 +14,7 @@ import copy
 import hashlib
 import json
 import logging
+import os
 import re
 import secrets
 import shutil
@@ -216,6 +217,7 @@ class NativeModelRoutes:
         return {"dirty": ost.native.dirty, "version": ost.native.version, "undo": undo,
                 "redo": redo, "base_revision": ost.native.base_revision,
                 "blank": not ost.native.model_json.get("geometry"),
+                "problem": ost.draft_problem,
                 "unresolved": len(ost.native.unresolved), "recovery": copy.deepcopy(ost.recovery)}
 
     # ----------------------------------------------------------------- model routes
@@ -278,7 +280,7 @@ class NativeModelRoutes:
                 name = f"{hashlib.sha256(data).hexdigest()[:32]}.tfea.h5"
                 folder.mkdir(exist_ok=True)
                 if not (folder / name).is_file():
-                    shutil.copy2(res.path, folder / name)
+                    _copy_file(Path(res.path), folder / name)
                 return {"path": ASSET_PREFIX + name, "name": f"run {run_id}", "format": "results"}
             try:
                 path = nf.asset_path(folder, str(asset_id))
@@ -286,7 +288,7 @@ class NativeModelRoutes:
                 shared = nf.asset_path(self._uploads(), str(asset_id))
                 folder.mkdir(exist_ok=True)
                 path = folder / shared.name
-                shutil.copy2(shared, path)
+                _copy_file(shared, path)
             suffix = "".join(path.suffixes[-2:]) if path.name.endswith(".tfea.h5") else path.suffix
             fmt = {".step": "step", ".stp": "step", ".brep": "brep", ".dxf": "dxf",
                    ".tfea.h5": "results"}.get(suffix.lower(), suffix.lstrip("."))
@@ -936,10 +938,9 @@ class NativeModelRoutes:
 
         self.root.mkdir(parents=True, exist_ok=True)
         target = self.root / f"imported-{secrets.token_hex(4)}{SUFFIX}"
-        made = nf.import_portable(path.read_bytes(), target)
-        folder = Path(made["path"])
-        record = StudyRecord.open(folder)
-        with record.update() as data:
+
+        def own(data: dict[str, Any]) -> None:
+            """Give the copy its own identity before it appears in the studies folder."""
             data["imported_from"] = {**facts, "study_key": data["study_id"], "time": now()}
             data["study_id"] = f"study-{secrets.token_hex(6)}"
             if title:
@@ -947,7 +948,14 @@ class NativeModelRoutes:
             data["workbench"] = {**(data.get("workbench") or {}), "origin": ORIGIN}
             data["history"].append({"time": now(), "kind": "workbench_imported",
                                     "channel": "workbench", "sha256": facts["sha256"]})
-        status, view = self._open_path(folder, take_over=False)
+
+        made = nf.import_portable(path.read_bytes(), target, adopt=own)
+        folder = Path(made["path"])
+        try:
+            status, view = self._open_path(folder, take_over=False)
+        except Exception:
+            shutil.rmtree(folder, ignore_errors=True)  # made by this request; the file remains
+            raise
         return status, {**view, "missing_assets": made["missing_assets"]}
 
     # ----------------------------------------------------------------- draft mesh preview
@@ -1006,6 +1014,16 @@ class NativeModelRoutes:
 RESULT_READS = ("info", "field", "mesh", "vectors", "probe", "nodal_probe", "path", "history",
                 "heat_flows", "contacts", "energy", "films", "streams", "stream_curves", "network",
                 "compare")
+
+
+def _copy_file(source: Path, target: Path) -> None:
+    """Copy beside the target, then move into place: a partial copy never has the final name."""
+    part = target.with_name(f"{target.name}.{secrets.token_hex(4)}.tmp")
+    try:
+        shutil.copy2(source, part)
+        os.replace(part, target)
+    finally:
+        part.unlink(missing_ok=True)
 
 
 def payload_units(payload: dict[str, Any]) -> UnitSettings:

@@ -18,13 +18,14 @@ import shutil
 import stat
 import tempfile
 import zipfile
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 import h5py
 
 from .. import api
+from ..core.assets import ASSET_PREFIX
 from ..core.errors import GeometryError, ModelError, ThermalFEAError
 from ..geometry.gmsh_session import GmshSession
 from ..geometry.importers import import_shapes
@@ -661,6 +662,8 @@ _ALLOWED = re.compile(
     rf"|runs/{_SEG}/(case\.tfea|status\.json|{_SEG}\.h5)"
     rf"|reports(/{_SEG}){{1,3}}|assets(/{_SEG}){{1,3}})"
 )
+#: Files a model can refer to; nothing else travels under ``assets/``.
+_ASSET_SUFFIXES = {".step", ".stp", ".brep", ".dxf", ".h5", ".tfea"}
 _REPORT_SUFFIXES = {".md", ".csv", ".json", ".txt", ".png", ".svg", ".html"}
 #: Manifest fields that confer authority or describe a provider; never carried between machines.
 _AUTHORITY = {"envelopes": [], "approvals": [], "budget": {}, "context_attachments": []}
@@ -705,6 +708,10 @@ class _Assets:
 
     def reference(self, path: str) -> str:
         if path.startswith((UNRESOLVED, IN_STUDY)):
+            return path
+        if path.startswith(ASSET_PREFIX) and _ALLOWED.fullmatch(path) and (
+                self.study / path).is_file():
+            self.files[path] = self.study / path  # already portable: the saved model stays equal
             return path
         source = Path(path)
         source = source if source.is_absolute() else self.study / source
@@ -799,7 +806,8 @@ def export_portable(
                     continue
                 suffix = path.suffix.lower()
                 if name.startswith("assets/"):
-                    assets.files[name] = path
+                    if suffix in _ASSET_SUFFIXES:
+                        assets.files[name] = path
                 elif suffix == ".h5":
                     if include_results:
                         target = Path(scratch) / "results.h5"
@@ -857,6 +865,7 @@ def _safe_name(name: str) -> bool:
     reserved = re.compile(r"(?i)(con|prn|aux|nul|com\d|lpt\d)(\..*)?")
     return (
         bool(_ALLOWED.fullmatch(name))
+        and (parts[0] != "assets" or Path(name).suffix.lower() in _ASSET_SUFFIXES)
         and "/".join(parts) == name
         and not any(p.endswith((".", " ")) or reserved.fullmatch(p) for p in parts)
     )
@@ -918,6 +927,8 @@ def _restore_model(data: dict[str, Any], dest: Path, files: set[str]) -> dict[st
         rel = path.removeprefix(IN_STUDY)
         if path.startswith(IN_STUDY) and rel in files and rel.startswith("assets/"):
             return str(dest / rel)
+        if path.startswith(ASSET_PREFIX) and path in files:
+            return path
         return UNRESOLVED + _basename(path)
 
     for op in data.get("geometry", []):
@@ -940,10 +951,13 @@ def _check_study(data: dict[str, Any]) -> None:
             raise ModelError("a run record in the study has an unsafe name")
 
 
-def import_portable(zip_bytes: bytes, dest_dir: str | Path) -> dict[str, Any]:
+def import_portable(zip_bytes: bytes, dest_dir: str | Path, *,
+                    adopt: Callable[[dict[str, Any]], None] | None = None) -> dict[str, Any]:
     """Check a portable study archive and unpack it into a new folder.
 
-    Approvals, solve envelopes, budgets and provider settings are never imported.
+    Approvals, solve envelopes, budgets and provider settings are never imported. ``adopt`` may
+    edit the manifest before the folder gets its final name, so the copy appears complete or
+    not at all.
 
     Returns
     -------
@@ -966,6 +980,8 @@ def import_portable(zip_bytes: bytes, dest_dir: str | Path) -> dict[str, Any]:
                     if name == "study.json":
                         raw = _clean_manifest(json.loads(data))
                         _check_study(raw)
+                        if adopt is not None:
+                            adopt(raw)
                         data = json.dumps(raw, indent=2, sort_keys=True).encode("utf-8")
                     elif name.endswith(".tfea") and not name.startswith("assets/"):
                         raw = _restore_model(json.loads(data), dest, set(entries))

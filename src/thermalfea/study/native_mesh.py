@@ -178,7 +178,7 @@ def plan(model: Model, built: BuiltGeometry, units: UnitSettings | None = None
     return {
         "settings": {"global_size_m": ms.global_size, "global_text": text(ms.global_size),
                      "shape": ms.element_shape, "order": ms.order,
-                     "families": ([("Q8" if second else "Q4")] if quad or mapped else [])
+                     "families": ([("Q8" if second else "Q4")] if quad else [])
                      + ["T6" if second else "T3"],
                      "algorithm": ms.algorithm, "algorithm_label": ALGORITHMS.get(
                          ms.algorithm, ms.algorithm), "smoothing": ms.smoothing_passes},

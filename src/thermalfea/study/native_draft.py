@@ -230,7 +230,13 @@ class NativeDraft:
 
 
 def _read(path: Path) -> dict[str, Any]:
-    data = json.loads(path.read_text("utf-8"))
+    try:
+        return _checked(json.loads(path.read_text("utf-8")))
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise ModelError(f"the stored draft is damaged ({type(exc).__name__})") from exc
+
+
+def _checked(data: dict[str, Any]) -> dict[str, Any]:
     if data.get("schema") != SCHEMA:
         raise ModelError("the stored draft has an unknown format")
     for key, state in data["states"].items():
