@@ -1098,13 +1098,14 @@ ${group === "loads" && kind === "correlation_convection" ? button(`data-do="htc"
       if (!res.ok) {
         if (now) { now.error = res.error; now.sent = null; }
       } else {
-        if (now && now.seq === seq) { drafts.delete(key); views.delete(key); }
-        if (paired) { drafts.delete(paired); views.delete(paired); }
+        // the draft stays until the saved values are shown: a click in between must not start from the old ones
+        for (const k of [key, paired]) { const own = drafts.get(k); if (own && (k !== key || own.seq === seq)) { own.saved = own.seq; views.delete(k); } }
         const next = res.data?.results?.at(-1)?.address;
         if (next && d.addresses.length === 1 && next !== d.addresses[0]) {
           for (const [k, v] of [...drafts]) {
             if (!k.startsWith(`${d.addresses[0]}/`)) continue;
             drafts.delete(k);
+            if (isSaved(v)) continue;
             drafts.set(`${next}/${k.slice(d.addresses[0].length + 1)}`, { ...v, addresses: [next] });
           }
           if (current === d.addresses[0]) { ctx.select(next); current = next; }
@@ -1182,7 +1183,11 @@ ${group === "loads" && kind === "correlation_convection" ? button(`data-do="htc"
     paint();
   }
 
-  function set(next) { shown = next; paint(); }
+  function set(next) {
+    for (const [k, d] of [...drafts]) if (isSaved(d)) drafts.delete(k);
+    shown = next;
+    paint();
+  }
 
   /** Show a field in other units; the physics does not change. */
   async function reunit(key, field, units) {
@@ -1226,6 +1231,9 @@ ${group === "loads" && kind === "correlation_convection" ? button(`data-do="htc"
     draft.field = shown.type === "add" ? field : fieldNow(field);
     return { key, draft };
   }
+
+  /** Stored by the server, with nothing typed since. */
+  const isSaved = (draft) => draft.saved !== undefined && draft.saved === draft.seq;
 
   function touch(draft) { draft.dirty = true; draft.seq += 1; draft.error = ""; }
 
@@ -1560,6 +1568,11 @@ ${group === "loads" && kind === "correlation_convection" ? button(`data-do="htc"
     }
     const field = fieldOf(t);
     if (!field) return;
+    if (d.do === "commit" && shown.type !== "add") { // leaving the cell has often sent it already
+      const own = drafts.get(keyOf(field.name));
+      if (own && own.sent !== own.seq) { touch(own); commit(keyOf(field.name)); paint(); }
+      return;
+    }
     if (d.do === "pick") {
       if (field.pickSurfaces) pickFeatures(field);
       else pickTarget(field);
@@ -1570,7 +1583,7 @@ ${group === "loads" && kind === "correlation_convection" ? button(`data-do="htc"
     const rows = field.kind === "xy_list" ? entry.rows : entry.table?.rows;
     if (d.do === "revert") { drafts.delete(key); paint(); return; }
     if (d.do === "suggest") { entry.v = d.v; touch(draft); commit(key); return; }
-    if (d.do === "commit") { touch(draft); if (shown.type !== "add") commit(key); paint(); return; }
+    if (d.do === "commit") { touch(draft); paint(); return; }
     if (d.do === "pickxy") {
       startPick(field, {
         dim: 0, mode: "coordinate", text: `${field.label}: click the points in order.`,
@@ -1584,7 +1597,7 @@ ${group === "loads" && kind === "correlation_convection" ? button(`data-do="htc"
       });
       return;
     }
-    if (d.do === "addrow") rows.push(["", ""]);
+    if (d.do === "addrow") { rows.push(["", ""]); draft.seq += 1; }
     if (d.do === "delrow") rows.splice(Number(d.r), 1);
     if (d.do === "clearrows") rows.length = 0;
     if (d.do === "delitem") entry.list.splice(Number(d.r), 1);
@@ -1594,7 +1607,7 @@ ${group === "loads" && kind === "correlation_convection" ? button(`data-do="htc"
     if (d.do === "delrow" && shown.type !== "add") commit(key);
   });
 
-  const unsent = () => [...drafts].filter(([k, d]) => d.dirty && !k.startsWith("add:"));
+  const unsent = () => [...drafts].filter(([k, d]) => d.dirty && !isSaved(d) && !k.startsWith("add:"));
 
   return {
     show(address) {

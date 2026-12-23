@@ -536,7 +536,7 @@ async function openStudies() {
   const studies = (res.data.studies || []).map((s) => (s.last_opened > since ? s : { ...s, last_opened: null })).sort((a, b) => (b.last_opened || b.time || 0) - (a.last_opened || a.time || 0));
   $("sx-dialog-title").textContent = "Studies";
   $("sx-dialog-body").innerHTML = studiesHtml({ studies, sources: res.data.read_only_sources, folder: res.data.folder_label, currentKey: S.view?.study?.study_key || "", unsaved: unsaved() });
-  if (!$("sx-dialog").open) $("sx-dialog").showModal();
+  if (!$("sx-dialog").open) { $("sx-dialog").showModal(); $("sx-dialog").scrollTop = 0; }
 }
 
 /** Open a new context, then release the study this tab leaves (it never blocks itself). */

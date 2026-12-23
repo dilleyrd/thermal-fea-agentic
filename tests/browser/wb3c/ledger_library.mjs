@@ -226,6 +226,21 @@ const materials = async () => {
   const applied = await act("wbp-apply-k");
   const table = await si("material:Steel 304", "k");
   check("C18.1 a k(T) table is stored", table.mode === "table" && table.variable === "T" && table.y.join() === "14,20", [table, applied?.status, applied?.data?.error, await refusal("k")]);
+  // Apply pressed again while the saved table is still being read back: the old constant must not return
+  await p.click("wbp-undo");
+  await sleep(1000);
+  const back = (await si("material:Steel 304", "k")).value === 123;
+  await p.click("wbp-mode-k-table");
+  await p.paste("wbp-cell-k-0-0", "300\t14\n600\t20");
+  await p.ev(`window.__rules.push({route:'/api/study/model/object',mode:'hold'})`);
+  const sent = await p.edits();
+  await p.click("wbp-apply-k");
+  const held = await p.ev(`new Promise(async z=>{for(let i=0;i<100&&!window.__q.length;i+=1) await new Promise(y=>setTimeout(y,50)); z(window.__q.length)})`);
+  await p.click("wbp-apply-k");
+  await p.ev(`window.__q.splice(0).forEach(z=>z())`);
+  await sleep(1200);
+  const kept = await si("material:Steel 304", "k");
+  check("C18.1 pressing Apply twice stores the table once and keeps it", back && held === 1 && kept.mode === "table" && kept.y.join() === "14,20" && (await p.edits()) === sent + 1, [back, held, kept, sent, await p.edits()]);
   await p.click("wbp-mode-cp-expression");
   await p.set("wbp-field-cp", "450 + 0.2*T");
   check("C18.1 a cp(T) expression is stored", (await si("material:Steel 304", "cp")).mode === "expression", await si("material:Steel 304", "cp"));

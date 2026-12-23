@@ -176,6 +176,7 @@ body.sx { --sx-l: 252px; --sx-r: 404px; }
 
 /* Dialogs */
 .sx #sx-dialog { width: min(1040px, 94vw); }
+.sx #sx-dialog, .sx #sx-tool { scroll-padding-top: 64px; } /* a focused control never lies under the fixed heading */
 .sx #sx-confirm { width: min(520px, 94vw); padding: 0; }
 .sx dialog p, .sx dialog li { font-size: 14px; }
 .sx .sx-dialog-sec .row { gap: 8px; align-items: center; }

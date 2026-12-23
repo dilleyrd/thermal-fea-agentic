@@ -566,4 +566,3 @@ def mesh_summary(current: dict[str, Any]) -> dict[str, Any]:
         except KeyError:
             pass
     return compact_mesh(current["general"])
-
