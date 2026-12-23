@@ -6,6 +6,10 @@
   <title>ThermalFEA Workbench · Studies</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230b263c'/%3E%3Cpolygon points='5,6 27,6 24,12 16,12 9,26 5,26 12,12 5,12' fill='%233eded0'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="styles.css">
+  <link rel="stylesheet" href="wb.css">
+  <link rel="stylesheet" href="wb_props.css">
+  <link rel="stylesheet" href="wb_eval.css">
+  <link rel="stylesheet" href="wb_tools.css">
   <link rel="stylesheet" href="study.css">
 </head>
 <body class="sx">
@@ -36,6 +40,11 @@
     <div class="header-actions">
       <span id="sx-mode" class="sx-mode" data-testid="sx-mode"></span>
       <button id="sx-studies" type="button" data-testid="sx-studies">Studies</button>
+      <details id="sx-menu" class="sx-menu" hidden><summary data-testid="sx-menu">Tools</summary><div class="sx-menu-list">
+        <button type="button" data-sx-act="tool-materials" data-testid="sx-tool-materials">Materials</button>
+        <button type="button" data-sx-act="tool-htc" data-testid="sx-tool-htc">Heat-transfer coefficient</button>
+        <button type="button" data-sx-act="tool-units" data-testid="sx-tool-units">Display units</button>
+      </div></details>
       <button id="sx-close" type="button" data-testid="sx-close" hidden>Close study</button>
       <button id="sx-inspector-btn" type="button" data-testid="sx-inspector-btn">Agent Inspector</button>
     </div>
@@ -47,35 +56,41 @@
   <main id="sx-ws">
     <section id="sx-left" aria-label="Model Explorer">
       <div class="top row"><h3>Model Explorer</h3></div>
-      <div id="sx-tree" class="tree scroll" data-testid="sx-tree"></div>
-      <div class="sx-props-head">Selection</div>
-      <div id="sx-props" class="sx-props" data-testid="sx-props"></div>
+      <div class="sx-explorer scroll">
+        <p id="sx-none" class="sub sx-pad">Open a study to see its model.</p>
+        <div id="sx-tree" data-testid="sx-tree"></div>
+        <div id="sx-history" data-testid="sx-history"></div>
+      </div>
+      <div id="sx-selection-head" class="sx-props-head">Selection</div>
+      <div id="sx-selection" class="sx-selection" data-testid="sx-selection"><div id="sx-selection-body"></div></div>
     </section>
 
     <section id="sx-center" aria-label="Engineering viewport">
-      <div class="top row canvas-bar"><span id="sx-view-label" class="sx-view-label" data-testid="sx-view-label"></span><span id="sx-tools" class="sx-tools" role="group" aria-label="Drawing" data-testid="sx-tools" hidden></span></div>
+      <div id="sx-toolrow" class="top row canvas-bar">
+        <span id="sx-view-label" class="sx-view-label" data-testid="sx-view-label"></span>
+        <span id="sx-undo" data-testid="sx-undo"></span>
+        <button id="sx-issues" type="button" data-testid="sx-issues" hidden></button>
+        <span id="sx-tools" class="sx-tools" role="group" aria-label="Drawing" data-testid="sx-tools"></span>
+      </div>
       <div id="sx-drawing" class="sx-drawing">
-        <canvas id="sx-canvas" data-testid="sx-canvas" aria-hidden="true" hidden></canvas>
-        <svg id="sx-svg" viewBox="0 0 760 460" role="group" aria-label="Plate drawing" data-testid="sx-svg"></svg>
-        <div id="sx-legend" class="sx-legend" data-testid="sx-legend" hidden></div>
+        <div id="sx-canvas" data-testid="sx-canvas"></div>
+        <p id="sx-empty" class="sx-empty" data-testid="sx-empty"></p>
       </div>
       <div id="sx-lower" class="sx-lower" data-testid="sx-lower" hidden></div>
     </section>
 
     <section id="sx-right" aria-label="Task panel">
-      <div id="sx-tabs" class="sx-tabs" role="tablist" aria-label="Input method">
-        <button type="button" role="tab" data-sx-tab="define" aria-selected="true" class="sel">Direct entry</button>
-        <button type="button" role="tab" data-sx-tab="assistant" aria-selected="false" data-testid="sx-tab-assistant">Assistant</button>
-      </div>
+      <div id="sx-tabs" class="sx-tabs" role="tablist" aria-label="Task panel" hidden></div>
       <div id="sx-recovery" data-testid="sx-recovery" hidden></div>
       <div id="sx-status-strip" class="sx-strip" role="status" data-testid="sx-status-strip" hidden></div>
       <div id="sx-right-scroll" class="scroll sx-right-scroll" tabindex="-1">
-        <div id="sx-define" data-testid="sx-define"></div>
+        <div id="sx-define" data-testid="sx-define" hidden></div>
+        <div id="sx-props" data-testid="sx-props" hidden></div>
         <div id="sx-assistant" data-testid="sx-assistant" hidden></div>
         <div id="sx-inspect" data-testid="sx-inspect" hidden></div>
         <div id="sx-review" data-testid="sx-review" hidden></div>
         <div id="sx-solve" data-testid="sx-solve" hidden></div>
-        <div id="sx-evaluate" data-testid="sx-evaluate" hidden></div>
+        <div id="sx-evaluate" data-testid="sx-evaluate" hidden><div id="sx-eval-note"></div><div id="sx-eval"></div></div>
       </div>
       <div id="sx-actions" class="sx-footer" data-testid="sx-actions"></div>
     </section>
@@ -94,6 +109,11 @@
     <div class="row top modal-head"><h2 id="sx-confirm-title"></h2></div>
     <div id="sx-confirm-body" class="sx-dialog-sec"></div>
     <div id="sx-confirm-actions" class="row sx-footer"></div>
+  </dialog>
+
+  <dialog id="sx-tool" aria-label="Tool" data-testid="sx-tool">
+    <div class="row top modal-head"><span class="grow"></span><button id="sx-tool-close" type="button" class="plain right" data-testid="sx-tool-close" aria-label="Close">✕</button></div>
+    <div id="sx-tool-body"></div>
   </dialog>
 
   <script type="module" src="study.js"></script>

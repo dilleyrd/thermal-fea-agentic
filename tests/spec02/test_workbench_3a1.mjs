@@ -6,9 +6,6 @@ import {
   applyBlockers,
   createDraftTracker,
   createReplyGuard,
-  edgeTemperatureStyles,
-  shortCondition,
-  truncate,
 } from "../../web/workbench/study_model.js";
 
 test("C1: a reply for 100 mm released inside the debounce after an edit to 120 mm is ignored", () => {
@@ -51,36 +48,4 @@ test("C1: Apply is unavailable while dirty, pending, invalid, superseded or reco
   assert.ok(applyBlockers({ view: { ...view, preview: null } }).length > 0);
   assert.ok(applyBlockers({ view: { ...view, study: { needs_reconcile: { operation_id: "x" } } } }).length > 0);
   assert.deepEqual(applyBlockers({ view: null }), ["No study is open."]);
-});
-
-test("C6: edge order uses the validated kelvin values (100 °C is hotter than 300 K)", () => {
-  // before 3A.1 the raw entries were compared: 100 < 300 painted the left edge cold
-  const raw = [100, 300];
-  assert.equal(Math.max(...raw) === 300, true);
-  const edges = [
-    { edge: "left", kind: "fixed_temperature", temperature_K: 373.15 },
-    { edge: "right", kind: "fixed_temperature", temperature_K: 300 },
-    { edge: "bottom", kind: "adiabatic" }, { edge: "top", kind: "adiabatic", temperature_K: null },
-  ];
-  assert.deepEqual(edgeTemperatureStyles(edges), { left: "hot", right: "cold", bottom: "ins", top: "ins" });
-  const reversed = edges.map((e) => (e.edge === "left" ? { ...e, temperature_K: 273.15 } : e.edge === "right" ? { ...e, temperature_K: 300 } : e));
-  assert.equal(edgeTemperatureStyles(reversed).left, "cold");
-  assert.equal(edgeTemperatureStyles(reversed).right, "hot");
-  // 0 °C and 273.15 K are equal: one neutral style for both
-  const equal = edges.map((e) => (e.kind === "fixed_temperature" ? { ...e, temperature_K: 273.15 } : e));
-  assert.deepEqual([edgeTemperatureStyles(equal).left, edgeTemperatureStyles(equal).right], ["equal", "equal"]);
-  // a missing value is unresolved, never painted as a current assignment
-  const missing = edges.map((e) => (e.edge === "left" ? { ...e, temperature_K: null } : e));
-  assert.equal(edgeTemperatureStyles(missing).left, "unresolved");
-});
-
-test("C6: long labels truncate with an ellipsis; conditions stay compact", () => {
-  assert.equal(truncate("Plate material", 40), "Plate material");
-  const long = truncate("A very long material label that would cross the plate", 20);
-  assert.equal(long.length, 20);
-  assert.ok(long.endsWith("…"));
-  assert.equal(shortCondition({ kind: "fixed_temperature", temperature: { value: 100, unit: "degC" } }), "100 °C");
-  assert.equal(shortCondition({ kind: "fixed_temperature" }), "T missing");
-  assert.equal(shortCondition({ kind: "adiabatic" }), "Insulated");
-  assert.equal(shortCondition(null), "not set");
 });

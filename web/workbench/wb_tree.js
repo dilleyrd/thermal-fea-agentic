@@ -95,8 +95,8 @@ export function treeHtml(model, { expanded = new Map(), selected = null, focused
     const why = add && (readOnly || (add.enabled ? "" : add.reason));
     let html = `<li role="treeitem" class="wbp-ti${id === selected ? " wbp-sel" : ""}" data-id="${esc(id)}" data-testid="wbp-node-${esc(tid(node.address || node.key))}" aria-level="${level}" aria-selected="${id === selected}"${open === null ? "" : ` aria-expanded="${open}"`} tabindex="${id === tabId ? 0 : -1}">
 <div class="wbp-row" data-id="${esc(id)}">${kids.length ? `<button type="button" class="wbp-twist" tabindex="-1" data-twist="${esc(node.key)}" data-testid="wbp-twist-${esc(tid(node.key))}" aria-label="${open ? "Collapse" : "Expand"} ${esc(node.label)}">${open ? "▾" : "▸"}</button>` : '<span class="wbp-twist"></span>'}
-<span class="wbp-tbody">${label}<small class="wbp-summary" title="${esc(node.summary)}">${esc(node.summary)}</small></span>
-${word ? `<span class="wbp-state wbp-state-${esc(node.state)}" title="${esc(word)}"><span aria-hidden="true">${glyph}</span> ${esc(word)}</span>` : ""}
+<span class="wbp-tbody${node.address ? "" : " wbp-group"}">${label}<small class="wbp-summary" title="${esc(node.summary)}">${esc(node.summary)}</small></span>
+${word ? `<span class="wbp-state wbp-state-${esc(node.state)}" title="${esc(word)}"><span aria-hidden="true">${glyph}</span><span class="wbp-sr">${esc(word)}</span></span>` : ""}
 ${badge ? `<span class="wbp-badge" aria-label="${badge} issue${badge === 1 ? "" : "s"}">${badge}</span>` : ""}
 ${add ? `<button type="button" class="wbp-mini" data-add="${esc(node.key)}" data-testid="wbp-tree-add-${esc(node.key)}" aria-label="Add ${esc(ADDABLE[node.key])}" title="${esc(why || `Add ${ADDABLE[node.key]}`)}"${why ? " disabled" : ""}>+</button>` : ""}
 ${actions.length ? `<button type="button" class="wbp-mini" data-menu="${esc(id)}" data-testid="wbp-menu-${esc(tid(id))}" aria-haspopup="true" aria-expanded="${menu === id}" aria-label="Actions for ${esc(node.label)}">⋯</button>` : ""}

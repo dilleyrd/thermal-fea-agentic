@@ -560,6 +560,9 @@ const TRANSFORM = { translate: [["dx", "length"], ["dy", "length"]], rotate: [["
 const RULES = [["part_sizes", "Part element size"], ["curve_sizes", "Boundary element size"], ["point_sizes", "Point element size"], ["curve_divisions", "Boundary divisions"], ["structured", "Structured parts"], ["refinement", "Distance refinement"]];
 const REFINE = [["size_min", "Smallest size"], ["size_max", "Largest size"], ["dist_min", "Inner distance"], ["dist_max", "Outer distance"]];
 
+/** A planar model cannot be solved without its depth. */
+const thicknessExtra = (model) => ({ optional: true, ...(model?.drawing?.axisymmetric ? {} : { empty_text: "needed to solve" }) });
+
 /** ``values`` reads a form value (as payload) by field name. */
 export function addFields(group, values, { model, library = [], fluids = [], correlations = [] } = {}) {
   const ids = (key) => (groupOf(model, key)?.children || []).map((c) => c.address.slice(c.address.indexOf(":") + 1));
@@ -608,7 +611,7 @@ export function addFields(group, values, { model, library = [], fluids = [], cor
   }
   if (group === "parts") {
     const materials = [...new Set([...ids("materials"), ...library])];
-    return [name(true), target([2], "Surfaces"), choice("material", "Material (model or library)", materials, { optional: true }), q("thickness", "Thickness", "length", { optional: true }), q("material_angle", "Material angle", "angle", { optional: true })];
+    return [name(true), target([2], "Surfaces"), choice("material", "Material (model or library)", materials, { optional: true }), q("thickness", "Thickness", "length", thicknessExtra(model)), q("material_angle", "Material angle", "angle", { optional: true })];
   }
   if (group === "materials") {
     const source = values("source") || "library";
@@ -777,7 +780,8 @@ export function createProps(host, ctx) {
       const fields = props.fields.filter((x) => !["dict", "table", "selection_list"].includes(x.kind)).map(descriptor);
       return `<h3>Mesh</h3><section><h4>Global settings</h4>${fieldsHtml(fields, stateOf, advancedOpen)}</section>${meshRulesHtml(model(), dis)}`;
     }
-    const fields = (multi ? mergeFields(shown.propsList) : props.fields).filter((x) => x.kind !== "units").map(descriptor);
+    const fields = (multi ? mergeFields(shown.propsList) : props.fields).filter((x) => x.kind !== "units").map(descriptor)
+      .map((x) => (x.name === "thickness" ? { ...x, empty_text: thicknessExtra(model()).empty_text || x.empty_text } : x));
     const units = !multi && props.fields.find((x) => x.kind === "units");
     const issues = issueList(model()).filter((i) => shown.addresses.includes(i.address));
     const actions = multi || address.endsWith(":settings") ? [] : menuActions(props).filter((a) => a.action !== "rename");

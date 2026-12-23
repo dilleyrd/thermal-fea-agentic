@@ -1,0 +1,190 @@
+/**
+ * The model workspace of the study page (3C, UX-01): the Explorer tree, the Properties panel,
+ * the drawing, the undo bar and the issue list of one native model, kept in sync both ways.
+ * It shows server payloads and passes every change to ``ctx.edit``; it decides nothing about
+ * saving, running or authority. One instance serves one study (typed text never crosses over).
+ */
+
+import { createCanvas } from "./wb_canvas.js";
+import { createProps, undoBar } from "./wb_props.js";
+import { createTree } from "./wb_tree.js";
+
+/** A listener-free copy of a host element, so a new study starts with new widgets. */
+function fresh(element) {
+  const next = element.cloneNode(false);
+  element.replaceWith(next);
+  return next;
+}
+
+/** A short canvas label: "name · values", without the load kind and the target selection. */
+export function shortLabel(label) {
+  const cut = String(label || "").indexOf(": ");
+  if (cut < 0) return label;
+  const values = label.slice(cut + 2).split(" → ")[0].split(" · ").slice(1).join(" · ");
+  return values ? `${label.slice(0, cut)} · ${values}` : label.slice(0, cut);
+}
+
+/**
+ * ``els``: tree, props, canvas, undo, tools, issues (button).
+ * ``ctx``: api, edit, undo, redo, readOnly, notify, openTool, selected(), navigate(address).
+ */
+export function createWorkspace(els, ctx) {
+  let model = null, drawing = null, drawn = "", selected = null, entity = null, mesh = null, entityRead = 0, located = false;
+  const look = { labels: true, symbols: true, mesh: true };
+  const host = fresh(els.canvas);
+  const canvas = createCanvas(host, { onSelect: picked });
+  const treeHost = fresh(els.tree), propsHost = fresh(els.props), undoHost = fresh(els.undo);
+  const tree = createTree(treeHost, {
+    edit: ctx.edit,
+    select: (address) => select(address, { from: "tree" }),
+    readOnly: ctx.readOnly,
+    notify: ctx.notify,
+  });
+  const props = createProps(propsHost, {
+    api: ctx.api,
+    edit: ctx.edit,
+    model: () => model || { drawing: {}, tree: { groups: [] }, issues: [], unresolved: [] },
+    readOnly: ctx.readOnly,
+    notify: ctx.notify,
+    select: (address) => select(address, { from: "props" }),
+    canvas,
+    openTool: ctx.openTool,
+  });
+
+  /** A click in the drawing: select the object(s) there and describe the entity itself. */
+  function picked(address, info = {}) {
+    let next = address;
+    if (info.additive && address && selected) {
+      const kind = address.split(":")[0];
+      const list = [selected].flat().filter((a) => typeof a === "string" && a.split(":")[0] === kind);
+      next = list.includes(address) ? list.filter((a) => a !== address) : [...list, address];
+      if (next.length < 2) next = next[0] ?? address;
+    }
+    select(next, { from: "canvas", hit: info.dim != null ? { dim: info.dim, tag: info.tag, addresses: info.addresses || [] } : null });
+  }
+
+  function highlight() {
+    if (entity) canvas.select(typeof selected === "string" ? selected : null, [{ dim: entity.dim, tag: entity.tag }]);
+    else if (Array.isArray(selected)) canvas.select(selected[0], selected.flatMap((a) => (drawing?.entities?.[a] ? [drawing.entities[a]] : [])));
+    else canvas.select(selected);
+  }
+
+  async function select(address, { from = "page", hit = null } = {}) {
+    selected = address || null;
+    entity = hit;
+    const read = ++entityRead;
+    const forTree = typeof selected === "string" && !selected.startsWith("rev:") ? selected : null;
+    if (from !== "tree" && model) tree.render(model, forTree);
+    highlight();
+    ctx.navigate(selected, from);
+    if (hit) {
+      const res = await ctx.api("model/entity", { dim: hit.dim, tag: hit.tag, which: model?.which || "draft" });
+      if (read !== entityRead || entity !== hit) return;
+      if (res.ok) { entity = { ...hit, facts: res.data.entity || res.data }; ctx.navigate(selected, "facts"); }
+    }
+  }
+
+  /** The object shown in Properties (never a revision or a bare boundary). */
+  function showProps() {
+    const target = typeof selected === "string" && selected.startsWith("rev:") ? null : selected;
+    return props.show(target);
+  }
+
+  function paintMesh() {
+    if (!mesh || !look.mesh) { canvas.setMesh(null); return; }
+    const { nodes, outlines, at } = mesh;
+    canvas.setMesh({ nodes, outlines, highlight: at >= 0 ? [at] : [] });
+  }
+
+  function paintTools() {
+    const toggle = (id, text, on) => `<button type="button" data-wsx="${id}" data-testid="sx-look-${id}" aria-pressed="${on}" class="${on ? "sel" : ""}">${text}</button>`;
+    const html = `${mesh ? toggle("mesh", "Mesh", look.mesh) : ""}${toggle("labels", "Labels", look.labels)}${toggle("symbols", "Loads", look.symbols)}<button type="button" data-wsx="zoom-out" data-testid="sx-zoom-out" aria-label="Zoom out">−</button><button type="button" data-wsx="zoom-in" data-testid="sx-zoom-in" aria-label="Zoom in">+</button><button type="button" data-wsx="fit" data-testid="sx-fit" title="Show the whole model">Fit</button>`;
+    if (els.tools.innerHTML !== html) els.tools.innerHTML = html;
+  }
+
+  function onTool(event) {
+    const id = event.target.closest("[data-wsx]")?.dataset.wsx;
+    if (!id) return;
+    if (id === "fit") canvas.fit();
+    else if (id === "zoom-in") canvas.zoom(1.4);
+    else if (id === "zoom-out") canvas.zoom(1 / 1.4);
+    else {
+      look[id] = !look[id];
+      if (id === "mesh") paintMesh();
+      else canvas.setVisibility({ labels: look.labels, symbols: look.symbols });
+      paintTools();
+      els.tools.querySelector(`[data-wsx="${id}"]`)?.focus();
+    }
+  }
+  els.tools.addEventListener("click", onTool);
+  paintTools();
+
+  /** Draw one model drawing (the draft's, the saved one, or none). */
+  function setDrawing(next) {
+    drawing = next ? { ...next, symbols: (next.symbols || []).map((x) => ({ ...x, label: shortLabel(x.label) })) } : null;
+    const box = JSON.stringify(drawing?.bbox_m || null);
+    canvas.setDrawing(drawing);
+    canvas.setVisibility({ labels: look.labels, symbols: look.symbols });
+    if (box !== drawn) { drawn = box; if (drawing) canvas.fit(); }
+    highlight();
+  }
+
+  return {
+    canvas,
+    get model() { return model; },
+    get selected() { return selected; },
+    get entity() { return entity; },
+    tree,
+    select,
+    showProps,
+    setDrawing,
+    /** The draft model changed (or was read). Selection and typed text are kept. */
+    render(next, { refresh = true } = {}) {
+      model = next;
+      if (!model) return;
+      if (typeof selected === "string" && /^[a-z]+:/.test(selected) && !/^(add|group|rev):/.test(selected) && !hasNode(model, selected)) { selected = null; entity = null; }
+      tree.render(model, typeof selected === "string" && !selected.startsWith("rev:") ? selected : null);
+      undoBar(undoHost, model, { undo: ctx.undo, redo: ctx.redo });
+      const count = (model.issues || []).length;
+      els.issues.hidden = !count;
+      els.issues.textContent = `${count} issue${count === 1 ? "" : "s"}`;
+      els.issues.className = model.errors ? "bad" : "warn";
+      if (refresh) showProps();
+    },
+    refreshProps: () => showProps(),
+    showIssues() { selected = "issues"; entity = null; return props.show("issues"); },
+    /** ``arrays`` of an inspection or preview mesh, or null. */
+    setMesh(arrays) {
+      const next = arrays ? { nodes: arrays.nodes || arrays.nodes_m, outlines: arrays.outlines, elements: arrays.elements || [], source: arrays, at: -1 } : null;
+      if (next?.source === mesh?.source) return;
+      mesh = next;
+      if (!next && located) { located = false; canvas.fit(); } // leave the zoom on a worst element behind
+      paintMesh();
+      paintTools();
+    },
+    /** Bring one element of the drawn mesh into view (the server names it by number). */
+    locate(worst) {
+      if (!mesh || !worst) return false;
+      look.mesh = true;
+      mesh.at = mesh.elements.indexOf(worst.element);
+      paintMesh();
+      paintTools();
+      const t = canvas.getTransform?.();
+      const [cx, cy] = worst.centroid_m || [];
+      if (t && Number.isFinite(cx)) { canvas.setTransform({ cx, cy, scale: t.scale * 3 }); located = true; }
+      return mesh.at >= 0;
+    },
+    flush: () => props.flush(),
+    pending: () => props.pending(),
+    destroy() {
+      els.tools.removeEventListener("click", onTool);
+      canvas.cancelPick?.();
+      canvas.destroy();
+    },
+  };
+}
+
+function hasNode(model, address) {
+  const walk = (n) => n.address === address || (n.children || []).some(walk);
+  return (model.tree?.groups || []).some(walk) || !!model.drawing?.entities?.[address] || address.endsWith(":settings");
+}

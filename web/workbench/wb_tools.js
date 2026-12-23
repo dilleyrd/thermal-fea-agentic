@@ -81,7 +81,7 @@ export function mount(host, ctx, { title, testid, state, view, actions = {}, onF
       state.busy = true;
       state.error = "";
       let reply;
-      try { reply = await ctx.api(path, body); } catch (err) { reply = { ok: false, data: { error: `Could not reach the Workbench: ${err?.message || err}` } }; }
+      try { reply = await ctx.api(path, body); } catch (err) { reply = { ok: false, data: { error: "The server did not answer." } }; }
       if (!ui.alive()) return null;
       state.busy = false;
       if (!reply?.ok) {

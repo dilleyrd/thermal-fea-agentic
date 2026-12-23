@@ -1,0 +1,185 @@
+/**
+ * Pure HTML of the study page for native models (3C): the review of a draft, the Inspect mesh
+ * panel, Selection details, history, the recovery banner and the four starts of a blank study.
+ * State in, markup out, no DOM. Every value comes from a server reply and is escaped.
+ */
+
+import { activeJob, revisionStatus, seconds, sourceLabel } from "./study_model.js";
+import { btn, esc, kv, mono, reviewHtml, whenText } from "./study_views.js";
+
+const goto = (address, text = "Open") => btn("goto", esc(text), { cls: "link", attrs: `data-address="${esc(address)}"` });
+const num = (v, digits = 6) => (typeof v === "number" && Number.isFinite(v) ? String(+v.toPrecision(digits)) : "—");
+export const lengthText = (m) => (typeof m === "number" && Number.isFinite(m) ? `${num(m * 1000, 5)} mm` : "—");
+const actorText = (a) => (a === "assistant" ? "assistant" : "you");
+
+const issueItems = (list) => (list || []).map((i) => `<li class="${esc(i.severity)}">${esc(i.message)}${i.remedy ? ` <small class="sub">${esc(i.remedy)}</small>` : ""} ${i.address ? goto(i.address) : ""}</li>`).join("");
+
+function referenceRow(r) {
+  const size = (x) => (x ? `${x.count} ${x.dim === 2 ? "surface(s)" : x.dim === 1 ? "boundary part(s)" : "point(s)"}${x.measure == null ? "" : x.dim === 2 ? `, ${num(x.measure * 1e6)} mm²` : `, ${lengthText(x.measure)}`}` : "none");
+  const users = (r.used_by || []).map((u) => (typeof u === "string" ? u : u.label || u.address)).filter(Boolean);
+  return `<li class="${["lost", "removed"].includes(r.change) ? "error" : "warning"}"><b>${esc(r.selection)}</b> ${esc(r.change)}: ${esc(size(r.before))} → ${esc(size(r.after))}${users.length ? `<small class="sub">Used by ${esc(users.join(", "))}</small>` : ""} ${goto(`selection:${r.selection}`, "Check")}</li>`;
+}
+
+/** The review of a native draft against the saved revision. */
+export function modelReviewHtml({ view, updating, blockers }) {
+  const pv = view.preview;
+  const rev = pv.base_revision;
+  const head = updating ? "Updating the review" : pv.unchanged && !pv.blocking ? "Only open entries or names changed" : pv.blocking ? "This draft cannot be saved yet" : "Ready for your review";
+  const changes = pv.changes || [];
+  const steps = pv.steps || [];
+  const open = pv.unresolved || [];
+  const refs = pv.references || [];
+  const hist = [...new Set((pv.invalidates || []).map((r) => `r${r.revision}`))];
+  const fixes = pv.origin?.owner_corrections || [];
+  return `<div class="sx-card review${updating ? " outdated" : ""}" data-testid="sx-review-card">
+    <h3 data-testid="sx-review-status">${esc(head)}</h3><p class="sub">Unsaved · Based on r${esc(rev)}</p>
+    ${pv.blocking_reason ? `<p class="sx-note" role="alert">${esc(pv.blocking_reason)}</p>` : ""}
+    <p data-testid="sx-solve-ready">${pv.solve_ready ? "<b>Ready to solve</b> after saving." : `<b>${esc(pv.open_items ?? open.length)} open item(s).</b> ${pv.blocking ? "" : "You may save an incomplete revision; it cannot be solved until these are settled."}`}</p>
+    <div class="sx-caps">Changes${rev ? ` from r${esc(rev)}` : ""}</div>
+    ${changes.length ? `<ul class="sx-changes" data-testid="sx-changes">${changes.map((c) => `<li>${esc(c)}</li>`).join("")}</ul>` : '<p class="sub" data-testid="sx-changes">No change of the physical model.</p>'}
+    ${open.length ? `<div class="sx-caps">Still to enter</div><ul class="sx-issues" data-testid="sx-review-open">${open.map((u) => `<li class="error">${esc(u.label)}: ${esc(u.message)} ${u.address ? goto(u.address) : ""}</li>`).join("")}</ul>` : ""}
+    ${refs.length ? `<div class="sx-caps">Targets that changed</div><ul class="sx-issues" data-testid="sx-review-references">${refs.map(referenceRow).join("")}</ul>` : ""}
+    <div class="sx-caps">Checks</div>${(pv.issues || []).length ? `<ul class="sx-issues" data-testid="sx-review-issues">${issueItems(pv.issues)}</ul>` : '<p class="sub" data-testid="sx-validated">No errors or warnings.</p>'}
+    ${steps.length ? `<details data-testid="sx-review-steps"><summary>${steps.length} step(s)${steps.some((s) => s.actor === "assistant") ? ", including the assistant's" : ", all yours"}</summary><ol class="sx-steps">${steps.map((s) => `<li>${esc(s.label)} <small class="sub">by ${actorText(s.actor)}</small></li>`).join("")}</ol></details>` : ""}
+    ${fixes.length ? `<p class="sub" data-testid="sx-corrections">Your corrections after the assistant: ${esc(fixes.join("; "))}.</p>` : ""}
+    <p class="${hist.length ? "sx-note" : "sub"}" data-testid="sx-impact">${hist.length ? `Saving makes ${esc(hist.join(", "))} historical. Its stored results stay available; the new revision starts unsolved.` : "No earlier result of the current revision is affected."}</p>
+    ${blockers.length ? `<p class="sub" data-testid="sx-apply-why">Cannot save yet: ${esc(blockers.join(" "))}</p>` : ""}
+    <details data-testid="sx-exec-details"><summary>View execution details</summary>${kv("Native review", `<span class="sx-mono" data-testid="sx-proposal-id">${esc(pv.proposal_id)}</span>`)}${kv("Candidate", mono(pv.candidate_hash))}${pv.origin?.proposal_id ? kv("Assistant proposal", mono(pv.origin.proposal_id)) : ""}</details></div>`;
+}
+
+/** The Review stage: a model review, a plate review, or why there is nothing to review. */
+export function reviewPanelHtml({ view, updating, blockers, issues, lastApply }) {
+  const pv = view.preview;
+  if (pv?.kind === "model") return modelReviewHtml({ view, updating, blockers });
+  if (pv) return reviewHtml({ view, updating, blockers, issues, lastApply });
+  const rev = view.study.saved_revision;
+  const list = issues.length ? `<ul class="sx-issues" data-testid="sx-review-issues">${issueItems(issues)}</ul>` : "";
+  if (lastApply && lastApply.revision === rev && !view.native?.dirty) {
+    return `<div class="sx-card" data-testid="sx-review-empty"><h3 data-testid="sx-saved">Saved r${esc(rev)}</h3><p>You approved this revision. No analysis was started.</p>
+      <details><summary>View execution details</summary>${kv("Review", `<span class="sx-mono" data-testid="sx-saved-review">${esc(lastApply.proposal_id)}</span>`)}${kv("Owner approval", `<span class="sx-mono" data-testid="sx-saved-approval">${esc(lastApply.approval_id)}</span>`)}${kv("Journal entry", `<span data-testid="sx-saved-journal">${esc(lastApply.journal_seq)}</span>`)}${lastApply.replayed ? kv("Outcome", "recorded save returned; not saved twice") : ""}</details></div>`;
+  }
+  return `<div class="sx-card" data-testid="sx-review-empty"><h3>Nothing to review</h3><p>${updating ? "The draft is being checked." : view.native?.dirty ? "Choose Review changes to see the draft against the saved revision." : rev ? `The draft matches saved r${esc(rev)}.` : "The study is blank. Create the model in Define."}</p>${list}</div>`;
+}
+
+/* ------------------------------------------------------------------ Inspect: mesh */
+
+const FAMILY = { T3: "linear triangles", T6: "quadratic triangles", Q4: "linear quadrilaterals", Q8: "quadratic quadrilaterals" };
+const familyText = (f) => Object.entries(f || {}).map(([k, n]) => `${n.toLocaleString("en-US")} ${FAMILY[k] || k} (${k})`).join(", ") || "—";
+const spread = (s) => (s ? `${lengthText(s.min_m)} / ${lengthText(s.median_m)} / ${lengthText(s.max_m)}` : "—");
+const RULE = { curve_sizes: "Curve size", curve_divisions: "Curve divisions", refinement: "Refinement", point_sizes: "Point size", part_sizes: "Part target", structured: "Mapped mesh", global: "Global size" };
+const MEASURES = [["min_angle_deg", "Smallest angle", "min_angle_deg", "°"], ["aspect_ratio", "Largest aspect ratio", "max_aspect_ratio", ""], ["jacobian_ratio", "Smallest Jacobian ratio", "min_jacobian_ratio", ""]];
+
+/** Settings, effective and overridden rules of the mesh plan of one model. */
+export function meshPlanHtml(plan) {
+  if (!plan) return '<p class="sub">No mesh plan: there is no geometry to mesh yet.</p>';
+  const s = plan.settings || {};
+  const rows = (plan.rules || []).map((r) => `<tr class="${r.status === "effective" ? "" : "sx-bad-row"}"><td>${esc(RULE[r.kind] || r.kind)}<small>${esc(r.label)}</small></td><td>${esc(r.text)}</td><td>${esc(r.status)}${r.reason ? `<small>${esc(r.reason)}</small>` : ""}</td><td>${r.address ? goto(r.address, "Edit") : ""}</td></tr>`).join("");
+  return `${kv("Global size", esc(s.global_text ?? lengthText(s.global_size_m)))}${kv("Shape and order", `${esc(s.shape ?? "—")}, order ${esc(s.order ?? "—")} (${esc((s.families || []).join(", "))})`)}${kv("Algorithm", `${esc(s.algorithm_label ?? s.algorithm ?? "—")}, ${esc(s.smoothing ?? 0)} smoothing pass(es)`)}${plan.estimate ? kv("Estimated cells", esc(Math.round(plan.estimate.cells).toLocaleString("en-US"))) : ""}
+    ${rows ? `<table class="sx-table" data-testid="sx-mesh-rules"><thead><tr><th>Rule</th><th>Size</th><th>Status</th><th></th></tr></thead><tbody>${rows}</tbody></table>` : ""}
+    ${(plan.problems || []).length ? `<ul class="sx-issues">${plan.problems.map((p) => `<li class="warning">${esc(typeof p === "string" ? p : p.message)}</li>`).join("")}</ul>` : ""}
+    <div class="row sx-meshacts">${goto("mesh:settings", "Edit mesh settings and rules")}</div>`;
+}
+
+/** Measured facts of one mesh (``native_mesh.inspect`` without its arrays). */
+export function meshStatsHtml(g) {
+  if (!g) return "";
+  const q = g.quality || {};
+  const worst = MEASURES.filter(([k]) => g.worst?.[k]).map(([k, label, q_, unit]) => `<tr><td>${label}</td><td>${num(q[q_], 4)}${unit}</td><td>${btn("worst", `Locate element ${esc(g.worst[k].element)}`, { cls: "link", id: `sx-worst-${k}`, attrs: `data-measure="${k}"` })}</td></tr>`).join("");
+  const parts = (g.parts || []).map((p) => `<tr><td>${p.address ? goto(p.address, p.part) : esc(p.part)}</td><td>${esc(familyText(p.cells))}</td><td>${lengthText(p.target_m)}</td><td>${spread(p.sides)}</td></tr>`).join("");
+  const edges = (g.controlled_boundaries || []).map((b) => `<tr><td>${esc(b.selection)}<small>${esc(RULE[b.rule] || b.rule)}</small></td><td>${b.requested_m == null ? "count" : lengthText(b.requested_m)}</td><td>${esc(b.segments)}</td><td>${spread(b.sides)}</td></tr>`).join("");
+  return `<div data-testid="sx-mesh-stats">${kv("Cells", esc(familyText(g.families)))}${kv("Nodes", esc(g.nodes?.toLocaleString("en-US")))}${kv("Invalid cells", esc(g.invalid_cells ?? 0))}${kv("Side length min / median / max", spread(g.sides))}
+    <div class="sx-caps">Shape of the cells</div><table class="sx-table" data-testid="sx-mesh-quality"><tbody>${worst}</tbody></table>
+    <div class="sx-caps">Per part: target and side min / median / max</div><table class="sx-table" data-testid="sx-mesh-parts"><tbody>${parts}</tbody></table>
+    ${edges ? `<div class="sx-caps">Controlled boundaries: requested, segments, realized</div><table class="sx-table" data-testid="sx-boundaries"><tbody>${edges}</tbody></table>` : ""}
+    <p class="sub">${esc(g.note || "Shape measures describe the cells. They do not establish solution accuracy.")}</p></div>`;
+}
+
+/**
+ * Inspect: the saved inspection mesh and the draft preview mesh, clearly apart from a run's.
+ * ``saved`` {busy, error, data, hold}; ``preview`` {busy, error, data}.
+ */
+export function meshPanelHtml({ view, plan, saved, preview }) {
+  const rev = view.study.saved_revision, cur = view.inspection?.current;
+  const dirty = !!view.native?.dirty || !!view.preview;
+  const why = saved.hold || (dirty ? "The draft has unsaved changes. Save or discard them to mesh the saved revision." : !rev ? "Nothing is saved yet." : "");
+  const savedCard = `<div class="sx-card" data-testid="sx-mesh-card"><h3>${cur && !why ? esc(sourceLabel({ kind: "inspection", revision: cur.revision }, view)) : `Inspection mesh of saved r${esc(rev)}`}</h3>
+    ${why ? `<p class="sub" data-testid="sx-mesh-why">${esc(why)}</p>`
+    : `${saved.error ? `<p class="sx-note" role="alert" data-testid="sx-mesh-error">${esc(saved.error)}</p>` : ""}
+    ${saved.busy || view.inspection?.busy ? '<p role="status" data-testid="sx-mesh-busy">Generating the mesh…</p>' : cur ? `${saved.data ? meshStatsHtml(saved.data.general) : '<p role="status">Loading the drawing…</p>'}<small class="sub" data-testid="sx-mesh-origin">Generated ${cur.initiator?.kind === "assistant" ? "at the assistant's request" : "by you"} in ${seconds(cur.elapsed_s)}. Kept in memory until you edit, save or close. A run builds its own mesh.</small>`
+      : `${view.inspection?.dropped ? `<p class="sub" data-testid="sx-mesh-dropped">The mesh of r${esc(view.inspection.dropped.revision)} was dropped: ${esc(view.inspection.dropped.reason)}.</p>` : ""}<p class="sub">Look at the cells before solving. Nothing is saved, and solving does not need it.</p>
+      <div class="row">${btn("mesh", "Generate mesh", { cls: "p", id: "sx-generate-mesh" })}</div>`}`}
+    ${activeJob(view) ? '<small class="sub">A job is running. Inspection does not affect it.</small>' : ""}</div>`;
+  const draftCard = dirty || preview.data ? `<div class="sx-card" data-testid="sx-draft-mesh-card"><h3>Draft preview mesh</h3>
+    <p class="sub">Of the unsaved draft, in memory only. A run never uses it.</p>
+    ${preview.error ? `<p class="sx-note" role="alert">${esc(preview.error)}</p>` : ""}
+    ${preview.busy ? '<p role="status">Generating the preview…</p>' : `<div class="row">${btn("draft-mesh", preview.data ? "Preview again" : "Preview mesh of draft", { id: "sx-draft-mesh" })}</div>`}
+    ${preview.data ? meshStatsHtml(preview.data.general) : ""}</div>` : "";
+  return `${dirty ? draftCard + savedCard : savedCard + draftCard}<div class="sx-card" data-testid="sx-mesh-plan"><h3>Mesh settings${dirty ? " of the draft" : ""}</h3>${meshPlanHtml(plan)}</div>
+    <p class="sub">The mesh that a run used is shown in Evaluate, under Mesh.</p>`;
+}
+
+/* ------------------------------------------------------------------ Explorer side */
+
+const STATE = { error: "has errors", warning: "has warnings", unresolved: "incomplete", suppressed: "suppressed" };
+
+export function findNode(model, address) {
+  const walk = (n) => (n.address === address || `group:${n.key}` === address ? n : (n.children || []).reduce((hit, c) => hit || walk(c), null));
+  return (model?.tree?.groups || []).reduce((hit, g) => hit || walk(g), null);
+}
+
+function entityHtml(e, addresses) {
+  const where = e.bbox_m ? kv("Extent x", `${lengthText(e.bbox_m[0])} to ${lengthText(e.bbox_m[2])}`) + kv("Extent y", `${lengthText(e.bbox_m[1])} to ${lengthText(e.bbox_m[3])}`) : "";
+  const list = (xs) => (xs?.length ? esc(xs.map((x) => (typeof x === "string" ? x : x.label || x.name)).join(", ")) : "none");
+  return `<div data-testid="sx-entity"><h4>${esc(e.title)}</h4>${e.length_m != null ? kv("Length", lengthText(e.length_m)) : ""}${e.area_m2 != null ? kv("Area", `${num(e.area_m2 * 1e6)} mm²`) : ""}${e.exterior == null ? "" : kv("Position", e.exterior ? "outer boundary" : "interior or interface")}${where}${kv("Parts", list(e.parts))}${kv("Selections", list(e.selections))}${kv("Loads and contacts", list(e.loads))}
+    ${addresses?.length ? `<div class="sx-goto">${addresses.map((a) => goto(a, a.replace(/^[a-z]+:/, "").replace(/^/, `${a.split(":")[0]} `))).join(" ")}</div>` : ""}</div>`;
+}
+
+/** Selection details below the Explorer. */
+export function selectionHtml({ view, model, selected, entity }) {
+  if (!view) return "";
+  if (entity?.facts) {
+    const names = (entity.addresses || []).map((a) => [a, findNode(model, a)?.label || a.split(":")[1]]);
+    const links = names.map(([a, label]) => goto(a, `${a.split(":")[0]}: ${label}`)).join(" ");
+    return `${entityHtml(entity.facts, [])}${links ? `<div class="sx-goto">${links}</div>` : ""}`;
+  }
+  if (typeof selected === "string" && selected.startsWith("rev:")) {
+    const r = view.revisions.find((x) => `rev:${x.revision}` === selected);
+    if (!r) return "";
+    const runs = (view.runs || []).filter((x) => x.revision === r.revision);
+    return `<h4>Revision r${esc(r.revision)}</h4>${kv("Status", esc(revisionStatus(view, r)))}${kv("Saved", esc(whenText(r.time)))}${kv("Journal entry", esc(r.journal_seq))}${runs.map((x) => kv("Job", mono(x.run_id))).join("")}
+      <div class="row sx-meshacts">${btn("restore", "Restore as new draft", { id: "sx-restore", attrs: `data-revision="${esc(r.revision)}"` })}</div><small class="sub">Nothing is saved until you review and approve the restored draft.</small>`;
+  }
+  if (Array.isArray(selected)) return `<h4>${selected.length} objects selected</h4><p class="sub">Common values are edited in Properties.</p>`;
+  const node = selected && findNode(model, selected);
+  if (!node) return '<p class="sub">Select an item in the Explorer or in the drawing.</p>';
+  const issues = (model.issues || []).filter((i) => i.address === selected);
+  return `<h4>${esc(node.label)}</h4>${node.summary ? kv("Now", esc(node.summary)) : ""}${STATE[node.state] ? kv("State", esc(STATE[node.state])) : ""}${issues.map((i) => `<p class="sx-issue">${esc(i.message)}</p>`).join("")}`;
+}
+
+/** Saved revisions, newest first, below the model tree. */
+export function historyHtml({ view, selected, shut }) {
+  if (!view?.revisions?.length) return "";
+  const items = [...view.revisions].reverse().map((r) => `<button type="button" class="sx-node${selected === `rev:${r.revision}` ? " sel" : ""}" data-sx-sel="rev:${esc(r.revision)}" data-testid="sx-node-rev-${esc(r.revision)}"><span class="sx-node-label">r${esc(r.revision)}</span><small>${esc(revisionStatus(view, r))}</small></button>`).join("");
+  return `<div class="sx-group"><button type="button" data-sx-group="history" aria-expanded="${!shut}" data-testid="sx-group-history">${shut ? "▸" : "▾"} History</button>${shut ? "" : items}</div>`;
+}
+
+/* ------------------------------------------------------------------ banners and starts */
+
+export function recoveryHtml(rec, busy) {
+  if (!rec) return "";
+  const steps = rec.steps?.length ?? 0;
+  const off = busy ? "disabled" : "";
+  return `<b>Unfinished work from an earlier session.</b> ${rec.readable === false ? "It cannot be read." : `Stored ${esc(whenText(rec.saved_at))}: ${steps} step(s) on r${esc(rec.base_revision)}.`}
+    <span class="sx-banner-actions">${rec.readable === false ? "" : btn("recover-continue", "Continue this work", { cls: "p", id: "sx-recover-continue", attrs: off })}${btn("recover-discard", "Discard it", { id: "sx-recover-discard", attrs: off })}</span>`;
+}
+
+/** Define of a blank study: the four ways to start. */
+export function startsHtml(disabled) {
+  const off = disabled ? "disabled" : "";
+  const start = (act, title, text) => `<button type="button" class="sx-start" data-sx-act="${act}" data-testid="sx-${act}" ${off}><b>${title}</b><small>${text}</small></button>`;
+  return `<div class="sx-card" data-testid="sx-starts"><h3>Start this study</h3><p class="sub">The model is blank. Nothing is assumed.</p><div class="sx-starts">
+    ${start("start-geometry", "Create geometry", "Rectangles, circles, polygons and more, by numbers or in the drawing.")}
+    ${start("start-example", "Open an example", "A verification case, as a new study.")}
+    ${start("start-import", "Import a file", "CAD into this study, or a .tfea or portable study as a new one.")}
+    ${start("start-assistant", "Ask the assistant", "Describe the problem in words and review the proposal.")}</div></div>`;
+}

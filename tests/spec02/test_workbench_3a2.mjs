@@ -4,10 +4,10 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
-  autoPreviewDecision, blankDefinition, cleanBlank, createApplyTracker, createDraftTracker, definitionForServer, draftStatus,
+  autoPreviewDecision, cleanBlank, createApplyTracker, createDraftTracker, draftStatus,
   formatMeasure, createReplyGuard, hasUnsaved, keepNewerReading, listSolutionText, plateSummary, proposalDifferences, revisionStatus, solutionStatus, stageInfo, studyAccess, withSolutionFacts,
 } from "../../web/workbench/study_model.js";
-import { compareTable, evaluateHtml, reviewHtml, solveHtml, sourceText, studiesHtml, timelineHtml } from "../../web/workbench/study_views.js";
+import { reviewHtml, solveHtml, sourceText, studiesHtml, timelineHtml } from "../../web/workbench/study_views.js";
 
 const q = (value, unit = "mm") => ({ value, unit });
 const PLATE = { width: q(100), height: q(40), depth: q(10), material: { name: "Steel <b>", k: q(50, "W/(m K)") },
@@ -96,7 +96,7 @@ test("review: one surface, unit-aware changes, actor and correction named, escap
   assert.match(sourceText({ origin: { proposal_id: "a", adoption: "automatic", built_by: "application" } }), /previewed automatically by ThermalFEA/);
   assert.deepEqual(plateSummary(PLATE)[0], "100 × 40 mm · Depth 10 mm");
   assert.match(plateSummary(PLATE)[2], /Left 400 K · Right 300 K · Bottom and top insulated/);
-  const mine = definitionForServer({ ...blankDefinition(), width: q(120) });
+  const mine = { width: q(120) };
   assert.deepEqual(proposalDifferences(mine, PLATE).find((r) => r.key === "width"), { key: "width", label: "Width", draft: "120 mm", proposal: "100 mm" });
 });
 
@@ -108,22 +108,13 @@ test("solve text needs a saved revision and says when unsaved work blocks it", (
   assert.match(solveHtml({ view: view(0, { external_solve: { eligible: false, reason: "Save a revision first." } }) }), /Save a revision first/);
 });
 
-test("comparison: rounding is display only, withheld differences say why, unusable runs show no number", () => {
+test("stored values: rounding is display only", () => {
   const w = { unit: "W", group: "measured" };
   assert.equal(formatMeasure(-9.99999999, w, { signed: true }), "−10.000 W");
   assert.equal(formatMeasure(20.0000004, w), "+20.000 W");
   assert.equal(formatMeasure(-1e-13, { unit: "K", group: "measured" }, { signed: true }), "0.000 K");
   assert.equal(formatMeasure(0.1, { unit: "m", group: "input" }), "100 mm");
   assert.equal(formatMeasure(null, w), "—");
-  const run = (r, eligible, extra = {}) => ({ run_id: `run-${r}`, revision: r, binding: "historical", lifecycle: "complete", current: false, eligible, reasons: eligible ? [] : ["damaged"], ...extra });
-  const results = { saved_revision: 3, runs: [run(1, true), run(2, false)], baseline: null, comparison: null, attribution: null,
-    rows: [{ id: "T_center", label: "T", group: "measured", unit: "K", baseline: 350, comparison: 350, delta: null, withheld: "a different point" }] };
-  assert.match(compareTable({ results }), /not compared<small>a different point/);
-  const html = evaluateHtml({ results, picks: { baseline: "", comparison: "run-1" } });
-  assert.match(html, /recorded complete<small class="sx-issue">damaged/);
-  assert.match(html, /value="run-2" disabled/);
-  const picked = evaluateHtml({ results: { ...results, comparison: run(2, false) }, picks: { baseline: "", comparison: "run-2" } });
-  assert.match(picked, /No other run was used in its place/);
 });
 
 test("the durable timeline separates application, owner and solver", () => {

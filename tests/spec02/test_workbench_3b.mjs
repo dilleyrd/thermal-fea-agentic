@@ -1,67 +1,10 @@
-// 3B browser meshing, runs and results: pure drawing, lookup and HTML rules (no DOM).
+// 3B browser meshing, runs and results: pure status and HTML rules (no DOM).
 // Run: node --test tests/spec02/test_workbench_3b.mjs
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import {
-  clampView, elementFacts, fieldScale, heatColor, legendTicks, locateTriangle, rasterField, scaleOf, uniqueSides, zoomAt, zoomTransform,
-} from "../../web/workbench/study_field.js";
 import { activeJob, jobText, pairKey, sharedSelection, solutionStatus } from "../../web/workbench/study_model.js";
 import { expiredHtml, grantHtml, operationCard } from "../../web/workbench/study_views.js";
-
-// two triangles on a 2 x 1 rectangle with native ids and an asymmetric field
-const A = { nodes_m: [[0, 0], [2, 0], [2, 1], [0, 1]], triangles: [[0, 1, 2], [0, 2, 3]], element_ids: [41, 97], min_angle_deg: [26.565, 26.565], aspect_ratio: [2.236, 2.236], temperature_K: [300, 340, 400, 310] };
-
-test("the color scale is monotonic in lightness and safe for a uniform field", () => {
-  const light = Array.from({ length: 50 }, (_, i) => heatColor(i / 49)).map(([r, g, b]) => 0.2126 * r + 0.7152 * g + 0.0722 * b);
-  for (let i = 1; i < light.length; i += 1) assert.ok(light[i] <= light[i - 1] + 0.6, `step ${i}`);
-  const flat = scaleOf({ min: 350, max: 350 });
-  assert.equal(flat.flat, true);
-  assert.equal(flat.at(350), 0.5);
-  assert.deepEqual(legendTicks(flat), [350]);
-  assert.equal(scaleOf({ min: 350, max: 350 + 1e-12 }).flat, true, "round-off is not a gradient");
-  assert.deepEqual(legendTicks(scaleOf({ min: 300, max: 400 })), [400, 375, 350, 325, 300]);
-});
-
-test("pixels follow the linear field inside each triangle, in both directions", () => {
-  const W = 200, H = 100, data = new Uint8ClampedArray(W * H * 4), scale = scaleOf({ min: 300, max: 400 });
-  const xy = new Float64Array(A.nodes_m.flatMap(([x, y]) => [x * 100, (1 - y) * 100]));
-  assert.ok(rasterField(data, W, H, A, xy, scale) >= W * H - 2, "every pixel of the plate is covered");
-  const at = (x, y) => { const o = 4 * (Math.floor((1 - y) * 100) * W + Math.floor(x * 100)); return [...data.slice(o, o + 3)]; };
-  const T = (x, y) => (y <= x / 2 ? 300 + 20 * x + 60 * y : 300 + 45 * x + 10 * y); // the two planes
-  for (const [x, y] of [[0.505, 0.105], [1.505, 0.505], [1.905, 0.905], [0.305, 0.805], [1.005, 0.755]]) {
-    at(x, y).forEach((c, k) => assert.ok(Math.abs(c - heatColor((T(x, y) - 300) / 100)[k]) <= 3, `${x},${y}`));
-  }
-  assert.notDeepEqual(at(1.505, 0.105), at(1.505, 0.905), "not a horizontal gradient");
-});
-
-test("picking uses native element ids and rejects points outside", () => {
-  assert.equal(A.element_ids[locateTriangle(A, 1.5, 0.2)], 41);
-  assert.equal(A.element_ids[locateTriangle(A, 0.5, 0.8)], 97);
-  assert.equal(locateTriangle(A, 2.01, 0.5), -1);
-  assert.deepEqual(elementFacts(A, 97).nodes, [0, 2, 3]);
-  assert.equal(elementFacts(A, 5), null);
-  assert.equal(uniqueSides(A.triangles).length, 5);
-});
-
-test("zoom keeps equal scale and the point under the pointer", () => {
-  const box = [0, 0, 2, 1], base = { s: 100 };
-  const T0 = zoomTransform(base, box, 400, 300, { z: 1 });
-  const w = [T0.wx(120), T0.wy(90)];
-  const v = zoomAt(T0, 3, 120, 90, 400, 300, box), T1 = zoomTransform(base, box, 400, 300, v);
-  assert.ok(Math.abs(T1.px(w[0]) - 120) < 1e-9 && Math.abs(T1.py(w[1]) - 90) < 1e-9);
-  assert.deepEqual(zoomAt(T1, 0.01, 0, 0, 400, 300, box), { z: 1 });
-  assert.equal(clampView({ z: 2, cx: 9, cy: -4 }, box).cx, 2);
-});
-
-test("a shared scale covers both compared runs only when the drawn run is one of them", () => {
-  const r = (id, lo, hi) => ({ run_id: id, eligible: true, revision: 1, field: { T_min_K: lo, T_max_K: hi } });
-  const results = { baseline: r("a", 300, 400), comparison: r("b", 280, 350) }, own = { min_K: 280, max_K: 350 };
-  assert.deepEqual([fieldScale({ run: "b", own, results, mode: "shared" })].map((s) => [s.min, s.max]), [[280, 400]]);
-  assert.equal(fieldScale({ run: "b", own, results, mode: "own" }).max, 350);
-  assert.equal(fieldScale({ run: "c", own, results, mode: "shared" }).shared, null);
-  assert.equal(fieldScale({ run: "b", own, results: { ...results, baseline: { ...results.baseline, eligible: false } }, mode: "shared" }).shared, null);
-});
 
 const view = (x = {}) => ({ study: { saved_revision: 2, model_state: "analyst_confirmed" }, runs: [{ run_id: "run-aaaa1111", revision: 1, solution_available: true }, { run_id: "run-bbbb2222", revision: 2, solution_available: true }, { run_id: "run-cccc3333", revision: 2, solution_available: true }], ...x });
 

@@ -14,6 +14,10 @@
 .wbp-name, .wbp-summary { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .wbp-summary { color: var(--muted); font-size: 12px; }
 .wbp-ico { flex: none; width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.7; }
+.wbp-group { flex-direction: row; align-items: baseline; gap: 7px; }
+.wbp-group .wbp-tlabel { flex: 0 1 auto; }
+.wbp-group .wbp-summary { flex: 1 1 0; min-width: 0; }
+.wbp-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .wbp-state { flex: none; font-size: 11px; font-weight: 650; white-space: nowrap; }
 .wbp-state-error { color: #b0261b; }
 .wbp-state-warning { color: #6a4a00; }

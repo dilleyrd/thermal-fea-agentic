@@ -1,116 +1,16 @@
 /**
- * Pure helpers for the 3A study editor (no DOM). Unit-tested with Node.
+ * Pure helpers of the study page (no DOM). Unit-tested with Node.
  *
- * The browser never converts units or decides validity: it sends the entered values and
- * units, and the server (thermalfea.study.plate_definition) validates and converts them.
- * These helpers only shape the form, label origins, group issues and guard late replies.
+ * The browser never converts units or decides validity: the server does. These helpers shape
+ * status words, guard late replies and word what a study view already says.
  */
 
 export const EDGES = ["left", "right", "bottom", "top"];
 export const EDGE_LABEL = { left: "Left", right: "Right", bottom: "Bottom", top: "Top" };
-export const UNITS = {
-  length: ["mm", "m", "in"],
-  temperature: ["K", "degC", "degF"],
-  conductivity: ["W/(m K)", "W/(mm K)", "BTU/(h ft degF)"],
-};
 export const UNIT_TEXT = { degC: "°C", degF: "°F", "W/(m K)": "W/(m·K)", "W/(mm K)": "W/(mm·K)",
   "BTU/(h ft degF)": "BTU/(h·ft·°F)" };
 
-/** An empty definition with the default display units (nothing is assumed). */
-export function blankDefinition() {
-  return {
-    schema: "thermalfea-plate-definition/1",
-    width: { value: null, unit: "mm" }, height: { value: null, unit: "mm" },
-    depth: { value: null, unit: "mm" },
-    material: { name: "", k: { value: null, unit: "W/(m K)" } },
-    edges: EDGES.map((edge) => ({ edge, kind: "" })),
-    mesh_size: { value: null, unit: "mm" },
-  };
-}
-
-/** Parse a text field to a number; blank stays null; anything else becomes the raw text. */
-export function parseNumber(text) {
-  const t = String(text ?? "").trim();
-  if (t === "") return null;
-  const v = Number(t);
-  return Number.isFinite(v) ? v : t;
-}
-
-/**
- * The definition sent to the server from the form state. Missing values are omitted so the
- * server reports them as missing (never filled in by the browser).
- */
-export function definitionForServer(form) {
-  const qty = (q) => (q && q.value !== null && q.value !== "" ? { value: q.value, unit: q.unit } : undefined);
-  const out = { schema: "thermalfea-plate-definition/1" };
-  for (const key of ["width", "height", "depth", "mesh_size"]) {
-    const q = qty(form[key]);
-    if (q) out[key] = q;
-  }
-  const mat = {};
-  if (form.material?.name) mat.name = form.material.name;
-  const k = qty(form.material?.k);
-  if (k) mat.k = k;
-  if (Object.keys(mat).length) out.material = mat;
-  out.edges = (form.edges || [])
-    .filter((e) => e.kind)
-    .map((e) => {
-      const item = { edge: e.edge, kind: e.kind };
-      if (e.kind === "fixed_temperature") {
-        const t = qty(e.temperature);
-        if (t) item.temperature = t;
-      }
-      return item;
-    });
-  return out;
-}
-
-/** A form state from a definition (server copy); missing pieces become blank inputs. */
-export function formFromDefinition(def) {
-  const base = blankDefinition();
-  if (!def) return base;
-  const q = (x, unit) => (x && typeof x === "object" ? { value: x.value ?? null, unit: x.unit || unit } : { value: null, unit });
-  const byEdge = Object.fromEntries((def.edges || []).map((e) => [e.edge, e]));
-  return {
-    ...base,
-    width: q(def.width, "mm"), height: q(def.height, "mm"), depth: q(def.depth, "mm"),
-    mesh_size: q(def.mesh_size, "mm"),
-    material: { name: def.material?.name || "", k: q(def.material?.k, "W/(m K)") },
-    edges: EDGES.map((edge) => {
-      const e = byEdge[edge];
-      if (!e) return { edge, kind: "" };
-      return e.kind === "fixed_temperature"
-        ? { edge, kind: e.kind, temperature: q(e.temperature, "K") }
-        : { edge, kind: e.kind };
-    }),
-  };
-}
-
-/** Issues grouped by form field key (``edges[2].edge`` and ``edges.left.kind`` → edges.*). */
-export function issuesByField(issues) {
-  const out = {};
-  for (const i of issues || []) {
-    let f = i.field || "general";
-    const m = /^edges\.(left|right|bottom|top)/.exec(f);
-    if (m) f = `edges.${m[1]}`;
-    else if (/^edges\[\d+\]/.test(f) || f === "edges") f = "edges";
-    (out[f] ||= []).push(i);
-  }
-  return out;
-}
-
-/** Plain-language label of who supplied a value (server-computed origin record). */
-export function originLabel(o) {
-  if (!o) return "";
-  switch (o.source) {
-    case "assistant": return "assistant proposal";
-    case "owner_correction": return "owner correction";
-    case "owner": return "entered by owner";
-    case "saved": return `saved r${o.revision}`;
-    case "missing": return "missing";
-    default: return String(o.source || "");
-  }
-}
+export const kelvin = (v) => (typeof v === "number" && Number.isFinite(v) ? `${(+v.toFixed(3)).toString().replace("-", "−")} K` : "—");
 
 export function formatQty(q) {
   if (!q || q.value === null || q.value === undefined || q.value === "") return "—";
@@ -207,68 +107,12 @@ export function applyBlockers({ view, dirty, stale, busy, applying, uncertain = 
   if (uncertain) out.push("The outcome of the last save is unknown. Check save status first.");
   if (op) out.push(`Waiting for the server (${op}).`);
   if (view.study?.needs_reconcile) out.push("Reconcile the study with the saved file first.");
-  if (!pv) out.push("Prepare a plate in Define first.");
+  if (!pv) out.push("There is no review of the draft.");
   if (dirty || stale) out.push("The draft changed after this review; a fresh one is being built.");
   if (busy) out.push("A review is being built.");
   if (applying) out.push("A save is in progress.");
   if (pv && pv.blocking) out.push(pv.unchanged ? "The draft matches the saved revision." : "Fix the highlighted problems first.");
   return out;
-}
-
-/**
- * 3A.1 R5: edge styles from the server's validated Kelvin values (never raw entries), so
- * 100 °C is hotter than 300 K. Equal temperatures share one neutral style; insulation is
- * distinct; an unresolved value is shown as unresolved.
- */
-export function edgeTemperatureStyles(edges) {
-  const kelvin = (e) => (typeof e.temperature_K === "number" && Number.isFinite(e.temperature_K) ? e.temperature_K : null);
-  const ts = (edges || []).filter((e) => e.kind === "fixed_temperature").map(kelvin).filter((t) => t !== null);
-  const tmax = Math.max(...ts);
-  const tmin = Math.min(...ts);
-  const out = {};
-  for (const e of edges || []) {
-    const t = kelvin(e);
-    if (e.kind === "adiabatic") out[e.edge] = "ins";
-    else if (e.kind !== "fixed_temperature" || t === null) out[e.edge] = "unresolved";
-    else if (tmax === tmin) out[e.edge] = "equal";
-    else if (t === tmax) out[e.edge] = "hot";
-    else if (t === tmin) out[e.edge] = "cold";
-    else out[e.edge] = "fix";
-  }
-  return out;
-}
-
-/** Shorten a label for the viewport; the full text stays available in a tooltip. */
-export function truncate(text, max) {
-  const s = String(text ?? "");
-  return s.length <= max ? s : `${s.slice(0, Math.max(1, max - 1))}…`;
-}
-
-/** Compact edge condition for the viewport ("400 K", "100 °C", "Insulated", "T missing"). */
-export function shortCondition(e) {
-  if (!e || !e.kind) return "not set";
-  if (e.kind === "adiabatic") return "Insulated";
-  return e.temperature && e.temperature.value !== null && e.temperature.value !== "" ? formatQty(e.temperature) : "T missing";
-}
-
-/** Viewport transform: metres → SVG pixels (y up), fitted with margins, true scale. */
-export function fitTransform(bbox, width, height, margin = 70, marginY = margin) {
-  const [x0, y0, x1, y1] = bbox;
-  const w = Math.max(x1 - x0, 1e-9);
-  const h = Math.max(y1 - y0, 1e-9);
-  const s = Math.min((width - 2 * margin) / w, (height - 2 * marginY) / h);
-  const ox = (width - s * w) / 2 - s * x0;
-  const oy = (height + s * h) / 2 + s * y0;
-  return { s, px: (x) => ox + s * x, py: (y) => oy - s * y };
-}
-
-/** Bounding box [x0, y0, x1, y1] of the resolved edge polylines (metres). */
-export function edgesBBox(edges) {
-  const pts = (edges || []).flatMap((e) => (e.points_m || []).flat());
-  if (!pts.length) return null;
-  const xs = pts.map((p) => p[0]);
-  const ys = pts.map((p) => p[1]);
-  return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
 }
 
 /** State summary line for the header, from the server's study view. */
@@ -329,7 +173,7 @@ export const eligibleRuns = (view) => (view?.runs || []).filter((r) => r.solutio
 
 /** Whether leaving would give up owner work, including a draft that is not complete yet. */
 export function hasUnsaved({ view, dirty, busy }) {
-  return !!view && (!!dirty || !!busy || !!view.preview || (view.draft?.source !== "saved" && view.draft?.definition != null));
+  return !!view && (!!dirty || !!busy || !!view.preview || !!view.native?.dirty || (view.draft?.source !== "saved" && view.draft?.definition != null));
 }
 
 /** The parts of a study view that say which runs and revisions are solved (one reading). */
@@ -370,7 +214,7 @@ const PHASE = {
   unusable: ["Finished, but its stored results failed verification", "bad"], failed: ["Failed", "bad"], cancelled: ["Cancelled", "none"],
   timeout: ["Stopped at the time limit", "bad"], interrupted: ["Interrupted", "bad"],
 };
-const STEP = { load: "reading the saved plate", build: "building the plate", mesh: "meshing", solve: "solving" };
+const STEP = { load: "reading the saved model", build: "building the model", mesh: "meshing", solve: "solving" };
 /** Words for a recorded job phase. No percentage is ever invented. */
 export function jobText(job) {
   const [text, tone] = PHASE[job?.phase] || [String(job?.phase || "Unknown"), "none"];
@@ -407,6 +251,7 @@ export function draftStatus({ view, dirty, busy, uncertain }) {
   if (view.preview) return view.preview.blocking && !view.preview.unchanged
     ? { text: "Unsaved · needs attention", tone: "warn" } : { text: "Unsaved · ready for review", tone: "prop" };
   if (hasUnsaved({ view })) return { text: "Unsaved draft", tone: "warn" };
+  if (view.native?.recovery) return { text: "Unfinished work stored", tone: "warn" };
   return { text: "No unsaved changes", tone: "none" };
 }
 
@@ -432,12 +277,13 @@ export function stageInfo({ view, dirty, busy, uncertain, handoff }) {
       solve: handoff ? { note: `r${handoff.external_solve?.revision}: run the command`, attention: true } : { note: "Open a study" }, evaluate: { note: "Open a study" } };
   }
   const st = view.study.model_state;
+  const changed = dirty || !!view.native?.dirty;
   return {
-    define: { note: dirty || pv ? "Draft in progress" : rev ? `r${rev} saved` : "Enter the plate", ready: true },
-    inspect: pv ? { note: "Unsaved plate", ready: true } : rev ? { note: `Saved r${rev}`, ready: true } : { note: "Nothing built yet" },
+    define: { note: changed || pv ? "Draft in progress" : rev ? `r${rev} saved` : "Build the model", ready: true },
+    inspect: changed || pv ? { note: "Unsaved draft", ready: true } : rev ? { note: `Saved r${rev}`, ready: true } : { note: "Nothing built yet" },
     review: uncertain ? { note: "Check save status", attention: true, ready: true }
       : dirty || busy ? { note: "Updating", ready: true }
-        : pv ? { note: pv.blocking ? "Needs attention" : "Your decision", attention: true, ready: true } : { note: "Nothing to review" },
+        : pv ? { note: pv.blocking ? "Needs attention" : "Your decision", attention: true, ready: true } : view.native?.dirty ? { note: "Draft changes to review", ready: true } : { note: "Nothing to review" },
     solve: !rev ? { note: "Save a revision first" } : activeJob(view) ? { note: solutionStatus(view).text, attention: true, ready: true } : unconfirmedCurrent(view) ? { note: "Status not confirmed", attention: true, ready: true } : st === "solved" ? { note: `r${rev} solved`, ready: true }
       : st === "evidence_invalid" ? { note: "Results failed", attention: true, ready: true } : { note: `r${rev} unsolved`, attention: true, ready: true },
     evaluate: view.unconfirmed ? { note: "Read again", attention: true, ready: true } : n ? { note: n === 1 ? "1 verified run" : `${n} verified runs`, ready: true } : { note: "No verified run" },
@@ -446,7 +292,7 @@ export function stageInfo({ view, dirty, busy, uncertain, handoff }) {
 
 /** §4: only a clean blank r0 study may receive an automatic preview. */
 export function cleanBlank({ view, dirty, busy }) {
-  return !!view && view.study?.saved_revision === 0 && !view.preview && !dirty && !busy && view.draft?.definition == null;
+  return !!view && view.study?.saved_revision === 0 && !view.preview && !dirty && !busy && !view.native?.dirty && !view.native?.recovery && view.draft?.definition == null;
 }
 
 /**

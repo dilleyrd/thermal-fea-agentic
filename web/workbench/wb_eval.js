@@ -165,7 +165,7 @@ export function createEvaluate(host, lowerHost, ctx) {
     try {
       r = await ctx.api(path, body);
     } catch (e) {
-      r = { ok: false, data: { error: String(e?.message || e) } };
+      r = { ok: false, data: { error: "The server did not answer." } };
     }
     if (!seq.fresh(section, token)) return STALE;
     const data = r?.data || {};
@@ -461,6 +461,7 @@ export function createEvaluate(host, lowerHost, ctx) {
     seq.all();
     S.runIds = [...new Set(ids.filter(Boolean))].slice(0, 2);
     if (S.view >= S.runIds.length) S.view = 0;
+    ctx.onRuns?.([...S.runIds]);
     D = { views: D.views, ffmpeg: D.ffmpeg };
     errors = {};
     cache.meshRun = null;
