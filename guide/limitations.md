@@ -31,9 +31,6 @@ message that says so; it is never solved with that part left out.
 - **Phase change (latent heat)** (task M10.2). A material has a phase-change field in its
   data, but the solver does not use it; a region with such a material is not solved.
   The verification case V-36 is not active.
-- **HTML report** (task M10.5). For a record of a solution use the text summary
-  (`api.summary`, or the output of `thermalfea solve`), the CSV and ParaView (VTU) exports
-  and the plot exports.
 
 ## Not yet reviewed or checked
 
@@ -51,8 +48,7 @@ message that says so; it is never solved with that part left out.
   equation in that book, except the Churchill 1977 friction factor. See
   [Materials](materials.md) and [Correlations](correlations.md). One printed value looks
   like a misprint and is kept as printed: oxygen μ at 1300 K (open question Q30).
-- **Not yet done:** the verification report (task M11.2), the performance benchmark
-  (M11.3) and the release review (M11.6).
+- **Not yet done:** the release review (task M11.6).
 - **Several choices await the owner's confirmation** (open questions Q11, Q14,
   Q18.2, Q20, Q21, Q22, Q23, Q24, Q25). The entries below say which.
 
@@ -108,8 +104,9 @@ message that says so; it is never solved with that part left out.
 - Outlines are assumed not to cross each other; crossing outlines are not detected. A
   closed outline inside an even number of other outlines becomes a surface; one inside an
   odd number becomes a hole.
-- The units header of the file (`$INSUNITS`) is not read. Give the scale on import, as for
-  STEP and BREP files.
+- The units header of the file (`$INSUNITS`) is not applied. Give the scale on import, as
+  for STEP and BREP files. The [browser Workbench](workbench.md) reads the header, shows the
+  declared unit and proposes the scale.
 - End points closer than 1e-6 of the largest extent of the drawing are treated as one
   point. This tolerance cannot be changed.
 - An arc is split into pieces of at most 120 degrees, so a semicircle becomes two curves.

@@ -25,12 +25,14 @@ nav:
   - Home: index.md
   - Installation: installation.md
   - Getting started: getting-started.md
+  - Browser Workbench: workbench.md
   - Tutorials:
       - "NAFEMS T4 steady plate": tutorials/t4-plate.md
       - "Transient quench of a fin": tutorials/fin-quench.md
       - "Cold plate with a water stream": tutorials/cold-plate.md
   - Examples:
       - "Main closure of a canned-motor pump": examples/pump-closure.md
+      - "Counterflow double-pipe oil cooler": examples/oil-cooler.md
   - Reference:
       - Units: units.md
       - Materials: materials.md

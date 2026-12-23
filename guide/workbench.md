@@ -1,0 +1,305 @@
+# The browser Workbench
+
+The Workbench is a second way to use ThermalFEA: a page in your web browser, served by a
+program on your own computer. It solves the same two-dimensional conduction models as the
+desktop window, with the same solver, and reads and writes the same model files.
+
+This page is for a thermal engineer who has not opened it before. Everything here works
+without the assistant and without a network connection.
+
+## Start it
+
+Install the program first ([Installation](installation.md)). Then, in PowerShell, from the
+repository folder:
+
+```powershell
+.\scripts\workbench.ps1
+```
+
+The script serves the page at `http://127.0.0.1:8765/study.html` and opens it. Only your own
+computer can reach that address. Press Ctrl+C in PowerShell to stop.
+
+| Parameter | What it does |
+|---|---|
+| `-Port 8766` | Use another port, for example when 8765 is taken |
+| `-NoOpen` | Do not open the browser |
+| `-StudiesRoot FOLDER` | Keep your studies in another folder |
+| `-Model FILE.tfea` | Show a model in the read-only viewer |
+| `-Study FOLDER.tfstudy` | Show a study folder in the read-only viewer |
+
+A **study** is your model together with its saved versions and results. Studies are kept in
+`%APPDATA%\ThermalFEA\workbench-studies`, or in the folder named by the environment variable
+`THERMALFEA_STUDIES_ROOT`. The **Studies** button (Ctrl+O) lists them,
+last opened first. To make one, type a
+**Title** there and choose **New study**.
+
+## The five stages
+
+Three words matter:
+
+- The **draft** is the model you are editing. It is kept, but it cannot be solved.
+- A **saved revision** (r1, r2, …) is a fixed copy of the model that you have approved.
+- A **run** is one solution of one saved revision.
+
+Saving never solves anything. The page says so after each save: "Saved rN. No analysis was
+started."
+
+The numbered buttons at the top change only what you are looking at. Choosing a stage never
+saves, starts or discards anything.
+
+| Stage | What you do there | What can change |
+|---|---|---|
+| **1 Define** | Geometry, materials, loads, mesh settings | The draft |
+| **2 Inspect** | Mesh the saved revision, or preview the draft's mesh | Nothing stored |
+| **3 Review** | Compare the draft with the last saved revision | **Approve and save rN** |
+| **4 Solve** | Run a saved revision | A new run and its results |
+| **5 Evaluate** | Read the results of runs | Named plots; the model stays |
+
+A study is edited from one browser tab at a time; another tab offers
+**Transfer editing to this tab?**. If you leave with unsaved work, the draft is offered again
+next time, with **Continue this work** and **Discard it**.
+
+## A first model
+
+Two plates, each 50 mm x 40 mm and 10 mm deep, k = 50 W/(m K), joined by a thermal contact
+of 1,000 W/(m² K). The left edge is at 400 K and the right edge at 300 K. New studies use
+millimeters.
+
+1. Open **Studies**, type a title and choose **New study**.
+2. Choose **Create geometry**. Feature **Rectangle**: **Lower-left x** 0, **Lower-left y** 0,
+   **Width** 50, **Height** 40, **Feature name** left. Choose **Create geometry feature**.
+3. Press **+** beside **Geometry** in the Model Explorer and make a second rectangle with
+   **Lower-left x** 50, named right.
+4. Press **+** beside **Materials**. Set **Source** to **Custom values**, **Name** Solid,
+   **Conductivity** 50, then **Create material**.
+5. Press **+** beside **Parts**. **Name** Left part; under **Surfaces** choose
+   **Pick in drawing**, click the left plate, **Finish**; **Material (model or library)**
+   Solid; **Thickness** 10; **Create part**. Do the same for Right part.
+6. Press **+** beside **Loads and boundary conditions**. Choose **Fixed Temperature**, pick
+   the left edge with **Pick in drawing**, **Finish**, **Temperature** 400, **Create load**.
+   Repeat on the right edge with 300.
+7. Press **+** beside **Contacts**. Pick the middle edge under **Shared boundaries**, set
+   **Conductance** 1000, then **Create contact**.
+8. Under **Mesh** in the Explorer select **Settings**, type 5 in **Global element size** and
+   press Enter.
+9. Choose **Review changes**, read the list, then **Approve and save r1**.
+10. Choose **4 Solve**, then **Run r1**. Wait for "r1 solved".
+11. Choose **5 Evaluate** and open the **Heat and energy** tab.
+
+**Reactions and heat flows** shows 13.3333 W: positive where heat enters the body, negative
+where it leaves. In **Contacts**, the side mean temperatures are 366.667 K and 333.333 K. The
+**Checks** tab compares the run with the textbook result for slabs in series, also 13.3333 W.
+
+By hand: each plate has a resistance of L/(kA) = 0.05/(50 x 0.0004) = 2.5 K/W and the contact
+1/(1000 x 0.0004) = 2.5 K/W, so q = 100/7.5 = 13.33 W.
+
+### Add a hole and refine the mesh
+
+1. In **1 Define**, press **+** beside **Geometry**, choose **Cut a circular hole**, set
+   **Feature to cut** to left, **Center x** 43, **Center y** 20, **Radius** 5, and choose
+   **Create geometry feature**. Review, save r2 and run it. This is the effect of the hole.
+2. Press **+** beside **Rules** under **Mesh**. Choose **Part element size**, pick the left
+   plate as **Target**, set **Element size** 2, **Create mesh rule**.
+3. Add a **Distance refinement**: **Target kind** **Boundaries**, pick the hole rim under
+   **Refine near**, **Smallest size** 0.25, **Largest size** 2, **Inner distance** 0.5,
+   **Outer distance** 8. Save r3 and run it.
+4. Edit that rule, set **Smallest size** to 0.125, then save r4 and run it.
+
+| Run | Model and mesh | Heat rate [W] |
+|---|---|---|
+| r1 | No hole, 5 mm | 13.33333 |
+| r2 | Hole, 5 mm | 13.03617 |
+| r3 | Hole, left plate 2 mm, rim 0.25 mm | 12.94678 |
+| r4 | Hole, left plate 2 mm, rim 0.125 mm | 12.94638 |
+
+To judge mesh convergence, change only the mesh and watch the quantity you care about. The
+first refinement moved the heat rate by -0.089 W. Halving the rim size again moved it by only
+-0.0004 W, so r3 is fine enough for the heat rate. The last digits depend on the mesher; do
+not expect them to agree exactly on another installation. To compare two runs side by side,
+pick them as **Baseline** and **Comparison** in Evaluate and open the **Compare** tab.
+
+## Finding your way around
+
+**Model Explorer** (left) lists the model: **Geometry**, **Selections**, **Parts**,
+**Materials**, **Loads and boundary conditions**, **Contacts**, **Flow**, **Mesh**,
+**Analysis** and **Results**. **+** adds an object; the **⋯** menu renames, copies, removes
+or suppresses one. F2 renames and Delete removes.
+
+**Selection** (below it) describes what you clicked in the drawing, with links to the objects
+that use it. **Properties** (right) edits the chosen object. A typed value takes effect when
+you press Enter or leave the field; until then it is marked as pending.
+
+In the drawing, the wheel zooms at the pointer, a middle-button drag or Space-drag pans, and
+F or 0 fits. While picking, Enter finishes and Esc cancels. **View** switches panes, colors,
+labels, load symbols and a stretched view for thin parts.
+
+Drag the bars between panes to resize them; a double-click restores the default width.
+**Reset layout** puts everything back.
+
+**Undo** and **Redo** (Ctrl+Z, Ctrl+Y) work on the draft. To go back to a saved revision,
+select it under **History** and choose **Restore as new draft**.
+
+Units are display only: values are stored in SI with temperatures in kelvin. Change them
+under **Tools** > **Display units**, or in the unit box beside a field. Changing units does
+not make a run out of date.
+
+## Define the model
+
+**Geometry.** Add a **Rectangle**, **Circle**, **Polygon**, **Point**, **Line**, **Arc**,
+**Spline** or **Surface from curves**, then combine or move shapes. Earlier steps stay
+editable. **Place in drawing** with **Snap** enters points by clicking.
+
+**CAD import.** In **Studies** choose **Import CAD into this study** for a STEP, BREP or DXF
+file. The preview shows the unit the file declares and proposes a scale. Check it, then
+choose **Import into the model**. The geometry must lie in the z = 0 plane.
+
+**Materials.** **Tools** > **Materials** shows built-in solids, your own library and fluids.
+**Copy into model** takes a solid into the study. A property can be a constant, a table
+against temperature or an expression. A planar part also needs a thickness.
+
+**Loads.** The load types are **Fixed Temperature**, **Heat Flux**, **Heat Flow**, **Heat
+Generation**, **Heat Power**, **Convection**, **Correlation Convection**, **Radiation to
+Ambient**, **Symmetry** and **Adiabatic**. An edge with no load is insulated.
+
+**Contacts.** Without a contact, touching parts are perfectly joined. A contact puts a
+conductance across their shared boundary.
+
+**Streams and networks.** Under **Flow**, a stream is a one-dimensional fluid that exchanges
+heat with the walls you choose. It needs a fluid, a cross-section, an inlet temperature and
+either a mass flow or a network that supplies it. A network has nodes (fixed pressure or
+external inflow) and branches. This is not CFD. Streams along a path in the plane or through
+the plane are available; through-plane streams are refused in axisymmetric models.
+
+**Heat-transfer coefficient.** **Tools** > **Heat-transfer coefficient**: choose a
+**Correlation**, read its **Validity**, enter the values and press **Calculate h**. You get h,
+Nu, Re, Ra and the regime. To use the result, pick a **Boundary selection** (name one first)
+and press **Add this load**. "Convection with fixed h" keeps the number; "Correlation load"
+lets h follow the wall temperature. See [Correlations](correlations.md).
+
+## Mesh
+
+The mesh settings hold the **Global element size**, the **Element order** (linear or
+quadratic) and the **Element shape** (triangles or quad-dominant quadrilaterals). Under
+**Rules** you can add a part element size, a boundary or point element size, boundary
+divisions, structured parts and distance refinement. Where parts share an edge, the finer
+size applies. Structured parts need three or four sides and no holes.
+
+In **2 Inspect**, **Generate mesh** meshes the saved revision. With unsaved changes,
+**Preview mesh of draft** shows what the draft would give. Both are for looking: a run makes
+its own mesh from the saved model. The mesh panel gives element and node counts, element
+sizes per part, what each controlled boundary received and shape measures, and can locate a
+poor element. Good shapes do not show that the solution is accurate; compare refined runs.
+
+## Run
+
+The **Analysis** node sets the **Geometry type** (planar, or axisymmetric with x the radius
+and y the axis), steady or transient, and the tolerances. A transient also has an **End
+time**, time step settings and a choice of which steps to store. **Initial state** sets the
+starting temperature.
+
+In **4 Solve** choose **Run rN**. You see the step, time, iterations and residual. The job
+keeps running if you close the page. A solution that does not converge is not accepted.
+
+**Cancel job** stops a run. The steps already stored can be viewed with
+**View stored steps**, but they are not a finished solution.
+
+For a transient, **Start from** can continue from the end of an earlier run, or from the last
+stored step of a cancelled one. The earlier run is not changed. A continuation is refused if
+the mesh has changed.
+
+One run may take up to 600 s. A study allows 12 solve attempts and 1,800 s in all. For longer
+work, **Run it from the command line instead** closes the study and gives you the command.
+
+## Results
+
+**5 Evaluate** reads stored results. Choose the run under **Baseline** or **Run**. Transient
+runs have playback controls and **Go to time**.
+
+| Tab | What it shows |
+|---|---|
+| **Contour** | Temperature, heat flux or gradient; color range, levels, colormap, arrows |
+| **Probes** | Values at a typed point, a clicked point or a node |
+| **Paths** | Values along two points, a polyline or a boundary selection |
+| **Histories** | A quantity against time |
+| **Heat and energy** | Reactions, heat flows, contacts, films, energy balance |
+| **Flow** | Stream and network results |
+| **Checks** | Run checks and a textbook reference where one applies |
+| **Convergence** | Nonlinear iterations |
+| **Mesh** | The mesh this run used |
+| **Compare** | Comparison minus baseline |
+| **Export** | Files and the report |
+
+In **Contour**, "smooth nodal" values are averaged for display; "per element" shows what each
+element gives. Keep a view as a named plot with **Save plot**.
+
+The **Export** tab writes a nodal CSV, a VTU file for ParaView, contour and arrow images, a
+chart image or CSV, an animation (GIF, or MP4 if ffmpeg is installed), a text summary and,
+with **HTML report**, a self-contained report of the shown step.
+
+If you save a new revision, the earlier results stay available and the page says that the
+model has changed since the run.
+
+## Files
+
+Open **Studies**, then **New from an example or file**.
+
+- Start blank (planar or axisymmetric), from a plate or from a verification example. An
+  example opens as your own copy.
+- Import a `.tfea` model, a `.tfea.h5` results file, a portable `.zip`, or a STEP, BREP or
+  DXF file. You can inspect read-only or open an editable copy. Your source file is not
+  changed. An editable copy of a results file takes the model, not the results.
+- **Save a copy** makes a second study.
+- **Variants** keep alternative drafts side by side; nothing is solved until you save and run.
+
+**Export** in the Studies dialog gives:
+
+| Choice | Use |
+|---|---|
+| **Native model (.tfea)** | Open in the desktop program or use from the command line |
+| **Schema-1 compatible model** | For an older reader; refused if physics would be lost |
+| **Portable study archive (.zip)** | Move revisions, and results if you choose, to another computer |
+
+A `.tfea` file is one model. It carries no saved revisions, runs or results. The export lists
+what is left out; read that list before you rely on the file. If a file the model reads is
+missing, the page names it; press **Choose the file…** to supply it again.
+
+## The assistant (optional)
+
+The assistant tab takes typed requests. With `scripts\workbench.ps1` it is an **offline
+scripted assistant**: it answers a set of fixed phrases with prepared replies computed on
+your computer, and nothing leaves it. It is not a language model.
+
+- **What it can see.** Without permission it cannot see your study. It can still propose
+  changes, look up materials, convert units and calculate film coefficients.
+- **Permission.** Share what it asks for under **Share study data** with **Allow and start
+  session**, or answer a request with **Allow once**, **Allow within rN** (until you save the
+  next revision) or **Decline**. **Revoke** ends a permission; so does saving.
+- **Proposals.** Changes appear as "Proposed changes, not used yet". Choose **Use in my
+  draft** or **Keep my draft**.
+- **Who decides.** The assistant never saves, approves, starts or cancels a run. You press
+  **Approve and save** and **Run**.
+
+**Agent Inspector** shows what the assistant was allowed to do and which tools it called.
+
+A live language model is possible but is not what the script starts. Set
+`OPENROUTER_API_KEY`, start the server without the scripted assistant and apply a model
+profile in the Agent Inspector of the viewer at `http://127.0.0.1:8765/`:
+
+```powershell
+.\.venv\Scripts\python.exe -m thermalfea.study.workbench --serve --studies
+```
+
+The page then asks **Send to a remote assistant?** before anything is sent. The provider may
+charge you.
+
+## Limits you will notice
+
+- Two dimensions only: planar or axisymmetric. No CFD and no structural coupling.
+- Enclosure radiation and phase change are not available; such a model is refused.
+- The page works only on the computer that runs it.
+- One editing tab per study; 600 s per run and 12 solve attempts per study.
+- Uploads are limited: 10 MB for a `.tfea` file, 50 MB for CAD files, 64 MB at most.
+- Inspection meshes and assistant permissions do not survive a restart of the server.
+- MP4 animation needs ffmpeg.
+
+[Limitations](limitations.md) lists the limits of the solver itself.

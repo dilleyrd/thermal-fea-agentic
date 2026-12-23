@@ -45,8 +45,8 @@ seen this one.
 - No three-dimensional analysis, no flow simulation (CFD), no structural or thermal-stress
   coupling, no other physics, no radiation through participating media, no parallel
   solving.
-- Enclosure (surface-to-surface) radiation, phase change (latent heat) and the HTML report
-  are not available in this version; they are on hold.
+- Enclosure (surface-to-surface) radiation and phase change (latent heat) are not available in
+  this version; they are on hold.
 - There is no packaged Windows installer yet.
 
 [Limitations](limitations.md) lists these and the smaller known gaps in one place.
@@ -58,7 +58,8 @@ seen this one.
 | [Installation](installation.md) | Requirements, installing, starting the program, the command line |
 | [Getting started](getting-started.md) | The workflow in the window and from the command line |
 | Tutorials | [NAFEMS T4 steady plate](tutorials/t4-plate.md), [transient quench of a fin](tutorials/fin-quench.md), [cold plate with a water stream](tutorials/cold-plate.md) |
-| Examples | [Main closure of a canned-motor pump](examples/pump-closure.md): an axisymmetric assembly with contacts, heat-up, steady state and a parameter study |
+| Examples | [Main closure of a canned-motor pump](examples/pump-closure.md): an axisymmetric assembly with contacts, heat-up, steady state and a parameter study; [counterflow double-pipe oil cooler](examples/oil-cooler.md) |
+| [Browser Workbench](workbench.md) | The same solver in a web page on your computer: stages, a first model, meshing, results, files |
 | [Units](units.md) | The unit systems and what they change |
 | [Materials](materials.md) | The built-in material library |
 | [Correlations](correlations.md) | Every convection correlation, with its validity range |

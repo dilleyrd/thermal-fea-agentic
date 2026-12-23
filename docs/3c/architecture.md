@@ -114,6 +114,29 @@ build: {ok, error, feature}, recovery: null|{saved_at, base_revision, steps}, me
 | `files/new-from` `source:"plate"` | `{title}` | a new study whose draft is the 3B plate template |
 | `variants` | `{action:"list"}`, `{action:"create", name, from:"saved"\|"draft"}`, `{action:"open", name}` | named alternatives; `open` brings one into the draft as one undoable step. It is reviewed and saved before it is solved |
 | `result/checks` | `{run_id}` | findings of the native run checks and, where a textbook reference applies, expected and computed values |
+| `result/changes` | `{run_id}` | `{revision, current, changes: [text], more}`: what differs between the model a run solved and the current draft; display units never count |
+| `result/<reading>` with `partial: true` | a cancelled run | the stored steps, `eligible: false` and a `source.note` that this is no finished solution. Exports and the assistant refuse such a run |
+| `result/summary` | `{run_id, step}` | the native text summary |
+| `result/vectors` | also `density` (1 to 200 arrows across) | |
+| `export/vector_image`, `export/vtu` with `name` | | arrow picture; ParaView files under a chosen name |
+| `tools/function` | a typed value, table or expression with its quantity | checked entry and samples for its preview plot |
+| `tools/library-remove` | `{name}` | removes a solid from the user library; models keep their copies |
+| `messages` | `{after}` | native messages of this study's requests and the stored log of its runs |
+
+Further fields. The drawing has `construction`: points and lines that bound no surface yet
+(`object`, `kind`, `points`, `length_m`). `study/list` has `last_opened` and is sorted by it.
+`jobs.job.solver` is the worker's last report (`step`, `time_s`, `dt_s`, `iterations`, `residual_W`,
+`converged`, `trace`); it is sampled, so a stopped run may have stored a little more. A model issue
+has `missing_file` when a drawing did not come along with an upload; `model/relink` connects it.
+Contour levels go from 1 to 256.
+
+`export/chart_csv` and `export/chart_image` take either the shown `series`, or `reading` (`path` or
+`history`) with `spec` and `step`; then the server reads the series from the stored run. The
+assistant may use only the second form. `read_model` also returns `uploaded_files`
+(`[{asset, name}]`), and `read_results` has the reading `summary`.
+
+Two files stand beside the model: `views.json` (named plots, display units; checked on import) and
+`assets/names.json` (asset ID to the owner's file name). Both travel in a portable copy.
 
 `run_plan.ready:false` lists `problems: [{code, message, address?}]`. `study view.native` =
 `{dirty, undo, redo, problem, recovery}`. `study view.preview.kind` is `"plate"` or `"model"`.
