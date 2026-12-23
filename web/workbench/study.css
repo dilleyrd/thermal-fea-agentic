@@ -238,3 +238,13 @@ body.sx { --sx-l: 252px; --sx-r: 404px; }
 .sx #sx-actions button { white-space: nowrap; }
 .sx #sx-actions { flex-wrap: wrap; }
 .sx #sx-recovery { padding: 8px 12px 0; }
+.sx .sx-histogram { list-style: none; margin: 4px 0 8px; padding: 0; font-size: 11.5px; }
+.sx .sx-histogram li { display: flex; align-items: center; gap: 6px; }
+.sx .sx-histogram span { flex: 0 0 42%; color: var(--muted); }
+.sx .sx-histogram i { height: 8px; min-width: 1px; background: #3d6376; }
+.sx .sx-variants { padding: 2px 4px 6px 14px; }
+.sx .sx-variants input { width: 100%; box-sizing: border-box; }
+.sx .sx-variants ul { list-style: none; margin: 6px 0 0; padding: 0; }
+.sx .sx-variants li { margin: 0 0 6px; }
+.sx .sx-variants small { display: block; color: var(--muted); }
+.sx .sx-progress { width: 100%; }

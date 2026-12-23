@@ -33,7 +33,7 @@ export function needLines(need, runs, view) {
     need.includes("model") && `Read saved r${rev}: geometry, materials, loads and mesh settings.`,
     need.includes("mesh") && `Generate an inspection mesh of saved r${rev} and read its element quality. The saved model does not change and no solve starts.`,
     need.includes("prepare") && `Prepare a run of saved r${rev} for your decision and read job status. Only you can start it.`,
-    need.includes("results") && (runs.length ? `Read the stored results of ${runNames(runs, view.runs)}.` : "Read stored results. Choose the runs under “Share study data” below; no run is named yet."),
+    need.includes("results") && (runs.length ? `Read the stored results of ${runNames(runs, view.runs)}.` : "Read stored results. There is no verified result yet, so this cannot be allowed now."),
   ].filter(Boolean);
 }
 
@@ -51,7 +51,7 @@ export function requestCardHtml({ request, view, path, state }) {
   if (state === "ended") return `<div class="sx-request done" data-testid="sx-request" data-state="ended"><b>This request has ended without an answer.</b> Nothing was shared.${body}</div>`;
   if (state === "granted") return `<div class="sx-request done" data-testid="sx-request" data-state="granted"><b>You allowed this.</b>${body}</div>`;
   const rev = view.study.saved_revision;
-  const off = need.includes("results") && !runs.length && need.length === 1 ? "disabled" : "";
+  const off = need.includes("results") && !runs.length ? "disabled" : "";
   return `<div class="sx-request" data-testid="sx-request" data-state="pending"><b>The assistant asks for access</b> <span class="sx-tag stale">Pending · nothing granted</span>${body}
     <dl class="sx-terms"><dt>Data goes to</dt><dd>${offline ? "Nowhere: the offline scripted assistant runs on this computer." : esc(`${path?.label || "the selected remote provider"}; you confirm the destination before anything is sent.`)}</dd>
     <dt>Ends</dt><dd>“Once”: after your next question. “Within r${esc(rev)}”: when you save, transfer or close the study, or revoke it.</dd>

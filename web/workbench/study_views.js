@@ -38,7 +38,7 @@ export function studiesHtml({ studies, sources, folder, currentKey, unsaved }) {
     return `<tr data-testid="sx-study-${esc(s.study_key)}" class="${s.study_key === currentKey ? "sel" : ""}">
       <td><b class="sx-elide" title="${esc(s.title)}">${esc(s.title)}</b>${dup[s.title] > 1 ? `<small>${mono(s.study_key)}</small>` : ""}</td>
       <td>${s.saved_revision ? `r${esc(s.saved_revision)}` : "r0 · blank"}</td><td>${esc(listSolutionText(s))}</td>
-      <td>${esc(whenText(s.time))}<small>${esc(s.time_basis)}</small></td>
+      <td>${esc(whenText(s.time))}<small>${esc(s.time_basis)}</small>${s.last_opened ? `<small data-testid="sx-last-opened">Last opened ${esc(whenText(s.last_opened))}</small>` : ""}</td>
       <td>${esc(a.text)}${s.access === "other_process" ? "<small>Close it there, or let the solve finish, then refresh.</small>" : ""}${s.access === "current_tab" && unsaved ? "<small>has unsaved work</small>" : ""}</td>
       <td>${btn(a.act === "refresh" ? "studies" : "open-study", esc(a.action), { cls: a.act === "transfer" || a.act === "refresh" ? "" : "p", id: `sx-open-${esc(s.study_key)}`, attrs: `data-key="${esc(s.study_key)}" data-how="${a.act}"` })}
       <details><summary>Details</summary><small>Key ${mono(s.study_key)}<br>${esc(s.runs)} recorded job(s)</small></details></td></tr>`;
@@ -137,13 +137,21 @@ const inputs = (p) => (p.edges ? plateInputs(p) : generalInputs(p));
 /** Continuing a transient run: what it starts from. The source file is only read. */
 function continuationHtml(view, plan, from) {
   const c = plan.continuation;
-  const runs = (view.runs || []).filter((r) => r.solution_available);
+  // a finished run continues from its end; a cancelled one from its last stored step
+  const runs = (view.runs || []).filter((r) => r.solution_available || r.state === "cancelled");
   if (!c && !(runs.length && /transient/.test(plan.settings?.analysis || ""))) return "";
-  const pick = `<label class="sx-continue">Start from <select data-sx-continue data-testid="sx-continue"><option value="">the initial state of the model</option>${runs.map((r) => `<option value="${esc(r.run_id)}"${r.run_id === from ? " selected" : ""}>the end of r${esc(r.revision)} · ${esc(shortRun(r.run_id))}</option>`).join("")}</select></label>`;
+  const pick = `<label class="sx-continue">Start from <select data-sx-continue data-testid="sx-continue"><option value="">the initial state of the model</option>${runs.map((r) => `<option value="${esc(r.run_id)}"${r.run_id === from ? " selected" : ""}>the ${r.state === "cancelled" ? "last stored step of cancelled" : "end of"} r${esc(r.revision)} · ${esc(shortRun(r.run_id))}</option>`).join("")}</select></label>`;
   if (!c) return pick;
   return `${pick}<div data-testid="sx-continuation">${kv("Continues", `r${esc(c.revision)} · ${mono(c.run_id)}`)}${kv("From time", `${num(c.from_time_s)} s to ${num(c.end_time_s)} s`)}${c.stored_steps != null ? kv("Stored steps of the source", esc(c.stored_steps)) : ""}
     ${(c.changes || []).length ? `<div class="sx-caps">Changes since that run</div><ul class="sx-plain">${c.changes.map((x) => `<li>${esc(typeof x === "string" ? x : x.text || x.label)}</li>`).join("")}</ul>` : '<p class="sub">No physical change since that run.</p>'}
     <p class="sub">The source run and its result file are not modified.</p></div>`;
+}
+
+/** The share of the simulated time already computed, as the worker reports it (0 to 1). */
+function progressHtml(p) {
+  if (typeof p !== "number" || !(p > 0 && p < 1)) return "";
+  const percent = p < 0.01 ? "less than 1" : Math.floor(p * 100);
+  return `<div class="sx-kv"><span>Simulated time</span><b data-testid="sx-progress">${percent}% of the end time</b></div><progress class="sx-progress" max="1" value="${p.toFixed(3)}" aria-label="Simulated time computed"></progress>`;
 }
 
 /** One recorded job in words; ``link`` says whether this page still hears from the server. */
@@ -151,7 +159,8 @@ export function jobCard(job, link) {
   const t = jobText(job);
   return `<div class="sx-card sx-job ${t.tone}" data-testid="sx-job" data-phase="${esc(job.phase)}"><h3>r${esc(job.revision)} · ${esc(t.text)}</h3>
     ${kv("Job", mono(job.run_id))}${kv(job.final ? "Time used" : "Time so far", `${seconds(job.elapsed_s)}${job.wall_time_s ? ` of ${seconds(job.wall_time_s)} allowed` : ""}`)}${job.channel ? kv("Authorized by you", job.channel === "workbench" ? "in this Workbench" : "on the command line") : ""}
-    ${job.final ? "" : [job.stage && kv("Stage", esc(job.stage)), job.progress?.step != null && kv("Step", `${esc(job.progress.step)}${job.progress.steps ? ` of ${esc(job.progress.steps)}` : ""}`), job.progress?.time_s != null && kv("Simulated time", `${num(job.progress.time_s)} s`)].filter(Boolean).join("")}
+    ${job.final ? "" : [job.stage && kv("Stage", esc(job.stage)), progressHtml(job.progress)].filter(Boolean).join("")}
+    ${job.final && job.steps != null && job.time_s ? kv("Stored steps", `${esc(job.steps)}, up to ${num(job.time_s)} s`) : ""}
     ${job.reason ? `<p data-testid="sx-job-reason">${esc(job.reason)}</p>` : ""}
     ${job.final ? "" : `<p class="sub">You can look at meshes and earlier results meanwhile. Editing waits for the job. Closing or reloading this page does not stop it.</p>`}
     ${link === "lost" ? '<p class="sx-note" role="alert" data-testid="sx-job-lost">The server is not answering. The job is not affected by this page; its state will update when the connection returns.</p>' : ""}</div>`;
@@ -200,7 +209,7 @@ function commandHtml({ view, handoff, x, copied, refreshed }) {
       ${steps}${cmd}${refreshed ? `<p role="status" data-testid="sx-refreshed">${esc(refreshed)}</p>` : ""}</div>`;
 }
 
-const EVENT = { review_built: "Plate previewed", approved: "Accepted and saved", run_authorized: "Solve authorized", job_complete: "Job recorded complete", job_failed: "Job failed", job_queued: "Job queued", job_running: "Job running", job_cancelled: "Job cancelled", job_timeout: "Job stopped at the time limit", job_interrupted: "Job interrupted" };
+const EVENT = { review_built: "Plate previewed", model_reviewed: "Changes reviewed", approved: "Accepted and saved", run_authorized: "Solve authorized", job_complete: "Job recorded complete", job_failed: "Job failed", job_queued: "Job queued", job_running: "Job running", job_cancelled: "Job cancelled", job_timeout: "Job stopped at the time limit", job_interrupted: "Job interrupted" };
 
 export function timelineHtml(rows) {
   const li = (rows || []).map((t) => `<li><b>${esc(EVENT[t.event] || t.event)}</b>${t.revision != null ? ` · r${esc(t.revision)}` : ""} · ${esc(t.actor)}${t.prepared_by === "assistant" ? " (prepared at the assistant's request)" : ""} <small>${esc(t.source)}${[t.assistant_proposal, t.review, t.approval, t.operation, t.run].filter(Boolean).map((i) => ` · ${mono(i)}`).join("")}${t.owner_corrections?.length ? ` · owner changed ${esc(t.owner_corrections.join(", "))}` : ""}${t.time ? ` · ${esc(whenText(t.time))}` : ""}</small></li>`).join("");
@@ -253,7 +262,7 @@ export function operationCard(op, { late = false } = {}) {
   const r = op.result || {}, card = (html) => `<div class="sx-prop-card" data-testid="sx-op-card" data-tool="${esc(op.tool)}" data-outcome="${esc(op.outcome)}">${html}</div>`;
   if (op.outcome === "refused") return card(`<b>ThermalFEA refused this request.</b> ${esc(op.error)}`);
   const rev = `r${esc(op.study_revision)}`;
-  if (op.tool === "generate_mesh") return card(`<b>Inspection mesh of ${rev} ${op.outcome === "reused" ? "reused" : "generated"} by ThermalFEA</b> · ${esc(r.mesh?.triangles)} triangles · not a solution ${btn("stage-inspect", "Open mesh", { cls: "link" })}`);
+  if (op.tool === "generate_mesh") return card(`<b>Inspection mesh of ${rev} ${op.outcome === "reused" ? "reused" : "generated"} by ThermalFEA</b> · ${esc((r.mesh?.cells ?? r.mesh?.triangles ?? 0).toLocaleString("en-US"))} cells · not a solution ${btn("stage-inspect", "Open mesh", { cls: "link" })}`);
   if (op.tool === "prepare_solve") return card(`<b>${r.status === "prepared" ? `Run of ${rev} prepared` : esc(r.message)}</b>${r.status === "prepared" ? " · not started, your decision" : ""} ${btn("stage-solve", "Open Solve", { cls: "link" })}`);
   if (op.tool === "read_job_status") return card(`Job status read from the study record ${btn("stage-solve", "Open Solve", { cls: "link" })}`);
   if (op.tool === "show_result_view") return card(`<b>r${esc(r.source?.revision)} ${esc(r.view)}</b> ${late ? "" : btn("show-view", "Show it", { cls: "link", id: "sx-op-card-show", attrs: `data-run="${esc(r.source?.run_id)}" data-view="${esc(r.view)}"` })}`);

@@ -7,7 +7,7 @@
 
 import { renderRequestView } from "./inspector.js";
 import { renderSafeMarkdown } from "./markdown.js";
-import { autoPreviewDecision, cleanBlank, pairKey, plateSummary, proposalDifferences, sharedSelection } from "./study_model.js";
+import { autoPreviewDecision, cleanBlank, eligibleRuns, pairKey, plateSummary, proposalDifferences, sharedSelection } from "./study_model.js";
 import { btn, esc, expiredHtml, grantHtml, kv, mono, operationCard, runsTable, timelineHtml } from "./study_views.js";
 import { changesCardHtml, exportCardHtml, requestCardHtml, shownCardHtml, statusSentence } from "./wb_access.js";
 
@@ -109,7 +109,7 @@ export function createAssistant(ctx) {
     if (S.chat !== old) return;
     await captureEvidence("a fresh conversation was started");
     reset();
-    render();
+    ctx.render(); // the composer and its Send button are drawn by the page
     if (S.inspector.open) renderInspector();
   }
 
@@ -147,9 +147,22 @@ export function createAssistant(ctx) {
     await grant({ ...(want.model ? { model: true } : {}), mesh: want.mesh, prepare: want.prepare, results });
   }
 
+  /** Only the newest unanswered request can be answered. */
+  const openRequest = () => {
+    const last = [...S.chat.items].reverse().find((m) => m.request);
+    return last && !last.answer && !last.old ? last : undefined;
+  };
+
+  /** A request for results that names no run: the newest verified one is named on the card. */
+  function namedRequest(request) {
+    if (!request?.need?.includes("results") || request.runs?.length) return request;
+    const ok = eligibleRuns(S.view).slice(-1).map((r) => r.run_id);
+    return { ...request, runs: ok };
+  }
+
   /** The owner answers the assistant's request card. Allowing never sends a question. */
   async function answerRequest(once) {
-    const item = [...S.chat.items].reverse().find((m) => m.request && !m.answer);
+    const item = openRequest();
     if (!item || S.chat.busy) return;
     const { need = [], runs = [] } = item.request;
     const have = !once && S.chat.grants && !S.chat.expired ? S.chat.grants : {};
@@ -165,7 +178,7 @@ export function createAssistant(ctx) {
   }
 
   function decline() {
-    const item = [...S.chat.items].reverse().find((m) => m.request && !m.answer);
+    const item = openRequest();
     if (!item) return;
     item.answer = "declined";
     render();
@@ -227,7 +240,7 @@ export function createAssistant(ctx) {
       const item = {
         role: "assistant", rid, question: q, conv: chat.conv, text: res.data.text || "", status: res.data.status,
         original: res.data.original_response?.original?.text ?? null,
-        proposals: res.data.proposals || [], operations, request: asked?.result || null,
+        proposals: res.data.proposals || [], operations, request: namedRequest(asked?.result) || null,
       };
       chat.items.push(item);
       item.late = !!chat.expired; // B1: kept as evidence, never presented as the current answer
@@ -272,7 +285,7 @@ export function createAssistant(ctx) {
     const pv = v?.preview;
     const id = p.proposal_id;
     if (pv?.origin?.proposal_id === id) return `<div class="sx-prop-card" data-testid="sx-proposal-card"><b>${pv.blocking ? "Plate needs attention" : "Plate ready for review"}</b> · Unsaved · Based on r${esc(pv.base_revision)} ${btn("stage-review", "Open review", { cls: "link" })}</div>`;
-    const saved = (v?.timeline || []).find((t) => t.event === "review_built" && t.assistant_proposal === id && t.status === "applied");
+    const saved = (v?.timeline || []).find((t) => ["review_built", "model_reviewed"].includes(t.event) && t.assistant_proposal === id && t.status === "applied");
     if (saved) return '<div class="sx-prop-card" data-testid="sx-proposal-card">You accepted and saved this plate.</div>';
     if (S.chat.expired || m.old) return '<div class="sx-prop-card" data-testid="sx-proposal-card">This proposal can no longer be previewed. It stays available as evidence.</div>';
     const lines = `<ul class="sx-plain sx-summary">${plateSummary(p.definition).map((l) => `<li>${esc(l)}</li>`).join("")}</ul>`;
@@ -288,7 +301,7 @@ export function createAssistant(ctx) {
   function changeCard(m, p) {
     const v = S.view, id = p.proposal_id;
     const open = v?.preview?.origin?.proposal_id === id;
-    const saved = (v?.timeline || []).some((t) => t.event === "review_built" && t.assistant_proposal === id && t.status === "applied");
+    const saved = (v?.timeline || []).some((t) => ["review_built", "model_reviewed"].includes(t.event) && t.assistant_proposal === id && t.status === "applied");
     const state = saved ? "saved" : open ? "open" : S.chat.expired || m.old ? "expired" : m.kept ? "kept" : "new";
     return changesCardHtml({ proposal: p, state, note: m.note });
   }
@@ -303,7 +316,7 @@ export function createAssistant(ctx) {
       if (o.tool === "prepare_export" && o.outcome === "prepared") return exportCardHtml(o.result, k);
       return operationCard(o, { late: m.late });
     }).join("");
-    const request = m.request && S.view ? requestCardHtml({ request: m.request, view: S.view, path: S.status?.config?.execution_path, state: m.answer || (m.late || m.old || S.chat.expired ? "ended" : "pending") }) : "";
+    const request = m.request && S.view ? requestCardHtml({ request: m.request, view: S.view, path: S.status?.config?.execution_path, state: m.answer || (m.late || m.old || S.chat.expired || m !== openRequest() ? "ended" : "pending") }) : "";
     const reply = `<div class="sx-md">${renderSafeMarkdown(m.text)}</div>`;
     const raw = m.original != null ? `<details class="sx-orig"><summary>View original response</summary><pre>${esc(m.original)}</pre></details>` : "";
     const late = m.late ? '<p class="sx-note" data-testid="sx-late">This reply arrived after its permission ended. It belongs to the earlier selection, not to what Compare shows now.</p>' : "";

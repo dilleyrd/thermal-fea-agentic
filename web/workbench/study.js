@@ -279,7 +279,7 @@ function navigate(selected, from) {
     const adds = typeof selected === "string" && /^(add|group):/.test(selected);
     if (adds && !["define", "inspect"].includes(S.stage)) S.stage = "define";
     if (selected && !String(selected).startsWith("rev:") && ["define", "inspect"].includes(S.stage)) S.tabs[S.stage] = "props";
-    if (from !== "props") workspace?.showProps();
+    workspace?.showProps(); // also for a link inside Properties (rule Edit, "Used by", Add)
   }
   render();
 }
@@ -359,6 +359,8 @@ function draftStep(route, body, { recover = false } = {}) {
     }
     if (model && drafts.latest(t)) applyModel(model);
     else loadModel();
+    // display units are no change of the model: show the server's mesh and prepared run again
+    if (body.operations?.every((o) => o.op === "set_units")) refreshNative();
     return { ok: true, data: res.data };
   });
 }
@@ -1254,7 +1256,7 @@ function syncCanvas() {
 function renderCenter() {
   const v = S.view;
   const empty = $("sx-empty");
-  const blank = !!v && !!S.model && !S.model.drawing?.surfaces?.length;
+  const blank = !!v && !!S.model && !S.model.drawing?.surfaces?.length && !S.model.drawing?.construction?.length;
   empty.hidden = !!v && !blank;
   empty.textContent = v ? "The geometry appears here once you create it." : S.handoff ? "Open the study again to see its model." : "Open or create a study from Studies.";
   $("sx-toolrow").hidden = !v;
