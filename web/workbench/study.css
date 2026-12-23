@@ -235,6 +235,14 @@ body.sx { --sx-l: 252px; --sx-r: 404px; }
 .sx .sx-job.ok { border-color: #8fcfa9; }
 .sx .sx-job.bad { border-color: #e2a69c; }
 .sx .sx-cli { padding: 0 4px 10px; }
+.sx .sx-limittable { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+.sx .sx-limittable :is(th, td) { padding: 3px 6px 3px 0; border-bottom: 1px dashed #edf1f4; text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.sx .sx-limittable th { font-weight: 400; color: var(--muted); }
+.sx .sx-limittable tr > :first-child { text-align: left; }
+.sx .sx-limitform { display: grid; gap: 8px; margin-top: 8px; }
+.sx .sx-limitform label { display: grid; gap: 2px; font-size: 12.5px; }
+.sx .sx-limitform input { width: 100%; box-sizing: border-box; }
+.sx .sx-limitform small { color: var(--muted); }
 .sx .sx-group > .sx-node { width: 100%; }
 .sx .sx-check { display: flex; gap: 8px; align-items: flex-start; padding: 3px 0; font-size: 13px; }
 .sx .sx-check input { margin-top: 2px; }

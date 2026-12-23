@@ -926,6 +926,12 @@ class WritableStudyService(NativeModelRoutes, NativeOperations):
                             "source": f"channel {h.get('channel')}",
                             "prepared_by": (h.get("prepared_by") or {}).get("kind"),
                             "revision": h.get("revision"), "operation": h.get("operation_id")})
+            elif h.get("kind") == "budget_limits":
+                was = h.get("previous") or {}
+                out.append({"time": h.get("time"), "event": "limits_changed", "actor": "owner",
+                            "source": f"channel {h.get('channel')}",
+                            "limits": [{"limit": k, "from": was.get(k), "to": v}
+                                       for k, v in h["limits"].items() if was.get(k) != v]})
         for r in (rec.get("runs") or {}).values():
             out.append({"time": r.get("ended") or r.get("submitted"),
                         "event": f"job_{r.get('state')}", "actor": "local solver",
@@ -1629,6 +1635,7 @@ class WritableStudyService(NativeModelRoutes, NativeOperations):
             ("assistant", self.assistant_source), ("mesh", self.generate_mesh),
             ("mesh/view", self.mesh_view), ("run/prepare", self.run_prepare),
             ("run/submit", self.run_submit), ("run/status", self.run_status),
-            ("run/cancel", self.run_cancel), ("field", self.field), ("probe", self.probe),
+            ("run/cancel", self.run_cancel), ("run/limits", self.set_limits),
+            ("field", self.field), ("probe", self.probe),
             ("boundary", self.boundary))})
         return out

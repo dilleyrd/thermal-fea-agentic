@@ -52,6 +52,7 @@ export function createWorkspace(els, ctx) {
   const props = createProps(propsHost, {
     api: ctx.api,
     edit: ctx.edit,
+    loadGroups: ctx.loadGroups,
     model: () => model || { drawing: {}, tree: { groups: [] }, issues: [], unresolved: [] },
     readOnly: ctx.readOnly,
     notify: ctx.notify,

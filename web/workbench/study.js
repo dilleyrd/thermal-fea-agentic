@@ -11,7 +11,7 @@ import {
   draftStatus, hasUnsaved, isLeaseConflict, keepNewerReading, pairKey, revisionStatus, shortRun, solutionStatus,
   sourceLabel, stageInfo, unconfirmedCurrent, withSolutionFacts,
 } from "./study_model.js";
-import { btn, esc, mono, outdatedHtml, solveHtml, stageNav, studiesHtml } from "./study_views.js";
+import { LIMITS, btn, esc, mono, outdatedHtml, solveHtml, stageNav, studiesHtml } from "./study_views.js";
 import { createAssistant, noWant } from "./wb_chat.js";
 import { createEvaluate, viewRequest } from "./wb_eval.js";
 import { openExport, openImportGeometry, missingFile, openNew, openRelink, openSummary } from "./wb_files.js";
@@ -279,6 +279,7 @@ function ensureWorkspace() {
   workspace = createWorkspace({ canvas: $("sx-canvas"), tree: $("sx-tree"), props: $("sx-props"), undo: $("sx-undo"), tools: $("sx-tools"), issues: $("sx-issues") }, {
     api: studyApi,
     edit: (operations, label) => draftStep("model/edit", { operations, label }),
+    loadGroups,
     undo: () => history_("undo"),
     redo: () => history_("redo"),
     readOnly,
@@ -428,6 +429,20 @@ function draftStep(route, body, { recover = false } = {}) {
     else loadModel();
     // display units are no change of the model: show the server's mesh and prepared run again
     if (body.operations?.every((o) => o.op === "set_units")) refreshNative();
+    return { ok: true, data: res.data };
+  });
+}
+
+/** Name, change or dissolve a group of loads: presentation only, so the draft and mesh stay. */
+function loadGroups(body) {
+  const ctx = ctxKey();
+  return queueDraft(async () => {
+    if (ctx !== ctxKey()) return { ok: false, error: "The study changed." };
+    const why = readOnly();
+    if (why) return { ok: false, error: why };
+    const res = await studyApi("model/load-groups", body);
+    if (!res.ok) return { ok: false, error: res.data?.error || "The server did not answer." };
+    applyModel(res.data.model);
     return { ok: true, data: res.data };
   });
 }
@@ -938,6 +953,44 @@ async function preparePlan() {
   render();
 }
 
+/** Why the owner cannot change the solve limits now, or null (unsaved work does not matter). */
+const limitsOff = () => (S.leaseLost ? "Editing moved to another tab." : S.view?.study.needs_reconcile ? "Reconcile the study with the saved file first." : S.run.submit ? "Check first whether the job started." : null);
+
+function editLimits(open) {
+  const a = S.view?.jobs?.allowance;
+  const edit = open && a ? Object.fromEntries(LIMITS.map(([k]) => [k, String(a[k].limit)])) : null;
+  S.run.limits = edit && { edit, seen: Object.fromEntries(LIMITS.map(([k]) => [k, a[k].limit])) };
+  render();
+  document.querySelector(open ? '[data-testid="sx-limit-in-solve_attempts"]' : '[data-testid="sx-limits-edit"]')?.focus();
+}
+
+/** The owner's own limits of local solving. The prepared run is described again under them. */
+async function saveLimits() {
+  const form = S.run.limits, ctx = ctxKey();
+  if (!form?.edit || form.busy || limitsOff()) return;
+  const limits = Object.fromEntries(LIMITS.map(([k]) => [k, /^\s*\d+(\.\d+)?\s*$/.test(form.edit[k]) ? Number(form.edit[k]) : form.edit[k]]));
+  Object.assign(form, { busy: true, error: null });
+  render();
+  const res = await api("/api/study/run/limits", { ...auth(), limits, seen: form.seen });
+  if (ctx !== ctxKey() || S.run.limits !== form) return;
+  form.busy = false;
+  if (!res.ok) {
+    if (isLeaseConflict(res)) return handleError(res, "Limits");
+    if (res.data?.allowance) { // changed elsewhere: show the present limits, keep what was typed
+      S.view.jobs = { ...S.view.jobs, allowance: res.data.allowance };
+      form.seen = Object.fromEntries(LIMITS.map(([k]) => [k, res.data.allowance[k].limit]));
+    }
+    form.error = res.status === 0 ? "The server did not answer, so it is not known whether the limits changed. Set them again to see the present ones." : res.data.error;
+    return render();
+  }
+  plans.next(""); // a plan still being described used the earlier limits
+  S.run = { ...S.run, limits: null, busy: false, error: null };
+  takeJobs(res.data);
+  render();
+  document.querySelector('[data-testid="sx-limits-edit"]')?.focus();
+  preparePlan();
+}
+
 /** Put one job reply into the open study: one verdict for every surface. */
 function takeJobs(d) {
   const put = withSolutionFacts(S.view, d.facts);
@@ -1324,7 +1377,7 @@ function renderPanels() {
     keepOpen("sx-review", () => setHtml($("sx-review"), v ? reviewPanelHtml({ view: v, updating: S.reviewing, blockers: currentBlockers(), issues: S.lastIssues || [], lastApply: S.lastApply }) : ""));
   }
   if (show("sx-solve", S.stage === "solve" && (tab === "run" || !v))) {
-    keepOpen("sx-solve", () => setHtml($("sx-solve"), solveHtml({ view: v, handoff: S.handoff, unsaved: unsaved() || applies.uncertain, copied: S.copied, refreshed: S.refreshed, run: S.run, stored: S.stored })));
+    keepOpen("sx-solve", () => setHtml($("sx-solve"), solveHtml({ view: v, handoff: S.handoff, unsaved: unsaved() || applies.uncertain, copied: S.copied, refreshed: S.refreshed, run: S.run, stored: S.stored, readOnly: limitsOff() })));
   }
   const results = S.stage === "evaluate" && tab === "results" && !!v;
   if (show("sx-evaluate", S.stage === "evaluate" && tab === "results")) {
@@ -1490,6 +1543,7 @@ function wire() {
         "refresh-handoff": refreshHandoff, "open-after": openAfterSolve,
         "refresh-results": () => loadResults(),
         mesh: generateMesh, "draft-mesh": draftMesh, worst: () => locateWorst(act.dataset.measure), run: runNow, "cancel-run": cancelRun, "view-results": viewResults,
+        "limits-edit": () => editLimits(true), "limits-cancel": () => editLimits(false), "limits-save": saveLimits,
         prepare: () => { S.run.error = null; preparePlan(); render(); },
         goto: () => goTo(act.dataset.address),
         restore: () => restoreRevision(act.dataset.revision),
@@ -1538,6 +1592,7 @@ function wire() {
   });
   document.body.addEventListener("input", (ev) => {
     if (ev.target.id === "sx-ask") S.askText = ev.target.value;
+    if (ev.target.dataset.sxLimit && S.run.limits?.edit) S.run.limits.edit[ev.target.dataset.sxLimit] = ev.target.value;
     if (ev.target.dataset.sxVariantName !== undefined) S.variants.name = ev.target.value;
   });
   document.body.addEventListener("change", (ev) => {
@@ -1562,6 +1617,7 @@ function wire() {
     }
   });
   document.body.addEventListener("keydown", (ev) => {
+    if (ev.target.dataset?.sxLimit && ev.key === "Enter") { ev.preventDefault(); saveLimits(); return; }
     if (ev.target.id === "sx-ask" && ev.key === "Enter" && (ev.ctrlKey || ev.metaKey)) assistant.send();
     const typing = ev.target.closest?.("input, textarea, select, dialog");
     const key = ev.key.toLowerCase();

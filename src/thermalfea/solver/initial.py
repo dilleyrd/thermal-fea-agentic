@@ -61,12 +61,14 @@ def _from_results(problem: CompiledProblem, path: str | None) -> ndarray:
     if not path:
         raise ModelError("the initial condition 'from_results' needs a results file")
     from .results_writer import _mesh_difference  # imported here: it needs the writer module
+    from .step_data import require_aligned
 
     file = resolve_file(path)
     source = Results(file)
     mesh = problem.mesh
     if source.n_steps == 0:
         raise ModelError(f"the results in {path} hold no steps to take an initial condition from")
+    require_aligned(file)  # the last time and the last field must be the same step
     try:
         with h5py.File(file, "r") as f:
             width = f["steps"]["fields"][TEMPERATURE].shape[1]

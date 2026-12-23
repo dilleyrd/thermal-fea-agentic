@@ -45,6 +45,19 @@ Working checklist: [coverage.csv](3c/coverage.csv) (every row needs PASS with ev
 | Coverage verdicts | done | see `git log` | written by `tests/browser/wb3c/coverage.py` from the driver logs. The table is also the capability trace |
 | Full suite in one process, evidence ZIP, owner report | see the evidence archive | - | `Documents/ThermalFEA-Evidence/ThermalFEA-3C-Evidence.zip`, outside Git |
 
+## Correction after the independent review (2026-12-23)
+
+3C was pushed as `8d29297`. The review kept it and asked for one correction, held in local commits.
+
+| Item | Result |
+|---|---|
+| R1 stored steps of a run must agree | `solver/step_data.py`, check `steps_aligned` (AD-52). Before, a run with a shortened `steps/energy` stayed verified |
+| R2 local limits in the browser | card "Limits of local solving" in Solve, route `run/limits` (AD-53) |
+| R3 ledger claims | column "Clause review"; load groups for C26 (AD-54); eleven clauses without a check now have one; differences from the original are stated |
+| Heat of r1 to r4 | read as sensitivity: r4 - r3 is -0.003 %. The r2 rim has 7 nodes, so its change includes an outline error. No mesh independence is claimed |
+| Tests | `tests/spec02/test_workbench_3c_correction.py`, `.mjs`; drivers `ledger_correction.mjs`, `ledger_clauses.mjs` |
+| Evidence | `Documents/ThermalFEA-Evidence/ThermalFEA-3C-Correction-Evidence.zip` |
+
 ## Next concrete action
 
 None is open in the implementation. The owner decides on acceptance, push and merge. To verify again:
@@ -57,7 +70,7 @@ from a run that reached an older server do not count.
 
 ## Remaining IDs
 
-None: every row of `docs/3c/coverage.csv` is PASS, or EXCLUDED with a reason.
+Read the "Verdict" and "Clause review" columns of `docs/3c/coverage.csv`.
 
 ## Decisions
 

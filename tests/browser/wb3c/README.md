@@ -10,7 +10,8 @@ never contact a provider and never touch the owner's studies.
 node tests/browser/wb3c/<driver>.mjs <repo> <output folder> <width> <height> <http port> <devtools port>
 ```
 
-Use a new output folder for each run: `lib.mjs` empties it first. Run each driver at 1366x768 and
+Use a new output folder and a new log name for each run, also for a rerun after a failure:
+`lib.mjs` empties the folder first, and an overwritten log is lost evidence. Run each driver at 1366x768 and
 1920x1080. Different ports allow two or three drivers at the same time.
 
 ## Drivers
@@ -28,12 +29,18 @@ Use a new output folder for each run: `lib.mjs` empties it first. Run each drive
 | `ledger_results.mjs`, `ledger_plots.mjs`, `ledger_exports.mjs` | C33 to C41, N02 to N08 |
 | `ledger_exports_noffmpeg.mjs` | C40, C41 on a computer without FFmpeg |
 | `ledger_files.mjs`, `ledger_examples.mjs` | C08, C12, catalog examples, portable copies, N01 |
+| `ledger_correction.mjs` | correction pass: damaged histories (R1), owner limits (R2), load groups (R3, C26). `LEDGER_ONLY=histories`, `limits` or `groups` runs one part |
+| `ledger_clauses.mjs` | clauses that no earlier check exercised: C18.1, C24.2, C27.1, C29, C30.5, C31.1, C33, C36.6, C37.1 |
 | `runner_zip.mjs` | Investigation Runner regression, with its ZIP |
 
 `readback.py` recomputes heat rates from the saved arrays of a study or portable copy, without the
 solver. `help_*.mjs` and `lib.mjs` are shared helpers. `coverage.py` reads the logs of all drivers and writes
 the tests, evidence and verdicts of `docs/3c/coverage.csv`. A row passes only when checks that name
-its ID pass at both sizes and none fails.
+its ID pass at both sizes, none fails, and its "Clause review" is filled in.
+
+`coverage.py` matches ID labels only. It cannot see that a clause has no check. After changing a
+driver or a requirement, read the requirement against the check names and update "Clause review":
+`GAP ...` keeps a row OPEN, `DIFFERS ...` states a deliberate difference from the original.
 
 ## Rules for a driver
 

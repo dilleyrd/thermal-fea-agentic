@@ -816,12 +816,35 @@ const NOUN = { geometry: "geometry feature", selections: "selection", parts: "pa
 
 /* ------------------------------------------------------------------ panel */
 
+/**
+ * Named groups of existing loads. A group only names its loads; the buttons are one ordinary
+ * draft step (``edit_loads``) that Review shows and Undo takes back.
+ * ``form``: ``{was, name, picked: Set}`` of the group being made (``was`` null) or changed.
+ */
+export function loadGroupsHtml(model, form = null, dis = false) {
+  const groups = model.load_groups || [], loads = (model.tree?.groups || []).find((g) => g.key === "loads")?.children || [];
+  if (!loads.length && !groups.length) return "";
+  const off = dis ? " disabled" : "";
+  const act = (g, i, action, text, no) => button(`data-do="group-${action}" data-group="${i}" data-testid="wbp-group-${action}-${i}"${dis || no ? " disabled" : ""}`, text);
+  const list = groups.map((g, i) => {
+    const on = g.loads.filter((x) => x.active).length, n = g.loads.length;
+    return `<li data-testid="wbp-loadgroup-${i}"><b>${esc(g.name)}</b> <small>${n ? `${n} load${n === 1 ? "" : "s"}, ${on === n ? "all active" : on ? `${on} active` : "all suppressed"}` : "no load of this model"}</small>
+<div class="wbp-line">${g.loads.map((x) => button(`data-goto="${esc(x.address)}"`, `${esc(x.label)}${x.active ? "" : " (suppressed)"}`)).join("")}</div>
+<div class="wbp-line">${act(g, i, "off", "Suppress all", !on)}${act(g, i, "on", "Activate all", on === n)}${act(g, i, "remove", "Remove loads", !n)}${act(g, i, "edit", "Change group")}${act(g, i, "drop", "Ungroup")}</div></li>`;
+  }).join("");
+  const boxes = loads.filter((c) => c.address).map((c) => `<label class="wbp-line"><input type="checkbox" data-groupload="${esc(c.address)}" data-testid="wbp-group-pick-${tid(c.address)}"${form?.picked.has(c.address) ? " checked" : ""}${off}> ${esc(c.label)}</label>`).join("");
+  const edit = form ? `<div class="wbp-field" data-testid="wbp-group-form"><label class="wbp-label" for="wbp-group-name">Group name</label><input type="text" id="wbp-group-name" data-groupname data-testid="wbp-group-name" maxlength="60" value="${esc(form.name)}"${off}>${boxes}
+<div class="wbp-line">${button(`data-do="group-save" data-testid="wbp-group-save"${off}`, form.was === null ? "Group these loads" : "Keep changes")}${button('data-do="group-cancel" data-testid="wbp-group-cancel"', "Cancel")}</div></div>`
+    : button(`data-do="group-new" data-testid="wbp-group-new"${dis || !loads.length ? " disabled" : ""}`, "New load group");
+  return `<section class="wbp-loadgroups" data-testid="wbp-loadgroups"><h4>Load groups</h4><p class="wbp-hint">A group names existing loads so you can change them together. Naming loads changes no physics. Suppressing or removing them is a model change that you review before saving.</p>${list ? `<ul class="wbp-objissues">${list}</ul>` : ""}${edit}</section>`;
+}
+
 export function createProps(host, ctx) {
   const drafts = new Map(); // key -> {entry, dirty, error, seq, sent, addresses, field, propsList}
   const views = new Map(); // key -> {unit..., sig, field}
   let current = null, shown = null, loadSeq = 0, chain = Promise.resolve(), pick = null;
   let library = null, fluids = null, correlations = null, note = "";
-  let search = "", chosen = "", checkTimer = null;
+  let search = "", chosen = "", checkTimer = null, groupForm = null;
   const films = new Map(); // load address -> {T, unit, length, x, Tinf, result, error, sig}
   const checks = new Map(); // field key -> html of the last expression check
   const store = host.ownerDocument.defaultView?.sessionStorage;
@@ -878,6 +901,32 @@ export function createProps(host, ctx) {
       el?.focus({ preventScroll: true });
       if (el && keep.start !== undefined && keep.start !== null) { try { el.setSelectionRange(keep.start, keep.end); } catch { /* not a text control */ } }
     }
+  }
+
+  const loadAddresses = () => (groupOf(model(), "loads")?.children || []).map((c) => c.address);
+
+  /** The buttons of the Load groups section. Loads change through one ordinary draft step. */
+  async function groupAction(action, index) {
+    const g = (model().load_groups || [])[index], loads = g?.loads.map((x) => x.address);
+    let res = { ok: true };
+    if (action === "new") groupForm = { was: null, name: "", picked: new Set() };
+    else if (action === "edit") groupForm = { was: g.name, name: g.name, picked: new Set(loads) };
+    else if (action === "cancel") groupForm = null;
+    else if (action === "save") {
+      const { was, name, picked } = groupForm;
+      res = await ctx.loadGroups({ action: was === null ? "create" : "change", name: was ?? name, new_name: name, loads: loadAddresses().filter((x) => picked.has(x)) });
+      if (res.ok) groupForm = null;
+    } else if (action === "drop") {
+      res = await ctx.loadGroups({ action: "delete", name: g.name });
+      if (res.ok && groupForm?.was === g.name) groupForm = null;
+    } else {
+      const change = action === "remove" ? { remove: true } : { active: action === "on" };
+      const verb = { remove: "Remove", on: "Activate", off: "Suppress" }[action];
+      res = await ctx.edit([{ op: "edit_loads", loads, group: g.name, ...change }], `${verb} load group ${g.name}`);
+    }
+    note = res.ok ? "" : res.error;
+    paint();
+    if (action === "new" || action === "edit") host.querySelector('[data-testid="wbp-group-name"]')?.focus();
   }
 
   const pickHtml = () => (pick ? `<div class="wbp-pickstrip" role="status" data-testid="wbp-pickstrip"><span>${esc(pick.text)} <b data-testid="wbp-pick-count">${pick.count} picked</b></span>${button('data-do="pickfinish" data-testid="wbp-pick-finish"', "Finish")}${button('data-do="pickcancel" data-testid="wbp-pick-cancel"', "Cancel")}</div>` : "");
@@ -987,7 +1036,7 @@ ${r ? `<p data-testid="wbp-film-result">h = <b>${n(r.h.value)} ${esc(r.h.unit_la
     if (!node) return '<p class="wbp-hint">Nothing here.</p>';
     const adds = (node.actions || []).some((a) => a.action === "add");
     return `<h3>${esc(node.label)}</h3>${adds ? button(`data-goto="add:${node.key}" data-testid="wbp-add-${node.key}"${dis ? " disabled" : ""}`, `Add ${NOUN[node.key] || ""}`) : ""}
-<ul class="wbp-collection">${(node.children || []).map((c) => `<li>${button(`data-goto="${esc(c.address || `group:${c.key}`)}" data-testid="wbp-open-${tid(c.address || c.key)}"`, `<b>${esc(c.label)}</b> <small>${esc(c.summary)}</small>`)}</li>`).join("") || '<li class="wbp-hint">Empty.</li>'}</ul>`;
+<ul class="wbp-collection">${(node.children || []).map((c) => `<li>${button(`data-goto="${esc(c.address || `group:${c.key}`)}" data-testid="wbp-open-${tid(c.address || c.key)}"`, `<b>${esc(c.label)}</b> <small>${esc(c.summary)}</small>`)}</li>`).join("") || '<li class="wbp-hint">Empty.</li>'}</ul>${node.key === "loads" ? loadGroupsHtml(model(), groupForm, dis) : ""}`;
   }
 
   /* ---- add forms */
@@ -1398,6 +1447,7 @@ ${group === "loads" && kind === "correlation_convection" ? button(`data-do="htc"
 
   host.addEventListener("input", (e) => {
     const t = e.target, part = t.dataset.p;
+    if (t.dataset.groupname !== undefined) { groupForm.name = t.value; return; }
     if (t.dataset.lib === "search") { search = t.value; paint(); return; }
     if (t.dataset.film) { const a = shown.addresses[0]; films.set(a, { ...films.get(a), [t.dataset.film]: t.value, result: null }); return; }
     if (t.dataset.snap) {
@@ -1418,6 +1468,7 @@ ${group === "loads" && kind === "correlation_convection" ? button(`data-do="htc"
 
   host.addEventListener("change", (e) => {
     const t = e.target, part = t.dataset.p;
+    if (t.dataset.groupload) { groupForm.picked[t.checked ? "add" : "delete"](t.dataset.groupload); return; }
     if (t.dataset.file) { if (t.files?.[0]) upload(t.files[0], t.dataset.file); return; }
     if (t.dataset.lib) { if (t.dataset.lib === "entry") chosen = t.value; return; }
     if (t.dataset.film) { if (t.dataset.film === "unit") { const a = shown.addresses[0]; films.set(a, { ...films.get(a), unit: t.value, result: null }); } return; }
@@ -1518,6 +1569,7 @@ ${group === "loads" && kind === "correlation_convection" ? button(`data-do="htc"
       await load();
       return;
     }
+    if (d.do?.startsWith("group-")) { await groupAction(d.do.slice(6), Number(d.group)); return; }
     switch (d.do) {
       case "pickfinish": ctx.canvas?.finishPick?.(); return;
       case "pickcancel": ctx.canvas?.cancelPick?.(); return;

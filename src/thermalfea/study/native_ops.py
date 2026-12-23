@@ -77,6 +77,8 @@ class OpContext:
         ``"address/field" -> {"text", "message", "label"}``.
     asset : callable, optional
         ``asset id -> {"path", "name", "format"}`` of an uploaded file.
+    load_groups : dict
+        Named collections of existing loads, ``name -> load uids``.
     """
 
     model: Model
@@ -84,6 +86,7 @@ class OpContext:
     strict: bool = False
     unresolved: dict[str, dict[str, Any]] = field(default_factory=dict)
     asset: Callable[[str], dict[str, Any]] | None = None
+    load_groups: dict[str, list[str]] = field(default_factory=dict)
     notes: list[dict[str, Any]] = field(default_factory=list)
     _built: Any = None
 
@@ -831,6 +834,45 @@ def _edit_load(ctx: OpContext, a: dict[str, Any]) -> dict[str, Any]:
 
 
 # ------------------------------------------------------------------------------- contacts
+def group_members(model: Model, uids: Sequence[str]) -> list[str]:
+    """Addresses of the loads of a group that the model has now, in model order."""
+    return [f"load:{b.uid}" for b in model.bcs if b.uid in uids]
+
+
+@_op("edit_loads", "Change several loads together", "load",
+     "Suppress (active false), activate (active true) or remove (remove true) every listed load. "
+     "With group, a named load group, loads must list exactly the members it has now; read_model "
+     "shows them. The loads keep their own values and targets.",
+     {"loads": _LIST, "active": _BOOL, "remove": _BOOL, "group": _STR}, ("loads",))
+def _edit_loads(ctx: OpContext, a: dict[str, Any]) -> dict[str, Any]:
+    m = ctx.model
+    if not isinstance(a["loads"], list) or not a["loads"]:
+        raise ModelError("name at least one load")
+    if ("active" in a) == (a.get("remove") is True):
+        raise ModelError("choose one action: active true, active false or remove true")
+    bcs = [m.bcs[load_index(m, str(key))] for key in a["loads"]]
+    picked = {f"load:{b.uid}" for b in bcs}
+    if len(picked) != len(bcs):
+        raise ModelError("a load is listed twice")
+    group = a.get("group")
+    if group is not None:
+        if group not in ctx.load_groups:
+            raise ModelError(f"there is no load group {group!r}")
+        now = group_members(m, ctx.load_groups[group])
+        if picked != set(now):
+            names = ", ".join(b.name for b in m.bcs if f"load:{b.uid}" in now) or "no load"
+            raise ModelError(f"the load group {group!r} does not hold the listed loads; it now "
+                             f"holds {names}")
+    names = [b.name for b in bcs]
+    for bc in bcs:
+        if a.get("remove"):
+            _remove(ctx, {"object": f"load:{bc.uid}"})
+        else:
+            bc.active = bool(a["active"])
+    return {"address": None, "label": group or ", ".join(names), "loads": names,
+            **({"removed": sorted(picked)} if a.get("remove") else {})}
+
+
 @_op("add_contact", "Add a contact", "contact",
      "Finite thermal conductance on boundaries shared by two parts. Without a contact, touching "
      "parts are perfectly joined.",

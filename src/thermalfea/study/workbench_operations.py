@@ -35,13 +35,13 @@ import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
-from ..core.errors import ThermalFEAError
+from ..core.errors import ModelError, ThermalFEAError
 from ..model.compare import model_changes
 from ..model.serialize import to_json
+from . import analyst, run_identity
 from . import native_mesh as nmesh
 from . import native_view as nview
 from . import plate_definition as pdef
-from . import run_identity
 from . import workbench_mesh as wmesh
 from . import workbench_results as wres
 from . import workbench_solve as wsolve
@@ -300,7 +300,8 @@ class NativeOperations(AssistantModelTools):
         show = active or (past[-1] if past else None)
         return {"active": active["run_id"] if active else None,
                 "job": wsolve.job_view(rec, jobs, show) if show else None,
-                "attempts": [{"run_id": r["run_id"], "state": r["state"]} for r in past]}
+                "attempts": [{"run_id": r["run_id"], "state": r["state"]} for r in past],
+                "allowance": wsolve.allowance(rec, self.run_wall_time_s)}
 
     def _build_plan(self, ost: OpenStudy, restart_from: str | None = None) -> dict[str, Any]:
         """The job for the saved revision with its preflight findings (nothing is written)."""
@@ -410,6 +411,32 @@ class NativeOperations(AssistantModelTools):
                             "prepared": now(), "prepared_by": initiator or OWNER}
             return 200, {"status": "prepared", "submitted": False,
                          "run_plan": self.public_plan(ost), **self.job_reply(ost)}
+
+    def set_limits(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """The owner sets the finite local solve limits of this study (owner route only).
+
+        ``seen`` holds the limits shown when the owner decided. The prepared run is dropped, so
+        the next one is described and authorized under the new limits. Nothing that was used is
+        given back and a stop stays in force. Starts nothing.
+        """
+        with self._held(body) as ost:
+            self._writable(ost)
+            self._no_job(ost, "Changing the limits")
+            record = ost.study.record
+            try:
+                limits = wsolve.checked_limits(body.get("limits"))
+            except ModelError as exc:
+                raise StudyRouteError(400, "invalid_limits", f"{exc}. Nothing was changed."
+                                      ) from exc
+            before = wsolve.allowance(record, self.run_wall_time_s)
+            if body.get("seen") != {k: before[k]["limit"] for k in wsolve.OWNER_LIMITS}:
+                raise StudyRouteError(409, "limits_changed", "The limits changed since they were "
+                                      "shown. Check them again. Nothing was changed.",
+                                      allowance=before)
+            analyst.set_limits(ost.study.session, limits, channel="workbench")
+            ost.run_plan = None
+            return 200, {"allowance": wsolve.allowance(record, self.run_wall_time_s),
+                         **self.job_reply(ost)}
 
     @staticmethod
     def public_plan(ost: OpenStudy) -> dict[str, Any] | None:

@@ -105,8 +105,8 @@ _TOOLS: dict[str, tuple[str | None, str, dict[str, Any], tuple[str, ...]]] = {
          "options": {"type": "object"}}, ("kind",)),
     "read_model": ("model", (
         "Read the current draft: its objects with addresses, issues, open entries, mesh rules "
-        "with their effect, uploaded files that import_geometry can use, and what differs from "
-        "the saved revision."),
+        "with their effect, load groups, uploaded files that import_geometry can use, and what "
+        "differs from the saved revision."),
         {"group": {"type": "string", "description": "Only one Explorer group."}}, ()),
     "read_object": ("model", (
         "Read every property of one object, with units, defaults, allowed values, source and "
@@ -390,6 +390,7 @@ class AssistantModelTools:
             before = copy.deepcopy(ost.native.model_json)
             open_before, key = ost.native.unresolved, ost.native.current
             find, rev = self._asset(ost), ost.study.session.revision()
+            groups = self._load_groups(ost)
             units = self._units(ost, ost.native.model())
         blank = not before.get("geometry") and not before.get("materials")
         readable = blank or bool(grants.get("model"))
@@ -397,7 +398,8 @@ class AssistantModelTools:
         try:
             with self._build_lock, self._gmsh():
                 out = scratch.apply(args["operations"], label=purpose, actor="assistant",
-                                    build=self._build, asset=find, strict=True)
+                                    build=self._build, asset=find, strict=True,
+                                    load_groups=groups)
         except native_ops.OperationError as exc:
             text = str(exc)
             if not readable and exc.code != "unknown_operation":
@@ -461,7 +463,7 @@ class AssistantModelTools:
                "issues": p["issues"][:MAX_LIST],
                "open_entries": [{k: u[k] for k in ("address", "field", "label", "message")}
                                 for u in p["unresolved"]],
-               "geometry": p["build"],
+               "geometry": p["build"], "load_groups": p["load_groups"],
                "mesh_rules": [{k: r[k] for k in ("address", "label", "text", "status", "reason")}
                               for r in (p["mesh_plan"] or {}).get("rules", [])]}
         files = nf.asset_names(ost.path / "assets")

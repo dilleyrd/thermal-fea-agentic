@@ -47,6 +47,8 @@ DEFAULT_BUDGET = {
     "model_turns": 40,
     "tool_calls": 200,
 }
+#: Optional limit of one job [s], stored beside the study limits; it is never used up.
+JOB_LIMIT = "job_wall_time_s"
 
 
 class AuthorityError(ModelError):
@@ -351,24 +353,33 @@ def budget_state(record: StudyRecord) -> dict[str, Any]:
         "remaining": remaining,
         "exhausted": [k for k, v in remaining.items() if v <= 0],
         "stopped": budget.get("stopped"),
+        JOB_LIMIT: budget.get(JOB_LIMIT),
     }
 
 
 def set_limits(record: StudyRecord, limits: dict[str, float], *, channel: str) -> dict[str, Any]:
-    """Edit study limits (analyst action)."""
+    """Edit study limits (analyst action).
+
+    What was used stays used, and a stop stays in force: only :func:`resume` lifts it. The
+    history keeps the earlier and the new values.
+    """
     if channel not in ANALYST_CHANNELS:
         raise AuthorityError("approval_channel_invalid", "only the analyst can change limits")
     for key, value in limits.items():
-        if key not in DEFAULT_BUDGET:
+        if key not in DEFAULT_BUDGET and key != JOB_LIMIT:
             raise ModelError(f"unknown budget limit {key!r}")
-        if not (isinstance(value, (int, float)) and math.isfinite(value) and value >= 0):
+        if isinstance(value, bool) or not (
+                isinstance(value, (int, float)) and math.isfinite(value) and value >= 0):
             raise ModelError(f"budget limit {key!r} must be a nonnegative number")
+    before = budget_state(record)
+    previous = {k: before[JOB_LIMIT] if k == JOB_LIMIT else before["limits"][k] for k in limits}
     with record.update() as data:
         b = data.setdefault("budget", {})
-        b.setdefault("limits", {}).update(limits)
-        b["stopped"] = None
-        data["history"].append({"time": now(), "kind": "budget_limits", "limits": limits,
-                                "channel": channel})
+        b.setdefault("limits", {}).update({k: v for k, v in limits.items() if k != JOB_LIMIT})
+        if JOB_LIMIT in limits:
+            b[JOB_LIMIT] = limits[JOB_LIMIT]
+        data["history"].append({"time": now(), "kind": "budget_limits", "limits": dict(limits),
+                                "previous": previous, "channel": channel})
     return budget_state(record)
 
 

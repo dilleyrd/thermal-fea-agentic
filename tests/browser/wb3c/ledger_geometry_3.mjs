@@ -60,6 +60,28 @@ async function modes() {
   await boxAround(map, 45, -5, 105, 45);
   check("C05.2 a second box adds to the pick", /^5 points picked/.test(await bar()), await bar());
   await g.shot("C05.2-box");
+  // the box also picks mesh nodes; a click then takes one of them out
+  await g.esc();
+  await g.mode("Select: mesh node");
+  await g.wait(`!document.querySelector('[data-testid="wb-pickbar"]').hidden`, 20000);
+  map = await g.mapping();
+  await boxAround(map, -3, -3, 53, 43);
+  const boxed = Number((/^(\d+) nodes picked/.exec(await bar()) || [])[1]);
+  await g.clickWorld(map, 0, 0);
+  await sleep(200);
+  check("C05.2 a box picks mesh nodes and a click takes one out", boxed > 4 && new RegExp(`^${boxed - 1} nodes picked`).test(await bar()), [boxed, await bar()]);
+  await g.esc();
+  for (const [mode, noun, n] of [["Select: boundary", "curves", 4], ["Select: part", "surface", 1]]) {
+    await g.mode(mode);
+    map = await g.mapping();
+    await boxAround(map, -2, -2, 55, 43);
+    check(`C05.2 a box in ${mode.slice(8)} mode picks the enclosed ${noun}`, new RegExp(`^${n} ${noun} picked`).test(await bar()), await bar());
+    await g.esc();
+  }
+  await g.mode("Select: point");
+  map = await g.mapping();
+  await boxAround(map, -2, -2, 55, 43);
+  await g.clickWorld(map, 100, 0);
   await g.enter();
   check("C05.3 Enter confirms: the strip closes and the five stay highlighted", !(await g.vis("wb-pickbar")) && (await picked()).length === 5, await picked());
 

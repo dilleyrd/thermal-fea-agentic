@@ -112,11 +112,24 @@ By hand: each plate has a resistance of L/(kA) = 0.05/(50 x 0.0004) = 2.5 K/W an
 | r3 | Hole, left plate 2 mm, rim 0.25 mm | 12.94678 |
 | r4 | Hole, left plate 2 mm, rim 0.125 mm | 12.94638 |
 
-To judge mesh convergence, change only the mesh and watch the quantity you care about. The
-first refinement moved the heat rate by -0.089 W. Halving the rim size again moved it by only
--0.0004 W, so r3 is fine enough for the heat rate. The last digits depend on the mesher; do
-not expect them to agree exactly on another installation. To compare two runs side by side,
-pick them as **Baseline** and **Comparison** in Evaluate and open the **Compare** tab.
+Read these numbers with care:
+
+- **r1** has an exact answer, 13.33333 W.
+- **r2** draws the hole with only seven nodes on its rim. Its heat rate holds the effect of the
+  hole and the error of that coarse outline together.
+- **r3** changes two things: the outline of the hole and the element size of the left plate. Its
+  -0.089 W is not a pure mesh effect of either one.
+- **r4** changes only the rim size. The heat rate moves by -0.0004 W (-0.003 %), so the total heat
+  is not sensitive to this last step.
+
+That last step is a sensitivity, not an error bound. It says nothing about peak flux at the hole.
+Before you call a mesh good enough, set the accuracy you need and compare with a reference that
+does not come from this program. The last digits depend on the mesher; do not expect them to
+agree exactly on another installation. To compare two runs side by side, pick them as
+**Baseline** and **Comparison** in Evaluate and open the **Compare** tab.
+
+The mean temperatures of the two contact sides differ by 33.333 K in r1 and about 32.37 K in r4.
+These are area weighted means. With a hole the local difference varies along the joint.
 
 ## Finding your way around
 
@@ -176,6 +189,19 @@ Nu, Re, Ra and the regime. To use the result, pick a **Boundary selection** (nam
 and press **Add this load**. "Convection with fixed h" keeps the number; "Correlation load"
 lets h follow the wall temperature. See [Correlations](correlations.md).
 
+### Load groups
+
+Select **Loads and boundary conditions**. Under **Load groups** choose **New load group**, give a
+name and tick existing loads. The group then offers **Suppress all**, **Activate all** and
+**Remove loads** for its members in one step.
+
+- Naming, changing or dissolving (**Ungroup**) a group changes no load, revision or result.
+- Suppressing, activating or removing the loads is a model change: Review lists every load, and
+  Undo takes the step back.
+- The assistant may propose the same step, for exactly the present members of a group. It cannot
+  name a group.
+- Groups travel with a copy and with a portable study. A `.tfea` file cannot carry them.
+
 ## Mesh
 
 The mesh settings hold the **Global element size**, the **Element order** (linear or
@@ -207,8 +233,20 @@ For a transient, **Start from** can continue from the end of an earlier run, or 
 stored step of a cancelled one. The earlier run is not changed. A continuation is refused if
 the mesh has changed.
 
-One run may take up to 600 s. A study allows 12 solve attempts and 1,800 s in all. For longer
-work, **Run it from the command line instead** closes the study and gives you the command.
+**Limits of local solving** shows what a study may use, what it has used and what is left. A new
+study allows 12 solve attempts, 1,800 s in all and 600 s per job. To allow more, or less:
+
+1. Choose **Change limits** and enter the new values. The highest are 1,000 attempts, 30 days in
+   all and 7 days per job.
+2. Choose **Set limits**. The run is described again under the new limits. Nothing starts.
+3. Choose **Run rN** as usual.
+
+Attempts and time already used stay used; a job that was stopped at its time limit counts too. A
+limit does not lift a stop that was set for the study elsewhere. The assistant cannot change
+limits. The history of the study keeps the old and the new values.
+
+**Run it from the command line instead** is optional. It closes the study and gives you the
+command.
 
 ## Results
 
@@ -297,7 +335,7 @@ charge you.
 - Two dimensions only: planar or axisymmetric. No CFD and no structural coupling.
 - Enclosure radiation and phase change are not available; such a model is refused.
 - The page works only on the computer that runs it.
-- One editing tab per study; 600 s per run and 12 solve attempts per study.
+- One editing tab per study; the solve limits of a new study can be changed in Solve.
 - Uploads are limited: 10 MB for a `.tfea` file, 50 MB for CAD files, 64 MB at most.
 - Inspection meshes and assistant permissions do not survive a restart of the server.
 - MP4 animation needs ffmpeg.

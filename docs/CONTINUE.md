@@ -3,7 +3,7 @@
 Start with [PROJECT_DIRECTION.md](../PROJECT_DIRECTION.md), [2C architectural decisions](DECISIONS-2C.md) and [AGENTS.md](../AGENTS.md). Work only on the owner's latest request. If no increment is assigned, there is no standing implementation queue.
 
 
-**Awaiting the owner's decision: 3C, the full 2D Workbench** (local commits after `0127abb`, not pushed). [IMPLEMENTATION-STATUS.md](IMPLEMENTATION-STATUS.md) lists the parts and commits, [3c/coverage.csv](3c/coverage.csv) is the capability trace with one test per row, [3c/architecture.md](3c/architecture.md) holds the contracts, and AD-42 to AD-51 the decisions. Browser drivers: [tests/browser/wb3c](../tests/browser/wb3c/README.md).
+**Awaiting the owner's decision: 3C, the full 2D Workbench** (pushed as `8d29297`), **and its correction after the independent review** (local commits after `8d29297`, not pushed; AD-52 to AD-54). [IMPLEMENTATION-STATUS.md](IMPLEMENTATION-STATUS.md) lists the parts and commits, [3c/coverage.csv](3c/coverage.csv) is the capability trace with one test per row, [3c/architecture.md](3c/architecture.md) holds the contracts, and AD-42 to AD-54 the decisions. Browser drivers: [tests/browser/wb3c](../tests/browser/wb3c/README.md).
 
 ---
 

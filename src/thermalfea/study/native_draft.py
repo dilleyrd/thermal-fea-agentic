@@ -123,14 +123,16 @@ class NativeDraft:
     # ----------------------------------------------------------------- changes
     def apply(self, operations: Any, *, label: str, actor: str = "owner",
               build: Callable[[Model], Any], asset: Callable[[str], dict[str, Any]] | None = None,
-              strict: bool = False, source: dict[str, Any] | None = None) -> dict[str, Any]:
+              strict: bool = False, source: dict[str, Any] | None = None,
+              load_groups: dict[str, list[str]] | None = None) -> dict[str, Any]:
         """Apply a whole batch as one step; a refused batch changes nothing.
 
         Returns ``{"results", "notes", "changed"}``. Raises
         :class:`thermalfea.study.native_ops.OperationError`.
         """
         model = self.model()
-        ctx = ops.OpContext(model, build, strict=strict, unresolved=self.unresolved, asset=asset)
+        ctx = ops.OpContext(model, build, strict=strict, unresolved=self.unresolved, asset=asset,
+                            load_groups=load_groups or {})
         results = ops.apply_operations(ctx, copy.deepcopy(operations))
         ensure_ids(model)
         changed = self.put(to_json(model), ctx.unresolved, label=label, actor=actor,

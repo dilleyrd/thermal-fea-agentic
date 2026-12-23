@@ -232,15 +232,16 @@ try {
   check("W5 only the refinement changes", /0\.25 mm → 0\.125 mm/.test(await h.txt("sx-changes")) && !/geometry/i.test(await h.txt("sx-changes")), await h.txt("sx-changes"));
   await apply(4);
   const r4 = await run(4);
-  const ids = [r1, r2, r3, r4], q = [], t80 = [], jump = [];
+  const ids = [r1, r2, r3, r4], q = [], t80 = [], apart = [];
   for (const id of ids) {
     const f = await heat(id); q.push(f["Hot side"]);
     const p = await probe(id); t80.push(p.sides[0].values.temperature.value);
-    const s = await sides(id); jump.push(s["Left part"] - s["Right part"]);
+    const s = await sides(id); apart.push(s["Left part"] - s["Right part"]);
     check(`W5 heat balance of ${ids.indexOf(id) + 1}`, Math.abs(f["Hot side"] + f["Cold side"]) < 1e-6, f);
   }
-  const table5 = { runs: ids, heat_W: q, T_80_20_K: t80.map(Number), contact_jump_K: jump,
-    geometry_effect_W: q[1] - q[0], refinement_effect_W: q[2] - q[1], further_refinement_W: q[3] - q[2] };
+  const table5 = { runs: ids, heat_W: q, T_80_20_K: t80.map(Number), difference_of_contact_side_means_K: apart,
+    r2_minus_r1_W: q[1] - q[0], r3_minus_r2_W: q[2] - q[1], r4_minus_r3_W: q[3] - q[2],
+    notes: ["the side means are area weighted; the local difference varies along the joint", "r2 minus r1 holds the hole and the coarse polygon that stands for it", "r3 minus r2 holds a finer hole outline and a smaller left part target", "r4 minus r3 is the last rim refinement only: a sensitivity, not an error bound"] };
   writeFileSync(`${OUT}/engineering.json`, JSON.stringify(table5, null, 1));
   console.log(JSON.stringify(table5));
   check("W5 the hole lowers the heat rate", q[1] < q[0] - 0.05, q);

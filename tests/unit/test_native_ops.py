@@ -180,6 +180,11 @@ TABLE: dict[str, tuple] = {
                    and not named(m.bcs, "Hot side").active),
         {"op": "edit_load", "load": "Hot side", "fields": {"T": 500}},
         None),  # bare number: unresolved in a direct edit, refused in a strict batch
+    "edit_loads": (
+        [], {"op": "edit_loads", "loads": ["Hot side"], "active": False},
+        lambda m: not any(b.active for b in m.bcs),
+        {"op": "edit_loads", "loads": ["Hot side"], "group": "Nothing", "active": False},
+        "no load group"),
     "add_contact": (
         [], {"op": "add_contact", "target": {"between": ["Left part", "Right part"]},
              "conductance": q(1, "BTU/(h ft^2 degF)")},

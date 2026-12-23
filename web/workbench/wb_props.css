@@ -72,5 +72,8 @@
 .wbp-objissues li { font-size: 12.5px; }
 .wbp-source { font-size: 12.5px; overflow-wrap: anywhere; }
 .wbp-consumers button { margin: 2px 0; }
+.wbp-loadgroups { margin-top: 12px; border-top: 1px solid var(--line); }
+.wbp-loadgroups li { padding: 6px 0; border-bottom: 1px dashed var(--line); }
+.wbp-loadgroups li small { color: var(--muted); }
 .wbp-undo { display: flex; gap: 5px; min-width: 0; }
 .wbp-undo button { flex: 0 1 auto; min-width: 0; max-width: 170px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

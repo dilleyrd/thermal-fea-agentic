@@ -109,6 +109,11 @@ class JobQueue:
                 raise AuthorityError("study_stopped",
                                      f"new dispatch is stopped: {state['stopped']['reason']}",
                                      budget=state)
+            limit = wall_time_s if wall_time_s is not None else state["remaining"]["wall_time_s"]
+            if not float(limit) > 0.0:
+                raise AuthorityError("budget_exhausted", "the study has no solve time left "
+                                     f"({state['used']['wall_time_s']:g} of "
+                                     f"{state['limits']['wall_time_s']:g} s used)", budget=state)
             authority.consume(self.record, "solve_attempts")
             run_id = new_id("run")
             run_dir = self.record.run_dir(run_id)
@@ -116,7 +121,6 @@ class JobQueue:
             text = json.dumps(model_json, indent=1, sort_keys=True)
             _atomic_write_text(run_dir / "case.tfea", text)
             case_hash = self.record.put_model(model_json)
-            limit = wall_time_s if wall_time_s is not None else state["remaining"]["wall_time_s"]
             job = {"run_id": run_id, "label": label, "wall_time_s": float(limit)}
             if fault:
                 job["fault"] = fault
@@ -278,7 +282,8 @@ class JobQueue:
             elapsed = self.elapsed_s(run)
             if alive and run["state"] == "running" and elapsed > run["wall_time_s"]:
                 self._terminate(run_id)
-                self._set(run_id, state="timeout", ended=now(),
+                self._charge_wall_time(run_id)
+                self._set(run_id, state="timeout", ended=now(), elapsed_s=elapsed,
                           reason=f"wall time {run['wall_time_s']:g} s exceeded",
                           progress=st.get("progress"), stage=st.get("stage"))
                 self._dispatch()
@@ -347,8 +352,10 @@ class JobQueue:
             run = self.status(run_id)  # a result that arrived first is authoritative
             if run["state"] in FINAL_STATES:
                 return run
+            elapsed = self.elapsed_s(run)
             self._terminate(run_id)
-            self._set(run_id, state="cancelled", ended=now(),
+            self._charge_wall_time(run_id)
+            self._set(run_id, state="cancelled", ended=now(), elapsed_s=elapsed,
                       reason="terminated after the cancellation grace period")
             self._dispatch()
             return dict(self.record.data["runs"][run_id])
@@ -433,6 +440,8 @@ class JobQueue:
                 if run["state"] in FINAL_STATES:
                     continue
                 self._terminate(run_id)
+                if run.get("started"):  # a queued job used no solve time
+                    self._charge_wall_time(run_id)
                 self._set(run_id, state="interrupted", ended=now(), reason=reason)
                 out.append(run_id)
         return out

@@ -965,6 +965,9 @@ def history(
     series: list[dict[str, Any]] = []
 
     def add(name: str, unit: str, values: Any, **extra: Any) -> None:
+        if (n := int(np.asarray(values).shape[0])) != times.size:
+            raise ModelError(f"the history {name!r} holds {n} step(s), but {times.size} times "
+                             "are stored; it cannot be drawn against time")
         series.append({"name": name, "unit": unit, "values": _nums(values), **extra})
 
     def temperatures(nodes: ndarray) -> ndarray:

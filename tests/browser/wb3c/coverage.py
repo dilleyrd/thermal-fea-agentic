@@ -3,7 +3,14 @@
 Usage: python coverage.py LOG_FOLDER docs/3c/coverage.csv [LINK_PREFIX]
 
 A log is ``<driver>-<width>.txt``. A row passes when checks that name its ID passed at both
-widths and none failed. A group row (``C09``) also needs every child row. Nothing else sets PASS.
+widths and none failed, and its "Clause review" names what those checks exercise. A group row
+(``C09``) also needs every child row.
+
+This program matches ID labels. It cannot tell whether every clause of a requirement was
+exercised: C26 once passed while its word "group" had no check. A person or an agent must read the
+requirement against the check names and write the "Clause review". A review that starts with
+``GAP`` keeps the row OPEN, one that starts with ``DIFFERS`` states where the Workbench
+deliberately behaves otherwise than the original.
 """
 
 import csv
@@ -47,7 +54,9 @@ def main(folder: str, table: str, prefix: str = "logs/browser/") -> int:
         r["Test ID"] = "; ".join(f"{d}.mjs ({sum(own.get((d, w), [0])[0] for w in WIDTHS)})"
                                  for d in sorted({d for d, _ in own}))
         r["Evidence path"] = "; ".join(f"{prefix}{d}-{w}.txt" for d, w in sorted(own))
-        r["Verdict"] = "PASS" if all(passed.values()) and not failed else "OPEN"
+        review = (r.get("Clause review") or "").strip()
+        read = bool(review) and not review.startswith("GAP")
+        r["Verdict"] = "PASS" if all(passed.values()) and not failed and read else "OPEN"
     by = {r["ID"]: r for r in rows}
     for r in rows:
         kids = [x for x in ids if x.startswith(r["ID"] + ".")]
@@ -58,7 +67,7 @@ def main(folder: str, table: str, prefix: str = "logs/browser/") -> int:
             r["Test ID"] = f"rows {kids[0]} to {kids[-1]}"
             r["Evidence path"] = "; ".join(sorted({p for k in kids for p in
                                                    by[k]["Evidence path"].split("; ") if p}))
-            r["Verdict"] = "PASS" if ok else "OPEN"
+            r["Verdict"] = "PASS" if ok and (r.get("Clause review") or "").strip() else "OPEN"
         elif not ok:
             r["Verdict"] = "OPEN"
     with open(table, "w", encoding="utf-8-sig", newline="") as out:
@@ -69,6 +78,8 @@ def main(folder: str, table: str, prefix: str = "logs/browser/") -> int:
     print(f"{len(rows)} rows: {sum(r['Verdict'] == 'PASS' for r in rows)} PASS, "
           f"{sum(r['Verdict'] == 'EXCLUDED' for r in rows)} EXCLUDED, {len(still)} OPEN")
     print("OPEN:", " ".join(still) or "none")
+    differs = [r["ID"] for r in rows if (r.get("Clause review") or "").startswith("DIFFERS")]
+    print("PASS with a stated difference:", " ".join(differs) or "none")
     print("IDs in logs without a row:", " ".join(unknown) or "none")
     return bool(still or unknown)
 

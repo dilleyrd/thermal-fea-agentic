@@ -1045,12 +1045,15 @@ def import_portable(zip_bytes: bytes, dest_dir: str | Path, *,
                             if isinstance(raw.get(key), dict):
                                 raw[key] = _restore_model(raw[key], dest, set(entries))
                         data = json.dumps(raw, indent=1, sort_keys=True).encode("utf-8")
-                    elif name == "views.json":  # display units and named plots, nothing else
+                    elif name == "views.json":  # units, named plots and load groups, nothing else
                         raw = json.loads(data)
                         UnitSettings(**raw.get("units", {}))
                         plots = [{k: p[k] for k in ("name", "kind", "settings")}
                                  for p in raw.get("plots", [])]
-                        data = json.dumps({"units": raw.get("units", {}), "plots": plots},
+                        groups = [{"name": str(g["name"])[:80], "loads": [
+                            str(u)[:80] for u in g["loads"]]} for g in raw.get("load_groups", [])]
+                        data = json.dumps({"units": raw.get("units", {}), "plots": plots,
+                                           "load_groups": groups},
                                           indent=1, sort_keys=True).encode("utf-8")
                 except (ValueError, TypeError, AttributeError, KeyError) as exc:
                     raise ModelError(f"archive entry {name!r} is not valid: {exc}") from None

@@ -17,6 +17,7 @@ until its stored results are verified.
 from __future__ import annotations
 
 import json
+import math
 from typing import Any
 
 from ..core.errors import ModelError
@@ -28,6 +29,10 @@ from .record import StudyRecord, digest, physical_digest
 
 #: Time limit of one browser-authorized job [s]; also bounded by the study's remaining time.
 RUN_WALL_TIME_S = 600.0
+#: What the owner may set in the browser: (label, lowest, highest). Always finite.
+OWNER_LIMITS = {"solve_attempts": ("Solve attempts", 1, 1000),
+                "wall_time_s": ("Study solve time", 1.0, 30 * 86400.0),
+                authority.JOB_LIMIT: ("Time per job", 1.0, 7 * 86400.0)}
 CLI_EVENT, RUN_EVENT = "workbench_verify_authorized", "workbench_run_authorized"
 AUTHORIZATION_EVENTS = (CLI_EVENT, RUN_EVENT)
 #: Settled attempts that may be followed by a new, explicitly authorized one.
@@ -90,6 +95,35 @@ def submit_saved(st: Any, *, revision: int, model_hash: str, basis: str, channel
 
 
 # ------------------------------------------------------------------ the browser's one decision
+def allowance(record: StudyRecord, job_default_s: float = RUN_WALL_TIME_S) -> dict[str, Any]:
+    """Limits, use and rest of local solving in this study, as the owner sees and sets them."""
+    b = authority.budget_state(record)
+    own = b[authority.JOB_LIMIT]
+    return {
+        **{k: {"limit": b["limits"][k], "used": b["used"].get(k, 0),
+               "left": max(0, b["remaining"][k]), "default": authority.DEFAULT_BUDGET[k]}
+           for k in ("solve_attempts", "wall_time_s")},
+        authority.JOB_LIMIT: {"limit": job_default_s if own is None else own,
+                              "default": job_default_s},
+        "highest": {k: v[2] for k, v in OWNER_LIMITS.items()}, "stopped": b["stopped"]}
+
+
+def checked_limits(raw: Any) -> dict[str, float]:
+    """The owner's complete new limits (finite, in range), or a :class:`ModelError`."""
+    if not isinstance(raw, dict) or set(raw) != set(OWNER_LIMITS):
+        raise ModelError("enter solve attempts, study solve time and the time of one job")
+    out: dict[str, float] = {}
+    for key, (label, low, high) in OWNER_LIMITS.items():
+        value = raw[key]
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not (
+                math.isfinite(value) and low <= value <= high):
+            raise ModelError(f"{label}: enter a number from {low:g} to {high:,.0f}")
+        if key == "solve_attempts" and value != int(value):
+            raise ModelError(f"{label}: enter a whole number")
+        out[key] = int(value) if key == "solve_attempts" else float(value)
+    return out
+
+
 def attempts(data: dict[str, Any], revision: int) -> list[dict[str, Any]]:
     """Every recorded baseline run of ``revision``, oldest first."""
     return sorted((r for r in (data.get("runs") or {}).values()
@@ -157,9 +191,17 @@ def plan(record: StudyRecord, *, revision: int, settings: dict[str, Any],
                          "message": "New jobs are stopped for this study: "
                                     f"{budget['stopped']['reason']}."})
     elif left["solve_attempts"] < 1 or left["wall_time_s"] <= 0:
+        used, most = budget["used"], budget["limits"]
+        spent = [text for key, text in (
+            ("solve_attempts", f"all {most['solve_attempts']:g} solve attempts"),
+            ("wall_time_s", f"{used['wall_time_s']:.0f} s of {most['wall_time_s']:g} s of "
+                            "solve time")) if left[key] <= 0]
         problems.append({"code": "budget_exhausted", "stage": "solve",
-                         "message": "This study has no solve attempts or solve time left."})
-    limit = max(0.0, min(float(wall_time_s), float(left["wall_time_s"])))
+                         "message": f"This study has used {' and '.join(spent)}. Set a higher "
+                                    "limit below to run again."})
+    allowed = allowance(record, float(wall_time_s))
+    limit = max(0.0, min(float(allowed[authority.JOB_LIMIT]["limit"]),
+                         float(left["wall_time_s"])))
     out = {
         "study_key": data["study_id"], "title": data.get("title"), "revision": revision,
         "attempt": n, "model_hash": base["model_hash"], "basis_physical": base.get("physical"),
@@ -170,7 +212,7 @@ def plan(record: StudyRecord, *, revision: int, settings: dict[str, Any],
             "meshing": "the worker builds and meshes the saved model itself; an inspection mesh "
                        "is never used"},
         "definition": definition, "wall_time_s": limit,
-        "attempts_left": int(left["solve_attempts"]),
+        "attempts_left": max(0, int(left["solve_attempts"])), "allowance": allowed,
         "previous_attempts": [{"run_id": r["run_id"], "state": r["state"]} for r in past],
         "problems": problems, "ready": not problems, "warnings": list(warnings or []),
         "continuation": continuation,

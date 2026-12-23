@@ -211,7 +211,7 @@ export function jobCard(job, link) {
 }
 
 /** Solve: the exact job to authorize, its progress, and the command line as an alternative. */
-export function solveHtml({ view, handoff, unsaved, copied, refreshed, run = {}, stored = null }) {
+export function solveHtml({ view, handoff, unsaved, copied, refreshed, run = {}, stored = null, readOnly = null }) {
   const x = view ? view.external_solve : handoff?.external_solve;
   if (!x) return '<div class="sx-card"><h3>No study open</h3><p>Open a study to see its saved revision and jobs.</p></div>';
   if (unconfirmedCurrent(view)) return `<div class="sx-card" data-testid="sx-solve-card"><h3>Solution status not confirmed</h3>
@@ -231,14 +231,16 @@ export function solveHtml({ view, handoff, unsaved, copied, refreshed, run = {},
     : !plan ? '<p role="status">Checking the saved model…</p>'
     : `${continuationHtml(view, plan, run.from)}<div data-testid="sx-plan">${inputs(plan.settings)}</div>
       ${(plan.warnings || []).length ? `<ul class="sx-issues" data-testid="sx-plan-warnings">${plan.warnings.map((q) => `<li class="warning">${esc(q.message)}</li>`).join("")}</ul>` : ""}
-      ${plan.problems.length ? `<ul class="sx-issues" data-testid="sx-plan-problems">${plan.problems.map((q) => `<li class="error">${esc(q.message)} ${q.address ? btn("goto", "Go to it", { cls: "link", attrs: `data-address="${esc(q.address)}"` }) : q.stage === "define" ? btn("stage-define", "Go to Define", { cls: "link" }) : ""}</li>`).join("")}</ul>` : `<p data-testid="sx-plan-ready"><b>Ready.</b> Nothing has started. Run r${esc(rev)} authorizes one job on this computer, limited to ${seconds(plan.wall_time_s)}. ${esc(plan.attempts_left)} attempt(s) remain in this study.</p>`}
+      ${plan.problems.length ? `<ul class="sx-issues" data-testid="sx-plan-problems">${plan.problems.map((q) => `<li class="error">${esc(q.message)} ${q.address ? btn("goto", "Go to it", { cls: "link", attrs: `data-address="${esc(q.address)}"` }) : q.stage === "define" ? btn("stage-define", "Go to Define", { cls: "link" }) : q.code === "budget_exhausted" && !run.limits?.edit ? btn("limits-edit", "Change limits", { cls: "link", id: "sx-limits-open" }) : ""}</li>`).join("")}</ul>` : `<p data-testid="sx-plan-ready"><b>Ready.</b> Nothing has started. Run r${esc(rev)} authorizes one job on this computer, limited to ${seconds(plan.wall_time_s)}. ${esc(plan.attempts_left)} attempt(s) remain in this study.</p>`}
       <p class="sub">The job meshes the saved model itself. An inspection mesh is not used.</p>
       ${plan.prepared_by?.kind === "assistant" ? '<p class="sub" data-testid="sx-plan-by">Prepared at the assistant’s request. Only you can start it.</p>' : ""}`}${before}
       ${plan && !unsaved ? `<details><summary>Identity</summary>${kv("Saved model", mono(plan.model_hash))}${kv("Physical basis", mono(plan.basis_physical))}${kv("Plan", mono(plan.plan_id))}${kv("Operation", mono(plan.operation_id))}</details>` : ""}</div>`;
   }
   // an attempt that ended without a solution keeps its record on screen, above the next run
   if (job?.final && job.phase !== "verified" && !live) main = `${jobCard(job, run.link)}${main}`;
-  return `${storedHtml(stored)}${main}<div class="sx-card"><div class="sx-caps">Known jobs</div>${runsTable(view)}</div>
+  const off = live ? "A job is active. Wait for it or cancel it first." : readOnly || "";
+  const limits = limitsHtml({ allowance: view.jobs?.allowance, ...(run.limits || {}), off });
+  return `${storedHtml(stored)}${main}${limits}<div class="sx-card"><div class="sx-caps">Known jobs</div>${runsTable(view)}</div>
     ${x.command && !live ? `<details class="sx-cli" data-testid="sx-cli"><summary>Run it from the command line instead</summary>${command}<div class="row">${btn("close-solve", "Close study for the command line", { id: "sx-close-solve", attrs: unsaved ? "disabled" : "" })}</div></details>` : ""}`;
 }
 
@@ -255,10 +257,34 @@ function commandHtml({ view, handoff, x, copied, refreshed }) {
       ${steps}${cmd}${refreshed ? `<p role="status" data-testid="sx-refreshed">${esc(refreshed)}</p>` : ""}</div>`;
 }
 
-const EVENT = { review_built: "Plate previewed", model_reviewed: "Changes reviewed", approved: "Accepted and saved", run_authorized: "Solve authorized", job_complete: "Job recorded complete", job_failed: "Job failed", job_queued: "Job queued", job_running: "Job running", job_cancelled: "Job cancelled", job_timeout: "Job stopped at the time limit", job_interrupted: "Job interrupted" };
+/** The three limits the owner sets, in the order shown. Seconds, as the run states them. */
+export const LIMITS = [["solve_attempts", "Solve attempts", ""], ["wall_time_s", "Study solve time", "s"], ["job_wall_time_s", "Time per job", "s"]];
+const amount = (v, unit) => (v == null ? "—" : unit ? `${Number(v) < 10 ? Number(Number(v).toFixed(1)) : Math.round(v).toLocaleString("en-US")} s${v >= 120 ? ` (${Number((v / 60).toFixed(1)).toLocaleString("en-US")} min)` : ""}` : String(v));
+
+/**
+ * How much local solving this study still allows, and the owner's form to change it. Editing a
+ * limit starts nothing, gives back nothing that was used and never lifts a stop.
+ */
+export function limitsHtml({ allowance: a, edit = null, busy = false, error = null, off = "" }) {
+  if (!a) return "";
+  const rows = LIMITS.map(([key, label, unit]) => {
+    const x = a[key], spent = key !== "job_wall_time_s";
+    return `<tr data-testid="sx-limit-${key}"><th scope="row">${label}</th><td>${amount(x.limit, unit)}</td><td>${spent ? amount(x.used, unit) : "—"}</td><td${spent && x.left <= 0 ? ' class="sx-bad"' : ""}>${spent ? (x.left <= 0 ? "none" : amount(x.left, unit)) : "—"}</td></tr>`;
+  }).join("");
+  const form = edit ? `<div class="sx-limitform" data-testid="sx-limit-form">${LIMITS.map(([key, label, unit]) => `<label>${label}${unit ? ` [${unit}]` : ""}<input type="text" inputmode="decimal" data-sx-limit="${key}" data-testid="sx-limit-in-${key}" value="${esc(edit[key])}"${busy ? " disabled" : ""}><small>1 to ${a.highest[key].toLocaleString("en-US")}, preset ${a[key].default.toLocaleString("en-US")}</small></label>`).join("")}
+      ${error ? `<p class="sx-note" role="alert" data-testid="sx-limit-error">${esc(error)}</p>` : ""}
+      <p class="sub">What was used stays used. Nothing starts until you choose Run.</p>
+      <div class="row">${btn("limits-save", busy ? "Setting…" : "Set limits", { cls: "p", id: "sx-limits-save", attrs: busy || off ? "disabled" : "" })}${btn("limits-cancel", "Cancel", { id: "sx-limits-cancel", attrs: busy ? "disabled" : "" })}</div></div>`
+    : `<div class="row">${btn("limits-edit", "Change limits", { id: "sx-limits-edit", attrs: off ? `disabled title="${esc(off)}"` : "" })}</div>`;
+  const stop = a.stopped ? `<p class="sx-note" data-testid="sx-limit-stop">New jobs are stopped for this study: ${esc(a.stopped.reason)}. Changing a limit does not lift the stop.</p>` : "";
+  return `<div class="sx-card" data-testid="sx-limits"><h3>Limits of local solving</h3>${stop}<table class="sx-limittable"><thead><tr><th></th><th>Limit</th><th>Used</th><th>Left</th></tr></thead><tbody>${rows}</tbody></table>${form}</div>`;
+}
+
+const LIMIT_TEXT = Object.fromEntries(LIMITS.map(([k, label, unit]) => [k, [label.toLowerCase(), unit]]));
+const EVENT = { limits_changed: "Solve limits changed", review_built: "Plate previewed", model_reviewed: "Changes reviewed", approved: "Accepted and saved", run_authorized: "Solve authorized", job_complete: "Job recorded complete", job_failed: "Job failed", job_queued: "Job queued", job_running: "Job running", job_cancelled: "Job cancelled", job_timeout: "Job stopped at the time limit", job_interrupted: "Job interrupted" };
 
 export function timelineHtml(rows) {
-  const li = (rows || []).map((t) => `<li><b>${esc(EVENT[t.event] || t.event)}</b>${t.revision != null ? ` · r${esc(t.revision)}` : ""} · ${esc(t.actor)}${t.prepared_by === "assistant" ? " (prepared at the assistant's request)" : ""} <small>${esc(t.source)}${[t.assistant_proposal, t.review, t.approval, t.operation, t.run].filter(Boolean).map((i) => ` · ${mono(i)}`).join("")}${t.owner_corrections?.length ? ` · owner changed ${esc(t.owner_corrections.join(", "))}` : ""}${t.time ? ` · ${esc(whenText(t.time))}` : ""}</small></li>`).join("");
+  const li = (rows || []).map((t) => `<li><b>${esc(EVENT[t.event] || t.event)}</b>${t.revision != null ? ` · r${esc(t.revision)}` : ""} · ${esc(t.actor)}${t.prepared_by === "assistant" ? " (prepared at the assistant's request)" : ""} <small>${esc(t.source)}${[t.assistant_proposal, t.review, t.approval, t.operation, t.run].filter(Boolean).map((i) => ` · ${mono(i)}`).join("")}${t.owner_corrections?.length ? ` · owner changed ${esc(t.owner_corrections.join(", "))}` : ""}${(t.limits || []).map((l) => ` · ${esc(LIMIT_TEXT[l.limit]?.[0] || l.limit)} ${esc(l.from ?? "preset")} → ${esc(l.to)}${LIMIT_TEXT[l.limit]?.[1] ? " s" : ""}`).join("")}${t.time ? ` · ${esc(whenText(t.time))}` : ""}</small></li>`).join("");
   return li ? `<ol class="sx-plain sx-timeline" data-testid="sx-timeline">${li}</ol>` : '<p class="sub">No saved decisions yet.</p>';
 }
 

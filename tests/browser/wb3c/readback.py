@@ -5,8 +5,9 @@ Usage: python readback.py PORTABLE.zip|STUDY.tfstudy [OUT.json]
 Reads the last step of each results file with h5py. For planar steady runs of linear triangles
 it assembles the conduction residual of every element (k, thickness, corner temperatures) and
 sums it over the nodes of each fixed-temperature side: that is the heat entering there [W]. The
-stored reactions, which the page shows, must agree. The journal names the request, approval and
-revision behind each run.
+stored reactions, which the page shows, must agree. It also counts the triangles and the nodes on
+each circle of the geometry: a circle is drawn as a polygon with that many corners. The
+journal names the request, approval and revision behind each run.
 """
 
 import json
@@ -51,6 +52,15 @@ def nodal_heat(h5: h5py.File) -> np.ndarray | None:
     return out
 
 
+def circle_nodes(h5: h5py.File) -> dict[str, int]:
+    """Mesh nodes that lie on each circle of the geometry."""
+    xy = h5["mesh/nodes"][()][:, :2]
+    model = json.loads(h5["meta"].attrs["model"])
+    return {g["id"]: int(np.sum(np.abs(np.hypot(xy[:, 0] - g["xc"], xy[:, 1] - g["yc"])
+                                       - g["radius"]) < 1e-6 * g["radius"]))
+            for g in model.get("geometry", []) if g.get("type") == "circle"}
+
+
 def read(folder: Path) -> dict:
     study = json.loads((folder / "study.json").read_text("utf-8"))
     journal = {j["after_revision"]: j for j in study["journal"]}
@@ -80,6 +90,9 @@ def read(folder: Path) -> dict:
                 "request": {k: origin.get(k) for k in ("input", "proposal_id", "request_id",
                                                        "owner_corrections")},
                 "approved_proposal": entry.get("proposal_id"),
+                "triangles": sum(len(b["conn"]) for b in h5["mesh/blocks"].values()
+                                 if b.attrs["etype"] in ("T3", "T6")),
+                "nodes_on_circles": circle_nodes(h5),
                 "nodes": len(h5["mesh/nodes"]), "steps": len(h5["steps/time"]),
                 "converged": bool(h5["steps/converged"][()].all()),
                 "stored_heat_W": stored, "recomputed_heat_W": own,

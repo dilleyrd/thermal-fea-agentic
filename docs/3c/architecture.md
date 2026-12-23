@@ -121,6 +121,8 @@ build: {ok, error, feature}, recovery: null|{saved_at, base_revision, steps}, me
 | `export/vector_image`, `export/vtu` with `name` | | arrow picture; ParaView files under a chosen name |
 | `tools/function` | a typed value, table or expression with its quantity | checked entry and samples for its preview plot |
 | `tools/library-remove` | `{name}` | removes a solid from the user library; models keep their copies |
+| `run/limits` | `{limits: {solve_attempts, wall_time_s, job_wall_time_s}, seen: {same keys}}` | `{allowance, job, active, attempts}`; owner only, finite ranges, 409 `limits_changed` when `seen` is old. Consumption and stops are kept, the prepared run is dropped, nothing starts |
+| `model/load-groups` | `{action: "create"\|"change"\|"delete", name, new_name?, loads: [addresses]}` | `{model}`; names existing loads. No draft step, no physics |
 | `messages` | `{after}` | native messages of this study's requests and the stored log of its runs |
 
 Further fields. The drawing has `construction`: points and lines that bound no surface yet
@@ -135,8 +137,16 @@ Contour levels go from 1 to 256.
 assistant may use only the second form. `read_model` also returns `uploaded_files`
 (`[{asset, name}]`), and `read_results` has the reading `summary`.
 
-Two files stand beside the model: `views.json` (named plots, display units; checked on import) and
+Two files stand beside the model: `views.json` (named plots, display units, load groups; checked on import) and
 `assets/names.json` (asset ID to the owner's file name). Both travel in a portable copy.
+
+`allowance` (in job replies and the run plan) = `{solve_attempts, wall_time_s, job_wall_time_s: {limit, used, left,
+default}, highest, stopped}`. `model.load_groups` = `[{name, loads: [{address, label, active}]}]`. The
+operation `edit_loads {loads, active | remove, group}` changes several loads in one step.
+
+A run is `verified` only if the check `steps_aligned` passes: `solver/step_data.py` compares the
+stored length of every per-step dataset with the stored times. Readings, charts, exports, the
+assistant, the CLI and continuation all use that verdict or the same function.
 
 `run_plan.ready:false` lists `problems: [{code, message, address?}]`. `study view.native` =
 `{dirty, undo, redo, problem, recovery}`. `study view.preview.kind` is `"plate"` or `"model"`.

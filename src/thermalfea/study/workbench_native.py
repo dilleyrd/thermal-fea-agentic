@@ -29,6 +29,7 @@ from ..core.units import UnitSettings
 from ..model.compare import model_changes
 from ..model.model import Model
 from ..model.serialize import from_json, to_json
+from ..solver.step_data import require_aligned
 from . import native_exports as nex
 from . import native_files as nf
 from . import native_mesh as nmesh
@@ -52,6 +53,7 @@ log = logging.getLogger(__name__)
 
 MODEL_TOOL = "workbench_model"
 VIEWS_FILE = "views.json"
+MAX_LOAD_GROUPS = 60
 #: Display units of a study started here: drawings are usually dimensioned in millimeters.
 NEW_STUDY_UNITS = {"length": "mm", "area": "mm^2", "angle": "deg"}
 #: Decoded size of one upload (the HTTP body is a third larger).
@@ -128,7 +130,7 @@ class NativeModelRoutes:
         self._store_draft(ost)
 
     def _presentation(self, ost: OpenStudy) -> dict[str, Any]:
-        """Display units and named plots of this study (never part of the physics)."""
+        """Display units, named plots and load groups of this study (never physics)."""
         return self._read_views(ost.path / VIEWS_FILE)
 
     @staticmethod
@@ -137,7 +139,62 @@ class NativeModelRoutes:
             data = json.loads(path.read_text("utf-8")) if path.is_file() else {}
         except (OSError, ValueError):
             data = {}
-        return {"units": dict(data.get("units") or {}), "plots": list(data.get("plots") or [])}
+        return {"units": dict(data.get("units") or {}), "plots": list(data.get("plots") or []),
+                "load_groups": list(data.get("load_groups") or [])}
+
+    def _load_groups(self, ost: OpenStudy) -> dict[str, list[str]]:
+        return {g["name"]: list(g["loads"]) for g in self._presentation(ost)["load_groups"]}
+
+    def load_groups(self, ost: OpenStudy, model: Model) -> list[dict[str, Any]]:
+        """Every load group with the members this model has (a removed load can come back)."""
+        named = {f"load:{b.uid}": b for b in model.bcs}
+        return [{"name": name, "loads": [
+            {"address": a, "label": named[a].name, "active": bool(named[a].active)}
+            for a in native_ops.group_members(model, uids)]}
+            for name, uids in self._load_groups(ost).items()]
+
+    def model_load_groups(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """Name, change or dissolve a collection of existing loads (owner; presentation only).
+
+        Membership never changes a load, the saved model or a result. What a group does to its
+        loads is the operation ``edit_loads``: a draft step that is reviewed and approved.
+        """
+        action = body.get("action")
+        with self._held(body) as ost:
+            self._writable(ost)
+            data, model = self._presentation(ost), ost.native.model()
+            groups, name = data["load_groups"], str(body.get("name") or "").strip()
+            hit = next((g for g in groups if g["name"] == name), None)
+            if action not in ("create", "change", "delete"):
+                raise StudyRouteError(400, "invalid_action", "Unknown action.")
+            if (hit is None) != (action == "create"):
+                raise StudyRouteError(409, "group_name", f"There is no load group {name!r}."
+                                      if hit is None else f"The load group {name!r} exists.")
+            if action == "delete":
+                data["load_groups"] = [g for g in groups if g is not hit]
+            else:
+                new = str(body.get("new_name", name) or "").strip()
+                try:
+                    new = native_ops._name(new, "load group")
+                    uids = list(dict.fromkeys(
+                        model.bcs[native_ops.load_index(model, str(a))].uid
+                        for a in body.get("loads") or []))
+                except ModelError as exc:
+                    raise StudyRouteError(422, "invalid_group", str(exc)) from exc
+                if not uids:
+                    raise StudyRouteError(422, "invalid_group", "Choose at least one load.")
+                if any(g["name"] == new and g is not hit for g in groups):
+                    raise StudyRouteError(409, "group_name", f"The load group {new!r} exists.")
+                if hit is None:
+                    if len(groups) >= MAX_LOAD_GROUPS:
+                        raise StudyRouteError(413, "too_many_groups", "There are too many groups.")
+                    groups.append({"name": new, "loads": uids})
+                else:  # members this draft does not have (removed loads) stay for Undo
+                    here = {b.uid for b in model.bcs}
+                    hit.update(name=new, loads=uids + [u for u in hit["loads"] if u not in here])
+            _atomic_write_text(ost.path / VIEWS_FILE,
+                               json.dumps(data, indent=1, sort_keys=True))
+            return 200, {"model": self._payload(ost)}
 
     def _units(self, ost: OpenStudy, model: Model) -> UnitSettings:
         chosen = self._presentation(ost)["units"]
@@ -239,6 +296,7 @@ class NativeModelRoutes:
             ost.payloads[which] = hit
         undo, redo = ost.native.labels()
         return {**copy.deepcopy(hit[1]), "which": which,
+                "load_groups": self.load_groups(ost, model),
                 "revision": ost.study.session.revision(),
                 "base_revision": ost.native.base_revision, "dirty": ost.native.dirty,
                 "undo": undo, "redo": redo, "recovery": copy.deepcopy(ost.recovery),
@@ -340,7 +398,8 @@ class NativeModelRoutes:
         try:
             with self._build_lock, self._gmsh():
                 return ost.native.apply(operations, label=label, actor=actor, build=self._build,
-                                        asset=self._asset(ost), strict=strict, source=source)
+                                        asset=self._asset(ost), strict=strict, source=source,
+                                        load_groups=self._load_groups(ost))
         except native_ops.OperationError as exc:
             raise StudyRouteError(422, exc.code, str(exc), operation_index=exc.index,
                                   op=exc.op) from exc
@@ -911,6 +970,8 @@ class NativeModelRoutes:
                 notes.append("Open entries that the file cannot carry: " + ", ".join(others))
             model.result_items, lost = items_from_plots(self._presentation(ost)["plots"])
             notes += lost
+            if groups := self._load_groups(ost):
+                notes.append("The file cannot carry the load groups: " + ", ".join(groups))
             write = nf.schema1_model_bytes if kind == "model_schema1" else nf.compatible_model_bytes
             data, more = write(model, nf.asset_names(ost.path / "assets"))
             return 200, {"file": _file(f"{title}.tfea", "application/json", data),
@@ -956,6 +1017,7 @@ class NativeModelRoutes:
         if not path.name.endswith(".h5"):
             raise StudyRouteError(400, "not_results", "That file holds no results.")
         nf._check_h5(path)
+        require_aligned(path)
         return api.Results(path)
 
     def geometry_preview(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
@@ -1044,13 +1106,15 @@ class NativeModelRoutes:
         ost = self._open[view["study"]["handle"]]
         with ost.lock:
             if source not in ("blank", "plate"):  # a copy keeps the display units it came with
-                views = {"units": {}, "plots": plots_from_items(model.result_items)}
+                views: dict[str, Any] = {"units": {},
+                                         "plots": plots_from_items(model.result_items)}
                 model.result_items = []  # from here on they are named plots of this study
                 if source == "study":
                     own = self._read_views(match[0] / VIEWS_FILE)
                     views["units"] = own["units"]  # its runs stay behind, its plots come along
                     views["plots"] += [{**p, "settings": {**p["settings"], "run_ids": []}}
                                        for p in own["plots"]]
+                    views["load_groups"] = own["load_groups"]
                 _atomic_write_text(ost.path / VIEWS_FILE, json.dumps(views))
             if assets is not None and assets.is_dir():
                 shutil.copytree(assets, ost.path / "assets", dirs_exist_ok=True)
@@ -1126,6 +1190,7 @@ class NativeModelRoutes:
             "model/undo": self.model_undo, "model/redo": self.model_redo,
             "model/review": self.model_review, "model/restore": self.model_restore,
             "model/recover": self.model_recover, "model/relink": self.model_relink,
+            "model/load-groups": self.model_load_groups,
             "model/mesh": self.model_mesh, "variants": self.variants,
             "result/checks": self.result_checks,
             "result/changes": self.result_changes, "catalog": self.catalog,

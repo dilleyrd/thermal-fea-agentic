@@ -18,6 +18,7 @@ from ..post.reactions import term_heats
 from .problem import TEMPERATURE, CompiledProblem
 from .results_writer import FLUID_FIELD, LAST_STEP, ResultsWriter, check_restart_compatible
 from .steady import STEADY_TIME, steady_solution
+from .step_data import require_aligned
 from .terms import State
 from .transient import StepRecord, TransientResult, initial_state, solve_transient
 
@@ -226,6 +227,7 @@ def read_restart_state(problem: CompiledProblem, path: str | Path) -> RestartSta
     if not path.is_file():
         raise ModelError(f"results file not found: {path}")
     check_restart_compatible(path, problem)
+    require_aligned(path)
     dofs = problem.dofs
     u = np.zeros(dofs.n_dofs)
     filled = np.zeros(dofs.n_dofs, dtype=bool)
