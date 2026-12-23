@@ -50,6 +50,8 @@ log = logging.getLogger(__name__)
 
 MODEL_TOOL = "workbench_model"
 VIEWS_FILE = "views.json"
+#: Display units of a study started here: drawings are usually dimensioned in millimeters.
+NEW_STUDY_UNITS = {"length": "mm", "area": "mm^2", "angle": "deg"}
 #: Decoded size of one upload (the HTTP body is a third larger).
 MAX_UPLOAD_BYTES = 64 * 1024 * 1024
 MAX_UPLOAD_BODY = 90 * 1024 * 1024
@@ -72,7 +74,8 @@ def _unresolved_rows(model: Model, unresolved: dict[str, dict[str, Any]]) -> lis
     out = []
     for key, entry in unresolved.items():
         where, _, name = key.rpartition("/")
-        out.append({"key": key, "address": where, "field": name, "label": entry.get("label", name),
+        out.append({"key": key, "address": where, "field": name,
+                    "label": f"{nview.object_label(model, where)}: {entry.get('label', name)}",
                     "message": entry.get("message", "enter a value"), "text": entry.get("text")})
     return out
 
@@ -118,7 +121,10 @@ class NativeModelRoutes:
 
     def _presentation(self, ost: OpenStudy) -> dict[str, Any]:
         """Display units and named plots of this study (never part of the physics)."""
-        path = ost.path / VIEWS_FILE
+        return self._read_views(ost.path / VIEWS_FILE)
+
+    @staticmethod
+    def _read_views(path: Path) -> dict[str, Any]:
         try:
             data = json.loads(path.read_text("utf-8")) if path.is_file() else {}
         except (OSError, ValueError):
@@ -596,9 +602,9 @@ class NativeModelRoutes:
                 with ost.lock:
                     units = self._which(ost, "draft")[0].display_units
             if name == "materials":
-                return 200, ntools.materials_library(self._user_library())
+                return 200, ntools.materials_library(units, self._user_library())
             if name == "fluids":
-                return 200, ntools.fluids_library()
+                return 200, ntools.fluids_library(units)
             if name == "correlations":
                 return 200, ntools.correlations()
             if name == "units":
@@ -919,6 +925,10 @@ class NativeModelRoutes:
         status, view = self.create({"title": title or "Study"})
         ost = self._open[view["study"]["handle"]]
         with ost.lock:
+            if source not in ("blank", "plate"):  # a copy keeps the display units it came with
+                own = match[0] / VIEWS_FILE if source == "study" else None
+                units = self._read_views(own)["units"] if own else {}
+                _atomic_write_text(ost.path / VIEWS_FILE, json.dumps({"units": units}))
             if assets is not None and assets.is_dir():
                 shutil.copytree(assets, ost.path / "assets", dirs_exist_ok=True)
             if label or model.analysis != "planar":

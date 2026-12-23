@@ -39,6 +39,7 @@ from ..core.errors import ThermalFEAError
 from ..model.compare import model_changes
 from ..model.serialize import to_json
 from . import native_mesh as nmesh
+from . import native_view as nview
 from . import plate_definition as pdef
 from . import run_identity
 from . import workbench_mesh as wmesh
@@ -312,7 +313,13 @@ class NativeOperations(AssistantModelTools):
         found = [{"code": i["code"], "message": i["message"], "stage": "define",
                   "address": i.get("address")} for i in payload["issues"]
                  if i["severity"] == "error"]
-        settings = wsolve.model_settings(model, payload["mesh_plan"])
+        shown = copy.copy(model)  # the display units of the study, on a view only
+        shown.display_units = self._units(ost, model)
+        settings = wsolve.model_settings(shown, payload["mesh_plan"])
+        unresolved = {row["key"] for row in payload["unresolved"]}
+        for row, region in zip(settings["parts"], model.regions, strict=True):
+            if f"{nview.address('part', region)}/thickness" in unresolved:
+                row["thickness_m"] = None  # not entered: never shown as a value
         if norm is not None:
             with self._build_lock, self._gmsh():
                 edges, edge_issues = edge_report(model, api.build(model), norm)

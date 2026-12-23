@@ -377,3 +377,35 @@ def test_imported_geometry_survives_the_portable_round_trip(tab: Tab, tmp_path: 
     assert heat(other, view["runs"][0]["run_id"])["Hot"] == pytest.approx(12.5, rel=1e-9)
     assert other.call("model")["model"]["build"]["ok"]
     other.svc.shutdown()
+
+
+def test_library_units_and_names_in_a_new_study(tab: Tab, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Lists follow the display units; a missing input is named after its object."""
+    model = tab.call("model")["model"]
+    assert (model["units"]["length"], model["units"]["temperature"]) == ("mm", "K")
+    for name in ("materials", "fluids", "correlations", "units"):
+        assert tab.call(f"tools/{name}")
+    solids = tab.call("tools/materials")["materials"]
+    assert len(solids) > 10 and all(m["name"] for m in solids)
+    tab.edit(*({k: v for k, v in op.items() if k != "thickness"} for op in two_parts()))
+    model = tab.call("model")["model"]
+    open_ = [i["message"] for i in model["issues"] if i["code"] == "unresolved-input"]
+    assert len(open_) == 2 and all("thickness is not entered" in m for m in open_)
+    assert not any("part:" in m for m in open_)
+    assert all(row["label"].endswith("Thickness") for row in model["unresolved"])
+    assert "t not entered" in json.dumps(model["tree"])
+    tab.save()
+    plan = tab.call("run/prepare")["run_plan"]
+    assert not plan["ready"]
+    assert [p["thickness_m"] for p in plan["settings"]["parts"]] == [None, None]
+
+    monkeypatch.setattr(tab.svc, "_user_library", lambda: 1 / 0)
+    assert tab.call("tools/materials", status=500)["error_code"] == "internal_error"
+
+
+def test_a_copied_example_keeps_its_own_units(tab: Tab) -> None:
+    from thermalfea.study import native_files as nf
+
+    key = tab.call("files/examples")["examples"][0]["id"]
+    tab.call("files/new-from", {"source": "example", "id": key, "title": "Copied"})
+    assert tab.call("model")["model"]["units"] == vars(nf.load_example(key).display_units)

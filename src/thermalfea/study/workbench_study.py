@@ -31,6 +31,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import hmac
+import json
 import logging
 import re
 import secrets
@@ -51,8 +52,14 @@ from . import plate_definition as pdef
 from .authority import AuthorityError
 from .jobs import FINAL_STATES
 from .native_draft import NativeDraft
-from .record import SUFFIX, StudyRecord, WriterLock, now, physical_digest
-from .workbench_native import MODEL_TOOL, NativeModelRoutes, revision_unresolved
+from .record import SUFFIX, StudyRecord, WriterLock, _atomic_write_text, now, physical_digest
+from .workbench_native import (
+    MODEL_TOOL,
+    NEW_STUDY_UNITS,
+    VIEWS_FILE,
+    NativeModelRoutes,
+    revision_unresolved,
+)
 from .workbench_operations import NativeOperations, StudyRouteError
 from .workbench_solve import AUTHORIZATION_EVENTS
 
@@ -508,6 +515,7 @@ class WritableStudyService(NativeModelRoutes, NativeOperations):
                                   "definition_schema": pdef.SCHEMA}
                 d["history"].append({"time": now(), "kind": "workbench_created",
                                      "channel": CHANNEL})
+            _atomic_write_text(path / VIEWS_FILE, json.dumps({"units": NEW_STUDY_UNITS}))
         finally:
             st.close()
         return self._open_path(path, take_over=False)
@@ -1584,7 +1592,7 @@ class WritableStudyService(NativeModelRoutes, NativeOperations):
 
     # ------------------------------------------------------------------ routing
     def routes(self) -> dict[str, Callable[[dict[str, Any]], tuple[int, dict[str, Any]]]]:
-        def wrap(fn: Callable[[dict[str, Any]], tuple[int, dict[str, Any]]]
+        def wrap(name: str, fn: Callable[[dict[str, Any]], tuple[int, dict[str, Any]]]
                  ) -> Callable[[dict[str, Any]], tuple[int, dict[str, Any]]]:
             def call(body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
                 try:
@@ -1594,10 +1602,18 @@ class WritableStudyService(NativeModelRoutes, NativeOperations):
                 except ThermalFEAError as exc:
                     return 400, {"error_code": getattr(exc, "code", "model_error"),
                                  "error": str(exc)}
+                except Exception:
+                    if name in ("apply", "run/submit"):
+                        raise  # no reply: the page treats the outcome as unknown and checks it
+                    log.exception("study route %s failed", name)
+                    return 500, {"error_code": "internal_error", "error":
+                                 "The server could not complete this request. The reason is in "
+                                 "the server log."}
             return call
 
-        out = {f"/api/study/{name}": wrap(fn) for name, fn in self.native_routes().items()}
-        out.update({f"/api/study/{name}": wrap(fn) for name, fn in (
+        out = {f"/api/study/{name}": wrap(name, fn)
+               for name, fn in self.native_routes().items()}
+        out.update({f"/api/study/{name}": wrap(name, fn) for name, fn in (
             ("list", self.list_studies), ("create", self.create), ("reopen", self.reopen),
             ("close", self.close), ("state", self.state), ("check", self.check),
             ("preview", self.preview), ("discard", self.discard), ("apply", self.apply),

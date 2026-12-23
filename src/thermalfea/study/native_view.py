@@ -479,7 +479,9 @@ def tree(
         if not region.selection:
             text += " · no selection"
         if model.analysis == "planar":
-            text += f" · t {_number_text(region.thickness, 'length', units)}"
+            known = "thickness" not in missing.get(address("part", region), ())
+            depth = _number_text(region.thickness, "length", units) if known else "not entered"
+            text += f" · t {depth}"
         parts.append(node(address("part", region), part_name(region), text))
     materials = [node(address("material", name), name, _material_summary(m, units))
                  for name, m in model.materials.items()]  # fmt: skip
@@ -1266,6 +1268,19 @@ def _issue_address(model: Model, kind: str, name: str, code: str) -> str | None:
     return None
 
 
+def object_label(model: Model, where: str) -> str:
+    """The owner's name of the object at an address (never its internal identity)."""
+    kind, _, key = where.partition(":")
+    rows = {"part": model.regions, "load": model.bcs, "contact": model.contacts,
+            "stream": model.streams}.get(kind)  # fmt: skip
+    if rows is None:
+        return key if key != "settings" else kind
+    found = next((r for r in rows if address(kind, r) == where), None)
+    if found is None:
+        return kind
+    return part_name(found) if kind == "part" else found.name or kind
+
+
 def issues(
     model: Model,
     built: BuiltGeometry | None,
@@ -1294,7 +1309,7 @@ def issues(
         where, _, name = str(entry).rpartition("/")
         out.append({
             "severity": "error", "code": "unresolved-input",
-            "message": f"{where}: {name!r} has no value",
+            "message": f"{object_label(model, where)}: {name.replace('_', ' ')} is not entered",
             "address": where or None, "remedy": _REMEDIES["unresolved-input"],
             "stage": _GROUP_OF_KIND.get(where.partition(":")[0], "analysis"),
         })  # fmt: skip
