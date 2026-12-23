@@ -112,4 +112,6 @@ AD-60. Evidence: `Documents/ThermalFEA-Evidence/ThermalFEA-3D-Evidence.zip`, out
 | Drawing: conditions, dimensions, labels, chooser, legend | `wb_canvas.js` |
 | Evaluate: Banded and Continuous, run named on the drawing, runs that stop verifying | `wb_eval.js` |
 | Limits, groups, evidence messages, proposal scope | `study_model.js`, `study_views.js`, `study.js` |
-| Unchanged | solver, physics, authority, journal, typed operations, result readers |
+| Faults that 3C already had | order of runs (`workbench_compare.py`), first import of the element types (`core/registry.py`) |
+| Unchanged | equations, assembly, authority, journal, typed operations |
+| Verified on `bfed44e` | 4,168 Python tests in one process; 26 Node files; 46 3C browser runs, 2,102 checks; 10 runs of the 3D driver, 206 checks; 0 failed. Two of the 46 runs were repeated after a port conflict and a dropped local connection |
