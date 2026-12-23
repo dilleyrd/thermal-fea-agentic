@@ -9,9 +9,9 @@ become surfaces and outlines inside them become holes.
 from __future__ import annotations
 
 import logging
-from pathlib import Path
 from typing import Any
 
+from ..core.assets import resolve_file
 from ..core.errors import GeometryError
 from .dxf import import_dxf
 
@@ -55,7 +55,7 @@ def import_shapes(occ: Any, path: str, fmt: str, scale: float = 1.0) -> list[tup
         raise GeometryError(f"import of {fmt!r} files is not supported (use step, brep or dxf)")
     if not scale > 0.0:
         raise GeometryError("import scale must be positive")
-    file = Path(path)
+    file = resolve_file(path)
     if not file.is_file():
         raise GeometryError(f"file not found: {path}")
     if fmt == "dxf":

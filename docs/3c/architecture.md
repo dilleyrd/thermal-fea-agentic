@@ -66,3 +66,38 @@ Mesh rules are `meshrule:<table>:<selection>` with table `part_sizes`, `curve_si
 
 Quadratic elements are subdivided for drawing with native shape functions. Contact interfaces keep
 their duplicate nodes, so both side temperatures survive.
+
+## HTTP contract (all `POST /api/study/...`, JSON)
+
+Every body carries `study_handle` and `lease`; draft writes also carry `draft_seq` (the page adds
+all three, panels never see them). Panels call `ctx.api(path, body)`, which resolves to
+`{ok, status, data}`; on `ok:false`, `data.error` is the message to show. Paths are relative to
+`/api/study/`.
+
+| Path | Body | Reply |
+|---|---|---|
+| `model` | `{which: "draft"\|"saved"}` | `{model}` |
+| `model/object` | `{address, which}` | `native_view.properties` dict |
+| `model/entity` | `{dim, tag, which}` | `native_view.entity_facts` dict |
+| `model/edit` | `{operations: [{op, ...}], label}` | `{results: [{op, address, label}], notes, model}`; a refused batch is 422 with `{error, operation_index, op}` and changes nothing |
+| `model/undo`, `model/redo` | `{}` | `{model}` |
+| `model/review` | `{}` | study view with `preview` |
+| `model/restore` | `{revision}` | `{model}` (draft becomes that revision's content) |
+| `model/recover` | `{choice: "continue"\|"discard"}` | `{model}` |
+| `catalog` | `{}` | `{operations: native_ops.catalog()}` |
+| `tools/materials`, `tools/fluids`, `tools/correlations`, `tools/units` | `{}` | `native_tools` dicts |
+| `tools/htc` | `{spec}` | `{result, load}` (`load` = `as_load`) |
+| `tools/convert` | `{value, quantity, from, to, difference}` | `native_tools.convert` |
+| `tools/library-save` | `{material: address}` | saves the material in the user library |
+| `result/<fn>` | `{run_id, step, ...}`; fn = info, field, mesh, vectors, probe, nodal_probe, path, history, heat_flows, contacts, energy, films, streams, stream_curves, network, compare (`run_ids: [baseline, comparison]`) | `{result, eligible, facts}`; `eligible:false` has `reasons` |
+| `result/views` | `{action: "list"\|"save"\|"delete"\|"rename", view: {name, kind, settings}}` | `{views}` named plots, kept outside the physical model |
+| `export/<kind>` | kind = nodal_csv, vtu, contour_image, chart_image, chart_csv, report_html, animation, model, model_schema1, portable, ffmpeg | `{file: {name, media_type, bytes, sha256, data_base64}, trace, notes}` |
+| `files/upload` | `{name, data_base64}` | `{asset: {id, name, format, summary, warnings, unresolved}}` |
+| `files/geometry-preview` | `{asset, scale}` | `native_files.geometry_preview` |
+| `files/examples` | `{}` | `{examples}` (no study needed) |
+| `files/new-from` | `{source: "example"\|"asset"\|"blank"\|"plate", id, title, analysis}` | opens a new writable study with the content as draft (no study needed for example/blank) |
+| `files/inspect` | `{asset}` | read-only `{model, results}` of an upload |
+
+`model` = `{which, name, analysis, units, revision, base_revision, dirty, tree, drawing, issues,
+coverage, undo: [labels], redo: [labels], unresolved: [{key, address, field, label, message, text}],
+build: {ok, error, feature}, recovery: null|{saved_at, base_revision, steps}, mesh_plan}`.

@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ..core.assets import resolve_file
 from ..core.errors import ModelError
 from . import geometry_ops as g
 
@@ -325,7 +326,7 @@ def _check_sizes(op: g.GeometryOp, check_files: bool) -> None:
         _positive(op.scale, "the scale")
         if not op.path:
             raise ModelError("give a file")
-        if check_files and not os.path.isfile(op.path):
+        if check_files and not os.path.isfile(resolve_file(op.path)):
             raise ModelError(f"file not found: {op.path}")
 
 

@@ -14,12 +14,12 @@ Prescribed nodes take their boundary-condition value at the start time afterward
 from __future__ import annotations
 
 import logging
-from pathlib import Path
 
 import h5py
 import numpy as np
 from numpy import ndarray
 
+from ..core.assets import resolve_file
 from ..core.errors import ModelError
 from ..model.model import InitialCondition
 from ..physics.evaluate import at_points
@@ -62,12 +62,13 @@ def _from_results(problem: CompiledProblem, path: str | None) -> ndarray:
         raise ModelError("the initial condition 'from_results' needs a results file")
     from .results_writer import _mesh_difference  # imported here: it needs the writer module
 
-    source = Results(Path(path))
+    file = resolve_file(path)
+    source = Results(file)
     mesh = problem.mesh
     if source.n_steps == 0:
         raise ModelError(f"the results in {path} hold no steps to take an initial condition from")
     try:
-        with h5py.File(path, "r") as f:
+        with h5py.File(file, "r") as f:
             width = f["steps"]["fields"][TEMPERATURE].shape[1]
             diff = _mesh_difference(f, mesh, width, mesh.n_nodes)
     except (OSError, KeyError) as exc:

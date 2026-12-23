@@ -52,6 +52,9 @@ def run_job(job_path: str | Path) -> int:
         if job.get("fault") == "hang":  # deliberate stall fixture (E16 timeout)
             while not cancel_path.exists():
                 time.sleep(0.2)
+        from ..core.assets import add_asset_folder
+
+        add_asset_folder(run_dir.parent.parent / "assets")  # files the saved study refers to
         model = api.load(run_dir / "case.tfea")
         status["stage"] = "build"
         _write(status_path, status)
