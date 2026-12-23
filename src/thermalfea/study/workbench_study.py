@@ -53,6 +53,7 @@ from .authority import AuthorityError
 from .jobs import FINAL_STATES
 from .native_draft import NativeDraft
 from .record import SUFFIX, StudyRecord, WriterLock, _atomic_write_text, now, physical_digest
+from .workbench_messages import message_log
 from .workbench_native import (
     MODEL_TOOL,
     NEW_STUDY_UNITS,
@@ -1595,8 +1596,10 @@ class WritableStudyService(NativeModelRoutes, NativeOperations):
         def wrap(name: str, fn: Callable[[dict[str, Any]], tuple[int, dict[str, Any]]]
                  ) -> Callable[[dict[str, Any]], tuple[int, dict[str, Any]]]:
             def call(body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+                ost = self._open.get(str(body.get("study_handle") or ""))
                 try:
-                    return fn(body)
+                    with message_log().of(ost.study_id if ost else None):
+                        return fn(body)
                 except StudyRouteError as exc:
                     return exc.status, exc.payload()
                 except ThermalFEAError as exc:

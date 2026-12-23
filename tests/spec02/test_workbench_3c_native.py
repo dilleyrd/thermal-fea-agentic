@@ -409,3 +409,50 @@ def test_a_copied_example_keeps_its_own_units(tab: Tab) -> None:
     key = tab.call("files/examples")["examples"][0]["id"]
     tab.call("files/new-from", {"source": "example", "id": key, "title": "Copied"})
     assert tab.call("model")["model"]["units"] == vars(nf.load_example(key).display_units)
+
+
+def test_messages_functions_summary_and_vector_exports(tab: Tab) -> None:
+    def preview(value: Any, status: int = 200, **more: Any) -> dict[str, Any]:
+        return tab.call("tools/function", {"function": value, **more}, status)
+
+    line = preview({"expression": "20 + 0.1*T", "unit": "W/(m*K)"}, quantity="conductivity",
+                   variables=["T"])
+    assert line["variable"] == "T" and line["x_label"] == "Temperature (K)"
+    assert line["y"][0] == pytest.approx(20 + 0.1 * line["x"][0])
+    assert preview(25, quantity=None)["value"] == 25
+    bad = preview({"expression": "__import__('os')", "unit": "W/(m*K)"}, 422,
+                  quantity="conductivity", variables=["T"])
+    assert bad["error"]
+    assert preview({"expression": "2*z", "unit": "K"}, 422, quantity="temperature")["error"]
+
+    tab.edit(*two_parts())
+    tab.save()
+    rid = tab.run()
+    out = tab.call("result/summary", {"run_id": rid})["result"]
+    assert "400" in out["text"] and ":\\" not in out["text"]
+    few = tab.call("result/vectors", {"run_id": rid, "density": 5})["result"]
+    many = tab.call("result/vectors", {"run_id": rid, "density": 15})["result"]
+    assert 0 < len(few["points"]) <= 30 and len(few["points"]) < len(many["points"])
+    tab.call("result/vectors", {"run_id": rid, "density": 0}, 400)
+    image = tab.call("export/vector_image", {"run_id": rid, "density": 10, "dpi": 72})["file"]
+    assert base64.b64decode(image["data_base64"]).startswith(b"\x89PNG")
+    named = tab.call("export/vtu", {"run_id": rid, "name": "../my run"})["file"]["name"]
+    assert named == "my_run.vtu"
+
+    # native messages: of this study's requests and of its runs, without folders
+    import logging
+
+    from thermalfea.study.workbench_messages import clean, message_log
+
+    with message_log().of(tab.call("state")["study"]["study_key"]):
+        logging.getLogger("thermalfea.convection.evaluator").warning("Film: Ra out of range")
+        logging.getLogger("thermalfea.study.jobs").warning("server detail")
+    with message_log().of("another-study"):
+        logging.getLogger("thermalfea.convection.evaluator").warning("not yours")
+    got = tab.call("messages")
+    texts = [r["text"] for r in got["records"]]
+    assert "Film: Ra out of range" in texts
+    assert "not yours" not in texts and "server detail" not in texts
+    assert tab.call("messages", {"after": got["last"]})["records"] == []
+    assert all(m["revision"] == 1 for m in got["runs"])
+    assert clean(r"cannot read C:\Users\me\x\part.step now") == "cannot read part.step now"

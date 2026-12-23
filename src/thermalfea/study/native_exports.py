@@ -42,7 +42,7 @@ log = logging.getLogger(__name__)
 COLORMAPS = ("viridis",)
 MAX_FRAMES = 600
 MAX_PIXELS = 40_000_000
-MAX_LEVELS = 100
+MAX_LEVELS = 256
 MAX_SERIES = 50
 MAX_POINTS = 200_000
 _MEDIA = {
@@ -183,13 +183,19 @@ def vtu(
     folder: str | Path,
     *,
     steps: Sequence[int] | None = None,
+    name: str | None = None,
     run_id: str | None = None,
 ) -> dict[str, Any]:
-    """A ``.vtu`` file for one step, or a ``.zip`` of VTU files and a ``.pvd`` for several."""
+    """A ``.vtu`` file for one step, or a ``.zip`` of VTU files and a ``.pvd`` for several.
+
+    ``name`` is the base name of the files; characters a file name cannot hold become ``_``.
+    """
     picked = _steps(results, steps)
-    path = _target(folder, _stem(results, "vtu"), ".vtu" if len(picked) == 1 else ".zip")
+    base = re.sub(r"[^A-Za-z0-9_-]+", "_", str(name or "")).strip("_")[:80]
+    path = _target(folder, base or _stem(results, "vtu"),
+                   ".vtu" if len(picked) == 1 else ".zip")
     with tempfile.TemporaryDirectory() as scratch:
-        pvd = export.vtu(results, scratch, "results", picked)
+        pvd = export.vtu(results, scratch, base or "results", picked)
         files = sorted(pvd.parent.glob("*.vtu"))
         if len(picked) == 1:
             shutil.copyfile(files[0], path)
@@ -336,6 +342,47 @@ def contour_image(
         trace = _contour_trace(results, run_id, step, quantity, vmin_si=vmin, vmax_si=vmax)
         path = _target(folder, _stem(results, f"{quantity}-step{step}"), f".{fmt}")
         fig.savefig(path, format=fmt, dpi=dpi)
+    return _record(path, trace)
+
+
+def vector_image(
+    results: Results,
+    folder: str | Path,
+    *,
+    step: int = -1,
+    density: int = 30,
+    scale: float | None = None,
+    fmt: str = "png",
+    size_in: Sequence[float] | None = None,
+    dpi: float = 200,
+    units: UnitSettings | None = None,
+    run_id: str | None = None,
+) -> dict[str, Any]:
+    """The native heat-flux arrow plot as PNG or SVG.
+
+    Parameters
+    ----------
+    density : int
+        About this many arrows across the larger model dimension, 1 to 200.
+    scale : float, optional
+        Flux in display units per axis unit of arrow length; ``None`` chooses it.
+    """
+    if fmt not in ("png", "svg"):
+        raise ModelError("images can be written as png or svg")
+    if not 1 <= int(density) <= 200:
+        raise ModelError("arrows across must be between 1 and 200")
+    if scale is not None and not (math.isfinite(scale) and scale > 0):
+        raise ModelError("the arrow scale must be a positive number")
+    _check_size(size_in, dpi)
+    step = _steps(results, [step])[0]
+    with _shown_in(results, units):
+        fig = plots.vectors(results, step, int(density), scale)
+        if size_in is not None:
+            fig.set_size_inches(*size_in)
+        path = _target(folder, _stem(results, f"flux-vectors-step{step}"), f".{fmt}")
+        fig.savefig(path, format=fmt, dpi=dpi)
+        trace = _trace(results, run_id, step=step, quantity="q",
+                       units={"q": results.display_units.heat_flux})
     return _record(path, trace)
 
 

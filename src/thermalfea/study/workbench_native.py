@@ -41,6 +41,7 @@ from . import workbench_results as wres
 from .jobs import results_path
 from .native_draft import NativeDraft
 from .record import SUFFIX, StudyRecord, _atomic_write_text, now, physical_digest
+from .workbench_messages import message_log, run_messages
 from .workbench_operations import StudyRouteError
 
 if TYPE_CHECKING:
@@ -613,6 +614,8 @@ class NativeModelRoutes:
                 return 200, ntools.convert(body.get("value"), str(body.get("quantity")),
                                            str(body.get("from")), str(body.get("to")),
                                            difference=bool(body.get("difference")))
+            if name == "function":
+                return self._preview_function(body, units)
             spec = body.get("spec")
             if not isinstance(spec, dict):
                 raise StudyRouteError(400, "invalid_spec", "Choose a correlation and its inputs.")
@@ -621,6 +624,32 @@ class NativeModelRoutes:
                 spec, result, load_type=body.get("load_type"),
                 selection=str(body.get("selection") or ""))}
         return call
+
+    def _preview_function(self, body: dict[str, Any], units: UnitSettings | None
+                          ) -> tuple[int, dict[str, Any]]:
+        box = None
+        if body.get("study_handle"):
+            ost = self._get(body, lease=False)
+            box = (ost.last_drawing or {}).get("bbox_m")
+        wanted = body.get("variables")
+        try:
+            return 200, ntools.preview_function(
+                body.get("function"), body.get("quantity"),
+                [str(v) for v in wanted] if isinstance(wanted, list) else None,
+                units or UnitSettings(), box)
+        except ModelError as exc:
+            return 422, {"error_code": "invalid_value", "error": str(exc)}
+
+    def messages(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """Native messages of this study's requests, and the stored log of its runs."""
+        ost = self._get(body, lease=False)
+        after = body.get("after")
+        records = message_log().records(ost.study_id, after if isinstance(after, int) else 0)
+        stored = StudyRecord.open(ost.path)
+        runs = [m for rid, run in (stored.data.get("runs") or {}).items()
+                for m in run_messages(stored.run_dir(rid), run.get("revision"))]
+        return 200, {"records": records, "runs": runs,
+                     "last": max([r["seq"] for r in records], default=after or 0)}
 
     def _user_library(self) -> Path | None:
         from ..materials import library
@@ -1010,12 +1039,15 @@ class NativeModelRoutes:
             "files/examples": self.examples, "files/new-from": self.new_from,
             "files/inspect": self.files_inspect,
         }
-        for name in ("materials", "fluids", "correlations", "units", "htc", "convert"):
+        routes["messages"] = self.messages
+        for name in ("materials", "fluids", "correlations", "units", "htc", "convert",
+                     "function"):
             routes[f"tools/{name}"] = self.tool_route(name)
         for name in RESULT_READS:
             routes[f"result/{name}"] = self.result_route(name)
-        for name in ("nodal_csv", "vtu", "contour_image", "chart_image", "chart_csv",
-                     "report_html", "animation", "model", "model_schema1", "portable", "ffmpeg"):
+        for name in ("nodal_csv", "vtu", "contour_image", "vector_image", "chart_image",
+                     "chart_csv", "report_html", "animation", "model", "model_schema1", "portable",
+                     "ffmpeg"):
             routes[f"export/{name}"] = self.export_route(name)
         return routes
 
@@ -1023,7 +1055,7 @@ class NativeModelRoutes:
 # --------------------------------------------------------------------- native reads
 RESULT_READS = ("info", "field", "mesh", "vectors", "probe", "nodal_probe", "path", "history",
                 "heat_flows", "contacts", "energy", "films", "streams", "stream_curves", "network",
-                "compare")
+                "compare", "summary")
 
 
 def _copy_file(source: Path, target: Path) -> None:

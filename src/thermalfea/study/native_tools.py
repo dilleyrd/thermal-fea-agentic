@@ -296,6 +296,58 @@ def sample_function(
     }
 
 
+def preview_function(
+    raw: Any, quantity: str | None, variables: list[str] | None,
+    settings: UnitSettings, box_m: list[float] | None = None,
+) -> dict[str, Any]:
+    """Check one entered value and sample it over its first variable for a preview plot.
+
+    The other variables stay at t = 0 s, T = 300 K and the lower left of the model. ``box_m`` is
+    the model's bounding box. A refused entry raises :class:`ModelError` with the reason.
+    """
+    from ..core.forms import FieldSpec
+    from .native_values import function
+
+    if quantity is not None and quantity not in QUANTITIES:
+        raise ModelError(f"unknown quantity {quantity!r}")
+    names = tuple(v for v in ("T", "t", "x", "y") if variables is None or v in variables)
+    fn = function(raw, FieldSpec("value", "Value", "function", quantity=quantity,
+                                 variables=names), "This value")
+    if isinstance(fn, Constant):
+        used = []
+    elif isinstance(fn, Table):
+        used = [fn.variable]
+    else:
+        used = [v for v in names if v in fn._names]  # noqa: SLF001 - parsed names
+    out: dict[str, Any] = {"variable": used[0] if used else None, "x": [], "y": [],
+                           "x_label": "", "uses": used, "note": "",
+                           "y_label": unit_label(quantity, settings) if quantity else ""}
+    if not used:
+        value = float(np.asarray(fn(t=0.0, x=0.0, y=0.0, T=300.0)))
+        return {**out, "value": shown(value, quantity, settings)}
+    var = used[0]
+    x0, y0, x1, y1 = box_m or (0.0, 0.0, 1.0, 1.0)
+    if isinstance(fn, Table):
+        at = np.asarray(fn.xs, dtype=float)
+    else:
+        low, high = {"T": EXPRESSION_RANGE_K, "t": (0.0, 3600.0), "x": (x0, x1),
+                     "y": (y0, y1)}[var]
+        at = np.linspace(low, high, CURVE_POINTS)
+    fixed: dict[str, Any] = {"t": 0.0, "T": 300.0, "x": x0, "y": y0, var: at}
+    values = np.broadcast_to(np.asarray(fn(**fixed), dtype=float), at.shape)
+    good = np.isfinite(values)
+    if not good.any():
+        raise ModelError("This value has no finite result in the previewed range.")
+    axis = {"T": "temperature", "t": "time"}.get(var, "length")
+    label = {"T": "Temperature", "t": "Time"}.get(var, var)
+    out.update(x=[shown(v, axis, settings) for v in at[good]],
+               y=[shown(v, quantity, settings) for v in values[good]],
+               x_label=f"{label} ({unit_label(axis, settings)})")
+    if len(used) > 1:
+        out["note"] = "The other variables are held: t = 0 s, T = 300 K, lower-left corner."
+    return out
+
+
 def _property(
     fn: Function, label: str, quantity: str, settings: UnitSettings
 ) -> dict[str, Any]:

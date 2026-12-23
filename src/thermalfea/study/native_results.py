@@ -39,6 +39,7 @@ from ..post.plots import (
     nearest_nodes,
 )
 from ..post.results import Results
+from ..post.summary import text_summary
 
 #: Public quantity id -> native field key of :data:`thermalfea.post.plots.FIELDS`.
 QUANTITY_FIELDS: dict[str, str] = {
@@ -577,9 +578,13 @@ def vectors(
     res: Results,
     step: int | None = None,
     max_arrows: int = 2000,
+    density: int | None = None,
     units: UnitSettings | None = None,
 ) -> dict[str, Any]:
     """Heat-flux arrows at element centroids.
+
+    ``density`` keeps about that many arrows across the larger model dimension (1 to 200), as
+    the native vector plot does; ``max_arrows`` stays the upper limit.
 
     Returns
     -------
@@ -596,7 +601,12 @@ def vectors(
     centroids = mesh.element_centroids()
     ids = np.flatnonzero(np.all(np.isfinite(centroids), axis=1))
     total = ids.size
-    if total > max_arrows:
+    if density is not None:
+        if not 1 <= int(density) <= 200:
+            raise ModelError("arrows across must be between 1 and 200")
+        if total:
+            ids = ids[_thin(centroids[ids, :2], int(density))]
+    if ids.size > max_arrows:
         density = max(1, int(math.sqrt(max_arrows)) * 2)
         chosen = _thin(centroids[ids, :2], density)
         while chosen.size > max_arrows and density > 1:
@@ -619,6 +629,21 @@ def vectors(
             f"{ids.size} of {total} element arrows shown, one per grid cell (limit {max_arrows})"
         )
     return out
+
+
+def summary(
+    res: Results, step: int | None = None, units: UnitSettings | None = None
+) -> dict[str, Any]:
+    """The native text summary of one stored step."""
+    step = _step(res, step)
+    units = _units(res, units)
+    before = res._display_units
+    res.display_units = units
+    try:
+        text = text_summary(res, step)
+    finally:
+        res._display_units = before
+    return {**_head(res, step, units), "text": text}
 
 
 # ------------------------------------------------------------------------------- probes
