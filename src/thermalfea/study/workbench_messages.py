@@ -90,11 +90,12 @@ _shared: MessageLog | None = None
 
 
 def message_log() -> MessageLog:
-    """The one handler of this process, attached to the package logger."""
+    """The one handler of this process, attached (again when it was removed) to the package."""
     global _shared
     if _shared is None:
         _shared = MessageLog()
-        logger = logging.getLogger(ROOT_LOGGER_NAME)
+    logger = logging.getLogger(ROOT_LOGGER_NAME)
+    if _shared not in logger.handlers:
         logger.addHandler(_shared)
         if logger.level == logging.NOTSET or logger.level > logging.INFO:
             logger.setLevel(logging.INFO)

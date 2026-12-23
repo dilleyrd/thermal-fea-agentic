@@ -399,6 +399,13 @@ def test_library_units_and_names_in_a_new_study(tab: Tab, monkeypatch: pytest.Mo
     assert not plan["ready"]
     assert [p["thickness_m"] for p in plan["settings"]["parts"]] == [None, None]
 
+    tab.call("tools/library-save", {"material": "material:Solid"})
+    assert any(m["name"] == "Solid" for m in tab.call("tools/materials")["materials"])
+    tab.call("tools/library-remove", {"name": "Copper"}, 404)
+    assert tab.call("tools/library-remove", {"name": "Solid"}) == {"removed": "Solid"}
+    assert not any(m["name"] == "Solid" for m in tab.call("tools/materials")["materials"])
+    tab.call("model/object", {"address": "material:Solid"})  # the model keeps its copy
+
     monkeypatch.setattr(tab.svc, "_user_library", lambda: 1 / 0)
     assert tab.call("tools/materials", status=500)["error_code"] == "internal_error"
 

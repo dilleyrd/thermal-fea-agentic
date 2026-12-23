@@ -674,6 +674,19 @@ class NativeModelRoutes:
             library.save_user_library({**solids, name: entry}, fluids)
             return 200, {"saved": name}
 
+    def library_remove(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """Remove one solid from the owner's own library; models keep their copies."""
+        from ..materials import library
+
+        with self._held(body):
+            name = str(body.get("name") or "")
+            solids, fluids = library.load_user_library()
+            if name not in solids:
+                raise StudyRouteError(404, "unknown_material",
+                                      "Your library has no material with that name.")
+            library.save_user_library({k: v for k, v in solids.items() if k != name}, fluids)
+            return 200, {"removed": name}
+
     # ----------------------------------------------------------------- results
     def _open_run(self, ost: OpenStudy, run_id: Any) -> Any:
         """The results of one run of this study, verified for this reading."""
@@ -1034,7 +1047,8 @@ class NativeModelRoutes:
             "model/recover": self.model_recover, "model/relink": self.model_relink,
             "model/mesh": self.model_mesh, "variants": self.variants,
             "result/checks": self.result_checks, "catalog": self.catalog,
-            "tools/library-save": self.library_save, "result/views": self.result_views,
+            "tools/library-save": self.library_save,
+            "tools/library-remove": self.library_remove, "result/views": self.result_views,
             "files/upload": self.upload, "files/geometry-preview": self.geometry_preview,
             "files/examples": self.examples, "files/new-from": self.new_from,
             "files/inspect": self.files_inspect,
