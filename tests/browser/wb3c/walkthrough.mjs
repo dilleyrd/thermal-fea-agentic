@@ -58,6 +58,7 @@ async function run(rev) {
 }
 /** Stored numbers of a run, through the page's own authenticated reads. */
 const read = async (route, body) => {
+  await h.wait("window.__got.some(g=>g[2]&&/study_handle/.test(g[2])&&/lease/.test(g[2]))");
   const got = await h.ev(`(async()=>{const last=window.__got.filter(g=>g[2]&&/study_handle/.test(g[2])&&/lease/.test(g[2])).at(-1); const a=JSON.parse(last[2]); const t=(await (await fetch('/api/live/status')).json()).csrf_token;
     const r=await fetch('/api/study/${route}',{method:'POST',headers:{'Content-Type':'application/json','X-ThermalFEA-Token':t},body:JSON.stringify({study_handle:a.study_handle,lease:a.lease,...${JSON.stringify(body)}})}); return {status:r.status,data:await r.json()}})()`);
   if (got.status !== 200) throw new Error(`${route}: ${got.data.error}`);

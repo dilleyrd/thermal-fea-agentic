@@ -248,6 +248,10 @@ def set_fields(ctx: OpContext, obj: Any, form: FormSpec, values: dict[str, Any],
                 _keep(ctx, address, spec, "", "enter a value")
 
 
+#: Stored for a part whose thickness is not entered or not used [m].
+PLACEHOLDER_THICKNESS = 1.0
+
+
 def _keep(ctx: OpContext, address: str, spec: FieldSpec, text: Any, message: str) -> None:
     if ctx.strict:
         raise ModelError(f"{spec.label}: {message}")
@@ -658,7 +662,7 @@ def _part_values(ctx: OpContext, region: RegionAssignment, values: dict[str, Any
         ctx.geometry_changed()
     set_fields(ctx, region, form_for(RegionAssignment), values, address)
     if region.thickness <= 0:
-        region.thickness = 1.0
+        region.thickness = PLACEHOLDER_THICKNESS
         _keep(ctx, address, FieldSpec("thickness", "Thickness", "float", quantity="length"), "",
               "the depth must be positive")
     ensure_ids(m)
@@ -1078,6 +1082,18 @@ def _set_refinement(ctx: OpContext, a: dict[str, Any]) -> dict[str, Any]:
 
 
 # ------------------------------------------------------------------------------- analysis
+def _part_depths(ctx: OpContext) -> None:
+    """Thickness has no meaning in an axisymmetric model; a planar one needs it entered."""
+    m = ctx.model
+    for region in m.regions:
+        address = f"part:{region.uid}"
+        if m.axisymmetric:
+            ctx.unresolved.pop(f"{address}/thickness", None)
+        elif region.thickness == PLACEHOLDER_THICKNESS:  # never entered, or not told apart
+            _keep(ctx, address, FieldSpec("thickness", "Thickness", "float", quantity="length"),
+                  "", f"enter the thickness (depth) of {part_name(region)}")
+
+
 @_op("set_analysis", "Analysis settings", "analysis",
      "type: planar or axisymmetric (x is the radius). fields: kind (steady|transient), end_time, "
      "initial_dt, dt_min, dt_max, auto_timestep, time_tol, max_dT_per_step, theta, "
@@ -1090,7 +1106,9 @@ def _set_analysis(ctx: OpContext, a: dict[str, Any]) -> dict[str, Any]:
     if "type" in a:
         if a["type"] not in ("planar", "axisymmetric"):
             raise ModelError("the analysis is planar or axisymmetric")
-        m.analysis = a["type"]
+        before, m.analysis = m.analysis, a["type"]
+        if before != m.analysis:
+            _part_depths(ctx)
     if "name" in a:
         m.name = _name(a["name"], "model")
     fields = dict(a.get("fields") or {})

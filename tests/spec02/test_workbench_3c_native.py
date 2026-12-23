@@ -595,3 +595,17 @@ def test_changes_since_a_run_list_the_physics_only(tab: Tab) -> None:
         "k": {"value": 60, "unit": "W/(m·K)"}}})
     out = tab.call("result/changes", {"run_id": rid})
     assert not out["current"] and len(out["changes"]) == 1 and "60" in out["changes"][0]
+
+
+def test_thickness_is_asked_for_only_in_a_planar_model(tab: Tab) -> None:
+    def missing() -> list[str]:
+        rows = tab.call("model")["model"]["unresolved"]
+        return [r["label"] for r in rows if r["field"] == "thickness"]
+
+    tab.edit(*({k: v for k, v in op.items()
+                if k != "thickness" or op.get("name") == "Left part"} for op in two_parts()))
+    assert missing() == ["Right part: Thickness"]
+    tab.edit({"op": "set_analysis", "type": "axisymmetric"})
+    assert missing() == []
+    tab.edit({"op": "set_analysis", "type": "planar"})
+    assert missing() == ["Right part: Thickness"]  # the entered 10 mm of the left part is kept
