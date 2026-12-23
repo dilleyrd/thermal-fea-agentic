@@ -28,8 +28,10 @@ Use a new output folder for each run: `lib.mjs` empties it first. Run each drive
 | `ledger_results.mjs`, `ledger_plots.mjs`, `ledger_exports.mjs` | C33 to C41, N02 to N08 |
 | `ledger_exports_noffmpeg.mjs` | C40, C41 on a computer without FFmpeg |
 | `ledger_files.mjs`, `ledger_examples.mjs` | C08, C12, catalog examples, portable copies, N01 |
+| `runner_zip.mjs` | Investigation Runner regression, with its ZIP |
 
-`help_*.mjs` and `lib.mjs` are shared helpers. `coverage.py` reads the logs of all drivers and writes
+`readback.py` recomputes heat rates from the saved arrays of a study or portable copy, without the
+solver. `help_*.mjs` and `lib.mjs` are shared helpers. `coverage.py` reads the logs of all drivers and writes
 the tests, evidence and verdicts of `docs/3c/coverage.csv`. A row passes only when checks that name
 its ID pass at both sizes and none fails.
 

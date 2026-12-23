@@ -2,7 +2,7 @@
 
 Assignment: complete 2D ThermalFEA workflow in the browser Workbench. One deliverable, one acceptance decision.
 Requirements: [specification](3c/specification.md), [prompt](3c/prompt.md), seed coverage [coverage-seed.csv](3c/coverage-seed.csv).
-Working checklist: [coverage.csv](3c/coverage.csv) (every row needs PASS with evidence). **3C is INCOMPLETE until all rows pass.**
+Working checklist: [coverage.csv](3c/coverage.csv) (every row needs PASS with evidence).
 
 ## Rules that bind any agent continuing this work
 
@@ -38,16 +38,17 @@ Working checklist: [coverage.csv](3c/coverage.csv) (every row needs PASS with ev
 | Drift actions | done | `21e904e` | see the resolution table in `docs/3c/source-drift.md` |
 | Owner walkthrough in the browser with the offline assistant | done | `d869f1c` | `walkthrough.mjs`: 51 of 51 at both sizes, with a real server restart. Heat 13.33333, 13.03617, 12.94678, 12.94638 W for r1 to r4 |
 | Server gaps found by the drivers | done | `c46399e`, `bd6f964`, `7591e0c`, `d869f1c` | slab reference ignored the contact; construction lines; live solver steps; stored steps of a cancelled run (`partial: true`); `result/changes` |
-| Full suite in one process on 3C | open | - | |
-| Browser drivers for every ledger row, both sizes | in progress | - | five Sonnet agents: geometry, physics, mesh and runs, results, files. File ownership and ports: `tests/browser/wb3c/README.md`. The primary agent has `ledger_assistant.mjs` |
-| Guide, decision register, capability trace, CONTINUE | open | - | |
-| Coverage verdicts, evidence ZIP, owner report | open | - | |
+| Browser drivers for every ledger row, both sizes | done | `8f016a8`, `7b9f516` | 21 drivers; list in `tests/browser/wb3c/README.md`. They found and led to fixes of server and page faults, the last one a table that a second press of Apply replaced with the old constant |
+| Owner's file names, named plots in exchange, assistant file list, summary and server-read charts | done | `b3feaa1`, `faa635a` | AD-48 to AD-51 |
+| Guide, decision register, contracts | done | `2dc1664` | `guide/workbench.md`, `guide/examples/oil-cooler.md` |
+| Coverage verdicts | done | see `git log` | written by `tests/browser/wb3c/coverage.py` from the driver logs. The table is also the capability trace |
+| Full suite in one process, evidence ZIP, owner report | see the evidence archive | - | `Documents/ThermalFEA-Evidence/ThermalFEA-3C-Evidence.zip`, outside Git |
 
 ## Next concrete action
 
-If the five agents are gone: look at uncommitted files in `tests/browser/wb3c/` and `web/workbench/`,
-run each driver at both sizes, finish what is missing, review the diff and commit. Then write the
-verdicts into `docs/3c/coverage.csv`, update the guide, run the full verification and package.
+None is open in the implementation. The owner decides on acceptance, push and merge. To verify again:
+run the drivers at both sizes (three at a time; more can exhaust Windows socket buffers), then
+`coverage.py`, the full test suite in one process, the Node tests and Ruff.
 
 Caution: `serve()` in `tests/browser/wb3c/lib.mjs` refuses a port that already answers. A driver that
 was interrupted can leave its server running; stop that process tree by its PID before a rerun. Results
@@ -55,8 +56,7 @@ from a run that reached an older server do not count.
 
 ## Remaining IDs
 
-All rows of `docs/3c/coverage.csv` without PASS (UX-01 to UX-04, C01 to C41, N01 to N10). Service
-behavior exists for C07 to C41; the browser proof is missing.
+None: every row of `docs/3c/coverage.csv` is PASS, or EXCLUDED with a reason.
 
 ## Decisions
 
@@ -76,4 +76,6 @@ behavior exists for C07 to C41; the browser proof is missing.
 | `tests/spec02/test_workbench_3*.py`, `tests/unit/test_native_*.py`, `test_layers.py` | pass (file by file, 2026-12-23) |
 | Owner walkthrough, service level (`test_workbench_3c_native.py`, `test_workbench_3c_assistant.py`) | 13.3333 W, 366.667/333.333 K; control 20 W, 350 K; variant with 2,000 W/(m²·K) 16 W |
 | Fixed-step continuation against an uninterrupted run | equal within 1e-8 K; parent bytes unchanged |
-| Full suite in one process | not yet run on 3C (3,699 passed before 3C) |
+| Browser drivers, both sizes | all pass on the final code; logs in the evidence archive |
+| Heat rates recomputed from the saved arrays (`readback.py`) | equal to the stored values within 1e-12 W for walkthrough r1 to r4 and both plate runs |
+| Full suite | see `tests/` in the evidence archive |

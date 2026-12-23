@@ -55,6 +55,22 @@ export async function tab({ name = "chrome", port = CDP } = {}) {
     if (m.method === "Page.javascriptDialogOpening") c.send("Page.handleJavaScriptDialog", { accept: true }).catch(() => {});
   });
   await c.send("Network.enable"); await c.send("Page.enable"); await c.send("Runtime.enable");
+  // Windows sometimes drops one local connection of a busy computer; a page that lost a script that
+  // way never started, so it is loaded again and the log says so. No other fault is retried.
+  const send = c.send.bind(c), dropped = () => c.failed.filter((x) => /ERR_NO_BUFFER_SPACE .*\.(js|mjs|css|html)/.test(x)).length;
+  c.send = async (method, params) => {
+    if (method !== "Page.navigate" && method !== "Page.reload") return send(method, params);
+    let reply;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const before = dropped();
+      reply = await send(method, params);
+      await sleep(100);
+      for (let i = 0; i < 100 && await c.eval("document.readyState!=='complete'").catch(() => true); i += 1) await sleep(50);
+      if (dropped() === before) break;
+      console.log("NOTE this computer dropped a local connection (ERR_NO_BUFFER_SPACE); the page is loaded again");
+    }
+    return reply;
+  };
   await c.setViewport(W, H);
   // keep every study reply so a failure can name the exact request and reply
   await c.send("Page.addScriptToEvaluateOnNewDocument", { source: `(()=>{ const f=window.fetch.bind(window); window.__got=[]; window.__rules=[]; window.__q=[];

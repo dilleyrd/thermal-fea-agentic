@@ -297,6 +297,15 @@ try {
   const facts = `${await h.txt("wbe-run-facts-0")}\n${await h.txt("wbe-heat-step")}\n${await h.txt("sx-lower")}\n${await h.ev(`document.querySelector(".wbe-ids")?.innerText||""`)}`;
   check("W5 a shown number names its revision, run, step and sign", /r4/.test(facts) && facts.includes(r4) && /step/i.test(facts) && /Hot side/.test(facts) && /Sign convention/.test(facts), facts);
 
+  // ---- the conversations as the Inspector exports them (kept as evidence)
+  // the page keeps the export of each session at the moment it ends; the last one is asked for here
+  const last = await h.ev(`window.__got.filter(g=>g[0].endsWith('/api/live/authorize')&&g[3].conversation_id).at(-1)[3].conversation_id`);
+  const exported = await h.ev(`(async()=>{const t=(await (await fetch('/api/live/status')).json()).csrf_token; await fetch('/api/live/export',{method:'POST',headers:{'Content-Type':'application/json','X-ThermalFEA-Token':t},body:JSON.stringify({conversation_id:${JSON.stringify(last)},format:'json'})}); await new Promise(z=>setTimeout(z,300)); const by={}; for(const g of window.__got) if(g[0].endsWith('/api/live/export')&&g[1]===200&&g[3].export&&JSON.parse(g[2]).format==='json') by[JSON.parse(g[2]).conversation_id]=g[3].export; return Object.values(by)})()`);
+  exported.forEach((doc, i) => writeFileSync(`${OUT}/inspector-${i + 1}.json`, JSON.stringify(doc, null, 1)));
+  check("UX-02 the record of each assistant session is kept when it ends", exported.length >= 4 && exported.every((d) => d?.questions?.length), [exported.length, exported.map((d) => d?.questions?.length)]);
+  const words = JSON.stringify(exported);
+  check("UX-02 the exports hold no editing key, handle or local path", !/"(lease|study_handle|csrf_token)"\s*:\s*"/.test(words) && !/[A-Za-z]:\\\\/.test(words) && !words.includes(OUT), words.match(/"(lease|study_handle|csrf_token)".{0,40}|[A-Za-z]:\\\\.{0,40}/)?.[0]);
+
   // ---- close, restart, reopen: the same history and no new job
   const before = (await read("state", {})).runs.length;
   await h.click("sx-close");
