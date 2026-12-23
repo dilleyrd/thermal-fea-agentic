@@ -41,6 +41,7 @@ Working checklist: [coverage.csv](3c/coverage.csv) (every row needs PASS with ev
 | Browser drivers for every ledger row, both sizes | done | `8f016a8`, `7b9f516` | 21 drivers; list in `tests/browser/wb3c/README.md`. They found and led to fixes of server and page faults, the last one a table that a second press of Apply replaced with the old constant |
 | Owner's file names, named plots in exchange, assistant file list, summary and server-read charts | done | `b3feaa1`, `faa635a` | AD-48 to AD-51 |
 | Guide, decision register, contracts | done | `2dc1664` | `guide/workbench.md`, `guide/examples/oil-cooler.md` |
+| Workspace that could scroll out of place, limit notice | done | `eb3c6ca` | found in screenshots and the walkthrough; every screenshot now checks the first. This is the tested commit |
 | Coverage verdicts | done | see `git log` | written by `tests/browser/wb3c/coverage.py` from the driver logs. The table is also the capability trace |
 | Full suite in one process, evidence ZIP, owner report | see the evidence archive | - | `Documents/ThermalFEA-Evidence/ThermalFEA-3C-Evidence.zip`, outside Git |
 
@@ -76,6 +77,6 @@ None: every row of `docs/3c/coverage.csv` is PASS, or EXCLUDED with a reason.
 | `tests/spec02/test_workbench_3*.py`, `tests/unit/test_native_*.py`, `test_layers.py` | pass (file by file, 2026-12-23) |
 | Owner walkthrough, service level (`test_workbench_3c_native.py`, `test_workbench_3c_assistant.py`) | 13.3333 W, 366.667/333.333 K; control 20 W, 350 K; variant with 2,000 W/(m²·K) 16 W |
 | Fixed-step continuation against an uninterrupted run | equal within 1e-8 K; parent bytes unchanged |
-| Browser drivers, both sizes | all pass on the final code; logs in the evidence archive |
+| Browser drivers, both sizes, on `eb3c6ca` | 42 runs, 1,976 checks, 0 failed; logs in the evidence archive |
 | Heat rates recomputed from the saved arrays (`readback.py`) | equal to the stored values within 1e-12 W for walkthrough r1 to r4 and both plate runs |
-| Full suite | see `tests/` in the evidence archive |
+| Full suite in one process, on `eb3c6ca` | 4,116 passed; log in the evidence archive |
