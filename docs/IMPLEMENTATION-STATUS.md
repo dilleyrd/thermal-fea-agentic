@@ -32,18 +32,20 @@ Working checklist: [coverage.csv](3c/coverage.csv) (every row needs PASS with ev
 | Browser modules (canvas, tree, Properties, Evaluate, dialogs, panes) | written, unit tested | `aa26787` | `web/workbench/wb_*.js` |
 | Assistant: general proposals, scoped reading, once, scripted fixture | done | `c6fd6a8` | `workbench_model_tools.py`, `workbench_fixture_model.py` |
 | Variants, plate template, checks and reference, import outline | done | `ad0a37c` | routes `variants`, `result/checks` |
-| Page integration (`study.html`, `study.js`) and browser journey | in progress | - | delegated (Sonnet); review every line |
+| Page integration and browser journey (13.3333 W) | done | `c291c22` | 27 of 27 checks at 1366x768 and 1920x1080 |
+| Server faults found in the browser (library route, names, millimeters, error replies) | done | `c46595d` | tests in `test_workbench_3c_native.py` |
 | Tests for operations, draft, mesh, corruption, failed writes | done | `b6834bf` | 219 tests; nine defects found and fixed |
 | Drift actions | done | `21e904e` | see the resolution table in `docs/3c/source-drift.md` |
 | Full suite in one process on 3C | open | - | |
-| Browser drivers for every ledger row, both sizes | open | - | `tests/browser/wb3c/` |
+| Browser drivers for every ledger row, both sizes | in progress | - | five Sonnet agents: geometry, physics, mesh and runs, results, files. File ownership and ports: `tests/browser/wb3c/README.md`. The primary agent has `ledger_assistant.mjs` |
 | Guide, decision register, capability trace, CONTINUE | open | - | |
 | Coverage verdicts, evidence ZIP, owner report | open | - | |
 
 ## Next concrete action
 
-Review the page integration in a real browser, then write the ledger drivers (one per domain) and
-fill `docs/3c/coverage.csv`.
+If the five agents are gone: look at uncommitted files in `tests/browser/wb3c/` and `web/workbench/`,
+run each driver at both sizes, finish what is missing, review the diff and commit. Then write the
+verdicts into `docs/3c/coverage.csv`, update the guide, run the full verification and package.
 
 ## Remaining IDs
 
