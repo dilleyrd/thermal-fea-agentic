@@ -328,6 +328,7 @@ def _explicit_refs(model: Model, name: str) -> list[SelectionRef]:
     mesh = model.mesh_settings
     where = ("mesh_settings",)
     for attr, label in (
+        ("part_sizes", "mesh: part size"),
         ("curve_sizes", "mesh: boundary size"),
         ("point_sizes", "mesh: point size"),
         ("curve_divisions", "mesh: divisions"),
@@ -363,7 +364,8 @@ def selection_users(model: Model, name: str) -> list[SelectionUse]:
 def _key_tables(model: Model) -> list[dict]:
     """Every dict keyed by selection names (mesh sizes, divisions, per-region values)."""
     mesh = model.mesh_settings
-    tables: list[dict] = [mesh.curve_sizes, mesh.point_sizes, mesh.curve_divisions]
+    tables: list[dict] = [
+        mesh.part_sizes, mesh.curve_sizes, mesh.point_sizes, mesh.curve_divisions]
     if model.initial_condition.per_region:
         tables.append(model.initial_condition.per_region)
     return tables

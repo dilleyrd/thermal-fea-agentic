@@ -34,6 +34,11 @@ MESH_FORM = FormSpec(
             tooltip="Free-meshing algorithm.",
         ),  # fmt: skip
         FieldSpec(
+            "part_sizes", "Part sizes", "dict", quantity="length",
+            tooltip="Part selection and element size inside it, as 'name=size, name=size'. "
+            "Replaces the global size in that part.",
+        ),  # fmt: skip
+        FieldSpec(
             "curve_sizes", "Boundary sizes", "dict", quantity="length",
             tooltip="Boundary selection and element size, as 'name=size, name=size'.",
         ),  # fmt: skip

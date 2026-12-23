@@ -1893,6 +1893,7 @@ def _refinement(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
         if args["kind"] == "spatial":
             ms.global_size *= f
             ms.curve_sizes = {k: v * f for k, v in ms.curve_sizes.items()}
+            ms.part_sizes = {k: v * f for k, v in ms.part_sizes.items()}
             ms.point_sizes = {k: v * f for k, v in ms.point_sizes.items()}
             ms.curve_divisions = {k: max(1, int(round(v / f)))
                                   for k, v in ms.curve_divisions.items()}

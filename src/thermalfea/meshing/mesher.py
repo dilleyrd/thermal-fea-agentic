@@ -21,10 +21,12 @@ from ..geometry.builder import BuiltGeometry
 from ..geometry.gmsh_session import GmshSession
 from ..model.model import Model
 from ..model.selections import StaleSelectionError, resolve
+from ..model.settings import Refinement
 
 log = logging.getLogger(__name__)
 
 _ALGORITHMS = {"delaunay": 5, "frontal": 6, "frontal_quad": 8}
+_PART_DIM = 2  # parts are surfaces
 _SPATIAL = 3  # gmsh always returns three coordinates per node
 _LINE_ENDS = 2  # a line facet is identified by its two end nodes (stored first)
 _DISTANCE_SAMPLING = 100  # points per curve used by gmsh's distance field
@@ -65,7 +67,10 @@ def apply_settings(gmsh: ModuleType, model: Model, built: BuiltGeometry, dim: in
     if settings.element_shape == "quad":
         for tag in built.entities(dim):
             gmsh.model.mesh.setRecombine(dim, tag)
-    _apply_size_controls(gmsh, model, built)
+    if settings.part_sizes and dim == _PART_DIM:
+        _apply_part_size_controls(gmsh, model, built)
+    else:
+        _apply_size_controls(gmsh, model, built)
     _apply_structured(gmsh, model, built, dim)
 
 
@@ -106,24 +111,7 @@ def _apply_size_controls(gmsh: ModuleType, model: Model, built: BuiltGeometry) -
         field.setNumber(tag, "VOut", settings.global_size)
         fields.append(tag)
     for r in settings.refinements:
-        if not r.selection:
-            raise MeshError("a refinement has no selection; choose the points or curves it uses")
-        if not (0.0 < r.size_min <= r.size_max and 0.0 <= r.dist_min < r.dist_max):
-            raise MeshError(
-                f"refinement on {r.selection!r} needs 0 < size_min <= size_max and "
-                "0 <= dist_min < dist_max"
-            )
-        sel_dim, tags = _selection_tags(model, built, r.selection, (0, 1))
-        distance = field.add("Distance")
-        field.setNumbers(distance, "PointsList" if sel_dim == 0 else "CurvesList", tags)
-        field.setNumber(distance, "Sampling", _DISTANCE_SAMPLING)
-        threshold = field.add("Threshold")
-        field.setNumber(threshold, "InField", distance)
-        field.setNumber(threshold, "SizeMin", r.size_min)
-        field.setNumber(threshold, "SizeMax", r.size_max)
-        field.setNumber(threshold, "DistMin", r.dist_min)
-        field.setNumber(threshold, "DistMax", r.dist_max)
-        fields.append(threshold)
+        fields.append(_refinement_field(gmsh, model, built, r))
     if fields:
         combined = field.add("Min")
         field.setNumbers(combined, "FieldsList", fields)
@@ -134,6 +122,109 @@ def _apply_size_controls(gmsh: ModuleType, model: Model, built: BuiltGeometry) -
         # upper bound anyway (Mesh.MeshSizeMax), so this one changes no element size.
         combined = field.add("MathEval")
         field.setString(combined, "F", repr(float(settings.global_size)))
+    field.setAsBackgroundMesh(combined)
+
+
+def _refinement_field(gmsh: ModuleType, model: Model, built: BuiltGeometry, r: Refinement) -> int:
+    """Threshold field of one distance refinement; returns its gmsh tag."""
+    field = gmsh.model.mesh.field
+    if not r.selection:
+        raise MeshError("a refinement has no selection; choose the points or curves it uses")
+    if not (0.0 < r.size_min <= r.size_max and 0.0 <= r.dist_min < r.dist_max):
+        raise MeshError(
+            f"refinement on {r.selection!r} needs 0 < size_min <= size_max and "
+            "0 <= dist_min < dist_max"
+        )
+    sel_dim, tags = _selection_tags(model, built, r.selection, (0, 1))
+    distance = field.add("Distance")
+    field.setNumbers(distance, "PointsList" if sel_dim == 0 else "CurvesList", tags)
+    field.setNumber(distance, "Sampling", _DISTANCE_SAMPLING)
+    threshold = field.add("Threshold")
+    field.setNumber(threshold, "InField", distance)
+    field.setNumber(threshold, "SizeMin", r.size_min)
+    field.setNumber(threshold, "SizeMax", r.size_max)
+    field.setNumber(threshold, "DistMin", r.dist_min)
+    field.setNumber(threshold, "DistMax", r.dist_max)
+    return threshold
+
+
+def part_targets(model: Model, built: BuiltGeometry) -> dict[int, float]:
+    """Target element size [m] of every surface: its part size, else the global size.
+
+    A surface named by several part sizes takes the finest of them.
+    """
+    targets: dict[int, float] = {}
+    for name, size in model.mesh_settings.part_sizes.items():
+        if not size > 0.0:
+            raise MeshError(f"part size for {name!r} must be positive")
+        _, tags = _selection_tags(model, built, name, (_PART_DIM,))
+        for tag in tags:
+            targets[tag] = min(size, targets.get(tag, size))
+    return {t: targets.get(t, model.mesh_settings.global_size) for t in built.entities(_PART_DIM)}
+
+
+def _apply_part_size_controls(gmsh: ModuleType, model: Model, built: BuiltGeometry) -> None:
+    """Size controls when some parts have their own target size.
+
+    Each surface has a base size: its part size, else the global size (or a refinement's far
+    size where that is finer, as without part sizes). The requested size is the finest of
+    the base sizes of the surfaces meeting at a location and of every local request there.
+    Shared curves therefore take the finer side, and gmsh grows the elements from them into
+    the coarser part.
+    """
+    settings = model.mesh_settings
+    mesh = gmsh.model.mesh
+    field = mesh.field
+    parts = part_targets(model, built)
+    sized: set[int] = set()
+    for name in settings.part_sizes:
+        sized.update(_selection_tags(model, built, name, (_PART_DIM,))[1])
+    far = min([settings.global_size, *(r.size_max for r in settings.refinements)])
+    base = {t: (size if t in sized else min(size, far)) for t, size in parts.items()}
+    largest = max([settings.global_size, *parts.values()])
+    gmsh.option.setNumber("Mesh.MeshSizeMax", largest)
+
+    by_size: dict[float, list[int]] = {}
+    for tag, size in base.items():
+        by_size.setdefault(size, []).append(tag)
+    fields: list[int] = []
+
+    def constant(key: str, tags: list[int], size: float) -> None:
+        tag = field.add("Constant")
+        field.setNumbers(tag, key, tags)
+        field.setNumber(tag, "IncludeBoundary", 1)
+        field.setNumber(tag, "VIn", size)
+        field.setNumber(tag, "VOut", largest)
+        fields.append(tag)
+
+    for size, tags in sorted(by_size.items()):
+        constant("SurfacesList", sorted(tags), size)
+    # geometry points: the finest surface that meets there, else the global size
+    at_point: dict[int, float] = {}
+    for tag, size in base.items():
+        for _, p in gmsh.model.getBoundary(
+            [(_PART_DIM, tag)], combined=False, oriented=False, recursive=True
+        ):
+            at_point[int(p)] = min(size, at_point.get(int(p), size))
+    for point, size in at_point.items():
+        mesh.setSize([(0, point)], size)
+
+    for name, size in settings.point_sizes.items():
+        if not size > 0.0:
+            raise MeshError(f"point size for {name!r} must be positive")
+        _, tags = _selection_tags(model, built, name, (0,))
+        for t in tags:
+            mesh.setSize([(0, t)], min(size, at_point.get(t, size)))
+    for name, size in settings.curve_sizes.items():
+        if not size > 0.0:
+            raise MeshError(f"curve size for {name!r} must be positive")
+        constant("CurvesList", _selection_tags(model, built, name, (1,))[1], size)
+    for r in settings.refinements:
+        threshold = _refinement_field(gmsh, model, built, r)
+        field.setNumber(threshold, "StopAtDistMax", 1)  # beyond it the base size applies
+        fields.append(threshold)
+    combined = field.add("Min")
+    field.setNumbers(combined, "FieldsList", fields)
     field.setAsBackgroundMesh(combined)
 
 
@@ -195,6 +286,8 @@ def _apply_structured(gmsh: ModuleType, model: Model, built: BuiltGeometry, dim:
     automatic count among them.
     """
     settings = model.mesh_settings
+    targets = part_targets(model, built) if settings.part_sizes and dim == _PART_DIM else {}
+    curve_target: dict[int, float] = {}
     explicit: dict[int, int] = {}
     named: dict[int, str] = {}
     for name, n in settings.curve_divisions.items():
@@ -226,6 +319,8 @@ def _apply_structured(gmsh: ModuleType, model: Model, built: BuiltGeometry, dim:
                 groups.extend([boundary[0::2], boundary[1::2]])
             for c in boundary:
                 named.setdefault(c, name)
+                size = targets.get(surface, settings.global_size)
+                curve_target[c] = min(size, curve_target.get(c, size))
             surfaces_done.append(surface)
 
     divisions = dict(explicit)
@@ -239,7 +334,7 @@ def _apply_structured(gmsh: ModuleType, model: Model, built: BuiltGeometry, dim:
                 f"{sorted(given)}"
             )
         n = given.pop() if given else max(
-            max(1, round(built.curves[c].measure / settings.global_size)) for c in component
+            max(1, round(built.curves[c].measure / curve_target[c])) for c in component
         )
         divisions.update(dict.fromkeys(component, n))
     for surface in surfaces_done:

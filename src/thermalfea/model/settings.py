@@ -60,6 +60,10 @@ class MeshSettings:
         Distance-based refinements.
     smoothing_passes : int
         Number of mesh smoothing passes.
+    part_sizes : dict of str to float
+        Surface selection name -> target element size [m] inside those surfaces. It takes
+        the place of ``global_size`` there, so it may be coarser as well as finer; local
+        point, curve and distance requests still win where they are finer.
     """
 
     global_size: float
@@ -72,10 +76,15 @@ class MeshSettings:
     structured_surfaces: list[str] = field(default_factory=list)
     refinements: list[Refinement] = field(default_factory=list)
     smoothing_passes: int = 3
+    # written to a file only when used, so models saved before it keep their exact content
+    part_sizes: dict[str, float] = field(default_factory=dict, metadata={"omit_empty": True})
 
     def __post_init__(self) -> None:
         if not self.global_size > 0.0:
             raise ModelError("mesh global_size must be positive")
+        for name, size in self.part_sizes.items():
+            if not size > 0.0:
+                raise ModelError(f"the part size for {name!r} must be positive")
         _choice(self.order, (1, 2), "mesh order")
         _choice(self.element_shape, ("tri", "quad"), "element_shape")
         _choice(self.algorithm, ("delaunay", "frontal", "frontal_quad"), "mesh algorithm")

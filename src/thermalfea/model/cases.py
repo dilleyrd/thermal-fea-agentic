@@ -344,7 +344,7 @@ _POSITIVE = {
     "global_size", "conductance", "flow_area", "wetted_perimeter", "h_multiplier", "mass_flow",
     "width", "height", "radius", "scale", "factor", "thickness", "end_time", "initial_dt",
     "dt_min", "dt_max", "time_tol", "max_dT_per_step", "theta", "rtol", "ttol",
-    "curve_sizes", "point_sizes", "size_min", "size_max",
+    "part_sizes", "curve_sizes", "point_sizes", "size_min", "size_max",
 }
 
 
@@ -1019,7 +1019,7 @@ def _apply_mesh_settings_overlay(
             mesh.order = _int_value(val, f"{where}.order", minimum=1)  # type: ignore[assignment]
         elif key in ("element_shape", "algorithm"):
             setattr(mesh, key, _nonempty_str(val, f"{where}.{key}"))
-        elif key in ("curve_sizes", "point_sizes"):
+        elif key in ("part_sizes", "curve_sizes", "point_sizes"):
             mapping = _mapping(val, f"{where}.{key}")
             sizes: dict[str, float] = {}
             for sel, size in mapping.items():

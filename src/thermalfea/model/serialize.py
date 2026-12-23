@@ -54,6 +54,9 @@ def _encode(value: Any) -> Any:
         if isinstance(value, Function):
             return function_to_json(value)
         out = {name: _encode(getattr(value, name)) for name, _ in _fields(cls)}
+        for f in dataclasses.fields(cls):
+            if f.metadata.get("omit_empty") and not out.get(f.name, True):
+                del out[f.name]
         family = _family_of(cls)
         if family is not None:
             if TYPE_KEY in out:
