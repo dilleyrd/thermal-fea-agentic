@@ -112,6 +112,8 @@ build: {ok, error, feature}, recovery: null|{saved_at, base_revision, steps}, me
 | `run/prepare` with `continue_from: run_id` | | `run_plan.continuation` = `{run_id, revision, from_time_s, end_time_s, stored_steps, changes, problem}` |
 | `files/new-from` `source:"study"` | `{id: study_key, title}` | an independent copy (Save As) |
 | `files/new-from` `source:"plate"` | `{title}` | a new study whose draft is the 3B plate template |
+| `variants` | `{action:"list"}`, `{action:"create", name, from:"saved"\|"draft"}`, `{action:"open", name}` | named alternatives; `open` brings one into the draft as one undoable step. It is reviewed and saved before it is solved |
+| `result/checks` | `{run_id}` | findings of the native run checks and, where a textbook reference applies, expected and computed values |
 
 `run_plan.ready:false` lists `problems: [{code, message, address?}]`. `study view.native` =
 `{dirty, undo, redo, problem, recovery}`. `study view.preview.kind` is `"plate"` or `"model"`.

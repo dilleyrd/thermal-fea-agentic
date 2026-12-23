@@ -31,10 +31,11 @@ Working checklist: [coverage.csv](3c/coverage.csv) (every row needs PASS with ev
 | Native draft, HTTP routes, general jobs, evidence for all cases, continuation | done | `aa26787` | `workbench_native.py`, `native_draft.py`, `native_mesh.py` |
 | Browser modules (canvas, tree, Properties, Evaluate, dialogs, panes) | written, unit tested | `aa26787` | `web/workbench/wb_*.js` |
 | Assistant: general proposals, scoped reading, once, scripted fixture | done | `c6fd6a8` | `workbench_model_tools.py`, `workbench_fixture_model.py` |
-| Variants, plate template, checks and reference, import outline | done | next commit | routes `variants`, `result/checks` |
+| Variants, plate template, checks and reference, import outline | done | `ad0a37c` | routes `variants`, `result/checks` |
 | Page integration (`study.html`, `study.js`) and browser journey | in progress | - | delegated (Sonnet); review every line |
-| Tests for operations, draft, mesh, corruption, failed writes | in progress | - | delegated (Sonnet); review every line |
-| Drift actions, full-suite check | open | - | see `docs/3c/source-drift.md` |
+| Tests for operations, draft, mesh, corruption, failed writes | done | `b6834bf` | 219 tests; nine defects found and fixed |
+| Drift actions | done | `21e904e` | see the resolution table in `docs/3c/source-drift.md` |
+| Full suite in one process on 3C | open | - | |
 | Browser drivers for every ledger row, both sizes | open | - | `tests/browser/wb3c/` |
 | Guide, decision register, capability trace, CONTINUE | open | - | |
 | Coverage verdicts, evidence ZIP, owner report | open | - | |
