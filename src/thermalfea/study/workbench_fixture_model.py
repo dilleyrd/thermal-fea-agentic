@@ -61,6 +61,28 @@ def two_parts(q: str) -> Call:
             "Top and bottom are outer boundaries without a load, so they are insulated."]}
 
 
+_GROWS = "The refinement grows to the part size between 0.5 mm and 8 mm from the rim."
+_NO_RIM = ("The draft has no hole or distance refinement to work from, or no size was given. "
+           "Which boundary and size do you want?" + CLARIFY)
+
+
+def _rim_operations(q: str, part: str, x: float, y: float, r: float) -> list[dict[str, Any]]:
+    """The part target and the rim refinement a request states; lengths in mm."""
+    ops: list[dict[str, Any]] = []
+    target = re.search(rf"(?:part|left)\D{{0,30}}?(?:target|size)\D*?{_NUM}\s*mm", q)
+    if target:
+        ops.append({"op": "set_mesh_rule", "rule": "part_sizes", "target": part,
+                    "size": _q(float(target.group(1)), "mm")})
+    fine = re.search(rf"(?:toward|to|near the rim)\s*{_NUM}\s*mm", q)
+    if fine:
+        ops.append({"op": "set_refinement", "target": {
+            "name": "Rim", "part": part, "status": "exterior", "x": [x - r, x + r],
+            "y": [y - r, y + r], "unit": "mm"}, "size_min": _q(float(fine.group(1)), "mm"),
+            "size_max": _q(float(target.group(1)) if target else 2.0, "mm"),
+            "dist_min": _q(0.5, "mm"), "dist_max": _q(8, "mm")})
+    return ops
+
+
 def _hole(q: str, model: dict[str, Any]) -> Call:
     at = re.search(rf"\(\s*{_NUM}\s*,\s*{_NUM}\s*\)", q)
     x, y = (float(at.group(1)), float(at.group(2))) if at else (43.0, 20.0)
@@ -71,35 +93,45 @@ def _hole(q: str, model: dict[str, Any]) -> Call:
                  if str(o["address"]).startswith("geometry:"))
     ops: list[dict[str, Any]] = [{"op": "cut_hole", "object": shape, "x": _q(x, "mm"),
                                   "y": _q(y, "mm"), "radius": _q(r, "mm")}]
-    target = re.search(rf"(?:part|left)\D{{0,30}}?(?:target|size)\D*?{_NUM}\s*mm", q)
-    if target:
-        ops.append({"op": "set_mesh_rule", "rule": "part_sizes", "target": left,
-                    "size": _q(float(target.group(1)), "mm")})
-    fine = re.search(rf"(?:toward|to|near the rim)\s*{_NUM}\s*mm", q)
-    if fine:
-        ops.append({"op": "set_refinement", "target": {
-            "name": "Rim", "part": left, "status": "exterior", "x": [x - r, x + r],
-            "y": [y - r, y + r], "unit": "mm"}, "size_min": _q(float(fine.group(1)), "mm"),
-            "size_max": _q(float(target.group(1)) if target else 2.0, "mm"),
-            "dist_min": _q(0.5, "mm"), "dist_max": _q(8, "mm")})
+    rim = _rim_operations(q, left, x, y, r)
+    ops += rim
+    fine = any(o["op"] == "set_refinement" for o in rim)
     return "propose_changes", {
         "purpose": f"Cut a {r:g} mm radius hole" + (" and refine the mesh" if fine else ""),
         "operations": ops, "assumptions": ["The hole rim has no load, so it is insulated."] + (
-            ["The refinement grows to the part size between 0.5 mm and 8 mm from the rim."]
-            if fine else [])}
+            [_GROWS] if fine else [])}
 
 
 def _finer(q: str, model: dict[str, Any]) -> Call | None:
     rows = [r for r in model.get("mesh_rules") or []
             if str(r["address"]).startswith("meshrule:refinement:")]
-    size = re.search(rf"{_NUM}\s*mm", q)
-    if not rows or not size:
+    size = re.search(rf"toward\s*{_NUM}\s*mm", q) or re.search(rf"{_NUM}\s*mm", q)
+    if not rows and size:  # no refinement yet: read where the hole is before proposing one
+        hole = next((o["address"] for o in model["objects"]
+                     if str(o["address"]).startswith("geometry:")
+                     and str(o.get("summary")).startswith("circle")), None)
+        return ("read_object", {"address": hole}) if hole else None
+    if not size:
         return None
     return "propose_changes", {
         "purpose": f"Refine near {rows[0]['label']} to {size.group(1)} mm", "assumptions": [
             "Geometry, loads and the other mesh settings stay as they are."],
         "operations": [{"op": "set_refinement", "index": int(rows[0]["address"].split(":")[-1]),
                         "size_min": _q(float(size.group(1)), "mm")}]}
+
+
+def _refine_hole(q: str, model: dict[str, Any], hole: dict[str, Any]) -> Call | None:
+    at = {f["name"]: 1e3 * float(f["si"]) for f in hole.get("fields") or []
+          if f["name"] in ("xc", "yc", "radius")}
+    parts = [o["label"] for o in model["objects"] if str(o["address"]).startswith("part:")]
+    if len(at) != 3 or not parts:
+        return None
+    ops = _rim_operations(q, parts[0], at["xc"], at["yc"], at["radius"])
+    if not any(o["op"] == "set_refinement" for o in ops):
+        return None
+    return "propose_changes", {"purpose": f"Refine the mesh at the rim of {hole['label']}",
+                               "operations": ops, "assumptions": [
+        "Geometry and loads stay as they are.", _GROWS]}
 
 
 def scripted_operations(question: str) -> Call | None:
@@ -160,8 +192,9 @@ def next_step(question: str, header: str, names: set[Any], results: list[dict[st
             if results[0].get("error"):
                 return _failed(results[0])
             call = _hole(q, results[0]) if wants_hole else _finer(q, results[0])
-            return call or ("The draft has no distance refinement to change, or no size was "
-                            "given. Which boundary and size do you want?" + CLARIFY)
+            return call or _NO_RIM
+        if len(results) == 2 and "fields" in results[1]:
+            return _refine_hole(q, *results) or _NO_RIM
         return _proposal_reply(results[-1])
     if "library" in q or "conductivity of" in q:
         hit = re.search(r"(?:of|for)\s+([a-z0-9 \-]+?)(?:[?.]|$| in )", q)

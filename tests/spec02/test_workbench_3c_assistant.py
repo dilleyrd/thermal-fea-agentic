@@ -6,16 +6,20 @@ study service, with real Gmsh meshes and local workers in disposable studies.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from pathlib import Path
 from typing import Any
 
 import pytest
+import test_workbench_3a_assistant as harness_3a
 from test_workbench_3a1_assistant_scope import new_study, no_secrets
 from test_workbench_3a_assistant import Client, ask, authorize, serve, stop
 from test_workbench_3b_assistant import export, offline, session, solve, state
 from test_workbench_3c_native import two_parts
 from wb2c2a import RecordingTransport, answer
+
+from thermalfea.study.workbench_fixture import make_offline_fixture_config
 
 TWO = ("Create two adjoining 50 x 40 mm rectangles, 10 mm deep, each with k = 50 W/(m·K), 400 K "
        "at the left, 300 K at the right, insulated top and bottom, and contact conductance "
@@ -209,3 +213,39 @@ def test_remote_model_access_is_disclosed_and_replaces_the_earlier_scope(tmp_pat
         assert t.bodies == []
     finally:
         stop(server)
+
+
+def test_a_first_refinement_is_placed_at_the_hole_that_was_read(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(harness_3a, "make_offline_fixture_config", lambda: dataclasses.replace(
+        make_offline_fixture_config(), max_provider_calls_per_ask=5))
+    server, c = offline(tmp_path)
+    try:
+        _first_refinement(c)
+    finally:
+        stop(server)
+
+
+def _first_refinement(c: Client) -> None:
+    _v, auth = new_study(c)
+    c.ok("/api/study/model/edit", {**auth, "draft_seq": seq(c), "label": "Hole", "operations": [
+        {"op": "add_geometry", "kind": "rectangle", "id": "left", "fields": {
+            n: {"value": v, "unit": "mm"} for n, v in (
+                ("x", 0), ("y", 0), ("width", 50), ("height", 40))}},
+        {"op": "add_material", "name": "Solid", "fields": {
+            "k": {"value": 50, "unit": "W/(m·K)"}}},
+        {"op": "add_part", "name": "Left part", "target": {"geometry": ["left"]},
+         "material": "Solid", "thickness": {"value": 10, "unit": "mm"}},
+        {"op": "cut_hole", "object": "left", **{
+            n: {"value": v, "unit": "mm"} for n, v in (("x", 30), ("y", 12), ("radius", 4))}}]})
+    handle, conv = session(c, auth, model=True)
+    res = ask(c, handle, conv, "f1", "In the left part use a target of 2 mm and refine toward "
+                                     "0.25 mm near the rim.")
+    assert [o["tool"] for o in res["operations"]] == ["read_model", "read_object"]
+    assert res["termination"] != "max_turns_reached"
+    rule, rim = res["proposals"][0]["operations"]
+    assert rule["size"]["value"] == 2 and rim["size_min"]["value"] == 0.25
+    assert rim["target"]["x"] == pytest.approx([26, 34])
+    assert rim["target"]["y"] == pytest.approx([8, 16])
+    assert not [i for i in res["proposals"][0]["issues"] if i["severity"] == "error"
+                and "refinement" in str(i).lower()]

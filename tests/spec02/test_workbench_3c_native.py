@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import copy
 import json
 import threading
 import time
@@ -11,6 +12,9 @@ from typing import Any
 
 import pytest
 
+from thermalfea.core.errors import ModelError
+from thermalfea.materials.library import user_library_path
+from thermalfea.study.methods.refcheck import slab_inputs
 from thermalfea.study.workbench import build_workbench_snapshot
 from thermalfea.study.workbench_study import WritableStudyService
 
@@ -399,6 +403,21 @@ def test_library_units_and_names_in_a_new_study(tab: Tab, monkeypatch: pytest.Mo
     assert not plan["ready"]
     assert [p["thickness_m"] for p in plan["settings"]["parts"]] == [None, None]
 
+    # a built-in entry keeps its source, so an edit is recognized and can be restored
+    tab.edit({"op": "add_material", "library": "Copper (pure)", "name": "Bar"})
+    tab.edit({"op": "edit_material", "material": "Bar", "fields": {
+        "k": {"value": 7, "unit": "W/(m*K)"}}})
+    tab.edit({"op": "edit_material", "material": "Bar", "restore": True})
+    obj = tab.call("model/object", {"address": "material:Bar"})
+    k = next(f for f in obj["fields"] if f["name"] == "k")
+    assert "7" != str(k["value"]) and obj["source"], obj["source"]
+    # an unreadable library of the owner does not hide the built-in entries
+    path = user_library_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("{broken", encoding="utf-8")
+    tab.edit({"op": "add_material", "library": "Copper (pure)", "name": "Bar 2"})
+    path.unlink()
+
     tab.call("tools/library-save", {"material": "material:Solid"})
     assert any(m["name"] == "Solid" for m in tab.call("tools/materials")["materials"])
     tab.call("tools/library-remove", {"name": "Copper"}, 404)
@@ -503,3 +522,22 @@ def test_the_study_list_is_ordered_by_the_last_opening(tab: Tab) -> None:
     listed = tab.call("list")["studies"]
     assert [s["study_key"] for s in listed] == [first, second]
     assert listed[0]["last_opened"] > listed[1]["last_opened"]
+
+
+def test_the_slab_reference_uses_the_contact_that_joins_the_parts(tab: Tab) -> None:
+    """A contact without declared sides was once ignored: a correct 13.33 W read as failed."""
+    tab.edit(*two_parts())
+    tab.save()
+    out = tab.call("result/checks", {"run_id": tab.run()})["result"]
+    (slab,) = [r for r in out["references"] if r["method"] == "series_slabs"]
+    assert slab["status"] == "passed", slab
+    assert slab["reference"]["heat_flow_W"] == pytest.approx(100 / 7.5)
+    assert slab["inputs_traced_to"]["conductance"] == "contact"
+    model = tab.svc._get(tab.auth, lease=True).native.model()
+    model.contacts.append(copy.deepcopy(model.contacts[0]))
+    with pytest.raises(ModelError, match="at most one contact"):
+        slab_inputs(model)
+    del model.contacts[1:]
+    model.contacts[0].sides = [model.parts[0].uid, "elsewhere"]
+    with pytest.raises(ModelError, match="does not join"):
+        slab_inputs(model)

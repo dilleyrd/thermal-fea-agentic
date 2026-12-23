@@ -68,6 +68,19 @@ def test_a_refinement_change_falls_back_to_its_section(solved) -> None:
     assert line.startswith("Mesh: ") and "changed" in line
 
 
+def test_mesh_sizes_name_the_target_and_both_values(solved) -> None:
+    def change(m):
+        m.mesh_settings.refinements[0].size_min = 0.005
+        m.mesh_settings.part_sizes["Plate"] = 0.002
+
+    size, rim = model_changes(solved, edited(solved, change), UnitSettings(length="mm"))
+    assert size == "Mesh: element size of part Plate changed: none → 2 mm"
+    assert rim.endswith("→ 5 mm") and "smallest size" in rim
+    bare = edited(solved, lambda m: m.mesh_settings.refinements.clear())
+    assert model_changes(solved, bare)[0].startswith("Mesh: removed refinement near ")
+    assert model_changes(bare, solved)[0].startswith("Mesh: added refinement near ")
+
+
 def test_geometry_reorder_and_step_values(solved) -> None:
     flipped = copy.deepcopy(solved)
     flipped["geometry"].reverse()

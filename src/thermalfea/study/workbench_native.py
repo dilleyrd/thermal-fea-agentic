@@ -891,7 +891,11 @@ class NativeModelRoutes:
         path = self._asset_file(body, str(body.get("asset") or ""))
         fmt = {".stp": "step"}.get(path.suffix, path.suffix.lstrip("."))
         with self._build_lock, self._gmsh():
-            return 200, nf.geometry_preview(path, fmt, float(body.get("scale") or 1.0))
+            out = nf.geometry_preview(path, fmt, float(body.get("scale") or 1.0))
+        # the stored copy is named by its content; that name means nothing to the owner
+        out["error"] = out["error"] and out["error"].replace(path.name, "the file")
+        out["warnings"] = [w.replace(path.name, "the file") for w in out["warnings"]]
+        return 200, out
 
     def examples(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         return 200, {"examples": nf.examples()}

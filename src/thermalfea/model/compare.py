@@ -407,6 +407,58 @@ def _settings(owner: str, cls: type) -> Callable[[Any, Any, UnitSettings], list[
     return describe
 
 
+_SIZE_TABLES = {
+    "part_sizes": "element size of part",
+    "curve_sizes": "element size along",
+    "point_sizes": "element size at",
+    "curve_divisions": "divisions of",
+}
+_REFINEMENT_WORDS = {
+    "size_min": "smallest size", "size_max": "largest size",
+    "dist_min": "inner distance", "dist_max": "outer distance",
+}  # fmt: skip
+
+
+def _mesh(old: dict, new: dict, units: UnitSettings) -> list[str]:
+    """Mesh settings; the size tables and refinements name the target and both values."""
+    old, new = old or {}, new or {}
+    length = form_for(MeshSettings).field("global_size")
+
+    def text(key: str, value: Any) -> str:
+        if value is None:
+            return "none"
+        return str(value) if key == "curve_divisions" else str(format_value(length, value, units))
+
+    lines = _field_lines(
+        "Mesh", form_for(MeshSettings), old, new, units, (*_SIZE_TABLES, "refinements")
+    )
+    for key, words in _SIZE_TABLES.items():
+        a, b = old.get(key) or {}, new.get(key) or {}
+        lines += [
+            f"Mesh: {words} {name} changed: {text(key, a.get(name))}{_ARROW}"
+            f"{text(key, b.get(name))}"
+            for name in dict.fromkeys([*a, *b])
+            if a.get(name) != b.get(name)
+        ]
+    a, b = old.get("refinements") or [], new.get("refinements") or []
+    for x, y in zip(a, b, strict=False):
+        parts = [
+            f"{words} {text(key, x[key])}{_ARROW}{text(key, y[key])}"
+            for key, words in _REFINEMENT_WORDS.items()
+            if x[key] != y[key]
+        ]
+        if x["selection"] != y["selection"]:
+            parts.insert(0, f"boundary {x['selection']}{_ARROW}{y['selection']}")
+        if parts:
+            lines.append(f"Mesh: refinement near {y['selection']} changed: {', '.join(parts)}")
+    lines += [f"Mesh: removed refinement near {x['selection']}" for x in a[len(b) :]]
+    lines += [
+        f"Mesh: added refinement near {y['selection']}, smallest size {text('', y['size_min'])}"
+        for y in b[len(a) :]
+    ]
+    return lines
+
+
 def _analysis(old: Any, new: Any, units: UnitSettings) -> list[str]:
     return [f"Analysis type: {old}{_ARROW}{new}"]
 
@@ -425,7 +477,7 @@ _DESCRIBERS: dict[str, Callable[[Any, Any, UnitSettings], list[str]]] = {
     "selections": _selections,
     "materials": _materials,
     "regions": _regions,
-    "mesh_settings": _settings("Mesh", MeshSettings),
+    "mesh_settings": _mesh,
     "initial_condition": _settings("Initial condition", InitialCondition),
     "solution": _settings("Analysis settings", SolutionSettings),
     "bcs": _named("load", family=registry.BC_FAMILY),

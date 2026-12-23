@@ -607,6 +607,9 @@ def inspect_upload(name: str, data: bytes, workdir: str | Path) -> dict[str, Any
                 warnings.append(f"run status is {results.status!r}")
         elif kind == "geometry":
             preview = geometry_preview(temporary, suffix[1:], 1.0)
+            if preview["error"]:  # name the owner's file, not the server's temporary copy
+                preview["error"] = preview["error"].replace(temporary.name, name)
+            preview["warnings"] = [w.replace(temporary.name, name) for w in preview["warnings"]]
             if not preview["ok"] and preview["plane_ok"] is None:
                 raise ModelError(f"{name!r}: {preview['error']}")
             summary["counts"] = preview["counts"]

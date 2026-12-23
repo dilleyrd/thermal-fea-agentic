@@ -255,8 +255,10 @@ TABLE: dict[str, tuple] = {
         lambda m: list(m.materials) == ["Alloy"] and {r.material for r in m.regions} == {"Alloy"},
         {"op": "rename_object", "object": "mesh:settings", "name": "x"}, "cannot be renamed"),
     "copy_object": (
-        [], {"op": "copy_object", "object": "load:Hot side"},
-        lambda m: len(m.bcs) == 2 and not m.bcs[1].active and m.bcs[1].uid != m.bcs[0].uid,
+        [{"op": "add_load", "kind": "heat_flow", "name": "Later", "target": COLD}],
+        {"op": "copy_object", "object": "load:Hot side"},
+        lambda m: [b.name for b in m.bcs] == ["Hot side", "Hot side copy", "Later"]
+        and not m.bcs[1].active and m.bcs[1].uid != m.bcs[0].uid,
         {"op": "copy_object", "object": "part:Left part"}, "cannot be copied"),
     "remove_object": (
         [CONTACT], {"op": "remove_object", "object": "contact:Joint"},

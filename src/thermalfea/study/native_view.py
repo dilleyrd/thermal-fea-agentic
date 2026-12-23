@@ -557,7 +557,8 @@ def tree(
         group("materials", "Materials", materials),
         group("loads", "Loads and boundary conditions", loads, add_kinds=load_kinds),
         group("contacts", "Contacts", contacts),
-        group("flow", "Flow", flow, summary=f"{len(streams)} streams", add=None),
+        group("flow", "Flow", flow, add=None,
+              summary=f"{len(streams)} stream{'' if len(streams) == 1 else 's'}"),
         group("mesh", "Mesh", mesh_children, summary=mesh_text, add=None),
         group("analysis", "Analysis", analysis, summary=kind_text, add=None),
     ]

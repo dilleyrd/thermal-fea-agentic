@@ -909,7 +909,8 @@ class WritableStudyService(NativeModelRoutes, NativeOperations):
             if p["id"] not in approved and not org.get("proposal_id"):
                 continue
             out.append({
-                "time": p.get("created"), "event": "review_built",
+                "time": p.get("created"),
+                "event": "review_built" if p.get("tool") == PROPOSAL_TOOL else "model_reviewed",
                 "actor": "application (automatic)" if org.get("built_by") == "application"
                 else "owner", "review": p["id"], "status": p.get("status"),
                 "source": "assistant proposal" if org.get("proposal_id") else "direct entry",

@@ -13,6 +13,7 @@ from typing import Any
 from ...core.errors import ModelError
 from ...core.functions import Constant
 from ...model import bcs
+from ...model.bcs import Contact
 from ...model.geometry_ops import Rectangle
 from ...model.model import Model
 from .. import checks, references
@@ -43,6 +44,23 @@ def _rect(model: Model, part_name: str) -> Rectangle:
         if isinstance(op, Rectangle):
             return op
     raise ModelError(f"part {part_name} is not a single rectangle")
+
+
+def _joint_contact(model: Model, a: str, b: str) -> Contact | None:
+    """The contact of the only joint of two plain rectangles.
+
+    A contact without declared sides (3C and desktop models) lies on that joint, because it is
+    the only boundary the two parts share. A contact is never ignored: when its place cannot
+    be told, the reference is refused.
+    """
+    if not model.contacts:
+        return None
+    if len(model.contacts) > 1:
+        raise ModelError("series_slabs needs at most one contact between the two slabs")
+    contact = model.contacts[0]
+    if contact.sides and sorted(contact.sides) != sorted([a, b]):
+        raise ModelError(f"contact {contact.name} does not join the two slabs")
+    return contact
 
 
 def slab_inputs(model: Model) -> dict[str, Any]:
@@ -83,8 +101,7 @@ def slab_inputs(model: Model) -> dict[str, Any]:
     hot, cold = (p1, p2) if t_1 >= t_2 else (p2, p1)
     t_hot, t_cold = max(t_1, t_2), min(t_1, t_2)
     hot_bc = n1 if t_1 >= t_2 else n2
-    contact = next((c for c in model.contacts
-                    if sorted(c.sides) == sorted([p1.uid, p2.uid])), None)
+    contact = _joint_contact(model, p1.uid, p2.uid)
     h = None if contact is None else _const(contact.conductance, f"conductance {contact.name}")
     l_hot, l_cold = (t1, t2) if hot is p1 else (t2, t1)
     k_hot, k_cold = (k[0], k[1]) if hot is p1 else (k[1], k[0])

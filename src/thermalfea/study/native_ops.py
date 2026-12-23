@@ -666,12 +666,24 @@ def _part_values(ctx: OpContext, region: RegionAssignment, values: dict[str, Any
 
 def _library_solid(name: str) -> Material:
     """A copy of a library solid: the owner's own entries first, then the built-in ones."""
-    user, _fluids = library.load_user_library()
+    try:
+        user, _fluids = library.load_user_library()
+    except ThermalFEAError as exc:
+        user, unreadable = {}, exc
+    else:
+        unreadable = None
     if name in user:
         mat = copy.deepcopy(user[name])
         mat.source = MaterialSource("user", name)
         return mat
-    return copy.deepcopy(library.solid(name))
+    try:
+        mat = copy.deepcopy(library.solid(name))
+    except ThermalFEAError:
+        if unreadable is not None:
+            raise unreadable from None  # the name may well be in the file that cannot be read
+        raise
+    mat.source = MaterialSource("builtin", mat.name)
+    return mat
 
 
 def _material_name(ctx: OpContext, key: str) -> str:
@@ -681,9 +693,9 @@ def _material_name(ctx: OpContext, key: str) -> str:
         return key
     try:
         mat = _library_solid(key)
-    except ThermalFEAError:
+    except ThermalFEAError as exc:
         raise ModelError(f"{key!r} is neither a material of this model nor in the library "
-                         f"(model: {', '.join(m.materials) or 'none'})") from None
+                         f"(model: {', '.join(m.materials) or 'none'}): {exc}") from None
     if mat.name not in m.materials:
         m.materials[mat.name] = copy.deepcopy(mat)
         ctx.note(f"{mat.name}: values copied from the library")
@@ -1232,7 +1244,7 @@ def _copy(ctx: OpContext, a: dict[str, Any]) -> dict[str, Any]:
     if kind == "load":
         dup.active = False
         ctx.note(f"{dup.name}: the copy is suppressed; give it a target or activate it")
-    rows.append(dup)
+    rows.insert(index(m, key) + 1, dup)
     ensure_ids(m)
     for k in [k for k in ctx.unresolved if k.startswith(f"{kind}:{old.uid}/")]:
         ctx.unresolved[k.replace(old.uid, dup.uid, 1)] = dict(ctx.unresolved[k])
