@@ -108,7 +108,9 @@ export function createAssistant(ctx) {
     if (old.expired?.server && !(await endPermission())) return; // stays visible until confirmed
     if (S.chat !== old) return;
     await captureEvidence("a fresh conversation was started");
+    const typed = S.askText; // written while the old record was being kept
     reset();
+    S.askText = typed;
     ctx.render(); // the composer and its Send button are drawn by the page
     if (S.inspector.open) renderInspector();
   }
@@ -118,7 +120,9 @@ export function createAssistant(ctx) {
     const E = S.evaluate.picks;
     const old = keep ? S.chat.items.map((m) => ({ ...m, old: true })) : [];
     await captureEvidence("a new permission was given");
+    const typed = S.askText;
     reset();
+    S.askText = typed;
     if (grants.results.length === 2 && pairKey(E) === "|") ctx.setPair({ baseline: grants.results[0], comparison: grants.results[1] });
     const chat = S.chat;
     chat.items = old;

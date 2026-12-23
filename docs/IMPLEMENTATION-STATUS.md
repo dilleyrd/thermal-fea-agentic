@@ -53,7 +53,7 @@ Working checklist: [coverage.csv](3c/coverage.csv) (every row needs PASS with ev
 |---|---|
 | R1 stored steps of a run must agree | `solver/step_data.py`, check `steps_aligned` (AD-52). Before, a run with a shortened `steps/energy` stayed verified |
 | R2 local limits in the browser | card "Limits of local solving" in Solve, route `run/limits` (AD-53) |
-| R3 ledger claims | column "Clause review"; load groups for C26 (AD-54); eleven clauses without a check now have one; differences from the original are stated |
+| R3 ledger claims | column "Clause review"; load groups for C26 (AD-54); twelve rows with an unchecked clause now have a check; differences from the original are stated |
 | Heat of r1 to r4 | read as sensitivity: r4 - r3 is -0.003 %. The r2 rim has 7 nodes, so its change includes an outline error. No mesh independence is claimed |
 | Tests | `tests/spec02/test_workbench_3c_correction.py`, `.mjs`; drivers `ledger_correction.mjs`, `ledger_clauses.mjs` |
 | Evidence | `Documents/ThermalFEA-Evidence/ThermalFEA-3C-Correction-Evidence.zip` |

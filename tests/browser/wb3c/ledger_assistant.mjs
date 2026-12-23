@@ -28,6 +28,7 @@ async function fresh(h) {
   await h.click("sx-stage-define");
   if (!(await h.vis("sx-assistant"))) await h.click("sx-tab-assistant");
   if (await h.ev(`!!document.querySelector('#sx-assistant [data-sx-act="fresh-chat"]')`)) await h.click('#sx-assistant [data-sx-act="fresh-chat"]');
+  await h.wait(`!document.querySelector('#sx-assistant [data-sx-act="fresh-chat"]')`, 30000);
   await sleep(300);
 }
 async function create(h, title) {
@@ -140,7 +141,15 @@ try {
   await a.type("wbp-field-k", "5e", { leave: false });
   await a.click('.wbp-row[data-id="material:Solid"] ~ .wbp-row, .wbp-row[data-id^="part:"]');
   await sleep(300);
+  await a.click("sx-stage-define");
+  if (!(await a.vis("sx-assistant"))) await a.click("sx-tab-assistant");
+  await a.hold("/api/live/export"); // the old session's record is still being kept
+  await a.click('#sx-assistant [data-sx-act="fresh-chat"]');
+  await a.held();
+  await a.type("sx-ask", "Typed early", { leave: false });
+  await a.release();
   await fresh(a);
+  check("UX-02 a question typed while a new session starts is kept and can be sent", (await a.ev(`document.getElementById("sx-ask").value`)) === "Typed early" && (await a.ev(`!document.querySelector('[data-testid="sx-send"]').disabled`)), await a.ev(`document.getElementById("sx-ask").value`));
   await ask(a, "What can you do?");
   await a.click('.wbp-row[data-id="material:Solid"]');
   if (!(await a.vis("wbp-field-k"))) await a.click("sx-tab-properties");
