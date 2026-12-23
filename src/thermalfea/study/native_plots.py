@@ -38,7 +38,7 @@ DEFAULTS: dict[str, Any] = {
         "quantity": "temperature", "averaging": "nodal", "range": "step", "min": "", "max": "",
         "minSI": None, "maxSI": None, "rangeUnit": "", "density": 30, "levels": 12,
         "banded": True, "smooth": True, "extrema": True, "mesh": False, "colormap": "viridis",
-        "hidden": [], "vectors": False, "fill": True, "scale": 1, "symbols": True,
+        "hidden": [], "vectors": False, "fill": True, "scale": 1, "symbols": False,
         "common": True,
     },
     "probe": {"x": "", "y": "", "node": "", "name": "", "kept": []},
@@ -59,7 +59,7 @@ DEFAULTS: dict[str, Any] = {
 
 #: Contour settings that no item holds, in the words of the Contour tab.
 _UNHELD = {
-    "colormap": "the colormap", "hidden": "the hidden parts", "symbols": "load symbols off",
+    "colormap": "the colormap", "hidden": "the hidden parts", "symbols": "the condition symbols",
     "smooth": "smooth interpolation off", "scale": "the arrow scale",
 }
 

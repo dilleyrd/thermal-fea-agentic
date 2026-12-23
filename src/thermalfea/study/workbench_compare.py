@@ -195,9 +195,10 @@ def results(path: Path, baseline: str | None = None, comparison: str | None = No
     returned and no measurement or difference is shown for it.
     """
     record = StudyRecord.open(path)
-    entries = [run_entry(record, r) for r in (record.data.get("runs") or {}).values()]
-    eligible = sorted((e for e in entries if e["eligible"]),
-                      key=lambda e: (e["revision"], e["finished"] or 0.0))
+    # oldest first: the record keeps its runs by identifier, which says nothing about their age
+    entries = sorted((run_entry(record, r) for r in (record.data.get("runs") or {}).values()),
+                     key=lambda e: (e["revision"] or 0, e["finished"] or 0.0))
+    eligible = [e for e in entries if e["eligible"]]
     if baseline is None and comparison is None and eligible:
         comparison = eligible[-1]["run_id"]
         baseline = eligible[-2]["run_id"] if len(eligible) > 1 else None

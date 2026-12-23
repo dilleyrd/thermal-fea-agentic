@@ -274,7 +274,7 @@ class NativeModelRoutes:
         errors = sum(i["severity"] == "error" for i in issues)
         return {
             "name": model.name, "analysis": model.analysis, "units": vars(model.display_units),
-            "tree": nf.named(nview.tree(model, keys, issues),
+            "tree": nf.named(nview.tree(model, keys, issues, built),
                              {**(names or {}), nf.UNRESOLVED: ""}),
             "drawing": drawing, "issues": issues,
             "errors": errors, "warnings": len(issues) - errors, "coverage": cover,
@@ -623,6 +623,7 @@ class NativeModelRoutes:
         problems = [i for i in payload["issues"] if i["severity"] == "error"]
         blocked = not payload["build"]["ok"]
         saved_fp = self._reference_changes(base_model, ost.native.model())
+        touched = nview.touched(base_model, ost.native.model())
         same_text = not prop["changed"] and open_ != revision_unresolved(
             ost.study.record.data, rev)
         ost.preview = {
@@ -636,6 +637,7 @@ class NativeModelRoutes:
             "blocking": blocked or not (prop["changed"] or same_text),
             "blocking_reason": payload["build"]["error"] if blocked else None,
             "unchanged": not prop["changed"], "unresolved": payload["unresolved"],
+            "touched": touched, "before": self._before(base_model, touched),
             "references": saved_fp, "steps": [{k: s[k] for k in ("label", "actor", "time")}
                                               for s in steps],
             "assumptions": [], "origin": origin, "coverage": payload["coverage"],
@@ -648,6 +650,21 @@ class NativeModelRoutes:
                              "native_proposal_id": prop["id"], "base_revision": rev,
                              "owner_corrections": ost.native.corrections()})
         return 200, {"ok": True, **self._view(ost)}
+
+    def _before(self, model: Model, touched: list[str]) -> dict[str, Any] | None:
+        """The saved model as Review draws it behind the draft: shown values of the conditions
+        and, when the geometry changed, its boundary lines and extent [m]."""
+        if not model.geometry:
+            return None
+        with self._build_lock, self._gmsh():
+            try:
+                shown = nview.drawing(model, self._build(model))
+            except ThermalFEAError:
+                return None
+        moved = any(where.startswith("geometry:") for where in touched)
+        return {"values": {s["object"]: s.get("value", "") for s in shown["symbols"]},
+                "bbox_m": shown["bbox_m"] if moved else None,
+                "curves": [c["points"] for c in shown["curves"]] if moved else []}
 
     def _reference_changes(self, before: Model, after: Model) -> list[dict[str, Any]]:
         """Named sets whose members or size change with this review (lost targets first)."""

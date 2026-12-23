@@ -27,6 +27,7 @@ from ..materials.material import Material
 from ..model import geometry_ops as ops
 from ..model.audit import coverage_audit
 from ..model.bcs import NetBranch
+from ..model.compare import normalised
 from ..model.geometry_edit import REF_RULES, TRANSFORM_PARAMS, candidate_ids, dependents
 from ..model.identity import ensure_ids
 from ..model.model import Model, part_name
@@ -36,6 +37,7 @@ from ..model.selections import (
     resolve,
     selection_users,
 )
+from ..model.serialize import to_json
 from ..model.settings import MeshSettings
 from ..model.solution_forms import (
     OUTPUT_EVERY_FIELD,
@@ -45,6 +47,7 @@ from ..model.solution_forms import (
 from ..model.validate import validate, validate_model
 from ..model.vocabulary import entity_word
 from . import native_tools as tools
+from . import native_words as words
 
 if TYPE_CHECKING:
     from ..geometry.builder import BuiltGeometry
@@ -294,6 +297,15 @@ def _address_of_use(model: Model, where: tuple) -> str | None:
     return None
 
 
+def _use_name(model: Model, use: Any) -> str:
+    """The user's own name of an object that uses a selection, else the stored label."""
+    where = _address_of_use(model, use.address)
+    if where is None or where in SETTINGS_ADDRESSES:
+        return use.label
+    obj = find(model, where)
+    return part_name(obj) if where.startswith("part:") else str(getattr(obj, "name", use.label))
+
+
 def _op_ref_text(op: ops.GeometryOp, units: UnitSettings) -> str:
     def length(v: float) -> str:
         return f"{tools.shown(v, 'length', units):.4g}"
@@ -375,7 +387,7 @@ def _actions(model: Model, where: str) -> list[dict[str, Any]]:
         reserved = ""
         if key == ALL_SELECTION:
             reserved = f"{ALL_SELECTION!r} is rebuilt from all surfaces."
-        used = ", ".join(u.label for u in selection_users(model, key))
+        used = ", ".join(_use_name(model, u) for u in selection_users(model, key))
         return [
             _action("edit", reserved),
             _action("rename", reserved),
@@ -410,6 +422,7 @@ def tree(
     model: Model,
     unresolved: Sequence[str] = (),
     found: Sequence[dict[str, Any]] | None = None,
+    built: BuiltGeometry | None = None,
 ) -> dict[str, Any]:
     """The model tree.
 
@@ -421,12 +434,18 @@ def tree(
     found : sequence of dict, optional
         Result of :func:`issues` with a built geometry; by default only the checks that
         need no geometry color the nodes.
+    built : BuiltGeometry, optional
+        The build whose selections decide whether a target has members.
 
     Returns
     -------
     dict
         ``name``, ``analysis`` and ``groups``; each node has ``key``, ``address``,
-        ``label``, ``summary``, ``state``, ``children`` and ``actions``.
+        ``label``, ``summary``, ``state``, ``children`` and ``actions``. For display, a node
+        also has ``type`` (the engineering type, for its symbol), ``value`` (one short value),
+        ``alias`` (readable form of an automatic name) and ``target`` ``{address, label, ok}``,
+        ``ok`` being ``None`` before a build. ``stored`` is the entered value of a condition
+        whose target is missing: it is kept and not applied.
     """
     ensure_ids(model)
     units = model.display_units
@@ -441,13 +460,37 @@ def tree(
             if _STATE_RANK[state] > _STATE_RANK[worst.get(where, "ok")]:
                 worst[where] = state
 
-    def node(where: str, label: str, summary: str) -> dict[str, Any]:
+    matched = words.resolutions(model, built) if built is not None else {}
+
+    def target_of(kind: str, obj: Any) -> dict[str, Any] | None:
+        if kind not in ("load", "contact", "part"):
+            return None
+        name = obj.selection
+        known = name in model.selections
+        ok = None if known and name not in matched else (
+            known and matched[name]["state"] == "resolved")
+        return {"address": address("selection", name) if known else None, "label": name,
+                "ok": ok, "why": matched[name]["text"] if name in matched else
+                ("" if known else "No selection is chosen")}  # fmt: skip
+
+    def node(where: str, label: str, summary: str, value: str = "") -> dict[str, Any]:
         state = "unresolved" if where in missing else worst.get(where, "ok")
-        if getattr(find(model, where), "active", True) is False:
+        obj = find(model, where)
+        if getattr(obj, "active", True) is False:
             state = "suppressed"
+        kind, _, key = where.partition(":")
+        target, stored = target_of(kind, obj), value
+        if where in missing:
+            value = "Not entered"
+        elif target and target["ok"] is False:
+            value = "Missing target"
+            state = "error" if state in ("ok", "warning") else state
         return {
             "key": where, "address": where, "label": label, "summary": summary,
             "state": state, "children": [], "actions": _actions(model, where),
+            "type": words.type_of(kind, obj, key), "value": value, "target": target,
+            "stored": stored if stored != value and where not in missing else None,
+            "alias": words.alias(label) if kind in ("geometry", "selection") else None,
         }  # fmt: skip
 
     def group(
@@ -464,7 +507,8 @@ def tree(
             **extra,
         }  # fmt: skip
 
-    geometry = [node(address("geometry", op), op.id, _op_ref_text(op, units))
+    geometry = [node(address("geometry", op), op.id, _op_ref_text(op, units),
+                     words.geometry_value(op, units))
                 for op in model.geometry]  # fmt: skip
     selections = []
     for name in sorted(model.selections, key=lambda n: n == ALL_SELECTION):
@@ -472,7 +516,9 @@ def tree(
         n = len(selection.tags)
         users = ", ".join(u.label for u in selection_users(model, name)) or "unused"
         word = entity_word(selection.dim, model, plural=n != 1)
-        selections.append(node(address("selection", name), name, f"{n} {word} · {users}"))
+        value = (matched[name]["text"] if name in matched
+                 else words.count_text(n, selection.dim) if n else "Not evaluated")
+        selections.append(node(address("selection", name), name, f"{n} {word} · {users}", value))
     parts = []
     for region in model.regions:
         text = region.material or "no material"
@@ -482,15 +528,22 @@ def tree(
             known = "thickness" not in missing.get(address("part", region), ())
             depth = _number_text(region.thickness, "length", units) if known else "not entered"
             text += f" · t {depth}"
-        parts.append(node(address("part", region), part_name(region), text))
-    materials = [node(address("material", name), name, _material_summary(m, units))
+        value = region.material or "No material"
+        if region.material and model.analysis == "planar":
+            value = f"{words.number(region.thickness, 'length', units)} deep"
+        parts.append(node(address("part", region), part_name(region), text, value))
+    materials = [node(address("material", name), name, _material_summary(m, units),
+                      words.material_value(m, units))
                  for name, m in model.materials.items()]  # fmt: skip
-    loads = [node(address("load", bc), bc.name, _load_summary(bc, units)) for bc in model.bcs]
-    contacts = [node(address("contact", c), c.name, _load_summary(c, units))
+    loads = [node(address("load", bc), bc.name, _load_summary(bc, units),
+                  words.load_value(bc, units)) for bc in model.bcs]
+    contacts = [node(address("contact", c), c.name, _load_summary(c, units),
+                     words.contact_value(c, units))
                 for c in model.contacts]  # fmt: skip
     streams = [
         node(address("stream", s), s.name,
-             f"{s.fluid or 'no fluid'} · {len(s.walls)} wall{'' if len(s.walls) == 1 else 's'}")
+             f"{s.fluid or 'no fluid'} · {len(s.walls)} wall{'' if len(s.walls) == 1 else 's'}",
+             words.stream_value(s, units))
         for s in model.streams
     ]
     net = model.network
@@ -502,9 +555,13 @@ def tree(
                                            ("inflow", item.inflow, "mass_flow"))
             if value is not None
         ]  # fmt: skip
-        nodes.append(node(address("node", item), item.id, ", ".join(text) or "junction"))
+        value = (words.number(item.pressure, "pressure", units) if item.pressure is not None
+                 else words.number(item.inflow, "mass_flow", units) if item.inflow is not None
+                 else "Junction")
+        nodes.append(node(address("node", item), item.id, ", ".join(text) or "junction", value))
     branches = [
-        node(address("branch", b), b.id, f"{b.node_from} → {b.node_to} · {b.kind}")
+        node(address("branch", b), b.id, f"{b.node_from} → {b.node_to} · {b.kind}",
+             words.branch_value(b))
         for b in (net.branches if net else [])
     ]
     flow = [
@@ -522,14 +579,17 @@ def tree(
         for name, value in (getattr(mesh, table, None) or {}).items():
             divisions = table == "curve_divisions"
             text = f"{value} divisions" if divisions else _number_text(value, "length", units)
-            rules.append(node(address("meshrule", (table, name)), name, text))
+            rules.append(node(address("meshrule", (table, name)), name, text, text))
     for name in mesh.structured_surfaces:
-        rules.append(node(address("meshrule", (_STRUCTURED, name)), name, "structured"))
+        rules.append(node(address("meshrule", (_STRUCTURED, name)), name, "structured",
+                          "Mapped"))
     for i, ref in enumerate(mesh.refinements):
         text = (f"{_number_text(ref.size_min, 'length', units)} to "
                 f"{_number_text(ref.size_max, 'length', units)}")  # fmt: skip
-        rules.append(node(address("meshrule", (_REFINEMENT, i)), f"Refine {ref.selection}", text))
-    mesh_children = [node("mesh:settings", "Settings", mesh_text),
+        rules.append(node(address("meshrule", (_REFINEMENT, i)), f"Refine {ref.selection}", text,
+                          text))
+    mesh_children = [node("mesh:settings", "Target size", mesh_text,
+                          words.number(mesh.global_size, "length", units)),
                      group("meshrules", "Rules", rules)]  # fmt: skip
 
     s = model.solution
@@ -541,9 +601,11 @@ def tree(
     if ic.kind == "uniform":
         ic_text += f" {_value_text(ic.value, 'temperature', units)}"
     analysis = [
-        node("analysis:settings", "Analysis", f"{model.analysis} · {kind_text}"),
-        node("initial:settings", "Initial state", ic_text),
+        node("analysis:settings", "Analysis", f"{model.analysis} · {kind_text}",
+             kind_text[:1].upper() + kind_text[1:]),
+        node("initial:settings", "Initial state", ic_text, ic_text[:1].upper() + ic_text[1:]),
         node("model:settings", "Model and units", f"{model.name} · "
+             f"{unit_label('length', units)}, {unit_label('temperature', units)}",
              f"{unit_label('length', units)}, {unit_label('temperature', units)}"),
         {"key": "solution", "address": None, "label": "Solution",
          "summary": "Results belong to verified runs", "state": "ok", "children": [],
@@ -1060,19 +1122,69 @@ def properties(
         "source": _source(model, obj),
         "actions": _actions(model, where),
     }
-    if where.startswith("load:"):
+    kind, _, key = where.partition(":")
+    if kind == "load":
         out["type"] = registry.tag_of(registry.BC_FAMILY, type(obj))
+        out["meaning"] = words.load_meaning(obj)
+    if kind == "selection":
+        out["selection"] = words.selection_words(model, key, units)
+    out["alias"] = words.alias(label) if kind in ("geometry", "selection") else None
     return out
 
 
+def touched(before: Model, after: Model) -> list[str]:
+    """Addresses of the objects of ``after`` that are new or differ physically from ``before``.
+
+    The comparison is that of :func:`thermalfea.model.compare.normalised`, object by object, so
+    names, cached members and other presentation data do not count.
+    """
+
+    def rows(model: Model) -> dict[str, Any]:
+        ensure_ids(model)
+        data = normalised(to_json(model))
+        out: dict[str, Any] = {}
+        lists = (("geometry", "geometry", model.geometry), ("load", "bcs", model.bcs),
+                 ("contact", "contacts", model.contacts), ("stream", "streams", model.streams),
+                 ("part", "regions", model.regions))  # fmt: skip
+        for kind, key, objects in lists:
+            for obj, record in zip(objects, data.get(key) or [], strict=False):
+                out[address(kind, obj)] = record
+        for kind, key in (("selection", "selections"), ("material", "materials")):
+            for name, record in (data.get(key) or {}).items():
+                out[address(kind, name)] = record
+        out["mesh:settings"] = data.get("mesh_settings")
+        return out
+
+    old, new = rows(before), rows(after)
+    return [where for where, record in new.items() if old.get(where) != record]
+
+
 # ------------------------------------------------------------------------------- drawing
+
+
+def _sign(bc: Any) -> int | None:
+    """Direction of a prescribed heat input: 1 into the body, -1 out, ``None`` not fixed."""
+    for name in ("q", "P", "Q"):
+        value = getattr(bc, name, None)
+        if value is not None:
+            return int(math.copysign(1, value.value)) if (
+                isinstance(value, Constant) and value.value) else None
+    return None
+
+
+def _level(bc: Any) -> float | None:
+    """A constant prescribed temperature [K], for the relative warm and cool cue."""
+    value = getattr(bc, "T", None)
+    return float(value.value) if isinstance(value, Constant) else None
 
 
 def drawing(model: Model, built: BuiltGeometry) -> dict[str, Any]:
     """Canvas data of the built geometry (the contract of docs/3c/architecture.md).
 
     Besides the contract keys, ``paths`` holds the stream paths ``{"object", "label",
-    "points"}`` [m].
+    "points"}`` [m], ``selections`` the resolver's word on every selection and ``parts`` the
+    material and depth of each part. A symbol also has ``name``, ``value``, ``sign`` and
+    ``level`` (a constant prescribed temperature [K]).
     """
     ensure_ids(model)
     order = {op.id: i for i, op in enumerate(model.geometry)}
@@ -1138,10 +1250,10 @@ def drawing(model: Model, built: BuiltGeometry) -> dict[str, Any]:
     units = model.display_units
 
     def symbol(where: str, kind: str, dim: int, tags: list[int], label: str,
-               active: bool = True) -> None:  # fmt: skip
+               active: bool = True, **shown: Any) -> None:  # fmt: skip
         if tags:
             symbols.append({"object": where, "kind": kind, "dim": dim, "tags": tags,
-                            "label": label, "active": active})  # fmt: skip
+                            "label": label, "active": active, **shown})  # fmt: skip
 
     for bc in model.bcs:
         selection = model.selections.get(bc.selection)
@@ -1150,17 +1262,21 @@ def drawing(model: Model, built: BuiltGeometry) -> dict[str, Any]:
         where, tags = address("load", bc), _tags(model, built, bc.selection)
         put(where, selection.dim, tags)
         symbol(where, registry.tag_of(registry.BC_FAMILY, type(bc)), selection.dim, tags,
-               f"{bc.name}: {_load_summary(bc, units)}", bc.active)  # fmt: skip
+               f"{bc.name}: {_load_summary(bc, units)}", bc.active, name=bc.name,
+               value=words.load_value(bc, units), sign=_sign(bc),
+               level=_level(bc))  # fmt: skip
     for contact in model.contacts:
         where, tags = address("contact", contact), _tags(model, built, contact.selection)
         put(where, 1, tags)
-        symbol(where, "contact", 1, tags, f"{contact.name}: {_load_summary(contact, units)}")
+        symbol(where, "contact", 1, tags, f"{contact.name}: {_load_summary(contact, units)}",
+               name=contact.name, value=words.contact_value(contact, units))
     paths = []
     for stream in model.streams:
         where = address("stream", stream)
         tags = sorted({t for wall in stream.walls for t in _tags(model, built, wall)})
         put(where, 1, tags)
-        symbol(where, "stream", 1, tags, stream.name)
+        symbol(where, "stream", 1, tags, stream.name, name=stream.name,
+               value=words.stream_value(stream, units))
         if stream.path:
             paths.append({"object": where, "label": stream.name,
                           "points": [[float(x), float(y)] for x, y in stream.path]})  # fmt: skip
@@ -1192,6 +1308,13 @@ def drawing(model: Model, built: BuiltGeometry) -> dict[str, Any]:
         "bbox_m": bbox, "axisymmetric": model.axisymmetric, "points": points,
         "curves": curves, "surfaces": surfaces, "entities": entities, "symbols": symbols,
         "paths": paths, "construction": construction,
+        "selections": words.resolutions(model, built),
+        "parts": [{"object": address("part", r), "name": part_name(r), "material": r.material,
+                   "value": words.material_value(model.materials[r.material], units)
+                   if r.material in model.materials else "",
+                   "depth": None if model.axisymmetric else
+                   words.number(r.thickness, "length", units)}
+                  for r in model.regions],
     }  # fmt: skip
 
 

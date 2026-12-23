@@ -293,7 +293,7 @@ def info(res: Results, units: UnitSettings | None = None) -> dict[str, Any]:
     Returns
     -------
     dict
-        ``run_id, status, analysis, kind, axisymmetric, n_nodes, n_elements, n_steps,
+        ``run_id, status, analysis, kind, axisymmetric, bounds_m, n_nodes, n_elements, n_steps,
         steps, quantities, parts, selections, streams, contacts, loads, networks,
         cell_families, heat_flows, term_results, convergence, result_items``.
     """
@@ -335,6 +335,7 @@ def info(res: Results, units: UnitSettings | None = None) -> dict[str, Any]:
         "analysis": str(res.meta["analysis"]),
         "kind": res.meta["settings"]["kind"],
         "axisymmetric": bool(mesh.axisymmetric),
+        "bounds_m": [*map(float, mesh.nodes.min(axis=0)), *map(float, mesh.nodes.max(axis=0))],
         "n_nodes": int(mesh.n_nodes),
         "n_elements": int(mesh.n_elements),
         "n_steps": int(times.size),

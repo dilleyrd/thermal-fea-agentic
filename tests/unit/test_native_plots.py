@@ -88,7 +88,7 @@ def test_a_contour_with_arrows_becomes_two_items():
     ({"probe": {"kept": [{"name": "P1"}]}}, "P1"),
     ({"contour": {"colormap": "gray"}}, "colormap"),
     ({"contour": {"hidden": ["part:1"]}}, "hidden parts"),
-    ({"contour": {"symbols": False}}, "load symbols"),
+    ({"contour": {"symbols": True}}, "condition symbols"),
     ({"contour": {"smooth": False}}, "smooth interpolation"),
     ({"contour": {"quantity": "flux_x", "averaging": "element"}}, "per-element"),
     ({"contour": {"range": "manual", "min": "12"}}, "typed minimum 12"),
