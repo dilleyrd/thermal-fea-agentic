@@ -68,6 +68,9 @@ CONTINUABLE = ("complete", "cancelled")
 _FIELD_OPTIONS = {"averaging", "parts"}
 
 
+_MISSING_FILE = re.compile(re.escape(nf.UNRESOLVED) + r"([^'\"]+)")
+
+
 def _blank_drawing(model: Model) -> dict[str, Any]:
     return {"bbox_m": list(_BLANK_BOX), "axisymmetric": model.axisymmetric, "points": [],
             "curves": [], "surfaces": [], "entities": {}, "symbols": [], "paths": [],
@@ -193,6 +196,13 @@ class NativeModelRoutes:
                         "message": f"Mesh rule on {r['label']} ({r['text']}): {r['reason']}",
                         "address": r["address"], "stage": "mesh",
                         "remedy": "Change the rule or the target that overrides it."})
+        for i in issues:  # a file the upload could not bring along: say its name, not the marker
+            lost = _MISSING_FILE.search(i["message"])
+            if lost:
+                i["missing_file"] = lost.group(1)
+                i["message"] = i["message"].replace(nf.UNRESOLVED, "")
+        if build["error"]:
+            build["error"] = build["error"].replace(nf.UNRESOLVED, "")
         errors = sum(i["severity"] == "error" for i in issues)
         return {
             "name": model.name, "analysis": model.analysis, "units": vars(model.display_units),

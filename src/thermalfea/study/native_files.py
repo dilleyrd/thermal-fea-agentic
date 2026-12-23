@@ -23,6 +23,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 import h5py
+import numpy as np
 
 from .. import api
 from ..core.assets import ASSET_PREFIX
@@ -421,23 +422,22 @@ def geometry_preview(path: str | Path, format: str, scale: float = 1.0) -> dict[
         with session.fresh_model(session.next_model_name("preview")) as gm:
             shapes = import_shapes(gm.model.occ, str(path), format, float(scale))
             gm.model.occ.synchronize()
-            boxes = [gm.model.getBoundingBox(d, t) for d, t in shapes]
             boundary = gm.model.getBoundary(shapes, combined=False, oriented=False)
             curves = sorted({(d, abs(t)) for d, t in boundary})
-            for d, t in curves[:_MAX_OUTLINE]:
+            extents = []
+            for n, (d, t) in enumerate(curves):
                 lo, hi = (v[0] for v in gm.model.getParametrizationBounds(d, t))
-                xyz = gm.model.getValue(d, t, [lo + (hi - lo) * i / 24 for i in range(25)])
-                outline.append([[xyz[3 * i], xyz[3 * i + 1]] for i in range(25)])
+                # the kernel's own box is loose for splines: take the extent of the curve itself
+                xyz = np.reshape(gm.model.getValue(d, t, np.linspace(lo, hi, 193)), (-1, 3))
+                extents += [xyz.min(axis=0), xyz.max(axis=0)]
+                if n < _MAX_OUTLINE:
+                    outline.append(xyz[::8, :2].tolist())
             points = {
                 t for c in curves for _d, t in gm.model.getBoundary([c], False, False)
             }
         out["counts"] = {"surfaces": len(shapes), "curves": len(curves), "points": len(points)}
-        out["bbox_m"] = [
-            min(b[0] for b in boxes),
-            min(b[1] for b in boxes),
-            max(b[3] for b in boxes),
-            max(b[4] for b in boxes),
-        ]
+        low, high = np.min(extents, axis=0), np.max(extents, axis=0)
+        out["bbox_m"] = [float(v) for v in (*low[:2], *high[:2])]
         out["curves"] = outline
         if len(curves) > _MAX_OUTLINE:
             warnings.append(f"The outline shows {_MAX_OUTLINE} of {len(curves)} curves; the "

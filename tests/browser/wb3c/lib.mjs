@@ -42,8 +42,9 @@ export async function serve() {
   throw new Error(`server did not start: ${p.log}`);
 }
 
-export async function tab() {
-  const c = await launch({ profileDir: `${OUT}/chrome`, port: CDP, width: W, height: H });
+/** One browser with one page. A second call needs its own name and DevTools port. */
+export async function tab({ name = "chrome", port = CDP } = {}) {
+  const c = await launch({ profileDir: `${OUT}/${name}`, port, width: W, height: H });
   procs.push(c.proc);
   c.errs = []; c.reqs = []; c.failed = []; const urlOf = {};
   c.on((m) => {
@@ -56,7 +57,9 @@ export async function tab() {
   await c.send("Network.enable"); await c.send("Page.enable"); await c.send("Runtime.enable");
   await c.setViewport(W, H);
   // keep every study reply so a failure can name the exact request and reply
-  await c.send("Page.addScriptToEvaluateOnNewDocument", { source: `(()=>{ const f=window.fetch.bind(window); window.__got=[]; window.fetch=(u,o)=>f(u,o).then(r=>{ if(/\\/api\\/(study|live)\\//.test(String(u))) r.clone().json().then(d=>window.__got.push([String(u),r.status,o&&o.body,d])).catch(()=>{}); return r; }); })()` });
+  await c.send("Page.addScriptToEvaluateOnNewDocument", { source: `(()=>{ const f=window.fetch.bind(window); window.__got=[]; window.__rules=[]; window.__q=[];
+    const g=async(u,o)=>{ const i=window.__rules.findIndex(r=>String(u).endsWith(r.route)); if(i<0) return f(u,o); const [r]=window.__rules.splice(i,1); const a=await f(u,o); if(r.mode==='lost') throw new TypeError('Failed to fetch (reply lost by the test)'); await new Promise(z=>window.__q.push(z)); return a; };
+    window.fetch=(u,o)=>g(u,o).then(r=>{ if(/\\/api\\/(study|live)\\//.test(String(u))) r.clone().json().then(d=>window.__got.push([String(u),r.status,o&&o.body,d])).catch(()=>{}); return r; }); })()` });
   const T = (id) => (/^[[#.]/.test(id) ? id : `[data-testid="${id}"]`);
   const J = JSON.stringify;
   const h = {
@@ -104,6 +107,10 @@ export async function tab() {
       await sleep(80);
     },
     replies: (route) => c.eval(`window.__got.filter(g=>g[0].endsWith(${J(route)})).map(g=>({status:g[1],body:g[2],data:g[3]}))`),
+    /** The next reply of a route is held until release() ("reply") or never arrives ("lost"). */
+    hold: (route, mode = "reply") => c.eval(`window.__rules.push({route:${J(route)},mode:${J(mode)}});1`),
+    held: () => h.wait("window.__q.length>0", 30000),
+    release: () => c.eval("(()=>{const z=window.__q.shift(); if(z) z(); return !!z})()"),
     refused: () => c.eval(`window.__got.filter(g=>g[1]>=400).map(g=>({route:g[0],status:g[1],body:String(g[2]).replace(/"(lease|study_handle)":"[^"]*",?/g,''),error:g[3].error,code:g[3].error_code}))`),
     shot: (name) => c.shot(`${OUT}/${name}-${W}.png`),
     fits: () => c.eval(`document.documentElement.scrollWidth<=innerWidth && document.documentElement.scrollHeight<=innerHeight+1`),

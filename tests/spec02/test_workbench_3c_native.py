@@ -383,6 +383,24 @@ def test_imported_geometry_survives_the_portable_round_trip(tab: Tab, tmp_path: 
     other.svc.shutdown()
 
 
+def test_a_model_whose_drawing_did_not_come_along_names_the_file(tab: Tab) -> None:
+    from thermalfea.model.geometry_ops import ImportFile
+    from thermalfea.model.serialize import to_json
+    from thermalfea.study import native_files as nf
+
+    model = nf.load_example("V-01")
+    model.geometry = [ImportFile("imp", "C:/work/bracket.step", "step", 0.001)]
+    up = tab.call("files/upload", {"name": "m.tfea", "data_base64": base64.b64encode(
+        json.dumps(to_json(model)).encode()).decode()})["asset"]
+    tab.call("files/new-from", {"source": "asset", "id": up["id"]})
+    view = tab.call("model")["model"]
+    lost = [i for i in view["issues"] if i.get("missing_file")]
+    assert [i["missing_file"] for i in lost] == ["bracket.step"]
+    assert lost[0]["address"] and "bracket.step" in lost[0]["message"]
+    assert "unresolved:" not in json.dumps([view["issues"], view["build"]["error"]])
+    assert "C:/work" not in json.dumps(view)
+
+
 def test_library_units_and_names_in_a_new_study(tab: Tab, monkeypatch: pytest.MonkeyPatch) -> None:
     """Lists follow the display units; a missing input is named after its object."""
     model = tab.call("model")["model"]

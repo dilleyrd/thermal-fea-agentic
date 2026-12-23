@@ -73,6 +73,21 @@ def test_geometry_round_trip(tmp_path, suffix):
         assert any("TEXT" in w for w in preview["warnings"])
 
 
+def test_preview_extent_follows_a_spline_not_its_control_points(tmp_path):
+    path = tmp_path / "arch.step"
+    session = nf.GmshSession.get()
+    with session.fresh_model(session.next_model_name("write")) as gm:
+        occ = gm.model.occ
+        a, b, c = (occ.addPoint(x, y, 0) for x, y in ((0, 0), (10, 8), (20, 0)))
+        loop = occ.addCurveLoop([occ.addSpline([a, b, c]), occ.addLine(c, a)])
+        occ.addPlaneSurface([loop])
+        occ.synchronize()
+        gm.write(str(path))
+    # the curve passes through (10, 8), its highest point by symmetry
+    assert nf.geometry_preview(path, "step", 0.001)["bbox_m"] == pytest.approx(
+        [0, 0, 0.02, 0.008], abs=1e-7)
+
+
 def test_upload_refusals(tmp_path):
     for name, data in [
         ("a.exe", b"MZ"),
