@@ -56,6 +56,8 @@ Working checklist: [coverage.csv](3c/coverage.csv) (every row needs PASS with ev
 | R3 ledger claims | column "Clause review"; load groups for C26 (AD-54); twelve rows with an unchecked clause now have a check; differences from the original are stated |
 | Heat of r1 to r4 | read as sensitivity: r4 - r3 is -0.003 %. The r2 rim has 7 nodes, so its change includes an outline error. No mesh independence is claimed |
 | Tests | `tests/spec02/test_workbench_3c_correction.py`, `.mjs`; drivers `ledger_correction.mjs`, `ledger_clauses.mjs` |
+| Found on the way | A question typed while a new assistant session starts was erased; it is kept now |
+| Verified on `1371184` | 4,137 Python tests in one process; 25 Node files; 46 browser runs, 2,102 checks, 0 failed |
 | Evidence | `Documents/ThermalFEA-Evidence/ThermalFEA-3C-Correction-Evidence.zip` |
 
 ## Next concrete action
