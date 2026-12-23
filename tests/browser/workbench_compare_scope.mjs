@@ -1,4 +1,4 @@
-// B1 browser regression: a result permission follows the ordered Compare pair.
+// B1 browser regression: a result permission follows the ordered Compare pair (on the 3C page).
 //
 // Run from the repository root:  node --test tests/browser/workbench_compare_scope.mjs
 //
@@ -89,9 +89,11 @@ test("Compare order and result permission stay together in the browser", { skip:
     const click = async (id) => { await until(() => ev(`!!${q(id)} && !${q(id)}.disabled && ${q(id)}.getClientRects().length > 0`), id); await ev(`${q(id)}.click()`); };
     const last = (route) => ev(`(window.__log.filter((x) => x[0].endsWith('${route}')).at(-1) || [])[2]`);
     const count = (route) => ev(`window.__log.filter((x) => x[0].endsWith('${route}')).length`);
-    const left = (rows) => rows.find((r) => r.id === "Q:Left condition").delta;
-    const settled = () => until(() => ev(`!/Reading/.test(document.getElementById('sx-evaluate').innerText)`), "results read");
-    const results = async () => { await ev(`document.querySelector('[data-sx-tab]:not([data-sx-tab="assistant"])').click()`); await until(() => ev(`!!${q("sx-swap")}`), "Compare"); await settled(); };
+    const left = (rows) => rows.find((r) => r.name === "Left condition").delta;
+    // the page's own comparison has been read for exactly this ordered pair
+    const shown = async (a, b) => until(async () => { const d = await last("/api/study/result/compare"); return d?.baseline?.run_id === a && d.comparison.run_id === b && d.result.loads.length && d; }, "comparison read");
+    const pick = async (which, id) => { await until(() => ev(`[...(${q(`wbe-run-${which}`)}?.options || [])].some((o) => o.value === '${id}')`), `${which} ${id}`); await ev(`(() => { const s = ${q(`wbe-run-${which}`)}; s.value = '${id}'; s.dispatchEvent(new Event('change', { bubbles: true })); })()`); };
+    const results = async () => { await click("sx-tab-results"); await until(() => ev(`!!${q("wbe-run-baseline")}`), "Compare"); };
     const allow = async (ids) => {
       await click("sx-tab-assistant");
       if (await ev(`!!${q("sx-fresh-chat")}`)) await click("sx-fresh-chat");
@@ -115,17 +117,23 @@ test("Compare order and result permission stay together in the browser", { skip:
     await until(() => ev(`document.getElementById('sx-title')?.textContent === 'Order'`), "study open");
     await click("sx-stage-evaluate");
     await results();
+    await pick("baseline", r1);
+    await pick("comparison", r2);
+    await click("wbe-section-compare");
+    await click("wbe-compare-loads-Left condition");
+    const direct = await shown(r1, r2);
     assert.deepEqual(await allow([r1, r2]), [r1, r2]);
     const first = await ask();
-    assert.ok(Math.abs(left(first.rows) + 10) < 1e-3 && left((await last("/api/study/results")).rows) === left(first.rows));
+    assert.ok(Math.abs(left(first.result.loads) + 10) < 1e-3 && left(direct.result.loads) === left(first.result.loads));
 
+    await click("sx-stage-define");
+    await click("sx-stage-evaluate");
     await results();
-    await ev(`document.querySelector('[data-sx-act="refresh-results"]').click()`);
-    await settled();
+    await sleep(800);
     assert.equal(await count("/api/live/revoke"), 0, "reading the same pair again keeps the permission");
 
-    await click("sx-swap");
-    await settled();
+    await click("wbe-swap");
+    const reversed = await shown(r2, r1);
     await click("sx-tab-assistant");
     await ended("ended");
     assert.equal(await count("/api/live/revoke"), 1);
@@ -133,13 +141,12 @@ test("Compare order and result permission stay together in the browser", { skip:
     assert.deepEqual(await allow([r1, r2]), [r2, r1], "the new baseline is shown first");
     const second = await ask();
     assert.deepEqual([second.baseline.run_id, second.comparison.run_id], [r2, r1]);
-    assert.ok(Math.abs(left(second.rows) - 10) < 1e-3 && left((await last("/api/study/results")).rows) === left(second.rows));
+    assert.ok(Math.abs(left(second.result.loads) - 10) < 1e-3 && left(reversed.result.loads) === left(second.result.loads));
 
     // removing r2 ends the permission; a request that fails is not shown as confirmed
     await results();
     await ev(`window.__drop = '/api/live/revoke'`);
-    await ev(`(() => { const s = ${q("sx-pick-baseline")}; s.value = ''; s.dispatchEvent(new Event('change', { bubbles: true })); })()`);
-    await settled();
+    await pick("baseline", "");
     await click("sx-tab-assistant");
     await ended("failed");
     assert.equal(await ev(`!!${q("sx-fresh-chat")}`), false);

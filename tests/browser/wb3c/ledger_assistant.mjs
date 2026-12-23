@@ -31,7 +31,8 @@ async function fresh(h) {
   await sleep(300);
 }
 async function create(h, title) {
-  if (!(await h.vis("sx-create"))) await h.click("sx-studies");
+  // the page offers Studies by itself when no study is open; after that the button does
+  if (!(await h.waitId("sx-create", 2500))) await h.click("sx-studies");
   await h.waitId("sx-create", 20000);
   await h.type("sx-new-title", title, { leave: false });
   await h.click("sx-create");
