@@ -98,8 +98,9 @@ _TOOLS: dict[str, tuple[str | None, str, dict[str, Any], tuple[str, ...]]] = {
         {"address": _ADDRESS, "stage": {"type": "string", "enum": list(STAGES)}, "run_id": _RUN,
          "quantity": _STR, "step": {"type": "integer"}}, ()),
     "prepare_export": (None, (
-        "Prepare a file for the engineer to download: options as the export dialog. You never "
-        "receive the file."),
+        "Prepare a file for the engineer to download: options as the export dialog. A chart "
+        "names its reading (path or history) and spec as in read_results; its numbers come from "
+        "the stored run. You never receive the file."),
         {"kind": {"type": "string", "enum": list(EXPORTS)}, "run_id": _RUN,
          "options": {"type": "object"}}, ("kind",)),
     "read_model": ("model", (
@@ -361,6 +362,14 @@ class AssistantModelTools:
                 "study_handle", "lease", "run_id", "draft_seq", "asset"}:
             raise self._refusal(400, "invalid_export", "options holds the export settings only.")
         request = {**options, **({"run_id": args["run_id"]} if needs_run else {})}
+        if kind in ("chart_image", "chart_csv"):
+            if "series" in options or options.get("reading") not in (
+                    "path", "history") or not isinstance(options.get("spec"), dict):
+                raise self._refusal(400, "invalid_export", "A chart takes reading (path or "
+                                    "history) and spec; its numbers are read from the run.")
+            if args["run_id"] in [r["run_id"] for r in grants.get("results") or []]:
+                _s, out = self.result_route(options["reading"])({**body, **request})
+                self._usable(out)
         return {"outcome": "prepared", "kind": kind, "body": request,
                 "summary": f"{kind.replace('_', ' ')}" + (
                     f" of {args['run_id']}" if needs_run else " of this study"),

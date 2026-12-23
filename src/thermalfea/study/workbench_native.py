@@ -1199,6 +1199,23 @@ def read_result(fn: str, res: Any, body: dict[str, Any], units: UnitSettings) ->
         raise ModelError(f"the request could not be read: {exc}") from exc
 
 
+def _reading_series(res: Any, body: dict[str, Any], units: UnitSettings
+                    ) -> tuple[list[dict[str, Any]], dict[str, str]]:
+    """Chart series and axis labels of a path or history reading, in display units."""
+    if body["reading"] not in ("path", "history"):
+        raise ModelError("a chart shows a path or a history")
+    got = read_result(body["reading"], res, body, units)
+    if body["reading"] == "history":
+        return [{"label": s["name"], "x": got["times"], "y": s["values"],
+                 "x_unit": got["time_unit"], "y_unit": s["unit"]} for s in got["series"]], {
+                     "x_label": "Time", "y_label": "Value"}
+    many = len(got["series"]) > 1
+    return [{"label": f"t = {s['time']['value']:g} {s['time']['unit']}" if many
+             else got["label"], "x": got["x"], "y": s["values"], "x_unit": got["axis_unit"],
+             "y_unit": got["unit"]} for s in got["series"]], {
+                 "x_label": got["axis_label"], "y_label": got["label"]}
+
+
 def _export(kind: str, res: Any, folder: str, body: dict[str, Any], run_id: str,
             units: UnitSettings) -> dict[str, Any]:
     """One native export with only the options that format takes."""
@@ -1213,7 +1230,11 @@ def _export(kind: str, res: Any, folder: str, body: dict[str, Any], run_id: str,
     if "run_id" in allowed:
         args["run_id"] = run_id
     if "series" in allowed:
-        return fn(folder, body.get("series") or [], results=res, **args)
+        series = body.get("series") or []
+        if body.get("reading"):  # a chart named by its reading: the numbers come from the run
+            series, labels = _reading_series(res, body, units)
+            args = {**{k: v for k, v in labels.items() if k in allowed}, **args}
+        return fn(folder, series, results=res, **args)
     return fn(res, folder, **args)
 
 

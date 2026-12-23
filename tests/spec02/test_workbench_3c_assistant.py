@@ -185,6 +185,40 @@ def test_the_assistant_finds_an_uploaded_drawing_and_reads_the_summary(lab: Clie
     no_secrets(text, auth["lease"], auth["study_handle"], str(Path.home()))
 
 
+def test_a_prepared_chart_takes_its_numbers_from_the_stored_run(lab: Client) -> None:
+    from thermalfea.study.workbench_study import StudyRouteError
+
+    c = lab
+    _v, auth = new_study(c)
+    c.ok("/api/study/model/edit", {**auth, "draft_seq": seq(c), "label": "x",
+                                   "operations": two_parts()})
+    save(c, auth)
+    run = solve(c, auth)
+    session(c, auth, results=[run])
+    svc = c.server.study_service
+    scope = next(iter(svc._open.values())).assistant_scope["scope_id"]
+
+    def prepare(**options: Any) -> dict[str, Any]:
+        return svc.assistant_operation(scope, "prepare_export", {
+            "kind": "chart_csv", "run_id": run, "options": options}, {})
+
+    made_up = [{"label": "T", "x": [0, 1], "y": [1, 2], "x_unit": "mm", "y_unit": "K"}]
+    spec = {"kind": "two_points", "points": [[0, 0.02], [0.05, 0.02]], "samples": 3}
+    for bad in ({"series": made_up}, {"series": made_up, "reading": "path", "spec": spec},
+                {"reading": "info", "spec": {}}):
+        with pytest.raises(StudyRouteError) as err:
+            prepare(**bad)
+        assert err.value.code == "invalid_export"
+    out = prepare(reading="path", spec=spec)
+    file = c.ok("/api/study/export/chart_csv", {**auth, **out["body"]})["file"]
+    text = base64.b64decode(file["data_base64"]).decode("utf-8")
+    direct = c.ok("/api/study/result/path", {**auth, "run_id": run, "spec": spec})["result"]
+    rows = [r.split(",") for r in text.strip().splitlines()[-3:]]
+    assert [float(r[-1]) for r in rows] == pytest.approx(direct["series"][0]["values"], rel=1e-9)
+    assert direct["series"][0]["values"][0] == pytest.approx(400 if direct["unit"] == "K"
+                                                             else 126.85)
+
+
 def test_proposal_without_permission_does_not_reveal_the_model(lab: Client) -> None:
     c = lab
     _v, auth = new_study(c)
