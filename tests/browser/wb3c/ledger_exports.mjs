@@ -75,7 +75,7 @@ async function steady() {
   await choose("wbe-range", "manual");
   await typed("wbe-contour-min", 320);
   await typed("wbe-contour-max", 380);
-  await h.click("wbe-contour-banded");
+  await h.click("wbe-contour-continuous");
   await h.click("wbe-contour-mesh");
   await settle();
   await exportTab();

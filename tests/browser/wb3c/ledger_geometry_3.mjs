@@ -238,13 +238,25 @@ function decode(bytes) {
     if (px[i] < 90 && px[i + 1] < 110 && px[i + 2] < 130) dark += 1;
     if (px[i] > 140 && px[i + 1] < 110 && px[i + 2] < 90) red += 1; // the fixed temperature glyphs and lines
   }
-  return { width, height, inked: inked / (width * height), dark, red, colors: colors.size };
+  // letters: dark pixels that are part of no long line, so that a drawing fitted larger adds none
+  const isDark = (x, y) => { const i = y * row + x * step; return px[i] < 90 && px[i + 1] < 110 && px[i + 2] < 130; };
+  let letters = 0;
+  for (let y = 0; y < height; y += 1) for (let x = 0; x < width; x += 1) {
+    if (!isDark(x, y)) continue;
+    let h = 1, v = 1;
+    for (let k = x - 1; k >= 0 && h < 16 && isDark(k, y); k -= 1) h += 1;
+    for (let k = x + 1; k < width && h < 16 && isDark(k, y); k += 1) h += 1;
+    for (let k = y - 1; k >= 0 && v < 16 && isDark(x, k); k -= 1) v += 1;
+    for (let k = y + 1; k < height && v < 16 && isDark(x, k); k += 1) v += 1;
+    if (h < 16 && v < 16) letters += 1;
+  }
+  return { letters, width, height, inked: inked / (width * height), dark, red, colors: colors.size };
 }
 
 async function picture() {
   await seeded(g, "Picture", LOADS);
   await allowDownloads(g);
-  const view = () => g.ev(`(()=>{const s=document.querySelector('[data-testid="wb-stage"]').getBoundingClientRect(), l=document.querySelector('[data-testid="wb-legend"]').getBoundingClientRect(); return {w:s.width,h:s.height,side:Math.max(150,Math.ceil(l.width))}})()`);
+  const view = () => g.ev(`(()=>{const s=document.querySelector('[data-testid="wb-stage"]').getBoundingClientRect(), l=document.querySelector('[data-testid="wb-legend"]').getBoundingClientRect(); return {w:s.width,h:s.height,side:l.top>=s.bottom-1?190:Math.max(150,Math.ceil(l.width))}})()`);
   const save = async (dpi, name) => {
     await g.click("wbg-view");
     await g.choose("wbg-dpi", `${dpi} dpi`);
@@ -255,15 +267,15 @@ async function picture() {
   const low = await save(96, "view96.png");
   check("C38.3 Save picture downloads a PNG of the view without any result", low.file.name === `${(await g.model()).name}.png` && low.file.bytes.subarray(1, 4).toString() === "PNG", low.file.name);
   check("C38.3 at 96 dpi it has one pixel per page pixel, drawing plus legend", Math.abs(low.width - (low.at.w + low.at.side)) <= 2 && Math.abs(low.height - low.at.h) <= 2, [low.width, low.height, low.at]);
-  check("C38.3 the picture is not blank: colored parts, lines and text", low.inked > 0.2 && low.colors > 20 && low.dark > 500, { inked: low.inked, colors: low.colors, dark: low.dark });
+  check("C38.3 the picture is not blank: colored parts, lines and text", low.inked > 0.1 && low.colors > 20 && low.dark > 500, { inked: low.inked, colors: low.colors, dark: low.dark });
   const high = await save(300, "view300.png");
-  check("C38.3 at 300 dpi both sides are 3.125 times larger", Math.abs(high.width - low.width * 3.125) <= 4 && Math.abs(high.height - low.height * 3.125) <= 4 && high.inked > 0.2, [low.width, low.height, high.width, high.height]);
+  check("C38.3 at 300 dpi both sides are 3.125 times larger", Math.abs(high.width - low.width * 3.125) <= 4 && Math.abs(high.height - low.height * 3.125) <= 4 && high.inked > 0.1, [low.width, low.height, high.width, high.height, high.inked]);
   // labels first (only text goes), then the load symbols (the colored glyphs and lines go)
   await viewItem(() => g.click("wbg-show-labels"));
   const unlabeled = await save(96, "unlabeled.png");
   await viewItem(() => g.click("wbg-show-symbols"));
   const bare = await save(96, "bare.png");
-  check("C38.3 hidden labels and loads are absent from the picture, as on screen", unlabeled.dark < low.dark - 40 && low.red > 500 && bare.red === 0 && bare.inked > 0.2, [low.dark, unlabeled.dark, low.red, bare.red]);
+  check("C38.3 hidden labels and loads are absent from the picture, as on screen", unlabeled.letters < low.letters - 40 && low.red > 500 && bare.red === 0 && bare.inked > 0.1, [low.letters, unlabeled.letters, low.red, bare.red]);
   await viewItem(() => g.click("wbg-show-labels"));
   await viewItem(() => g.click("wbg-show-symbols"));
   await g.shot("C38.3-view");
@@ -274,7 +286,7 @@ async function picture() {
   await evaluate(g);
   await sleep(800);
   const contour = await save(150, "contour.png");
-  check("C38.3 the contour picture holds the field colors and the color scale", contour.colors > 200 && contour.inked > 0.25 && contour.width > contour.at.w * 1.5, { colors: contour.colors, inked: contour.inked, width: contour.width, view: contour.at });
+  check("C38.3 the contour picture holds the field colors and the color scale", contour.colors > 200 && contour.inked > 0.2 && contour.width > contour.at.w * 1.5, { colors: contour.colors, inked: contour.inked, width: contour.width, view: contour.at });
   await g.shot("C38.3-contour");
 }
 

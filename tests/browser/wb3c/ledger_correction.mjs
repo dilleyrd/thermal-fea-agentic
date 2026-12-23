@@ -81,7 +81,7 @@ async function limits() {
   await p.wait(`/Saved r1/.test(document.querySelector('[data-testid="sx-rev"]').innerText)`);
   await p.click("sx-stage-solve");
   await p.waitId("sx-run", 30000);
-  check("R2 Solve shows limit, used and left for attempts, study time and one job", J(await cell("solve_attempts")) === J(["12", "0", "12"]) && /^1,800 s/.test((await cell("wall_time_s"))[2]) && /^600 s/.test((await cell("job_wall_time_s"))[0]), await card());
+  check("R2 Solve shows limit, used and left for attempts, study time and one job", J(await cell("solve_attempts")) === J(["12", "0", "12"]) && /^30 min\s+1,800 s/.test((await cell("wall_time_s"))[2]) && /^10 min\s+600 s/.test((await cell("job_wall_time_s"))[0]), await card());
   await p.shot("R2-1-limits");
   await setLimits({ solve_attempts: "0" });
   check("R2 a limit out of range is refused under the form and keeps what was typed", /Solve attempts: enter a number from 1 to 1,000/.test(await p.txt("sx-limit-error")) && (await p.value("sx-limit-in-solve_attempts")) === "0", await card());
@@ -106,7 +106,7 @@ async function limits() {
   await p.shot("R2-3-form");
   await p.click("sx-limits-save");
   await p.waitId("sx-run", 15000);
-  check("R2 after the owner set higher limits the page offers a run; the used time is kept", /limited to 120 s\. 3 attempt/.test(await p.txt("sx-plan-ready")) && (await state()).runs.length === 1 && budget().budget.used.solve_attempts === 1, await p.txt("sx-solve"));
+  check("R2 after the owner set higher limits the page offers a run; the used time is kept", /limited to 2 min \(120 s\)\. 3 attempts remain/.test(await p.txt("sx-plan-ready")) && (await state()).runs.length === 1 && budget().budget.used.solve_attempts === 1, await p.txt("sx-solve"));
   await p.ev(`(()=>{const b=document.querySelector('[data-testid="sx-run"]'); b.click(); b.click(); return 1})()`); // two quick presses
   await ended(2);
   await p.wait(`/r1 solved/.test(document.querySelector('[data-testid="sx-state"]').innerText)`, 30000);

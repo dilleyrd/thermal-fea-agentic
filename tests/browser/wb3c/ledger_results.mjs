@@ -65,7 +65,7 @@ async function contour() {
   await typed("wbe-contour-levels", 256);
   check("C33.5 256 levels are drawn", /256 bands/.test(await legend()), await legend());
   await typed("wbe-contour-levels", 12);
-  await setCheck("wbe-contour-banded", false);
+  await setCheck("wbe-contour-continuous", true);
   check("C33.5 banded off draws a smooth scale", !/bands/.test(await legend()), await legend());
   await setCheck("wbe-contour-banded", true);
   const before = /Max /.test(await marks());

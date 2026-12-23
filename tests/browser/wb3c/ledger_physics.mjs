@@ -256,8 +256,8 @@ const functions = async () => {
   await p.ev(`document.querySelector('[data-testid="wbp-check-T_inf"]').scrollIntoView({block:'center'})`);
   await p.shot("C01.7-expression");
   await p.type("wbp-field-T_inf", "300 + open(t)", { leave: false });
-  await p.wait(`/✖/.test(document.querySelector('[data-testid="wbp-check-T_inf"]').innerText)`, 5000);
-  check("C01.7 a function outside the set is refused while typing", /✖/.test(await p.html(q("wbp-check-T_inf"))) && (await p.edits()) === n, await p.html(q("wbp-check-T_inf")));
+  await p.wait(`!!document.querySelector('[data-testid="wbp-check-T_inf"] .wbp-error')`, 5000);
+  check("C01.7 a function outside the set is refused while typing", /Error:\s+\S/.test(await p.html(q("wbp-check-T_inf"))) && (await p.edits()) === n, await p.html(q("wbp-check-T_inf")));
   await p.set("wbp-field-T_inf", "300 + 0.5*t");
   f = await si(load, "T_inf");
   check("C01.5 a field can be an expression", f.mode === "expression" && /0\.5/.test(f.expression), f);

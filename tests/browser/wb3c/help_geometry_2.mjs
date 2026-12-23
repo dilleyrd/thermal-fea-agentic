@@ -15,7 +15,7 @@ export function panel(g) {
   return {
     /** Click the tree row of a named object, or of a settings row when ``name`` is null. */
     async open(kind, name) {
-      const id = name === null ? `${kind}:settings` : await g.ev(`(()=>{const li=[...document.querySelectorAll('[data-testid^="wbp-node-${kind}:"]')].find(e=>e.querySelector('.wbp-name')?.textContent===${JSON.stringify(name)}); return li?li.dataset.testid.slice(9):null})()`);
+      const id = name === null ? `${kind}:settings` : await g.ev(`(()=>{const li=[...document.querySelectorAll('[data-testid^="wbp-node-${kind}:"]')].find(e=>e.querySelector('.wbp-name')?.textContent===${JSON.stringify(name)}||e.dataset.testid==='wbp-node-${kind}:${name}'); return li?li.dataset.testid.slice(9):null})()`);
       if (!id) throw new Error(`no ${kind} ${name} in the tree`);
       await g.node(id);
     },
