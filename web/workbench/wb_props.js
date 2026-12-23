@@ -30,11 +30,21 @@ const NUMBER = /^\s*([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)\s*(.*?)\s*$/s;
 export const fmt = (v) => (typeof v === "number" && Number.isFinite(v) ? String(Number(v.toPrecision(12))) : v ?? "");
 
 /**
+ * A typed number with its decimal comma read as a point: "2,5" is 2.5 and "0,125" is 0.125.
+ * "1,000" may mean one thousand or one, so it stays as typed and the server refuses it.
+ */
+export function decimalComma(text) {
+  const raw = String(text ?? "").trim();
+  if (/^[-+]?[1-9]\d{0,2},\d{3}(?!\d)/.test(raw)) return raw;
+  return raw.replace(/^([-+]?\d+),(\d+(?:[eE][-+]?\d+)?)(?![\d,])/, "$1.$2");
+}
+
+/**
  * The operation value of one typed number. Unreadable text is passed on unchanged so that the
  * server refuses it with its reason (and keeps it as an unresolved entry); empty text is null.
  */
 export function quantityValue(text, unit, quantity) {
-  const raw = String(text ?? "").trim();
+  const raw = decimalComma(text);
   if (!raw) return null;
   const m = NUMBER.exec(raw);
   if (!quantity) return m && !m[2] ? Number(m[1]) : raw;
@@ -53,6 +63,8 @@ export function parsePaste(text) {
     .map((cells) => [cells[0], cells[1]]);
 }
 
+const short = (v) => String(Number(v.toPrecision(4)));
+
 /** A small preview of table rows (screen transform only). */
 export function tableSvg(rows, xLabel = "x", yLabel = "value") {
   const pts = (rows || []).map(([x, y]) => [String(x).trim() === "" ? NaN : Number(x), String(y).trim() === "" ? NaN : Number(y)])
@@ -61,13 +73,27 @@ export function tableSvg(rows, xLabel = "x", yLabel = "value") {
   const xs = pts.map((p) => p[0]), ys = pts.map((p) => p[1]);
   const [x0, x1, y0, y1] = [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)];
   const at = ([x, y]) => `${(8 + (284 * (x - x0)) / (x1 - x0 || 1)).toFixed(1)},${(y1 === y0 ? 40 : 72 - (64 * (y - y0)) / (y1 - y0)).toFixed(1)}`;
-  return `<figure class="wbp-plot"><svg viewBox="0 0 300 80" role="img" aria-label="${esc(yLabel)} against ${esc(xLabel)}, ${pts.length} points"><polyline points="${pts.map(at).join(" ")}"/></svg><figcaption>${esc(xLabel)} ${fmt(x0)} … ${fmt(x1)} · ${esc(yLabel)} ${fmt(y0)} … ${fmt(y1)}</figcaption></figure>`;
+  return `<figure class="wbp-plot"><svg viewBox="0 0 300 80" role="img" aria-label="${esc(yLabel)} against ${esc(xLabel)}, ${pts.length} points"><polyline points="${pts.map(at).join(" ")}"/></svg><figcaption>${esc(xLabel)} ${short(x0)} … ${short(x1)} · ${esc(yLabel)} ${short(y0)} … ${short(y1)}</figcaption></figure>`;
 }
 
 /* ------------------------------------------------------------------ entries: what is typed */
 
 const plainList = (v) => (Array.isArray(v) ? v : []);
 const xyRows = (v) => plainList(v).map((p) => [fmt(p[0]), fmt(p[1])]);
+/** Plain wording for stored identifiers; only the label changes, never the stored value. */
+const PLAIN = {
+  uniform: "uniform temperature", expression: "expression of position", per_region: "a value per part", from_results: "from a stored result",
+  frontal_quad: "frontal, for quadrilaterals", step: "STEP", brep: "BREP", dxf: "DXF",
+  dittus_boelter: "Dittus-Boelter", sieder_tate: "Sieder-Tate", auto: "automatic", constant_T: "constant wall temperature", constant_flux: "constant wall heat flux",
+  parallel_plates: "parallel plates", parallel_plates_one_side: "parallel plates, one side heated",
+  rectangle_1_43: "rectangle 1.43 : 1", rectangle_2: "rectangle 2 : 1", rectangle_3: "rectangle 3 : 1", rectangle_4: "rectangle 4 : 1", rectangle_8: "rectangle 8 : 1",
+  annulus_inner: "annulus, inner wall heated", annulus_outer: "annulus, outer wall heated",
+};
+/** Fields whose values are program identifiers. A material or selection name is never reworded. */
+const IDENTIFIER_FIELDS = new Set(["kind", "format", "algorithm", "cross_section", "nu_option", "wall", "option"]);
+export const plainLabel = (value) => PLAIN[value] ?? String(value);
+const choiceText = (field, c) => (IDENTIFIER_FIELDS.has(field.name) && c.label === String(c.value) ? plainLabel(c.value) : c.label);
+
 const optionIndex = (field, value) => (field.choices || []).findIndex((c) => c.value === value);
 
 /** The editable form of a field's current (server) value. */
@@ -132,6 +158,7 @@ export function entryFromText(field, text) {
 export function payloadFromEntry(field, e) {
   const q = field.quantity || null;
   if (field.kind === "function") {
+    if (e.mode === "none") return null;
     if (e.mode === "expression") {
       const expression = String(e.expr).trim();
       return expression ? { expression, ...(q ? { unit: e.exprUnit } : {}) } : null;
@@ -175,7 +202,10 @@ export function valueText(field, value = field.value) {
   if (value?.mode === "expression") return `${value.expression} [${value.unit}]`;
   if (value?.mode === "table") return `table of ${value.variable}, ${value.x.length} points`;
   if (value?.mode === "constant") return `${fmt(value.value)} ${unitText(value.unit)}`.trim();
-  if (field.kind === "choice") return field.choices?.find((c) => c.value === value)?.label ?? String(value);
+  if (field.kind === "choice") {
+    const found = field.choices?.find((c) => c.value === value);
+    return found ? choiceText(field, found) : String(value);
+  }
   if (typeof value === "boolean") return value ? "yes" : "no";
   if (typeof value === "object") return JSON.stringify(value);
   return `${fmt(value)} ${field.unit ? unitText(field.unit) : ""}`.trim();
@@ -223,6 +253,8 @@ const NO_OPERATION = { selection: ["recipe", "expectations"], contact: ["sides"]
 export function limitField(address, field, props = null) {
   const kind = address?.split(":")[0];
   if (NO_OPERATION[kind]?.includes(field.name) || address === "selection:all") return { ...field, read_only: true };
+  // a node or branch is renamed by its name field, like every other object
+  if ((kind === "node" || kind === "branch") && field.name === "id") return { ...field, read_only: false };
   if (address === "initial:settings" && field.name === "value") {
     const now = props?.fields.find((x) => x.name === "kind")?.value;
     return { ...field, modes: [now === "expression" ? "expression" : "constant"] };
@@ -269,6 +301,13 @@ export function editOps(address, name, payload, props = null) {
     const op = { op: "set_initial", kind: kindNow };
     if (name === "value") op.value = payload;
     else if (name === "per_region") op.per_region = payload;
+    else if (name === "kind" && kindNow === "per_region") {
+      // the server needs one temperature per part: start from the uniform value shown now
+      const kept = Object.entries(now("per_region")?.value || {});
+      const value = now("value"), current = value ? payloadFromEntry(value, entryFromField(value)) : null;
+      const rows = kept.length ? kept.map(([k, v]) => [k, { value: v, unit: now("per_region").unit }]) : current && current.value !== undefined ? (now("per_region")?.choices || []).map((c) => [c.value, current]) : [];
+      if (rows.length) op.per_region = Object.fromEntries(rows);
+    }
     else if (name === "kind" && (kindNow === "uniform" || kindNow === "expression")) {
       const value = now("value");
       const current = value ? payloadFromEntry(value, entryFromField(value)) : null;
@@ -292,6 +331,19 @@ export function editOps(address, name, payload, props = null) {
     return [rule(sel, payload, payload)];
   }
   return [];
+}
+
+/**
+ * A stream's cross-section and diameter ratio are only valid together: the fields to send when one of
+ * them is changed. ``pending`` is the unsent value of the other one, ``stored`` the model's two.
+ */
+export function sectionPair(name, payload, pending, stored = {}) {
+  const other = name === "cross_section" ? "diameter_ratio" : "cross_section";
+  const pair = { [name]: payload, [other]: pending ?? stored[other] };
+  if (!String(pair.cross_section || "").startsWith("annulus")) return { fields: { [name]: payload } };
+  if (pair.diameter_ratio === null || pair.diameter_ratio === undefined || pair.diameter_ratio === "")
+    return { wait: "Enter the inner / outer diameter ratio to apply this cross-section." };
+  return { fields: pair };
 }
 
 /** One batch for one or several objects. */
@@ -351,12 +403,13 @@ export function widget(field, e, env = {}) {
   const typed = e.typed !== undefined ? `<small class="wbp-hint">Typed: ${esc(e.typed)}</small>` : "";
 
   if (field.kind === "function") {
-    const modes = field.modes || ["constant", "expression", "table"];
+    const modes = [...(field.modes || ["constant", "expression", "table"]), ...(field.optional && !field.mixed ? ["none"] : [])];
     let html = `<div class="wbp-modes" role="radiogroup" aria-label="${esc(label)} input mode" data-testid="wbp-mode-${id}">${modes.map((m) => `<label><input type="radio" name="wbp-mode-${id}" data-p="mode" value="${m}" data-testid="wbp-mode-${id}-${m}"${m === e.mode ? " checked" : ""}${dis}>${m}</label>`).join("")}</div>`;
     const vars = field.variables || [];
-    if (e.mode === "constant") html += `<div class="wbp-line">${main("v", e.v)}${units(e.unit)}</div>`;
+    if (e.mode === "none") html += `<small class="wbp-hint">Not set${field.empty_text ? `: ${esc(field.empty_text)}` : ""}.</small>`;
+    else if (e.mode === "constant") html += `<div class="wbp-line">${main("v", e.v)}${units(e.unit)}</div>`;
     else if (e.mode === "expression") {
-      html += `<div class="wbp-line">${main("expr", e.expr)}${units(e.exprUnit, "exprUnit")}</div><small class="wbp-hint">May use ${esc(vars.join(", "))} (t [s], x, y [m], T [K]; variables are SI). The unit is that of the result.</small>`;
+      html += `<div class="wbp-line">${main("expr", e.expr)}${units(e.exprUnit, "exprUnit")}</div><small class="wbp-hint">May use ${esc(vars.join(", "))} (t [s], x, y [m], T [K]; variables are SI) with sin, cos, tan, exp, log, log10, sqrt, abs, minimum, maximum, where. The unit is that of the result.</small><div class="wbp-check-fn" data-check="${id}" data-testid="wbp-check-${id}">${env.check || ""}</div>`;
     } else {
       const t = e.table, tvars = vars.filter((v) => v === "t" || v === "T");
       const xq = t.variable === "t" ? "time" : "temperature";
@@ -371,7 +424,7 @@ ${t.rows.map((r, i) => `<div class="wbp-line">${input("cell", r[0], `data-r="${i
   }
   if (field.kind === "bool") return `<label class="wbp-check"><input type="checkbox" data-p="v" data-testid="wbp-field-${id}" id="wbp-in-${id}"${e.v ? " checked" : ""}${dis}> ${field.mixed ? "mixed" : "yes"}</label>`;
   if (field.kind === "choice") {
-    const options = (field.choices || []).map((c, i) => [i, c.label]);
+    const options = (field.choices || []).map((c, i) => [i, choiceText(field, c)]);
     if (e.i < 0) options.unshift([-1, field.mixed ? "mixed" : "— choose —"]);
     return select(`data-p="i" data-testid="wbp-field-${id}" id="wbp-in-${id}" ${aria}${dis}`, options, e.i) + typed;
   }
@@ -420,7 +473,7 @@ export function fieldHtml(field, state = {}) {
   const error = draft?.error || state.message;
   const pending = draft?.dirty || field.unresolved;
   return `<div class="wbp-field${error ? " wbp-invalid" : ""}${pending ? " wbp-pending" : ""}" data-f="${esc(field.name)}">${head}
-${widget(field, state.entry || entryFromField(field), { dis: state.dis })}
+${widget(field, state.entry || entryFromField(field), { dis: state.dis, check: state.check })}
 ${draft?.dirty ? `<small class="wbp-note" data-testid="wbp-pending-${id}">Pending, not applied. Saved: ${esc(field.mixed ? "mixed" : valueText(field))} ${button(`class="wbp-link" data-do="revert" data-testid="wbp-revert-${id}"`, "Revert")}</small>` : field.unresolved ? `<small class="wbp-note" data-testid="wbp-unresolved-${id}">Unresolved: the entry is kept and Solve is blocked until it is set.</small>` : ""}
 ${error ? `<small class="wbp-error" role="alert" data-testid="wbp-error-${id}">✖ ${esc(error)}${state.remedy ? ` ${esc(state.remedy)}` : ""}</small>` : ""}
 ${field.suggestions ? `<small class="wbp-hint">${field.suggestions.map((s) => button(`class="wbp-link" data-do="suggest" data-v="${esc(fmt(s.value))}" data-testid="wbp-suggest-${id}-${tid(fmt(Math.round(s.value * 100) / 100))}"${state.dis ? " disabled" : ""}`, esc(s.label))).join(" ")}</small>` : ""}
@@ -580,19 +633,20 @@ export function addFields(group, values, { model, library = [], fluids = [], cor
     const len = (n, label, extra) => q(n, label, "length", extra);
     const refs = (n, label, extra = {}) => named(n, label, "geometry", "str_list", extra);
     const ref = (n, label) => named(n, label, "geometry");
+    const [X, Y] = model?.drawing?.axisymmetric ? ["r", "z"] : ["x", "y"];
     const by = {
-      point: [len("x", "x"), len("y", "y")],
-      rectangle: [len("x", "Lower-left x"), len("y", "Lower-left y"), len("width", "Width"), len("height", "Height"), len("corner_radius", "Corner radius", { optional: true })],
-      circle: [len("xc", "Center x"), len("yc", "Center y"), len("radius", "Radius")],
+      point: [len("x", X), len("y", Y)],
+      rectangle: [len("x", `Lower-left ${X}`), len("y", `Lower-left ${Y}`), len("width", "Width"), len("height", "Height"), len("corner_radius", "Corner radius", { optional: true })],
+      circle: [len("xc", `Center ${X}`), len("yc", `Center ${Y}`), len("radius", "Radius")],
       polygon: [f("vertices", "Vertices", "xy_list", { quantity: "length" })],
       line: [ref("p1", "Start point"), ref("p2", "End point")],
       arc: [ref("p_start", "Start point"), ref("p_center", "Center point"), ref("p_end", "End point")],
       spline: [refs("points", "Points in order")],
       surface_from_curves: [refs("curves", "Outer loop curves"), f("holes", "Holes", "str_lists", { optional: true })],
-      cut_hole: [named("object", "Feature to cut", "geometry", "choice", { pickFeature: true }), len("x", "Center x"), len("y", "Center y"), len("radius", "Radius")],
+      cut_hole: [named("object", "Feature to cut", "geometry", "choice", { pickFeature: true }), len("x", `Center ${X}`), len("y", `Center ${Y}`), len("radius", "Radius")],
       boolean: [choice("op_kind", "Operation", ["union", "cut", "intersect"]), refs("objects", "Objects", { pickSurfaces: true }), refs("tools", "Tools", { pickSurfaces: true })],
       transform: [choice("op_kind", "Transform", Object.keys(TRANSFORM)), refs("targets", "Targets", { pickSurfaces: true }),
-        ...TRANSFORM[values("op_kind") || "translate"].map(([n, quantity]) => q(n, n, quantity)), f("copy", "Keep the original (copy)", "bool")],
+        ...(TRANSFORM[values("op_kind")] || TRANSFORM.translate).map(([n, quantity]) => q(n, n, quantity)), f("copy", "Keep the original (copy)", "bool")],
       delete: [refs("targets", "Targets", { pickSurfaces: true })],
       import: [f("scale", "Scale to meters (0.001 for mm files)", "float", { value: 1 })],
     };
@@ -611,7 +665,8 @@ export function addFields(group, values, { model, library = [], fluids = [], cor
   }
   if (group === "parts") {
     const materials = [...new Set([...ids("materials"), ...library])];
-    return [name(true), target([2], "Surfaces"), choice("material", "Material (model or library)", materials, { optional: true }), q("thickness", "Thickness", "length", thicknessExtra(model)), q("material_angle", "Material angle", "angle", { optional: true })];
+    return [name(true), target([2], "Surfaces"), choice("material", "Material (model or library)", materials, { optional: true }),
+      ...(model?.drawing?.axisymmetric ? [] : [q("thickness", "Thickness", "length", thicknessExtra(model))]), q("material_angle", "Material angle (directional materials)", "angle", { optional: true })];
   }
   if (group === "materials") {
     const source = values("source") || "library";
@@ -630,7 +685,10 @@ export function addFields(group, values, { model, library = [], fluids = [], cor
   }
   if (group === "contacts") return [target([1], "Shared boundaries"), name(), fn("conductance", "Conductance", "htc", ["t", "x", "y"], { optional: true })];
   if (group === "streams") {
-    return [name(true), fluid, f("walls", "Wetted boundaries", "selection_list", { choices: selections([1]), dims: [1] }), q("flow_area", "Flow area", "area", { optional: true }),
+    const annulus = String(values("cross_section") || "").startsWith("annulus");
+    return [name(true), fluid,
+      choice("mode", "Mode", model?.drawing?.axisymmetric ? [["in_plane", "In plane"]] : [["in_plane", "In plane"], ["through_plane", "Through plane"]], { optional: true }),
+      choice("cross_section", "Cross-section", SECTIONS, { optional: true }), ...(annulus ? [f("diameter_ratio", "Inner / outer diameter", "float")] : []), f("walls", "Wetted boundaries", "selection_list", { choices: selections([1]), dims: [1] }), q("flow_area", "Flow area", "area", { optional: true }),
       q("wetted_perimeter", "Wetted perimeter", "length", { optional: true }), fn("T_inlet", "Inlet temperature", "temperature", ["t"], { optional: true }), fn("mass_flow", "Mass flow", "mass_flow", ["t"], { optional: true })];
   }
   if (group === "nodes") return [f("id", "Name", "str"), q("pressure", "Fixed pressure", "pressure", { optional: true }), q("inflow", "External inflow", "mass_flow", { optional: true })];
@@ -648,6 +706,54 @@ export function addFields(group, values, { model, library = [], fluids = [], cor
     return [head, target([RULE_DIM[rule]], "Target"), ...extra];
   }
   return [];
+}
+
+const SECTIONS = ["circular", "parallel_plates", "parallel_plates_one_side", "square", "rectangle_1_43", "rectangle_2", "rectangle_3", "rectangle_4", "rectangle_8", "triangle", "annulus_inner", "annulus_outer"].map((v) => [v, plainLabel(v)]);
+const STREAM_KEYS = ["fluid", "mode", "cross_section", "diameter_ratio", "walls", "flow_area", "wetted_perimeter", "T_inlet", "mass_flow"];
+
+/** Why a new load cannot be made yet, or null: these kinds need their inputs before they exist. */
+export function loadMissing(v) {
+  const need = { radiation_ambient: [["emissivity", "the emissivity"], ["T_inf", "the surroundings temperature"]],
+    correlation_convection: [["correlation", "a correlation"], ["fluid", "a fluid"], ["T_inf", "the fluid temperature"]] }[v.kind] || [];
+  const missing = need.filter(([key]) => !has(v[key])).map(([, text]) => text);
+  if (missing.length) return `Enter ${missing.join(" and ")} first.`;
+  const e = v.kind === "radiation_ambient" ? v.emissivity?.value ?? (typeof v.emissivity === "number" ? v.emissivity : undefined) : undefined;
+  if (e !== undefined && !(Number(e) > 0 && Number(e) <= 1)) return "The emissivity is more than 0 and at most 1.";
+  return null;
+}
+
+/**
+ * The calculator request that previews a correlation load at a trial wall temperature.
+ * ``fields`` are the load's model/object fields (SI), ``trial`` what was typed for the preview.
+ */
+export function filmSpec(fields, info, trial) {
+  const si = (n) => fields.find((x) => x.name === n)?.si;
+  const constant = (n) => (si(n)?.mode === "constant" ? si(n).value : typeof si(n) === "number" ? si(n) : null);
+  const spec = { correlation: si("correlation"), fluid: si("fluid") || "", inputs: {},
+    T_surface: { value: entryNumber(trial.T), unit: trial.unit || "K" } };
+  const T_inf = constant("T_inf");
+  spec.T_inf = T_inf === null ? { value: entryNumber(trial.Tinf), unit: trial.unit || "K" } : { value: T_inf, unit: "K" };
+  const given = { ...(si("params") || {}), velocity: constant("velocity"), length: constant("char_length"),
+    face_direction: si("face_direction"), multiplier: constant("multiplier") };
+  if (given.length === null && String(trial.length ?? "").trim()) given.length = entryNumber(trial.length);
+  if (info?.id === "plate_forced_local" && String(trial.x ?? "").trim()) given.x = entryNumber(trial.x);
+  for (const i of info?.inputs || []) {
+    const value = given[i.name];
+    if (value === null || value === undefined || value === "" || value === "auto") continue;
+    spec.inputs[i.name] = i.quantity && typeof value === "number" ? { value, unit: i.unit } : value;
+  }
+  return spec;
+}
+const entryNumber = (text) => listNumber(decimalComma(text));
+
+/** Operations that give a material of the model the values and the source of a library solid. */
+export function libraryOps(name, entryName, consumers, used) {
+  let tmp = `${entryName} (new)`;
+  for (let i = 2; used.includes(tmp); i += 1) tmp = `${entryName} (new ${i})`;
+  return [{ op: "add_material", library: entryName, name: tmp },
+    ...consumers.filter((c) => c.address?.startsWith("part:")).map((c) => ({ op: "edit_part", part: c.address.slice(5), fields: { material: tmp } })),
+    { op: "remove_object", object: `material:${name}` },
+    { op: "rename_object", object: `material:${tmp}`, name }];
 }
 
 const has = (v) => v !== null && v !== undefined && v !== "" && !(Array.isArray(v) && !v.length);
@@ -695,7 +801,7 @@ export function addOp(group, v) {
     return { op: "add_load", kind, ...withName, target: target || {}, fields: pickKeys(v, LOAD_FIELDS[kind].map((x) => x.name)) };
   }
   if (group === "contacts") return { op: "add_contact", ...withName, target: target || {}, ...(has(v.conductance) ? { conductance: v.conductance } : {}) };
-  if (group === "streams") return { op: "add_stream", name: v.name || "", fields: pickKeys(v, ["fluid", "walls", "flow_area", "wetted_perimeter", "T_inlet", "mass_flow"]) };
+  if (group === "streams") return { op: "add_stream", name: v.name || "", fields: pickKeys(v, STREAM_KEYS) };
   if (group === "nodes") return { op: "set_node", id: v.id || "", ...pickKeys(v, ["pressure", "inflow"]) };
   if (group === "branches") return { op: "set_branch", id: v.id || "", ...pickKeys(v, ["node_from", "node_to", "kind", "length", "K_minor", "stream"]) };
   if (group === "meshrules") {
@@ -714,7 +820,13 @@ export function createProps(host, ctx) {
   const drafts = new Map(); // key -> {entry, dirty, error, seq, sent, addresses, field, propsList}
   const views = new Map(); // key -> {unit..., sig, field}
   let current = null, shown = null, loadSeq = 0, chain = Promise.resolve(), pick = null;
-  let library = null, fluids = null, correlations = null, note = "", advancedOpen = false;
+  let library = null, fluids = null, correlations = null, note = "";
+  let search = "", chosen = "", checkTimer = null;
+  const films = new Map(); // load address -> {T, unit, length, x, Tinf, result, error, sig}
+  const checks = new Map(); // field key -> html of the last expression check
+  const store = host.ownerDocument.defaultView?.sessionStorage;
+  const openKey = () => `wbp-more:${shown?.addresses?.[0]?.split(":")[0] || shown?.group || ""}`;
+  const advancedOpen = () => { try { return store?.getItem(openKey()) === "1"; } catch { return false; } };
 
   const readOnly = () => ctx.readOnly?.() || null;
   const model = () => ctx.model();
@@ -744,7 +856,8 @@ export function createProps(host, ctx) {
     const kept = address && (model().unresolved || []).find((u) => u.address === address && u.field === field.name);
     const entry = draft?.entry || (kept ? entryFromText(use, kept.text) : entryFromField(use));
     const issue = address && issueList(model()).find((i) => i.address === address && i.code !== "unresolved-input" && i.message.toLowerCase().includes(field.name.toLowerCase()) && field.name.length > 2);
-    return { entry, draft, message: kept?.message || issue?.message || "", remedy: kept ? "" : issue?.remedy, dis: Boolean(readOnly()), readOnly: false };
+    if (!draft && !kept && use.kind === "function" && use.optional && !use.mixed && use.value === null) entry.mode = "none";
+    return { entry, draft, message: kept?.message || issue?.message || "", remedy: kept ? "" : issue?.remedy, dis: Boolean(readOnly()), readOnly: false, check: checks.get(key) };
   }
 
   function descriptor(field) {
@@ -778,10 +891,13 @@ export function createProps(host, ctx) {
     const address = shown.addresses[0], kind = address.split(":")[0];
     if (shown.type === "mesh") {
       const fields = props.fields.filter((x) => !["dict", "table", "selection_list"].includes(x.kind)).map(descriptor);
-      return `<h3>Mesh</h3><section><h4>Global settings</h4>${fieldsHtml(fields, stateOf, advancedOpen)}</section>${meshRulesHtml(model(), dis)}`;
+      return `<h3>Mesh</h3><section><h4>Global settings</h4>${fieldsHtml(fields, stateOf, advancedOpen())}</section>${meshRulesHtml(model(), dis)}`;
     }
-    const fields = (multi ? mergeFields(shown.propsList) : props.fields).filter((x) => x.kind !== "units").map(descriptor)
-      .map((x) => (x.name === "thickness" ? { ...x, empty_text: thicknessExtra(model()).empty_text || x.empty_text } : x));
+    const round = model().drawing?.axisymmetric;
+    const fields = (multi ? mergeFields(shown.propsList) : props.fields).filter((x) => x.kind !== "units" && !(kind === "material" && x.name === "source")).map(descriptor)
+      .map((x) => (x.name === "thickness" ? { ...x, empty_text: thicknessExtra(model()).empty_text || x.empty_text } : x))
+      .map((x) => (round && kind === "geometry" ? { ...x, label: x.label.replace(/\bx\b/g, "r").replace(/\by\b/g, "z") } : x))
+      .map((x) => (round && kind === "stream" && x.name === "mode" ? { ...x, choices: x.choices.filter((c) => c.value !== "through_plane" || x.value === c.value) } : x));
     const units = !multi && props.fields.find((x) => x.kind === "units");
     const issues = issueList(model()).filter((i) => shown.addresses.includes(i.address));
     const actions = multi || address.endsWith(":settings") ? [] : menuActions(props).filter((a) => a.action !== "rename");
@@ -789,13 +905,70 @@ export function createProps(host, ctx) {
     return `<header class="wbp-head"><h3 data-testid="wbp-title">${multi ? `${shown.addresses.length} objects` : esc(props.label)}</h3><small>${esc(props.title)}${props.description ? ` · ${esc(props.description)}` : ""}</small></header>
 ${actions.length ? `<div class="wbp-line">${actions.map((a) => button(`data-op="${a.action}" data-on="${esc(address)}" data-testid="wbp-action-${a.action}" title="${esc(a.enabled ? "" : a.reason)}"${a.enabled && !dis ? "" : " disabled"}`, a.label)).join("")}</div>${actions.filter((a) => !a.enabled).map((a) => `<small class="wbp-hint">${esc(a.label)}: ${esc(a.reason)}</small>`).join("")}` : ""}
 ${issues.length ? `<ul class="wbp-objissues">${issues.map((i) => `<li class="wbp-issue-${esc(i.severity)}">${i.severity === "error" ? "✖" : "⚠"} ${esc(i.message)}${i.remedy ? ` <small>${esc(i.remedy)}</small>` : ""}</li>`).join("")}</ul>` : ""}
-${fieldsHtml(fields, stateOf, advancedOpen)}
+${fieldsHtml(fields, stateOf, advancedOpen())}
 ${units ? unitsHtml(units, dis) : ""}
+${kind === "material" && !multi ? fromLibraryHtml(dis) : ""}
+${kind === "load" && !multi && props.type === "correlation_convection" ? filmHtml(props, dis) : ""}
 ${kind === "selection" && !multi ? selectionEditHtml(dis) : ""}
-${address === "initial:settings" && fields.find((x) => x.name === "kind")?.value === "from_results" ? fileHtml("results", "Results file (.h5)", dis) : ""}
+${address === "initial:settings" ? fileHtml("results", "Start from a results file (.h5) on the same mesh", dis) : ""}
 ${source && !multi ? `<p class="wbp-source" data-testid="wbp-source">Source: ${esc(source.state)}${source.entry ? ` · ${esc(source.library)} “${esc(source.entry)}”` : ""}${source.differing?.length ? ` · differs: ${esc(source.differing.join(", "))}` : ""}${source.reference ? `<br><small>${esc(source.reference)}</small>` : ""}</p>` : ""}
 ${kind === "material" && !multi ? `<div class="wbp-line">${source?.state === "edited" ? button(`data-do="restore" data-testid="wbp-restore"${dis ? " disabled" : ""}`, "Restore library values") : ""}${button(`data-do="savelib" data-testid="wbp-library-save"${dis ? " disabled" : ""}`, "Save to my library")}${button('data-do="materials" data-testid="wbp-open-materials"', "Open material library")}</div>` : ""}
 ${!multi ? `<section class="wbp-consumers"><h4>Used by</h4>${props.consumers?.length ? props.consumers.map((c, i) => (c.address ? button(`data-goto="${esc(c.address)}" data-testid="wbp-consumer-${i}"`, esc(c.label)) : `<span>${esc(c.label)}</span>`)).join(" ") : '<span class="wbp-hint">nothing</span>'}</section>` : ""}`;
+  }
+
+  function fromLibraryHtml(dis) {
+    const off = dis ? " disabled" : "", text = search.trim().toLowerCase();
+    const list = (library || []).filter((m) => !text || `${m.name} ${m.library}`.toLowerCase().includes(text));
+    const pickName = list.some((m) => m.name === chosen) ? chosen : list[0]?.name || "";
+    return `<section class="wbp-library"><h4>From library</h4><div class="wbp-line"><input type="search" data-lib="search" data-testid="wbp-library-search" value="${esc(search)}" placeholder="Search solids" aria-label="Search the material library"${off}></div>
+<div class="wbp-line">${select(`data-lib="entry" data-testid="wbp-library-entry" aria-label="Library solid"${off}`, list.map((m) => [m.name, m.library === "user" ? `${m.name} (mine)` : m.name]), pickName)}${button(`data-do="uselib" data-testid="wbp-library-use"${dis || !pickName ? " disabled" : ""}`, "Use library values")}</div></section>`;
+  }
+
+  function filmHtml(props, dis) {
+    const address = shown.addresses[0], t = films.get(address) || {};
+    const si = (n) => props.fields.find((x) => x.name === n)?.si;
+    const info = (correlations || []).find((c) => c.id === si("correlation"));
+    if (!info) return "";
+    const box = (key, label) => `<div class="wbp-line"><label class="wbp-key" for="wbp-film-${key}">${label}</label><input type="text" id="wbp-film-${key}" data-film="${key}" data-testid="wbp-film-${key}" value="${esc(t[key] ?? "")}"></div>`;
+    const r = t.sig === JSON.stringify(props.fields.map((x) => x.si)) ? t.result : null;
+    const n = (v) => (v === null || v === undefined ? "–" : String(Number(v.toPrecision(5))));
+    return `<section class="wbp-film" data-testid="wbp-film"><h4>Film at a trial wall temperature</h4>
+<p class="wbp-hint" data-testid="wbp-film-info"><code>${esc(info.formula)}</code><br>Valid for: ${esc(info.validity)}<br>Fluid properties at: ${esc(info.properties_at)}<br>Length: ${esc(info.length)}</p>
+${box("T", "Wall temperature")}<div class="wbp-line"><span class="wbp-key">Temperature unit</span>${select('data-film="unit" data-testid="wbp-film-unit" aria-label="Unit of the trial temperatures"', UNITS.temperature.map((u) => [u, unitText(u)]), t.unit || "K")}</div>
+${si("T_inf")?.mode === "constant" ? "" : box("Tinf", "Fluid temperature")}
+${info.inputs.some((i) => i.name === "length") && !si("char_length") ? box("length", "Length used here [m]") : ""}
+${info.id === "plate_forced_local" ? box("x", "Position x [m]") : ""}
+<div class="wbp-line">${button('data-do="film" data-testid="wbp-film-run"', "Preview h")}</div>
+${t.error ? `<p class="wbp-error" role="alert" data-testid="wbp-film-error">${esc(t.error)}</p>` : ""}
+${r ? `<p data-testid="wbp-film-result">h = <b>${n(r.h.value)} ${esc(r.h.unit_label)}</b> · Nu ${n(r.Nu)} · Re ${n(r.Re)} · Ra ${n(r.Ra)} · ${esc(r.regime || "")}</p>${r.warnings.length ? `<ul class="wbp-objissues" data-testid="wbp-film-warnings">${r.warnings.map((w) => `<li class="wbp-issue-warning">⚠ ${esc(w)}</li>`).join("")}</ul>` : ""}<p class="wbp-hint">A preview only: nothing is stored. The solve evaluates h at the solved wall temperature.</p>` : ""}</section>`;
+  }
+
+  async function preview() {
+    const address = shown.addresses[0], props = shown.propsList[0];
+    const info = (correlations || []).find((c) => c.id === props.fields.find((x) => x.name === "correlation")?.si);
+    const trial = films.get(address) || {};
+    films.set(address, trial);
+    const r = await ctx.api("tools/htc", { spec: filmSpec(props.fields, info, trial) });
+    Object.assign(trial, { result: r.ok ? r.data.result : null, error: r.ok ? "" : r.data?.error || "The preview failed.", sig: JSON.stringify(props.fields.map((x) => x.si)) });
+    paint();
+  }
+
+  /** While an expression or table is typed: the server checks it and samples it for the plot. */
+  function checkLater(field, draft) {
+    const win = host.ownerDocument.defaultView, key = shown.type === "add" ? addKey(field.name) : keyOf(field.name);
+    win?.clearTimeout(checkTimer);
+    checkTimer = win?.setTimeout(async () => {
+      const value = payloadFromEntry(field, draft.entry);
+      let html = "";
+      if (value) {
+        const r = await ctx.api("tools/function", { function: value, quantity: field.quantity || null, variables: field.variables || [] });
+        if (r.ok) html = `${r.data.variable ? tableSvg(r.data.x.map((x, i) => [x, r.data.y[i]]), r.data.x_label || r.data.variable, r.data.y_label || field.label) : `<small class="wbp-hint">Valid: the constant ${esc(fmt(r.data.value))}.</small>`}${r.data.note ? `<small class="wbp-hint">${esc(r.data.note)}</small>` : ""}`;
+        else if (r.status === 422) html = `<small class="wbp-error" role="alert">✖ ${esc(r.data?.error || "not valid")}</small>`;
+      }
+      checks.set(key, html);
+      const box = host.querySelector(`[data-check="${tid(field.name)}"]`);
+      if (box) box.innerHTML = html;
+    }, 250);
   }
 
   function selectionEditHtml(dis) {
@@ -845,7 +1018,7 @@ ${!multi ? `<section class="wbp-consumers"><h4>Used by</h4>${props.consumers?.le
     return `<h3>Add ${esc(NOUN[group] || group)}</h3>
 ${loadKinds.length ? `<div class="wbp-kinds" role="group" aria-label="Load kind">${loadKinds.map((k) => button(`data-do="kind" data-v="${k.type}" data-testid="wbp-add-load-${k.type}" aria-pressed="${k.type === kind}"${off}`, esc(k.label))).join("")}</div>` : ""}
 ${group === "materials" ? button('data-do="materials" data-testid="wbp-open-materials"', "Open material library") : ""}
-${fields.map((field) => fieldHtml(field, { entry: addEntry(field), dis })).join("")}
+${fields.map((field) => fieldHtml(field, { entry: addEntry(field), dis, check: checks.get(addKey(field.name)) })).join("")}
 ${group === "geometry" && kind in PLACE_CLICKS ? `<div class="wbp-line">${button(`data-do="place" data-testid="wbp-place"${off}`, "Place in drawing")}<label>Snap ${`<input type="text" data-snap="v" data-testid="wbp-snap" value="${esc(drafts.get("add:snap")?.entry.v ?? "")}" placeholder="off" aria-label="Snap spacing"${off}>`} ${select(`data-snap="unit" data-testid="wbp-snap-unit" aria-label="Unit of snap spacing"${off}`, UNITS.length.map((u) => [u, u]), drafts.get("add:snap")?.entry.unit || "mm")}</label></div>` : ""}
 ${group === "geometry" && kind === "import" ? fileHtml("geometry", "CAD file", dis) : ""}
 ${group === "loads" && kind === "correlation_convection" ? button(`data-do="htc" data-testid="wbp-open-htc"`, "Open heat-transfer calculator") : ""}
@@ -859,7 +1032,11 @@ ${group === "loads" && kind === "correlation_convection" ? button(`data-do="htc"
       if (value !== null && value !== undefined) out[field.name] = value;
       else if (value === undefined) return { error: `${field.label}: complete every row` };
     }
-    if (shown.group === "loads") out.kind = addValue("kind") || "convection";
+    if (shown.group === "loads") {
+      out.kind = addValue("kind") || "convection";
+      const why = loadMissing(out);
+      if (why) return { error: why };
+    }
     return { values: out };
   }
 
@@ -902,7 +1079,18 @@ ${group === "loads" && kind === "correlation_convection" ? button(`data-do="htc"
       const seq = d.seq;
       const payload = await payloadFor(d);
       if (payload === undefined) return; // incomplete: stays pending
-      const ops = commitOps(d.addresses, d.field.name, payload, d.propsList);
+      let ops = commitOps(d.addresses, d.field.name, payload, d.propsList);
+      let paired = null;
+      if (d.addresses[0].startsWith("stream:") && ["cross_section", "diameter_ratio"].includes(d.field.name)) {
+        const otherName = d.field.name === "cross_section" ? "diameter_ratio" : "cross_section";
+        const otherKey = `${d.addresses.join("+")}/${otherName}`;
+        const other = drafts.get(otherKey);
+        const stored = Object.fromEntries((d.propsList[0]?.fields || []).map((x) => [x.name, x.value]));
+        const pair = sectionPair(d.field.name, payload, other?.dirty ? await payloadFor(other) : undefined, stored);
+        if (pair.wait) { d.error = pair.wait; paint(); return; }
+        if (otherName in pair.fields && other?.dirty) paired = otherKey;
+        ops = d.addresses.map((a) => ({ op: "edit_stream", stream: splitAddress(a)[1], fields: pair.fields }));
+      }
       d.sent = seq;
       let res;
       try { res = await ctx.edit(ops, `Edit ${d.field.label}`); } catch (err) { res = { ok: false, error: String(err?.message || err) }; }
@@ -911,6 +1099,7 @@ ${group === "loads" && kind === "correlation_convection" ? button(`data-do="htc"
         if (now) { now.error = res.error; now.sent = null; }
       } else {
         if (now && now.seq === seq) { drafts.delete(key); views.delete(key); }
+        if (paired) { drafts.delete(paired); views.delete(paired); }
         const next = res.data?.results?.at(-1)?.address;
         if (next && d.addresses.length === 1 && next !== d.addresses[0]) {
           for (const [k, v] of [...drafts]) {
@@ -942,11 +1131,10 @@ ${group === "loads" && kind === "correlation_convection" ? button(`data-do="htc"
           if (seq === loadSeq) paint();
         }
         if ((group === "loads" || group === "streams") && !fluids) {
-          const [a, b] = await Promise.all([api("tools/fluids", {}), api("tools/correlations", {})]);
-          fluids = a.ok ? a.data.fluids || [] : [];
-          correlations = b.ok ? b.data.correlations || [] : [];
+          await references();
           if (seq === loadSeq) paint();
         }
+        if (group === "streams") await copyFirstStream(seq);
         return undefined;
       }
       if (target.startsWith("group:") && target !== "group:mesh" && target !== "group:meshrules") return set({ type: "group", group: target.slice(6) });
@@ -964,7 +1152,34 @@ ${group === "loads" && kind === "correlation_convection" ? button(`data-do="htc"
       if (view && view.sig !== sigOf(field)) await reunit(next.key, field, view.units);
     }
     if (seq !== loadSeq) return undefined;
+    if (addresses.length === 1 && addresses[0].startsWith("material:")) {
+      const r = await ctx.api("tools/materials", {});
+      library = r.ok ? r.data.materials : [];
+    }
+    if (next.propsList[0].type === "correlation_convection" && !correlations) await references();
+    if (seq !== loadSeq) return undefined;
     return set(next);
+  }
+
+  async function references() {
+    const [a, b] = await Promise.all([api("tools/fluids", {}), api("tools/correlations", {})]);
+    fluids = a.ok ? a.data.fluids || [] : [];
+    correlations = b.ok ? b.data.correlations || [] : [];
+  }
+
+  /** A further stream starts as a copy of the first one, without its walls. */
+  async function copyFirstStream(seq) {
+    const first = (groupOf(model(), "streams")?.children || [])[0];
+    if (!first || [...drafts.keys()].some((k) => k.startsWith("add:streams/"))) return;
+    const r = await ctx.api("model/object", { address: first.address, which: "draft" });
+    if (!r.ok || seq !== loadSeq) return;
+    for (const field of addList()) {
+      const source = r.data.fields.find((x) => x.name === field.name);
+      if (["name", "walls", "mass_flow"].includes(field.name) || !source || source.value === null) continue;
+      const own = field.kind === "choice" ? { ...entryFromField(field), i: field.choices.findIndex((c) => c.value === source.value) } : entryFromField({ ...source, kind: field.kind });
+      drafts.set(addKey(field.name), { entry: own, field });
+    }
+    paint();
   }
 
   function set(next) { shown = next; paint(); }
@@ -1042,7 +1257,8 @@ ${group === "loads" && kind === "correlation_convection" ? button(`data-do="htc"
         const source = shown.propsList[0].fields.find((x) => x.name === field.name);
         const units = { ...views.get(key)?.units, [part]: value };
         drafts.delete(key);
-        if (source && !field.mixed) await reunit(key, source, units);
+        // a kept, unfinished entry holds its own unit: the choice stays with the typed draft
+        if (source && !field.mixed && !source.unresolved) await reunit(key, source, units);
         else drafts.set(key, draft);
       }
       paint();
@@ -1174,6 +1390,8 @@ ${group === "loads" && kind === "correlation_convection" ? button(`data-do="htc"
 
   host.addEventListener("input", (e) => {
     const t = e.target, part = t.dataset.p;
+    if (t.dataset.lib === "search") { search = t.value; paint(); return; }
+    if (t.dataset.film) { const a = shown.addresses[0]; films.set(a, { ...films.get(a), [t.dataset.film]: t.value, result: null }); return; }
     if (t.dataset.snap) {
       const old = drafts.get("add:snap")?.entry || { v: "", unit: "mm" };
       drafts.set("add:snap", { entry: { ...old, [t.dataset.snap]: t.value }, field: f("snap", "Snap", "str") });
@@ -1187,11 +1405,14 @@ ${group === "loads" && kind === "correlation_convection" ? button(`data-do="htc"
     else if (part === "row") draft.entry.rows[t.dataset.k] = t.value;
     else draft.entry[part] = t.value;
     touch(draft);
+    if (part === "expr") checkLater(field, draft);
   });
 
   host.addEventListener("change", (e) => {
     const t = e.target, part = t.dataset.p;
     if (t.dataset.file) { if (t.files?.[0]) upload(t.files[0], t.dataset.file); return; }
+    if (t.dataset.lib) { if (t.dataset.lib === "entry") chosen = t.value; return; }
+    if (t.dataset.film) { if (t.dataset.film === "unit") { const a = shown.addresses[0]; films.set(a, { ...films.get(a), unit: t.value, result: null }); } return; }
     if (t.dataset.snap) return;
     if (t.dataset.do === "preset" || t.dataset.do === "quantity") { setUnits(t); return; }
     const field = part && fieldOf(t);
@@ -1199,7 +1420,12 @@ ${group === "loads" && kind === "correlation_convection" ? button(`data-do="htc"
     if (["unit", "exprUnit", "xunit", "tunit", "rowunit"].includes(part)) { changeUnit(field, part, t.value, t.dataset.k); return; }
     const { key, draft } = draftFor(field);
     const entry = draft.entry;
-    if (part === "mode") { entry.mode = t.value; paint(); return; }
+    if (part === "mode") {
+      entry.mode = t.value;
+      if (t.value === "none") { touch(draft); if (shown.type !== "add") commit(key); }
+      paint();
+      return;
+    }
     if (part === "additem" || part === "newitem") {
       if (!t.value.trim()) return;
       entry.list.push(t.value.trim());
@@ -1209,7 +1435,8 @@ ${group === "loads" && kind === "correlation_convection" ? button(`data-do="htc"
     else if (part === "extrapolate") { entry.table.extrapolate = t.value; touch(draft); }
     else if (field.kind === "bool") { entry.v = t.checked; touch(draft); }
     else if (field.kind === "selection") { entry.v = t.value; delete entry.target; if (!t.value) return; touch(draft); }
-    if (shown.type === "add") { paint(); return; }
+    // no repaint for typed text: it would replace a button between mouse down and up
+    if (shown.type === "add") { if (!["v", "expr", "cell", "row"].includes(part) || !["text", "textarea"].includes(t.type)) paint(); return; }
     if (draft.dirty) commit(key);
   });
 
@@ -1258,7 +1485,10 @@ ${group === "loads" && kind === "correlation_convection" ? button(`data-do="htc"
     paint();
   });
 
-  host.addEventListener("toggle", (e) => { if (e.target.classList?.contains("wbp-advanced")) advancedOpen = e.target.open; }, true);
+  host.addEventListener("toggle", (e) => {
+    if (!e.target.classList?.contains("wbp-advanced")) return;
+    try { store?.setItem(openKey(), e.target.open ? "1" : "0"); } catch { /* not remembered */ }
+  }, true);
 
   host.addEventListener("click", async (e) => {
     const t = e.target.closest("button");
@@ -1289,6 +1519,17 @@ ${group === "loads" && kind === "correlation_convection" ? button(`data-do="htc"
       case "place": await place(); return;
       case "materials": ctx.openTool?.("materials", {}); return;
       case "htc": ctx.openTool?.("htc", {}); return;
+      case "film": await preview(); return;
+      case "uselib": {
+        const entryName = host.querySelector('[data-testid="wbp-library-entry"]')?.value;
+        if (!entryName) return;
+        const name = shown.addresses[0].slice("material:".length);
+        const used = (groupOf(model(), "materials")?.children || []).map((c) => c.label);
+        const res = await ctx.edit(libraryOps(name, entryName, shown.propsList[0].consumers || [], used), `Use library values: ${entryName}`);
+        note = res.ok ? "" : res.error;
+        await load();
+        return;
+      }
       case "restore": {
         const res = await ctx.edit([{ op: "edit_material", material: shown.addresses[0].slice("material:".length), restore: true }], "Restore library values");
         note = res.ok ? "" : res.error;
@@ -1360,7 +1601,8 @@ ${group === "loads" && kind === "correlation_convection" ? button(`data-do="htc"
       if (JSON.stringify(address) !== JSON.stringify(current)) {
         if (pick) ctx.canvas?.cancelPick?.();
         note = "";
-        advancedOpen = false;
+        search = "";
+        checks.clear();
       }
       current = address;
       return load();

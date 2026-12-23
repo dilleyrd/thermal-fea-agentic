@@ -6,6 +6,7 @@
  */
 
 import { createCanvas } from "./wb_canvas.js";
+import { createExtras, relatedText, relatedTo } from "./wb_geo.js";
 import { createProps, undoBar } from "./wb_props.js";
 import { createTree } from "./wb_tree.js";
 
@@ -20,7 +21,8 @@ function fresh(element) {
 export function shortLabel(label) {
   const cut = String(label || "").indexOf(": ");
   if (cut < 0) return label;
-  const values = label.slice(cut + 2).split(" → ")[0].split(" · ").slice(1).join(" · ");
+  const values = label.slice(cut + 2).split(" → ")[0].split(" · ").slice(1).join(" · ")
+    .replace(/\bchar_length\b/g, "length").replace(/, multiplier 1(?![\d.])/, "");
   return values ? `${label.slice(0, cut)} · ${values}` : label.slice(0, cut);
 }
 
@@ -30,15 +32,22 @@ export function shortLabel(label) {
  */
 export function createWorkspace(els, ctx) {
   let model = null, drawing = null, drawn = "", selected = null, entity = null, mesh = null, entityRead = 0, located = false;
-  const look = { labels: true, symbols: true, mesh: true };
+  let extras = null, showMesh = true;
   const host = fresh(els.canvas);
-  const canvas = createCanvas(host, { onSelect: picked });
+  const canvas = createCanvas(host, {
+    onSelect: picked,
+    onHover: (info) => tree.mark(relatedFrom(info?.entity || entity)),
+    describe: (dim, tag) => { const text = relatedText(model, dim, tag); return text ? `in ${text}` : ""; },
+  });
+  /** The objects that use a hovered or clicked entity are bold in the tree. */
+  const relatedFrom = (e) => (e && typeof e.dim === "number" ? relatedTo(drawing, e.dim, e.tag).filter((a) => a !== "selection:all") : []);
   const treeHost = fresh(els.tree), propsHost = fresh(els.props), undoHost = fresh(els.undo);
   const tree = createTree(treeHost, {
     edit: ctx.edit,
     select: (address) => select(address, { from: "tree" }),
     readOnly: ctx.readOnly,
     notify: ctx.notify,
+    resultAction: ctx.resultAction,
   });
   const props = createProps(propsHost, {
     api: ctx.api,
@@ -47,7 +56,12 @@ export function createWorkspace(els, ctx) {
     readOnly: ctx.readOnly,
     notify: ctx.notify,
     select: (address) => select(address, { from: "props" }),
-    canvas,
+    canvas: {
+      startPick: (options) => extras.startPick(options),
+      finishPick: () => canvas.finishPick(),
+      cancelPick: () => canvas.cancelPick(),
+      select: (...args) => canvas.select(...args),
+    },
     openTool: ctx.openTool,
   });
 
@@ -76,6 +90,7 @@ export function createWorkspace(els, ctx) {
     const forTree = typeof selected === "string" && !selected.startsWith("rev:") ? selected : null;
     if (from !== "tree" && model) tree.render(model, forTree);
     highlight();
+    tree.mark(relatedFrom(hit));
     ctx.navigate(selected, from);
     if (hit) {
       const res = await ctx.api("model/entity", { dim: hit.dim, tag: hit.tag, which: model?.which || "draft" });
@@ -91,12 +106,13 @@ export function createWorkspace(els, ctx) {
   }
 
   function paintMesh() {
-    if (!mesh || !look.mesh) { canvas.setMesh(null); return; }
+    if (!mesh || !showMesh) { canvas.setMesh(null); return; }
     const { nodes, outlines, at } = mesh;
     canvas.setMesh({ nodes, outlines, highlight: at >= 0 ? [at] : [] });
   }
 
   function paintTools() {
+    const look = { labels: extras?.prefs.labels !== false, symbols: extras?.prefs.symbols !== false, mesh: showMesh };
     const toggle = (id, text, on) => `<button type="button" data-wsx="${id}" data-testid="sx-look-${id}" aria-pressed="${on}" class="${on ? "sel" : ""}">${text}</button>`;
     const html = `${mesh ? toggle("mesh", "Mesh", look.mesh) : ""}${toggle("labels", "Labels", look.labels)}${toggle("symbols", "Loads", look.symbols)}<button type="button" data-wsx="zoom-out" data-testid="sx-zoom-out" aria-label="Zoom out">−</button><button type="button" data-wsx="zoom-in" data-testid="sx-zoom-in" aria-label="Zoom in">+</button><button type="button" data-wsx="fit" data-testid="sx-fit" title="Show the whole model">Fit</button>`;
     if (els.tools.innerHTML !== html) els.tools.innerHTML = html;
@@ -109,27 +125,50 @@ export function createWorkspace(els, ctx) {
     else if (id === "zoom-in") canvas.zoom(1.4);
     else if (id === "zoom-out") canvas.zoom(1 / 1.4);
     else {
-      look[id] = !look[id];
-      if (id === "mesh") paintMesh();
-      else canvas.setVisibility({ labels: look.labels, symbols: look.symbols });
+      if (id === "mesh") { showMesh = !showMesh; paintMesh(); }
+      else {
+        extras.prefs[id] = !extras.prefs[id];
+        canvas.setVisibility({ [id]: extras.prefs[id] });
+      }
       paintTools();
       els.tools.querySelector(`[data-wsx="${id}"]`)?.focus();
     }
   }
   els.tools.addEventListener("click", onTool);
+  extras = createExtras({ tools: els.tools, props: propsHost }, ctx, {
+    canvas,
+    tree,
+    model: () => model,
+    selected: () => selected,
+    entity: () => entity,
+    select: (address) => select(address, { from: "page" }),
+    report: (dim, tag) => describeEntity(dim, tag),
+    setEntity: (next) => { entity = next; entityRead += 1; ctx.navigate(selected, "facts"); },
+    render: (next) => api.render(next),
+    apply: () => paintTools(),
+  });
   paintTools();
+
+  /** Fill Selection with one entity of a picking mode, without leaving the pick. */
+  async function describeEntity(dim, tag) {
+    const read = ++entityRead;
+    const res = await ctx.api("model/entity", { dim, tag, which: model?.which || "draft" });
+    if (read !== entityRead || !res.ok) return;
+    entity = { dim, tag, addresses: relatedFrom({ dim, tag }), facts: res.data.entity || res.data };
+    tree.mark(entity.addresses);
+    ctx.navigate(selected, "facts");
+  }
 
   /** Draw one model drawing (the draft's, the saved one, or none). */
   function setDrawing(next) {
     drawing = next ? { ...next, symbols: (next.symbols || []).map((x) => ({ ...x, label: shortLabel(x.label) })) } : null;
     const box = JSON.stringify(drawing?.bbox_m || null);
     canvas.setDrawing(drawing);
-    canvas.setVisibility({ labels: look.labels, symbols: look.symbols });
     if (box !== drawn) { drawn = box; if (drawing) canvas.fit(); }
     highlight();
   }
 
-  return {
+  const api = {
     canvas,
     get model() { return model; },
     get selected() { return selected; },
@@ -148,7 +187,9 @@ export function createWorkspace(els, ctx) {
       const count = (model.issues || []).length;
       els.issues.hidden = !count;
       els.issues.textContent = `${count} issue${count === 1 ? "" : "s"}`;
+      els.issues.title = `${model.errors || 0} errors, ${model.warnings || 0} warnings`;
       els.issues.className = model.errors ? "bad" : "warn";
+      extras.render();
       if (refresh) showProps();
     },
     refreshProps: () => showProps(),
@@ -165,7 +206,7 @@ export function createWorkspace(els, ctx) {
     /** Bring one element of the drawn mesh into view (the server names it by number). */
     locate(worst) {
       if (!mesh || !worst) return false;
-      look.mesh = true;
+      showMesh = true;
       mesh.at = mesh.elements.indexOf(worst.element);
       paintMesh();
       paintTools();
@@ -179,9 +220,13 @@ export function createWorkspace(els, ctx) {
     destroy() {
       els.tools.removeEventListener("click", onTool);
       canvas.cancelPick?.();
+      extras.destroy();
       canvas.destroy();
     },
+    /** The study view changed (mesh, job): the status dots follow. */
+    status: () => extras.status(),
   };
+  return api;
 }
 
 function hasNode(model, address) {

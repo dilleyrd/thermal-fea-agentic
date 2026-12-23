@@ -47,3 +47,8 @@
 .wbe-readout { min-height: 1.45em; font-size: 12px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .wbe-legend { display: flex; flex-wrap: wrap; gap: 3px 14px; list-style: none; padding: 0; margin: 3px 0; font-size: 12px; }
 .wbe-tablewrap { max-height: 280px; overflow: auto; }
+.wbe-block { max-width: 100%; }
+.wbe-lower .wbe-copy { font-size: 11.5px; padding: 1px 7px; float: right; margin-left: 6px; }
+.wbe-sel { background: var(--accent-tint); outline: 1px solid var(--accent); }
+.wbe-ids summary, .wbe-options summary { cursor: pointer; font-size: 12px; color: var(--muted); }
+.wbe-summary { white-space: pre-wrap; font-size: 12px; margin: 4px 0; }

@@ -48,7 +48,7 @@ export function snapPoint([x, y], step) {
 /* ------------------------------------------------------------------ geometry and picking */
 
 const KEY = { 0: "points", 1: "curves", 2: "surfaces" };
-const NOUN = { 0: "Point", 1: "Curve", 2: "Surface" };
+const NOUN = { 0: "Point", 1: "Curve", 2: "Surface", node: "Node", element: "Element" };
 
 function segmentDistance(px, py, ax, ay, bx, by) {
   const dx = bx - ax, dy = by - ay, d = dx * dx + dy * dy;
@@ -56,7 +56,7 @@ function segmentDistance(px, py, ax, ay, bx, by) {
   return Math.hypot(px - ax - t * dx, py - ay - t * dy);
 }
 
-function insideLoops(loops, x, y) {
+export function insideLoops(loops, x, y) {
   let inside = false;
   for (const loop of loops) {
     for (let i = 0, j = loop.length - 1; i < loop.length; j = i, i += 1) {
@@ -173,18 +173,61 @@ export function applyPick(current, tags, how, multi = true) {
 
 const trim = (v, digits = 4) => String(+v.toPrecision(digits)).replace("-", "−");
 
-export function formatLength(m) {
+export function formatLength(m, unit = null) {
   if (!Number.isFinite(m)) return "—";
+  if (LENGTH_UNITS[unit]) return `${trim(m / LENGTH_UNITS[unit], 5)} ${unit}`;
   return Math.abs(m) < 1 ? `${trim(m * 1000)} mm` : `${trim(m)} m`;
 }
 
+/** Metres per display unit (drawing coordinates only). */
+export const LENGTH_UNITS = { m: 1, mm: 0.001, in: 0.0254 };
+
+/** Corner nodes of every element that holds a node: node index to element indices. */
+export function nodeElements(outlines) {
+  const out = new Map();
+  (outlines || []).forEach((e, i) => e.forEach((n) => (out.has(n) ? out.get(n).push(i) : out.set(n, [i]))));
+  return out;
+}
+
+/**
+ * The mesh node or element under screen point (x, y): {dim, tag, distance} or null. ``tag`` is the
+ * index in the mesh. Where two nodes coincide (the two sides of a contact) the node of the element
+ * under the pointer wins.
+ */
+export function meshHit(mesh, T, x, y, dim, tolPx = 7) {
+  const nodes = mesh?.nodes, outlines = mesh?.outlines || [];
+  if (!nodes) return null;
+  const [wx, wy] = screenToWorld(T, x, y);
+  const under = outlines.findIndex((e) => insideLoops([e.map((n) => nodes[n])], wx, wy));
+  if (dim === "element") return under < 0 ? null : { dim, tag: under, distance: 0 };
+  let best = null;
+  const own = new Set(under < 0 ? [] : outlines[under]);
+  for (let i = 0; i < nodes.length; i += 1) {
+    const [px, py] = worldToScreen(T, nodes[i][0], nodes[i][1]);
+    const d = Math.hypot(px - x, py - y) - (own.has(i) ? 0.01 : 0);
+    if (d <= tolPx && (!best || d < best.distance)) best = { dim, tag: i, distance: d };
+  }
+  return best;
+}
+
+/** Mesh nodes or elements fully inside a screen box. */
+export function meshBox(mesh, T, { x0, y0, x1, y1 }, dim) {
+  const inBox = (n) => {
+    const [x, y] = worldToScreen(T, mesh.nodes[n][0], mesh.nodes[n][1]);
+    return x >= Math.min(x0, x1) && x <= Math.max(x0, x1) && y >= Math.min(y0, y1) && y <= Math.max(y0, y1);
+  };
+  const all = dim === "element" ? mesh.outlines.map((e, i) => (e.every(inBox) ? i : -1)) : mesh.nodes.map((_, i) => (inBox(i) ? i : -1));
+  return all.filter((i) => i >= 0);
+}
+
 /** Accessible name of an entity, e.g. "Curve 4, 40 mm, exterior". */
-export function entityName(drawing, dim, tag) {
+export function entityName(drawing, dim, tag, unit = null) {
+  if (dim === "node" || dim === "element") return `${NOUN[dim]} ${tag + 1}`;
   const e = (drawing?.[KEY[dim]] || []).find((v) => v.tag === tag);
   const head = `${NOUN[dim]} ${tag}`;
   if (!e) return head;
-  if (dim === 0) return `${head}, x ${formatLength(e.x)}, y ${formatLength(e.y)}`;
-  if (dim === 1) return `${head}, ${formatLength(e.length_m)}, ${e.exterior ? "exterior" : (e.surfaces?.length || 0) > 1 ? "interface" : "interior"}`;
+  if (dim === 0) return `${head}, x ${formatLength(e.x, unit)}, y ${formatLength(e.y, unit)}`;
+  if (dim === 1) return `${head}, ${formatLength(e.length_m, unit)}, ${e.exterior ? "exterior" : (e.surfaces?.length || 0) > 1 ? "interface" : "interior"}`;
   return [head, Number.isFinite(e.area_m2) ? `${trim(e.area_m2 * 1e6)} mm²` : null, e.part ? e.part : "no part"].filter(Boolean).join(", ");
 }
 
@@ -217,7 +260,7 @@ export function contourBands(min, max, levels = 10) {
   if (flat) edges = [min, max];
   else if (Array.isArray(levels)) edges = [...new Set([min, ...levels.filter((v) => v > min && v < max), max])].sort((a, b) => a - b);
   else {
-    const n = Math.min(64, Math.max(1, Math.round(levels) || 10));
+    const n = Math.min(256, Math.max(1, Math.round(levels) || 10));
     edges = Array.from({ length: n + 1 }, (_, i) => (i === n ? max : min + ((max - min) * i) / n));
   }
   const count = edges.length - 1;
@@ -301,6 +344,11 @@ export function createCanvas(host, callbacks = {}) {
 <svg class="wb-svg" tabindex="0" role="application" data-testid="wb-svg" aria-label="Model canvas. Tab or arrow keys walk entities, Space selects, plus and minus zoom, 0 fits, Alt with arrows pans."></svg>
 <div class="wb-badge" data-testid="wb-stretch" role="status" hidden></div>
 <div class="wb-pickbar" data-testid="wb-pickbar" hidden><span data-testid="wb-pick-count" role="status"></span>
+<button type="button" data-testid="wb-pick-remove-last" hidden>Remove last</button>
+<button type="button" data-testid="wb-pick-clear" hidden>Clear</button>
+<label class="wb-pick-snap" hidden><input type="checkbox" data-testid="wb-snap-on"> Snap</label>
+<label class="wb-pick-snap" hidden><input type="text" data-testid="wb-snap-size" aria-label="Snap spacing" size="4"> <span data-testid="wb-snap-unit"></span></label>
+<span class="wb-pick-name" hidden><input type="text" data-testid="wb-set-name" aria-label="Name of the new set" placeholder="set name" size="10"><button type="button" data-testid="wb-set-create">Create set</button></span>
 <button type="button" data-testid="wb-pick-finish">Finish (Enter)</button><button type="button" data-testid="wb-pick-cancel">Cancel (Esc)</button></div>
 <div class="wb-readout" data-testid="wb-readout" hidden></div>
 <div class="wb-sr" aria-live="polite" data-testid="wb-live"></div>
@@ -313,7 +361,8 @@ export function createCanvas(host, callbacks = {}) {
   let drawing = null, field = null, fieldOpts = {}, mesh = null, vectors = null, vectorScale = 1,
     overlays = {}, autoFit = true, selected = null, selectedSet = new Set(), pick = null, focus = -1, fitted = false,
     T = makeTransform(), frame = 0, dirtyRaster = true, box = null, drag = null, hover = null,
-    spaceHeld = false, spaceUsed = false, pointerOver = false, leaving = false, vectorNote = "";
+    spaceHeld = false, spaceUsed = false, pointerOver = false, leaving = false, vectorNote = "",
+    unit = null, coloring = null, pictureRatio = 0;
   let visibility = { labels: true, symbols: true, colors: true, points: true, hiddenParts: [] };
 
   const hidden = () => new Set(visibility.hiddenParts);
@@ -337,6 +386,8 @@ export function createCanvas(host, callbacks = {}) {
   }
 
   function bounds() {
+    // an empty model opens on a 100 mm sheet, so that clicked coordinates are sensible
+    if (drawing && !drawing.points?.length && !drawing.curves?.length && !drawing.surfaces?.length && !drawing.construction?.length) return [0, 0, 0.1, 0.07];
     if (drawing?.bbox_m) return drawing.bbox_m;
     const nodes = field?.nodes || mesh?.nodes || mesh?.nodes_m;
     if (!nodes?.length) return null;
@@ -510,7 +561,7 @@ export function createCanvas(host, callbacks = {}) {
   }
 
   function paintRaster() {
-    const dpr = win.devicePixelRatio || 1;
+    const dpr = pictureRatio || win.devicePixelRatio || 1;
     const W = Math.max(1, Math.round(T.width * dpr)), H = Math.max(1, Math.round(T.height * dpr));
     if (canvas.width !== W) canvas.width = W;
     if (canvas.height !== H) canvas.height = H;
@@ -541,6 +592,19 @@ export function createCanvas(host, callbacks = {}) {
         ctx.lineWidth = 2.5 * dpr; ctx.strokeStyle = "#0b263c"; ctx.stroke();
       }
     }
+    if (pick?.mesh) {
+      const xy = screenNodes(pick.mesh.nodes, dpr);
+      paintOutlines(ctx, xy, pick.mesh.outlines, "#3d6376", 0.9 * dpr);
+      if (pick.dim === "element") {
+        for (const i of pick.tags) {
+          ctx.beginPath();
+          pick.mesh.outlines[i]?.forEach((n, k) => (k ? ctx.lineTo(xy[2 * n], xy[2 * n + 1]) : ctx.moveTo(xy[2 * n], xy[2 * n + 1])));
+          ctx.closePath();
+          ctx.fillStyle = "rgba(242,177,59,.65)"; ctx.fill();
+          ctx.lineWidth = 2 * dpr; ctx.strokeStyle = "#0b263c"; ctx.stroke();
+        }
+      }
+    }
     if (vectors) paintVectors(ctx, dpr);
   }
 
@@ -551,6 +615,7 @@ export function createCanvas(host, callbacks = {}) {
   function walkList() {
     const d = visibleDrawing();
     if (!d) return [];
+    if (pick?.mesh) return (pick.dim === "node" ? pick.mesh.nodes : pick.mesh.outlines).map((_, tag) => ({ dim: pick.dim, tag }));
     const dims = pick && pick.mode !== "coordinate" ? [pick.dim] : visibility.points ? [1, 2, 0] : [1, 2];
     return dims.flatMap((dim) => entitiesOf(d, dim, pick?.filter).map((e) => ({ dim, tag: e.tag })));
   }
@@ -561,7 +626,7 @@ export function createCanvas(host, callbacks = {}) {
   }
 
   function anchorOf(d, dim, tag) {
-    const e = d[KEY[dim]].find((v) => v.tag === tag);
+    const e = d[KEY[dim]]?.find((v) => v.tag === tag); // mesh nodes and elements have no key
     if (!e) return null;
     if (dim === 0) return worldToScreen(T, e.x, e.y);
     if (dim === 2) return worldToScreen(T, ...e.center_m);
@@ -587,7 +652,8 @@ export function createCanvas(host, callbacks = {}) {
       }
       const partNames = [...new Set((drawing.surfaces || []).map((s) => s.part).filter(Boolean))];
       for (const s of d.surfaces) {
-        const tone = visibility.colors && s.part ? ` wb-part-${partNames.indexOf(s.part) % 6}` : "";
+        const group = coloring ? coloring.groups.findIndex((g) => g.tags.includes(s.tag)) : partNames.indexOf(s.part);
+        const tone = visibility.colors && group >= 0 ? ` wb-part-${group % 6}` : "";
         out.push(`<path ${attrs(2, s.tag)} class="${cls(2, s.tag, `wb-surface${tone}${field || mesh || vectors ? " clear" : ""}`)}" fill-rule="evenodd" d="${s.loops.map((l) => path(l, true)).join("")}"/>`);
       }
       for (const c of d.curves) {
@@ -599,6 +665,12 @@ export function createCanvas(host, callbacks = {}) {
         for (const p of d.points) {
           const [x, y] = worldToScreen(T, p.x, p.y);
           out.push(`<circle ${attrs(0, p.tag)} class="${cls(0, p.tag, "wb-point")}" cx="${n1(x)}" cy="${n1(y)}" r="${chosen(0, p.tag) ? 5.5 : 3}"/>`);
+        }
+      }
+      if (visibility.partNames) {
+        for (const s of d.surfaces) {
+          const name = coloring?.names?.[s.tag];
+          if (name && s.center_m) label(...worldToScreen(T, ...s.center_m), name, "wb-label wb-part-name", 0);
         }
       }
       if (visibility.symbols) {
@@ -623,6 +695,30 @@ export function createCanvas(host, callbacks = {}) {
         for (const e of marked) {
           const at = anchorOf(d, e.dim, e.tag);
           if (at) label(at[0], at[1], `${NOUN[e.dim][0]}${e.tag}`, "wb-label", 2);
+        }
+      }
+    }
+
+    if (pick?.mesh && pick.dim !== "coordinate") {
+      const on = new Set(pick.tags);
+      const all = pick.dim === "node" ? pick.mesh.nodes.map((p, i) => [p, i]) : pick.mesh.outlines.map((e, i) => [[0, 1].map((k) => e.reduce((s, n) => s + pick.mesh.nodes[n][k], 0) / e.length), i]);
+      for (const [p, i] of all.length > 4000 ? all.filter(([, i]) => on.has(i)) : all) {
+        const [x, y] = worldToScreen(T, p[0], p[1]);
+        out.push(`<circle class="wb-mesh-pick${on.has(i) ? " sel" : ""}${hover?.dim === pick.dim && hover.tag === i ? " hover" : ""}" data-testid="wb-${pick.dim}-${i + 1}" aria-selected="${on.has(i)}" cx="${n1(x)}" cy="${n1(y)}" r="${on.has(i) ? 4.5 : pick.dim === "node" ? 2.2 : 1.4}"/>`);
+      }
+    }
+
+    // points and curves that bound no surface yet: drawn dashed, selected by a click
+    if (d && !pick?.mesh) {
+      for (const c of drawing.construction || []) {
+        const id = String(c.object).slice(c.object.indexOf(":") + 1);
+        const attrs_ = `class="wb-construction${selected === c.object ? " sel" : ""}" data-object="${esc(c.object)}" data-testid="wb-construction-${esc(id)}" aria-label="${esc(id)}, ${c.kind}"`;
+        if (c.kind === "point") {
+          const [x, y] = worldToScreen(T, ...c.points[0]);
+          out.push(`<g ${attrs_} transform="translate(${n1(x)} ${n1(y)})"><title>${esc(id)}</title><circle class="wb-hit" r="8"/><circle class="wb-mark" r="3.5"/></g>`);
+          if (visibility.labels) label(x, y, id, "wb-label", 0);
+        } else if (c.points.length > 1) {
+          out.push(`<g ${attrs_}><title>${esc(id)}</title><path class="wb-hit" d="${path(c.points)}"/><path class="wb-draft" d="${path(c.points)}"/></g>`);
         }
       }
     }
@@ -658,7 +754,8 @@ export function createCanvas(host, callbacks = {}) {
       }
     }
     if (pick?.mode === "coordinate") {
-      for (const p of pick.points) mark({ at: [p.x_m, p.y_m] }, cross, `${formatLength(p.x_m)}, ${formatLength(p.y_m)}`);
+      if (pick.points.length > 1) out.push(`<path class="wb-path" d="${path(pick.points.map((p) => [p.x_m, p.y_m]))}"/>`);
+      for (const p of pick.points) mark({ at: [p.x_m, p.y_m] }, cross, `${formatLength(p.x_m, unit)}, ${formatLength(p.y_m, unit)}`);
       if (pick.cursor) mark({ at: pick.cursor }, "M-12 0H12M0-12V12", "");
     }
     const shown = labelLayout(labels, { width: T.width, height: T.height, blocked }).filter((l) => l.visible);
@@ -675,9 +772,10 @@ export function createCanvas(host, callbacks = {}) {
   /* ---------------- chrome */
 
   function paintLegend() {
-    legend.hidden = !field && !vectors;
+    const groups = !field && !vectors && coloring?.legend && drawing?.surfaces?.length ? coloring.groups : null;
+    legend.hidden = !field && !vectors && !groups?.length;
     if (legend.hidden) return;
-    let html = "";
+    let html = groups ? `<strong>${esc(coloring.title)}</strong><ul class="wb-key" data-testid="wb-color-legend">${groups.map((g, i) => `<li><i class="wb-swatch wb-part-${i % 6}"></i>${esc(g.label)}</li>`).join("")}</ul>` : "";
     if (field) {
       const { min, max } = range(), bands = contourBands(min, max, fieldOpts.levels), name = fieldOpts.colormap || "viridis";
       const rgb = (t) => `rgb(${colorAt(t, name).join(",")})`;
@@ -702,12 +800,19 @@ ${field.simplified ? `<small>simplified for display${field.reason ? `: ${esc(fie
 
   function paintChrome() {
     const stretched = T.sx !== 1 || T.sy !== 1;
-    badge.hidden = !stretched;
-    badge.textContent = stretched ? `Display stretched x${trim(T.sx)}, y${trim(T.sy)} – not to scale` : "";
+    const [h, v] = drawing?.axisymmetric ? ["r", "z"] : ["x", "y"];
+    const notes = [drawing?.stale && drawing.surfaces?.length ? "Out of date: the last geometry that could be built" : "", stretched ? `Display stretched ${h} x${trim(T.sx)}, ${v} x${trim(T.sy)} – not to scale` : ""].filter(Boolean);
+    badge.hidden = !notes.length;
+    badge.textContent = notes.join(" · ");
     pickbar.hidden = !pick;
     if (pick) {
       const n = pick.mode === "coordinate" ? pick.points.length : pick.tags.length;
       const noun = pick.mode === "coordinate" ? "point" : NOUN[pick.dim].toLowerCase();
+      const coordinate = pick.mode === "coordinate";
+      q('[data-testid="wb-pick-remove-last"]').hidden = !(coordinate && pick.multi && n);
+      q('[data-testid="wb-pick-clear"]').hidden = !(!coordinate && pick.multi && n);
+      for (const el of root.querySelectorAll(".wb-pick-snap")) el.hidden = !coordinate;
+      q(".wb-pick-name").hidden = !(pick.onName && !coordinate);
       const count = pickbar.firstElementChild, text = `${n} ${noun}${n === 1 ? "" : "s"} picked${pick.filter ? ` (${pick.filter} only)` : ""}`;
       if (count.textContent !== text) count.textContent = text;
     }
@@ -726,6 +831,95 @@ ${field.simplified ? `<small>simplified for display${field.reason ? `: ${esc(fie
 
   /* ---------------- picking */
 
+  /* ---------------- picture */
+
+  const SVG_STYLE = ["fill", "fill-opacity", "fill-rule", "stroke", "stroke-width", "stroke-opacity", "stroke-dasharray", "stroke-linecap", "stroke-linejoin",
+    "opacity", "display", "visibility", "paint-order", "font-family", "font-size", "font-weight", "font-style", "text-anchor", "dominant-baseline"];
+
+  /** The drawing as a standalone SVG: the page's style sheets do not travel, so styles are copied. */
+  function styledSvg(width, height) {
+    const copy = svg.cloneNode(true), from = [svg, ...svg.querySelectorAll("*")], to = [copy, ...copy.querySelectorAll("*")];
+    from.forEach((node, i) => {
+      const style = win.getComputedStyle(node);
+      to[i].setAttribute("style", SVG_STYLE.map((p) => `${p}:${style.getPropertyValue(p)}`).join(";"));
+    });
+    copy.setAttribute("xmlns", "http://www.w3.org/2000/svg");
+    copy.setAttribute("viewBox", `0 0 ${T.width} ${T.height}`);
+    copy.setAttribute("width", String(width));
+    copy.setAttribute("height", String(height));
+    return new win.XMLSerializer().serializeToString(copy);
+  }
+
+  /** The legend beside the drawing: part or material swatches, or the color scale of a field. */
+  function drawLegend(ctx, x) {
+    const text = (value, tx, ty, bold = false) => {
+      ctx.fillStyle = "#14222e";
+      ctx.font = `${bold ? 700 : 400} 12.5px sans-serif`;
+      ctx.fillText(value, tx, ty);
+    };
+    let y = 22;
+    for (const title of legend.querySelectorAll(":scope > strong, :scope > span")) { text(title.textContent, x, y, title.tagName === "STRONG"); y += 18; }
+    for (const item of legend.querySelectorAll(".wb-key li")) {
+      ctx.fillStyle = win.getComputedStyle(item.querySelector("i")).backgroundColor;
+      ctx.fillRect(x, y - 10, 12, 12);
+      ctx.strokeStyle = "#4a5d6b";
+      ctx.strokeRect(x + 0.5, y - 9.5, 11, 11);
+      text(item.textContent, x + 18, y);
+      y += 18;
+    }
+    if (!field) return;
+    const { min, max } = range(), bands = contourBands(min, max, fieldOpts.levels), tall = Math.max(40, Math.min(240, T.height - y - 40));
+    const n = bands.flat ? 1 : fieldOpts.banded ? bands.count : 64;
+    for (let i = 0; i < n; i += 1) {
+      const t = bands.flat ? 0.5 : fieldOpts.banded ? bands.mid(i) : (i + 0.5) / n;
+      const [a, b] = fieldOpts.banded && !bands.flat ? [(bands.edges[i] - min) / (max - min), (bands.edges[i + 1] - min) / (max - min)] : [i / n, (i + 1) / n];
+      ctx.fillStyle = `rgb(${colorAt(t, fieldOpts.colormap || "viridis").join(",")})`;
+      ctx.fillRect(x, y + tall * (1 - b), 16, tall * (b - a) + 0.5);
+    }
+    const ticks = [...legend.querySelectorAll("ol li")].map((li) => li.textContent);
+    ticks.forEach((value, i) => text(value, x + 22, y + 4 + (ticks.length > 1 ? (tall * i) / (ticks.length - 1) : tall / 2)));
+  }
+
+  /**
+   * A PNG of the view as shown (drawing, field, labels, loads, legend and notes) at ``dpi``,
+   * where 96 dpi is one picture pixel per page pixel.
+   */
+  async function picture(dpi = 150) {
+    const ratio = dpi / 96, side = legend.hidden ? 0 : Math.max(150, Math.ceil(legend.getBoundingClientRect().width));
+    const out = doc.createElement("canvas");
+    out.width = Math.round((T.width + side) * ratio);
+    out.height = Math.round(T.height * ratio);
+    const ctx = out.getContext("2d");
+    render();
+    const image = new win.Image();
+    image.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(styledSvg(Math.round(T.width * ratio), out.height))}`;
+    await image.decode();
+    pictureRatio = ratio;
+    try { paintRaster(); ctx.fillStyle = "#ffffff"; ctx.fillRect(0, 0, out.width, out.height); ctx.drawImage(canvas, 0, 0); }
+    finally { pictureRatio = 0; paintRaster(); }
+    ctx.drawImage(image, 0, 0);
+    ctx.scale(ratio, ratio);
+    if (side) drawLegend(ctx, T.width + 12);
+    if (!badge.hidden) { ctx.fillStyle = "#6a4a00"; ctx.font = "700 12.5px sans-serif"; ctx.fillText(badge.textContent, 10, 18); }
+    return new Promise((resolve, reject) => out.toBlob((blob) => (blob ? resolve(blob) : reject(new Error("no picture"))), "image/png"));
+  }
+
+  function paintSnap() {
+    const size = q('[data-testid="wb-snap-size"]');
+    const u = LENGTH_UNITS[unit] ? unit : "mm";
+    q('[data-testid="wb-snap-unit"]').textContent = u;
+    q('[data-testid="wb-snap-on"]').checked = pick.snap > 0;
+    size.value = pick.snap > 0 ? trim(pick.snap / LENGTH_UNITS[u], 6) : "";
+  }
+  function readSnap() {
+    if (!pick) return;
+    const u = LENGTH_UNITS[unit] ? unit : "mm";
+    const size = q('[data-testid="wb-snap-size"]');
+    if (q('[data-testid="wb-snap-on"]').checked && !size.value.trim()) size.value = u === "mm" ? "1" : u === "m" ? "0.001" : "0.1";
+    const v = Number(size.value);
+    pick.snap = q('[data-testid="wb-snap-on"]').checked && v > 0 ? v * LENGTH_UNITS[u] : 0;
+  }
+
   function addresses(dim, tag) {
     const order = ["part", "load", "contact", "stream", "selection", "geometry"];
     const rank = (a) => { const i = order.indexOf(a.split(":")[0]); return i < 0 ? order.length : i; };
@@ -736,7 +930,8 @@ ${field.simplified ? `<small>simplified for display${field.reason ? `: ${esc(fie
     pick = null;
     box = null;
     focus = -1;
-    request(false);
+    q('[data-testid="wb-set-name"]').value = "";
+    request();
   }
   const picked = () => (pick.mode === "coordinate" ? pick.points.slice() : pick.tags.slice());
   function finishPick() {
@@ -753,24 +948,26 @@ ${field.simplified ? `<small>simplified for display${field.reason ? `: ${esc(fie
     say("Picking cancelled");
     done?.();
   }
-  function startPick({ dim = 1, mode = "entities", multi = false, initial = [], filter = null, snap = 0, onChange, onFinish, onCancel } = {}) {
+  function startPick(options = {}) {
+    const { dim = 1, mode = "entities", multi = false, initial = [], filter = null, snap = 0, mesh: picks = null, onChange, onFinish, onCancel, onName = null } = options;
     cancelPick();
-    pick = { dim, mode, multi, filter, snap, tags: initial.slice(), points: [], cursor: null, onChange, onFinish, onCancel };
+    pick = { dim, mode, multi, filter, snap, mesh: picks, tags: initial.slice(), points: [], cursor: null, onChange, onFinish, onCancel, onName };
     focus = -1;
+    if (mode === "coordinate") paintSnap();
     svg.focus({ preventScroll: true });
     say(mode === "coordinate" ? "Pick a point. Arrow keys move the cursor, Space places it." : `Pick ${NOUN[dim].toLowerCase()}s. ${pick.tags.length} selected.`);
-    request(false);
+    request();
   }
   function change(tags, how) {
     pick.tags = applyPick(pick.tags, tags, how, pick.multi);
     say(`${pick.tags.length} selected`);
-    request(false);
+    request(!!pick.mesh);
     pick.onChange?.(pick.tags.slice(), { dim: pick.dim, count: pick.tags.length });
   }
   function place(world) {
     const [x_m, y_m] = snapPoint(world, pick.snap);
     pick.points = pick.multi ? [...pick.points, { x_m, y_m }] : [{ x_m, y_m }];
-    say(`Point ${formatLength(x_m)}, ${formatLength(y_m)}`);
+    say(`Point ${formatLength(x_m, unit)}, ${formatLength(y_m, unit)}`);
     request(false);
     const p = pick;
     p.onChange?.(p.points.slice(), { dim: 0, count: p.points.length });
@@ -789,6 +986,7 @@ ${field.simplified ? `<small>simplified for display${field.reason ? `: ${esc(fie
   const local = (e) => { const r = stage.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; };
   const hitAt = (x, y) => {
     const d = visibleDrawing();
+    if (pick?.mesh) return meshHit(pick.mesh, T, x, y, pick.dim);
     if (pick) return pick.mode === "coordinate" ? null : hitTest(d, T, x, y, pick.dim, 7, pick.filter);
     return (visibility.points && hitTest(d, T, x, y, 0, 6)) || hitTest(d, T, x, y, 1, 7) || hitTest(d, T, x, y, 2);
   };
@@ -812,12 +1010,14 @@ ${field.simplified ? `<small>simplified for display${field.reason ? `: ${esc(fie
   function showHover(x, y) {
     const [x_m, y_m] = screenToWorld(T, x, y);
     const hit = hitAt(x, y), at = valueAt(x_m, y_m);
-    const entity = hit ? { dim: hit.dim, tag: hit.tag, name: entityName(drawing, hit.dim, hit.tag) } : null;
+    const entity = hit ? { dim: hit.dim, tag: hit.tag, name: entityName(drawing, hit.dim, hit.tag, unit) } : null;
     const changed = hover?.dim !== hit?.dim || hover?.tag !== hit?.tag;
     hover = hit;
     const value = at && Number.isFinite(at.value) ? at.value : null;
     readout.hidden = false;
-    readout.textContent = [`x ${formatLength(x_m)}, y ${formatLength(y_m)}`, value === null ? null : `${formatValue(value, field.max - field.min)} ${field.unit}`, at?.part?.name, entity?.name].filter(Boolean).join("  ·  ");
+    const [hn, vn] = drawing?.axisymmetric ? ["r", "z"] : ["x", "y"];
+    const about = hit && !pick ? callbacks.describe?.(hit.dim, hit.tag) : null;
+    readout.textContent = [`${hn} ${formatLength(x_m, unit)}, ${vn} ${formatLength(y_m, unit)}`, value === null ? null : `${formatValue(value, field.max - field.min)} ${field.unit}`, at?.part?.name, entity?.name, about].filter(Boolean).join("  ·  ");
     if (changed) request(false);
     callbacks.onHover?.({ x_m, y_m, value, unit: field?.unit ?? null, part: at?.part ?? null, entity });
   }
@@ -854,7 +1054,7 @@ ${field.simplified ? `<small>simplified for display${field.reason ? `: ${esc(fie
     if (!d || d.panning) return;
     const [x, y] = local(e);
     if (box) {
-      const tags = boxPick(visibleDrawing(), T, box, pick.dim, { filter: pick.filter });
+      const tags = pick.mesh ? meshBox(pick.mesh, T, box, pick.dim) : boxPick(visibleDrawing(), T, box, pick.dim, { filter: pick.filter });
       box = null;
       change(tags, e.ctrlKey || e.metaKey ? "remove" : "add");
     } else if (!d.moved) {
@@ -910,7 +1110,7 @@ ${field.simplified ? `<small>simplified for display${field.reason ? `: ${esc(fie
     } else if (e.key === "Tab" && !coordinate && !leaving) used = move(e.shiftKey ? -1 : 1); // past either end, focus leaves
     else if (e.key === "+" || e.key === "=") zoom(1.25);
     else if (e.key === "-") zoom(0.8);
-    else if (e.key === "0") fit();
+    else if (e.key === "0" || ((e.key === "f" || e.key === "F") && !e.ctrlKey && !e.metaKey)) fit();
     else if (e.key === "Enter" && pick) { if (coordinate && !pick.multi) place(pick.cursor || [T.cx, T.cy]); else finishPick(); }
     else if (e.key === "Enter") { const c = walkList()[focus]; if (c) choose(c, e); else used = false; }
     else if (e.key === "Escape") { if (pick) cancelPick(); else { focus = -1; leaving = true; say("Press Tab to leave the canvas"); request(false); } }
@@ -920,6 +1120,20 @@ ${field.simplified ? `<small>simplified for display${field.reason ? `: ${esc(fie
   });
   // Space is a pan modifier while held and a toggle when released unused
   const engaged = () => pointerOver || doc.activeElement === svg;
+  // F fits also while the pointer is over the drawing and the focus is elsewhere
+  on(win, "keydown", (e) => {
+    if ((e.key !== "f" && e.key !== "F") || e.ctrlKey || e.metaKey || !pointerOver || doc.activeElement === svg) return;
+    if (/^(INPUT|TEXTAREA|SELECT)$/.test(e.target?.tagName)) return;
+    e.preventDefault();
+    fit();
+  });
+  // Enter and Esc end a pick from anywhere except a text field
+  on(win, "keydown", (e) => {
+    if (!pick || e.defaultPrevented || (e.key !== "Enter" && e.key !== "Escape") || doc.activeElement === svg) return;
+    if (/^(INPUT|TEXTAREA|SELECT|BUTTON|SUMMARY)$/.test(e.target?.tagName)) return;
+    e.preventDefault();
+    if (e.key === "Escape") cancelPick(); else finishPick();
+  });
   on(win, "keydown", (e) => {
     if (e.code !== "Space" || !engaged() || /^(INPUT|TEXTAREA|SELECT|BUTTON)$/.test(e.target?.tagName)) return;
     e.preventDefault();
@@ -936,6 +1150,23 @@ ${field.simplified ? `<small>simplified for display${field.reason ? `: ${esc(fie
   on(win, "blur", () => { spaceHeld = false; stage.classList.remove("panning"); });
   on(q('[data-testid="wb-pick-finish"]'), "click", finishPick);
   on(q('[data-testid="wb-pick-cancel"]'), "click", cancelPick);
+  on(q('[data-testid="wb-pick-remove-last"]'), "click", () => {
+    if (!pick?.points.length) return;
+    pick.points = pick.points.slice(0, -1);
+    say(`${pick.points.length} points`);
+    request(false);
+    pick.onChange?.(pick.points.slice(), { dim: 0, count: pick.points.length });
+  });
+  on(q('[data-testid="wb-pick-clear"]'), "click", () => { if (pick) change(pick.tags.slice(), "remove"); });
+  on(q('[data-testid="wb-snap-on"]'), "change", readSnap);
+  on(q('[data-testid="wb-snap-size"]'), "input", () => { q('[data-testid="wb-snap-on"]').checked = !!q('[data-testid="wb-snap-size"]').value.trim(); readSnap(); });
+  const createSet = () => {
+    const name = q('[data-testid="wb-set-name"]').value.trim();
+    if (!pick?.onName || !name || !pick.tags.length) return;
+    pick.onName(name, pick.tags.slice(), pick.dim);
+  };
+  on(q('[data-testid="wb-set-create"]'), "click", createSet);
+  on(q('[data-testid="wb-set-name"]'), "keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); createSet(); } });
 
   const observer = win.ResizeObserver ? new win.ResizeObserver(() => resize()) : null;
   observer?.observe(stage);
@@ -954,6 +1185,11 @@ ${field.simplified ? `<small>simplified for display${field.reason ? `: ${esc(fie
       request(false);
     },
     setVisibility(v) { visibility = { ...visibility, ...v }; focus = -1; request(); },
+    /** Display length unit of the readout and the pick marks ("m", "mm", "in"). */
+    setUnits(length) { unit = LENGTH_UNITS[length] ? length : null; request(false); },
+    /** {title, legend, groups: [{label, tags}], names: {tag: part name}} or null. */
+    setColoring(next) { coloring = next; request(false); },
+    get picking() { return pick ? { dim: pick.dim, mode: pick.mode, tags: pick.tags.slice() } : null; },
     startPick,
     finishPick,
     cancelPick,
@@ -964,6 +1200,7 @@ ${field.simplified ? `<small>simplified for display${field.reason ? `: ${esc(fie
       if (autoFit) fit();
     },
     getTransform: () => ({ ...T }),
+    picture,
     setTransform(t) { fitted = true; autoFit = false; setView(makeTransform({ ...T, ...t, width: T.width, height: T.height })); },
     resize,
     destroy() {

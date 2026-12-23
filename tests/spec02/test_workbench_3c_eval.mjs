@@ -3,10 +3,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { chartSvg, legendHtml, niceTicks, readoutAt, segments, styleOf, tableHtml, tableRows } from "../../web/workbench/wb_chart.js";
+import { cellText, chartSvg, legendHtml, niceTicks, readoutAt, segments, styleOf, tableHtml, tableRows } from "../../web/workbench/wb_chart.js";
 import {
-  createEvaluate, histogram, nearestStep, parsePoints, parseSteps, runUsable, runWording, sequencer, stepLabel, worstElements,
+  defaultState, inLengthUnit,
+  createEvaluate, histogram, mp4Size, viewRequest, nearestNode, nearestStep, parsePoints, parseSteps, runLabels, runUsable, runWording, sequencer, stepLabel, worstElements,
 } from "../../web/workbench/wb_eval.js";
+import { withResults } from "../../web/workbench/wb_tree.js";
 
 test("ticks are round and cover the data, also when it is flat", () => {
   assert.deepEqual(niceTicks(0, 10, 5), [0, 2, 4, 6, 8, 10]);
@@ -176,4 +178,50 @@ test("an export sends SI limits and shows the trace; state restores", async () =
   await q.ev.restoreState(saved);
   assert.equal(q.ev.saveState().contour.min, "25");
   assert.equal(q.of("result/field").at(-1).run_id, "r1");
+});
+
+test("runs are named by revision and time, and told apart only as far as needed", () => {
+  const at = (s) => new Date(2026, 0, 2, 14, 32, s).getTime() / 1000;
+  const names = (runs) => [...runLabels(runs).values()];
+  assert.deepEqual(names([{ run_id: "a", revision: 1, finished: at(0) }]), ["r1 · 14:32"]);
+  assert.deepEqual(names([{ run_id: "a", revision: 1, finished: at(1) }, { run_id: "b", revision: 1, finished: at(9) }]), ["r1 · 14:32:01", "r1 · 14:32:09"]);
+  assert.deepEqual(names([{ run_id: "a", revision: 2 }, { run_id: "b", revision: 2 }]), ["r2 (1)", "r2 (2)"]);
+  const dated = names([{ run_id: "a", revision: 1, finished: at(0) }, { run_id: "b", revision: 1, finished: at(0) + 86400 }]);
+  assert.ok(dated[0] !== dated[1] && dated.every((t) => /\d{4}-\d\d-\d\d|\d\d-\d\d/.test(t)), dated.join(" | "));
+});
+
+test("a canvas pick selects the nearest node", () => {
+  assert.equal(nearestNode([[0, 0], [1, 0], [0, 1]], 0.8, 0.1), 1);
+  assert.equal(nearestNode([], 0, 0), -1);
+});
+
+test("copied cells are tab separated and cannot start a spreadsheet formula", () => {
+  assert.equal(cellText([["=1+1", "@x", "+A1", "-13.3", "+.5"], ["a\tb", "c\nd"]]), "'=1+1\t'@x\t'+A1\t-13.3\t+.5\na b\tc d");
+});
+
+test("named plots are one group of the tree and share their requests with the panel", () => {
+  const model = { tree: { groups: [{ key: "geometry" }] } };
+  assert.equal(withResults(model, []), model);
+  const group = withResults(model, [{ name: "a", kind: "contour" }]).tree.groups.at(-1);
+  assert.deepEqual(group.children[0].actions.map((a) => a.action), ["show", "rename", "duplicate", "delete"]);
+  assert.equal(model.tree.groups.length, 1);
+  const views = [{ name: "a", kind: "contour", settings: { step: 1 } }, { name: "a copy", kind: "paths" }];
+  assert.equal(viewRequest(views, "duplicate", "a").view.name, "a copy 2");
+  assert.equal(viewRequest(views, "rename", "a", " b ").view.new_name, "b");
+  assert.equal(viewRequest(views, "rename", "a", "a"), null);
+  assert.equal(viewRequest(views, "delete", "gone"), null);
+});
+
+test("the MP4 frame size is stated as it will be written", () => {
+  assert.match(mp4Size({ width: "", height: "", animDpi: 100 }), /7\.5 × 5\.5 in \(750 × 550 pixels\) whatever/);
+  assert.match(mp4Size({ width: "6", height: "4", animDpi: 100 }), /600 × 400 pixels\) as set/);
+});
+
+test("typed positions keep their place when the display length unit changes", () => {
+  const s = defaultState({ length: "mm" });
+  Object.assign(s.probe, { x: "25.4", y: "" });
+  s.path.points = "0, 12.7\n50.8 0";
+  const inch = inLengthUnit(s, "in");
+  assert.deepEqual([inch.lenUnit, inch.probe.x, inch.probe.y, inch.path.points], ["in", "1", "", "0, 0.5\n2 0"]);
+  assert.equal(inLengthUnit(inch, "mm").path.points, s.path.points);
 });

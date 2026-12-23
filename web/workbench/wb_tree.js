@@ -9,7 +9,7 @@
 export const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 export const tid = (s) => String(s).replace(/[^A-Za-z0-9_.:-]+/g, "-");
 
-const ICONS = { geometry: "box", selections: "target", parts: "layers", materials: "therm", loads: "heat", contacts: "ins", flow: "down", streams: "down", nodes: "target", branches: "right", mesh: "mesh", meshrules: "mesh", analysis: "evaluate", solution: "hist" };
+const ICONS = { geometry: "box", selections: "target", parts: "layers", materials: "therm", loads: "heat", contacts: "ins", flow: "down", streams: "down", nodes: "target", branches: "right", mesh: "mesh", meshrules: "mesh", analysis: "evaluate", solution: "hist", results: "hist" };
 const STATES = { ok: ["", ""], warning: ["⚠", "Warning"], error: ["✖", "Error"], unresolved: ["?", "Incomplete"], suppressed: ["⏸", "Suppressed"] };
 const ADDABLE = { geometry: "geometry feature", selections: "selection", parts: "part", materials: "material", loads: "load", contacts: "contact", streams: "stream", nodes: "node", branches: "branch", meshrules: "mesh rule" };
 
@@ -77,7 +77,7 @@ export function menuActions(node) {
   }));
 }
 
-export function treeHtml(model, { expanded = new Map(), selected = null, focused = null, menu = null, rename = null, readOnly = null } = {}) {
+export function treeHtml(model, { expanded = new Map(), selected = null, focused = null, menu = null, rename = null, readOnly = null, steps = null, related = null, summaries = true } = {}) {
   const counts = issueCounts(model);
   const total = (n) => (n.address ? counts[n.address] || 0 : 0) + (n.children || []).reduce((s, c) => s + total(c), 0);
   const rows = visibleRows(model, expanded);
@@ -93,8 +93,10 @@ export function treeHtml(model, { expanded = new Map(), selected = null, focused
       ? `<input class="wbp-rename" data-testid="wbp-rename-input" aria-label="New name of ${esc(node.label)}" value="${esc(rename.text ?? node.label)}">`
       : `<span class="wbp-tlabel">${icon ? `<svg class="wbp-ico" viewBox="0 0 24 24" aria-hidden="true"><use href="#tfea-${icon}"/></svg>` : ""}<span class="wbp-name" title="${esc(node.label)}">${esc(node.label)}</span></span>`;
     const why = add && (readOnly || (add.enabled ? "" : add.reason));
-    let html = `<li role="treeitem" class="wbp-ti${id === selected ? " wbp-sel" : ""}" data-id="${esc(id)}" data-testid="wbp-node-${esc(tid(node.address || node.key))}" aria-level="${level}" aria-selected="${id === selected}"${open === null ? "" : ` aria-expanded="${open}"`} tabindex="${id === tabId ? 0 : -1}">
+    const step = !node.address ? steps?.[node.key] : null;
+    let html = `<li role="treeitem" class="wbp-ti${id === selected ? " wbp-sel" : ""}${node.address && related?.has(node.address) ? " wbp-related" : ""}" data-id="${esc(id)}" data-testid="wbp-node-${esc(tid(node.address || node.key))}" aria-level="${level}" aria-selected="${id === selected}"${open === null ? "" : ` aria-expanded="${open}"`} tabindex="${id === tabId ? 0 : -1}">
 <div class="wbp-row" data-id="${esc(id)}">${kids.length ? `<button type="button" class="wbp-twist" tabindex="-1" data-twist="${esc(node.key)}" data-testid="wbp-twist-${esc(tid(node.key))}" aria-label="${open ? "Collapse" : "Expand"} ${esc(node.label)}">${open ? "▾" : "▸"}</button>` : '<span class="wbp-twist"></span>'}
+${step ? `<span class="wbp-dot wbp-dot-${step.state}" data-testid="wbp-dot-${esc(tid(node.key))}" data-state="${step.state}" title="${esc(step.text)}"><span class="wbp-sr">${esc(step.text)}</span></span>` : ""}
 <span class="wbp-tbody${node.address ? "" : " wbp-group"}">${label}<small class="wbp-summary" title="${esc(node.summary)}">${esc(node.summary)}</small></span>
 ${word ? `<span class="wbp-state wbp-state-${esc(node.state)}" title="${esc(word)}"><span aria-hidden="true">${glyph}</span><span class="wbp-sr">${esc(word)}</span></span>` : ""}
 ${badge ? `<span class="wbp-badge" aria-label="${badge} issue${badge === 1 ? "" : "s"}">${badge}</span>` : ""}
@@ -103,19 +105,30 @@ ${actions.length ? `<button type="button" class="wbp-mini" data-menu="${esc(id)}
 </div>`;
     if (menu === id) {
       html += `<div class="wbp-menu" role="group" aria-label="Actions for ${esc(node.label)}">${actions.map((a) => {
-        const reason = readOnly || (a.enabled ? "" : a.reason);
+        const reason = (a.action === "show" ? "" : readOnly) || (a.enabled ? "" : a.reason);
         return `<button type="button" data-act="${a.action}" data-on="${esc(id)}" data-testid="wbp-act-${a.action}"${reason ? " disabled" : ""}>${a.label}</button>${reason ? `<small class="wbp-reason">${esc(reason)}</small>` : ""}`;
       }).join("")}</div>`;
     }
     if (open) html += `<ul role="group">${kids.map((c) => item(c, level + 1)).join("")}</ul>`;
     return `${html}</li>`;
   };
-  return `<ul role="tree" class="wbp-tree" aria-label="Model tree">${(model?.tree?.groups || []).map((g) => item(g, 1)).join("")}</ul>`;
+  return `<ul role="tree" class="wbp-tree${summaries ? "" : " wbp-nosummary"}" aria-label="Model tree">${(model?.tree?.groups || []).map((g) => item(g, 1)).join("")}</ul>`;
+}
+
+/** The named plots as one more group of the tree; "Show" also answers a click on the row. */
+export function withResults(model, plots) {
+  if (!plots?.length || !model?.tree) return model;
+  const actions = ["show", "rename", "duplicate", "delete"].map((action) => ({ action, enabled: true }));
+  const children = plots.map((p) => ({ key: `plot:${p.name}`, address: `plot:${p.name}`, label: p.name, summary: p.kind, actions, children: [] }));
+  const group = { key: "results", label: "Results", summary: `${plots.length} named plot${plots.length === 1 ? "" : "s"}`, actions: [], children };
+  return { ...model, tree: { ...model.tree, groups: [...model.tree.groups, group] } };
 }
 
 export function createTree(host, ctx) {
   const expanded = new Map();
-  let model = null, selected = null, focused = null, menu = null, rename = null, error = "";
+  let base = null, model = null, selected = null, focused = null, menu = null, rename = null, error = "";
+  const view = { steps: null, related: new Set(), summaries: true, results: [] };
+  const plotName = (address) => (address?.startsWith("plot:") ? address.slice(5) : null);
 
   const rows = () => visibleRows(model, expanded);
   const rowOf = (id) => rows().find((r) => r.id === id);
@@ -124,7 +137,7 @@ export function createTree(host, ctx) {
   function draw(wantFocus) {
     if (!model) return;
     const doc = host.ownerDocument, had = wantFocus || host.contains(doc.activeElement);
-    host.innerHTML = treeHtml(model, { expanded, selected, focused, menu, rename, readOnly: ctx.readOnly?.() })
+    host.innerHTML = treeHtml(model, { expanded, selected, focused, menu, rename, readOnly: ctx.readOnly?.(), ...view })
       + (error ? `<p class="wbp-error" role="alert" data-testid="wbp-tree-error">${esc(error)}</p>` : "");
     if (rename) host.querySelector(".wbp-rename")?.focus();
     else if (had) itemEl(focused || selected)?.focus();
@@ -139,9 +152,10 @@ export function createTree(host, ctx) {
 
   async function act(id, action) {
     const node = rowOf(id)?.node;
-    if (!node || ctx.readOnly?.()) return;
+    if (!node || (ctx.readOnly?.() && action !== "show")) return;
     menu = null;
     if (action === "rename") { rename = { address: node.address }; draw(); return; }
+    if (plotName(node.address) !== null) { draw(true); await ctx.resultAction?.(plotName(node.address), action); return; }
     const res = await run(actionOp(node.address, action, { state: node.state }), `${action} ${node.label}`);
     if (res.ok && action === "copy") ctx.select(res.data?.results?.[0]?.address || node.address);
     draw(true);
@@ -152,6 +166,12 @@ export function createTree(host, ctx) {
     const { address, text } = rename, node = rows().find((r) => r.node.address === address)?.node;
     if (text === undefined || text === node?.label) { rename = null; draw(true); return; }
     rename.busy = true;
+    if (plotName(address) !== null) {
+      rename = null;
+      draw(true);
+      await ctx.resultAction?.(plotName(address), "rename", text);
+      return;
+    }
     const res = await run(actionOp(address, "rename", { name: text }), `Rename ${node?.label}`);
     if (!res.ok) { if (rename) rename.busy = false; draw(); return; } // the typed name stays
     rename = null;
@@ -172,6 +192,7 @@ export function createTree(host, ctx) {
     } else if (t.dataset.add) ctx.select(`add:${t.dataset.add}`);
     else if (t.dataset.menu) { menu = menu === t.dataset.menu ? null : t.dataset.menu; focused = t.dataset.menu; draw(true); }
     else if (t.dataset.act) act(t.dataset.on, t.dataset.act);
+    else if (t.dataset.id && plotName(t.dataset.id) !== null) { focused = t.dataset.id; menu = null; draw(true); ctx.resultAction?.(plotName(t.dataset.id), "show"); }
     else if (t.dataset.id) { focused = selected = t.dataset.id; menu = null; ctx.select(t.dataset.id); draw(true); }
   });
   host.addEventListener("input", (e) => { if (rename && e.target.classList.contains("wbp-rename")) rename.text = e.target.value; });
@@ -194,9 +215,10 @@ export function createTree(host, ctx) {
       else if (move.collapse) { expanded.set(move.collapse, false); focused = id; }
       else focused = move.focus;
       draw(true);
-    } else if (e.key === "Enter" || e.key === " ") { e.preventDefault(); selected = focused = id; ctx.select(id); draw(true); }
+    } else if ((e.key === "Enter" || e.key === " ") && plotName(id) !== null) { e.preventDefault(); act(id, "show"); }
+    else if (e.key === "Enter" || e.key === " ") { e.preventDefault(); selected = focused = id; ctx.select(id); draw(true); }
     else if (e.key === "F2" && can("rename")) { e.preventDefault(); act(id, "rename"); }
-    else if (e.key === "Delete" && can("remove")) { e.preventDefault(); act(id, "remove"); }
+    else if (e.key === "Delete" && (can("remove") || can("delete"))) { e.preventDefault(); act(id, can("delete") ? "delete" : "remove"); }
     else if (e.key === "ContextMenu" || (e.key === "F10" && e.shiftKey)) { e.preventDefault(); menu = id; focused = id; draw(true); host.querySelector(".wbp-menu button:not([disabled])")?.focus(); }
     else if (e.key === "Escape" && menu) { e.preventDefault(); focused = menu; menu = null; draw(true); }
   });
@@ -211,9 +233,25 @@ export function createTree(host, ctx) {
   }
 
   return {
+    /** Close an open action menu of a node. */
+    closeMenu() { if (menu) { menu = null; draw(); } },
+    /** Status dots per group, related (bold) rows and the summary column. */
+    decorate(next) {
+      const state = () => JSON.stringify([view.steps, [...view.related], view.summaries, view.results]);
+      const before = state();
+      Object.assign(view, next);
+      model = withResults(base, view.results);
+      if (before !== state() && !rename) draw();
+    },
+    /** Bold rows without redrawing (used while the pointer moves over the drawing). */
+    mark(addresses) {
+      view.related = new Set(addresses);
+      for (const li of host.querySelectorAll('[role="treeitem"]')) li.classList.toggle("wbp-related", view.related.has(li.dataset.id));
+    },
     render(next, selectedAddress = selected) {
       const changed = selectedAddress !== selected;
-      model = next;
+      base = next;
+      model = withResults(base, view.results);
       selected = selectedAddress;
       if (changed && selected) { reveal(selected); focused = selected; }
       draw();

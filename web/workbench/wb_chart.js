@@ -137,10 +137,73 @@ export function readoutAt(spec, x) {
   return { x: best, text: `${spec.x_label || "x"} = ${fmt(best)}${unit} · ${parts.join(" · ")}` };
 }
 
+/* ------------------------------------------------------------------ copy cells and pictures */
+
+/** Rows of cell texts as tab-separated text; a formula-like text is not left runnable. */
+export function cellText(rows) {
+  const safe = (t) => {
+    const v = String(t).replace(/[\t\r\n]+/g, " ");
+    return /^[=@]/.test(v) || (/^[+-]/.test(v) && !/^[+-]?[\d.]/.test(v)) ? `'${v}` : v;
+  };
+  return rows.map((r) => r.map(safe).join("\t")).join("\n");
+}
+
+/** Mark one body cell, or with ``extend`` the block from the first marked cell to this one. */
+export function selectCell(cell, extend = false) {
+  const table = cell.closest("table"), rows = [...table.tBodies[0].rows];
+  const at = (c) => [rows.indexOf(c.parentElement), c.cellIndex];
+  const from = extend && table.anchor?.isConnected ? table.anchor : cell;
+  table.anchor = from;
+  const [a, b] = [at(from), at(cell)];
+  rows.forEach((r, i) => [...r.cells].forEach((c, j) => c.classList.toggle("wbe-sel",
+    i >= Math.min(a[0], b[0]) && i <= Math.max(a[0], b[0]) && j >= Math.min(a[1], b[1]) && j <= Math.max(a[1], b[1]))));
+}
+
+/** Copy the marked block, or the whole table with its headings; returns the number of cells. */
+export async function copyCells(table) {
+  if (!table) return 0;
+  const all = [...table.rows].map((r) => [...r.cells]);
+  const marked = all.map((r) => r.filter((c) => c.classList.contains("wbe-sel"))).filter((r) => r.length);
+  const rows = (marked.length ? marked : all).map((r) => r.map((c) => c.textContent));
+  const text = cellText(rows), doc = table.ownerDocument;
+  try {
+    await doc.defaultView.navigator.clipboard.writeText(text);
+  } catch {
+    const box = doc.createElement("textarea");
+    box.value = text;
+    doc.body.append(box);
+    box.select();
+    const done = doc.execCommand("copy");
+    box.remove();
+    if (!done) return 0;
+  }
+  return rows.reduce((n, r) => n + r.length, 0);
+}
+
+/** PNG bytes of an SVG ``width`` x ``height`` [px] scaled by ``scale``, with optional layers. */
+export async function svgPng(svg, width, height, scale, layers = {}) {
+  if (width * height * scale * scale > 40e6) throw new Error("the image would be too large; reduce the dpi");
+  const image = new Image();
+  image.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+  await image.decode();
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.round(width * scale);
+  canvas.height = Math.round(height * scale);
+  const g = canvas.getContext("2d");
+  g.scale(scale, scale);
+  g.fillStyle = "white";
+  g.fillRect(0, 0, width, height);
+  if (layers.under) g.drawImage(layers.under, 0, 0, layers.width, layers.height);
+  g.drawImage(image, 0, 0, layers.width ?? width, layers.height ?? height);
+  layers.over?.(g);
+  const blob = await new Promise((done) => canvas.toBlob(done, "image/png"));
+  return new Uint8Array(await blob.arrayBuffer());
+}
+
 /** Draw into ``host``; returns {redraw, destroy, toggleTable}. */
 export function drawChart(host, spec) {
   const id = spec.id || "chart";
-  host.innerHTML = `<div class="wbe-chart"><div class="wbe-chart-tools"><button type="button" data-testid="wbe-chart-table-${esc(id)}" aria-pressed="false">Table view</button></div>
+  host.innerHTML = `<div class="wbe-chart"><div class="wbe-chart-tools"><button type="button" data-testid="wbe-chart-table-${esc(id)}" aria-pressed="false">Table view</button> <button type="button" data-testid="wbe-chart-copy-${esc(id)}" data-chart-copy hidden>Copy cells</button></div>
 <div class="wbe-plot" tabindex="0" data-testid="wbe-chart-plot-${esc(id)}" aria-label="Chart. Left and right arrows read values."></div>
 <div class="wbe-readout" role="status" data-testid="wbe-chart-readout-${esc(id)}"></div>${legendHtml(spec)}<div class="wbe-tablewrap" hidden></div></div>`;
   const q = (s) => host.querySelector(s);
@@ -180,9 +243,19 @@ export function drawChart(host, spec) {
     table.hidden = !shown;
     plot.hidden = shown;
     table.innerHTML = shown ? tableHtml(spec) : "";
+    if (copy) copy.hidden = !shown;
     if (!shown) redraw();
   };
   button.addEventListener("click", toggleTable);
+  const copy = q("[data-chart-copy]");
+  copy?.addEventListener("click", async () => {
+    const n = await copyCells(table.querySelector("table"));
+    copy.textContent = n ? `Copied ${n} cells` : "Copy failed";
+  });
+  table.addEventListener?.("click", (e) => {
+    const cell = e.target.closest?.("td");
+    if (cell) selectCell(cell, e.shiftKey);
+  });
   const Observer = host.ownerDocument?.defaultView?.ResizeObserver;
   const observer = Observer ? new Observer(() => { if (!shown && Math.abs((plot.clientWidth || width) - width) > 4) redraw(); }) : null;
   observer?.observe(host);

@@ -9,6 +9,7 @@ import {
   STAGES, activeJob, sharedSelection, eligibleRuns, fieldText, jobText, kelvin, listSolutionText, plateSummary, runStatusLabel, seconds, shortRun,
   shownRuns, studyAccess, unconfirmedCurrent,
 } from "./study_model.js";
+import { chartSvg } from "./wb_chart.js";
 
 export const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 export const icon = (id) => `<svg class="sx-ico" viewBox="0 0 24 24" aria-hidden="true"><use href="#tfea-${id}"/></svg>`;
@@ -50,7 +51,8 @@ export function studiesHtml({ studies, sources, folder, currentKey, unsaved }) {
     ${currentKey !== undefined ? `<section class="sx-dialog-sec"><h3>Files and examples</h3><div class="row">${btn("files-new", "New from an example or file", { id: "sx-files-new" })}${currentKey ? `${btn("files-cad", "Import CAD into this study", { id: "sx-files-cad" })}${btn("files-export", "Export", { id: "sx-files-export" })}${btn("files-copy", "Save a copy", { id: "sx-files-copy" })}` : ""}</div></section>` : ""}
     <section class="sx-dialog-sec"><h3>Recent studies</h3>
       ${rows ? `<table class="sx-table sx-studies" data-testid="sx-study-list"><thead><tr><th>Study</th><th>Saved</th><th>Solution</th><th>Date</th><th>Access</th><th>Action</th></tr></thead><tbody>${rows}</tbody></table>` : '<p class="sub">No local studies yet.</p>'}
-      <small class="sub">Stored in the folder “${esc(folder)}” chosen at launch.</small></section>
+      <small class="sub">Stored in the folder “${esc(folder)}” chosen at launch.</small>
+      ${studies.some((s) => s.last_opened) ? `<div class="row">${btn("clear-recent", "Clear last opened", { id: "sx-clear-recent" })}<small class="sub">Forgets when you opened each study, in this browser. No study is removed.</small></div>` : ""}</section>
     <section class="sx-dialog-sec" data-testid="sx-readonly"><h3>Examples and read-only inspection</h3>
       ${src ? `<ul class="sx-plain">${src}</ul>` : ""}
       <small class="sub">To inspect another file, launch with ${mono("scripts\\workbench.ps1 -Model FILE.tfea")} or ${mono("-Study FOLDER.tfstudy")}. It opens read-only and never becomes an editable study.</small></section>`;
@@ -108,7 +110,8 @@ export function reviewHtml({ view, updating, blockers, issues, lastApply }) {
 export function runsTable(view) {
   const rows = shownRuns(view).map((x) => {
     const l = runStatusLabel(x);
-    return `<tr data-testid="sx-run-${esc(x.run_id)}"><td>${x.revision != null ? `r${esc(x.revision)}` : "—"}</td><td>${mono(x.run_id)}</td><td><span class="sx-tag ${l.tone}">${esc(l.text)}</span>${l.problems.length ? `<small class="sx-issue">${esc(l.problems.join("; "))}</small>` : ""}</td></tr>`;
+    const stored = x.state === "cancelled" ? ` ${btn("stored-steps", "Stored steps", { cls: "link", id: `sx-stored-${x.run_id}`, attrs: `data-run="${esc(x.run_id)}"` })}` : "";
+    return `<tr data-testid="sx-run-${esc(x.run_id)}"><td>${x.revision != null ? `r${esc(x.revision)}` : "—"}</td><td>${mono(x.run_id)}${stored}</td><td><span class="sx-tag ${l.tone}">${esc(l.text)}</span>${l.problems.length ? `<small class="sx-issue">${esc(l.problems.join("; "))}</small>` : ""}</td></tr>`;
   }).join("");
   return rows ? `<table class="sx-table" data-testid="sx-runs"><thead><tr><th>Revision</th><th>Job</th><th>Status</th></tr></thead><tbody>${rows}</tbody></table>` : '<p class="sub">No recorded jobs.</p>';
 }
@@ -154,6 +157,45 @@ function progressHtml(p) {
   return `<div class="sx-kv"><span>Simulated time</span><b data-testid="sx-progress">${percent}% of the end time</b></div><progress class="sx-progress" max="1" value="${p.toFixed(3)}" aria-label="Simulated time computed"></progress>`;
 }
 
+const sig = (v, digits = 4) => (typeof v === "number" && Number.isFinite(v) ? String(+v.toPrecision(digits)) : "—");
+
+/** What the worker last reported, and the residual of every step on a logarithmic axis. */
+export function solverHtml(s, ended = false) {
+  if (!s) return "";
+  const trace = s.trace || [];
+  const residual = trace.map((r) => (typeof r[4] === "number" && r[4] > 0 ? Math.log10(r[4]) : null));
+  const chart = residual.some((v) => v !== null)
+    ? `<div class="sx-caps">Residual [W] by step, logarithmic (power of ten)</div><div class="sx-residual" data-testid="sx-residual">${chartSvg({ x_label: "step", y_label: "log10 W", series: [{ label: "residual", x: trace.map((r) => r[0]), y: residual }] }, 320, 150).svg}</div>` : "";
+  // the report is sampled while the worker runs, so a stopped run may have gone a little further
+  const caption = ended ? '<div class="sx-caps">Last progress report before the run stopped</div>' : "";
+  return `<div data-testid="sx-solver">${caption}${kv("Step", esc(s.step ?? "—"))}${kv("Time", `${sig(s.time_s, 6)} s`)}${kv("Time step", `${sig(s.dt_s)} s`)}${kv("Iterations of this step", `${esc(s.iterations ?? "—")}${s.converged === false ? " (not converged)" : ""}`)}${kv("Residual", `${sig(s.residual_W)} W`)}${chart}</div>`;
+}
+
+/**
+ * The stored steps of a cancelled run: ``stored`` {run_id, busy, error, note, steps, step,
+ * field, flows}. The server's note that this is no finished solution is always shown.
+ */
+export function storedHtml(stored) {
+  if (!stored) return "";
+  const { note, steps = [], step, field, flows, busy, error } = stored;
+  const options = steps.map((s) => `<option value="${esc(s.index)}"${s.index === step ? " selected" : ""}>step ${esc(s.index)} · t = ${sig(s.time_s, 6)} s</option>`).join("");
+  const rows = steps.map((s) => `<tr${s.index === step ? ' class="sel"' : ""}><td>${esc(s.index)}</td><td>${sig(s.time_s, 6)}</td><td>${sig(s.dt_s)}</td><td>${esc(s.iterations)}</td></tr>`).join("");
+  return `<div class="sx-card" data-testid="sx-stored"><h3>Stored steps of the cancelled run</h3>
+    ${note ? `<p class="sx-note" data-testid="sx-stored-note">${esc(note)}</p>` : ""}
+    ${error ? `<p class="sx-note" role="alert" data-testid="sx-stored-error">${esc(error)}</p>` : ""}
+    ${busy ? '<p role="status">Reading the stored steps…</p>' : ""}
+    ${options ? `<label class="sx-continue">Step <select data-sx-stored-step data-testid="sx-stored-step">${options}</select></label>` : ""}
+    ${field ? `<div data-testid="sx-stored-field">${kv("Stored steps", esc(steps.length))}${kv("Shown time", `${sig(field.time_s, 6)} s`)}${kv("Lowest temperature", `${sig(field.min, 7)} ${esc(field.unit)}`)}${kv("Highest temperature", `${sig(field.max, 7)} ${esc(field.unit)}`)}</div>` : ""}
+    ${flows?.flows?.length ? `<div class="sx-caps">Heat entering at this step</div><table class="sx-table" data-testid="sx-stored-heat"><tbody>${flows.flows.map((f) => `<tr><td>${esc(f.name)}</td><td>${sig(f.value, 6)} ${esc(f.unit || flows.unit)}</td></tr>`).join("")}</tbody></table>` : ""}
+    ${rows ? `<details><summary>All stored times</summary><div class="sx-times"><table class="sx-table" data-testid="sx-stored-times"><thead><tr><th>Step</th><th>Time [s]</th><th>Step size [s]</th><th>Iterations</th></tr></thead><tbody>${rows}</tbody></table></div></details>` : ""}</div>`;
+}
+
+/** The model changes since the shown runs were solved (nothing for a current one). */
+export function outdatedHtml(list) {
+  return (list || []).filter((c) => c && !c.current && c.changes?.length).map((c) => `<div class="sx-card" data-testid="sx-outdated"><h3>The model has changed since this run${c.revision != null ? ` of r${esc(c.revision)}` : ""} was solved</h3>
+    <ul class="sx-plain">${c.changes.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>${c.more ? `<p class="sub">And ${esc(c.more)} more.</p>` : ""}<p class="sub">The numbers below belong to the earlier model.</p></div>`).join("");
+}
+
 /** One recorded job in words; ``link`` says whether this page still hears from the server. */
 export function jobCard(job, link) {
   const t = jobText(job);
@@ -161,13 +203,15 @@ export function jobCard(job, link) {
     ${kv("Job", mono(job.run_id))}${kv(job.final ? "Time used" : "Time so far", `${seconds(job.elapsed_s)}${job.wall_time_s ? ` of ${seconds(job.wall_time_s)} allowed` : ""}`)}${job.channel ? kv("Authorized by you", job.channel === "workbench" ? "in this Workbench" : "on the command line") : ""}
     ${job.final ? "" : [job.stage && kv("Stage", esc(job.stage)), progressHtml(job.progress)].filter(Boolean).join("")}
     ${job.final && job.steps != null && job.time_s ? kv("Stored steps", `${esc(job.steps)}, up to ${num(job.time_s)} s`) : ""}
+    ${solverHtml(job.solver, job.final && job.phase !== "verified")}
     ${job.reason ? `<p data-testid="sx-job-reason">${esc(job.reason)}</p>` : ""}
+    ${job.phase === "cancelled" ? `<div class="row">${btn("stored-steps", "View stored steps", { id: "sx-stored-steps", attrs: `data-run="${esc(job.run_id)}"` })}</div>` : ""}
     ${job.final ? "" : `<p class="sub">You can look at meshes and earlier results meanwhile. Editing waits for the job. Closing or reloading this page does not stop it.</p>`}
     ${link === "lost" ? '<p class="sx-note" role="alert" data-testid="sx-job-lost">The server is not answering. The job is not affected by this page; its state will update when the connection returns.</p>' : ""}</div>`;
 }
 
 /** Solve: the exact job to authorize, its progress, and the command line as an alternative. */
-export function solveHtml({ view, handoff, unsaved, copied, refreshed, run = {} }) {
+export function solveHtml({ view, handoff, unsaved, copied, refreshed, run = {}, stored = null }) {
   const x = view ? view.external_solve : handoff?.external_solve;
   if (!x) return '<div class="sx-card"><h3>No study open</h3><p>Open a study to see its saved revision and jobs.</p></div>';
   if (unconfirmedCurrent(view)) return `<div class="sx-card" data-testid="sx-solve-card"><h3>Solution status not confirmed</h3>
@@ -192,7 +236,9 @@ export function solveHtml({ view, handoff, unsaved, copied, refreshed, run = {} 
       ${plan.prepared_by?.kind === "assistant" ? '<p class="sub" data-testid="sx-plan-by">Prepared at the assistant’s request. Only you can start it.</p>' : ""}`}${before}
       ${plan && !unsaved ? `<details><summary>Identity</summary>${kv("Saved model", mono(plan.model_hash))}${kv("Physical basis", mono(plan.basis_physical))}${kv("Plan", mono(plan.plan_id))}${kv("Operation", mono(plan.operation_id))}</details>` : ""}</div>`;
   }
-  return `${main}<div class="sx-card"><div class="sx-caps">Known jobs</div>${runsTable(view)}</div>
+  // an attempt that ended without a solution keeps its record on screen, above the next run
+  if (job?.final && job.phase !== "verified" && !live) main = `${jobCard(job, run.link)}${main}`;
+  return `${storedHtml(stored)}${main}<div class="sx-card"><div class="sx-caps">Known jobs</div>${runsTable(view)}</div>
     ${x.command && !live ? `<details class="sx-cli" data-testid="sx-cli"><summary>Run it from the command line instead</summary>${command}<div class="row">${btn("close-solve", "Close study for the command line", { id: "sx-close-solve", attrs: unsaved ? "disabled" : "" })}</div></details>` : ""}`;
 }
 
@@ -244,7 +290,7 @@ export function grantHtml({ view, want, picks, chat, clean, busy }) {
   if (g && chat.conv && !chat.expired) return `<div class="sx-card" data-testid="sx-scope"><b>Allowed for saved r${esc(chat.revision)}</b>
     <p>The assistant may ${esc(names.join("; "))}, or propose changes. It cannot start or cancel a job, save, approve or repair.</p>
     ${g.results?.length ? sharedHtml({ ...sharedSelection(g.results, picks, view.runs), order: g.results }, picks, view.runs) : ""}
-    <div class="row">${btn("change-grants", "Change permission", { id: "sx-change-grants", attrs: busy ? "disabled" : "" })}${btn("revoke", "Revoke", { id: "sx-revoke", attrs: busy ? "disabled" : "" })}</div></div>`;
+    <div class="row">${btn("change-grants", "Change permission", { id: "sx-change-grants", attrs: busy ? "disabled" : "" })}${btn("revoke", "Revoke", { id: "sx-revoke" })}</div></div>`;
   if (!saved || (chat?.expired && chat.conv)) return "";
   const box = (k, label, on, off, why = "") => `<label class="sx-check"><input type="checkbox" data-sx-grant="${esc(k)}" data-testid="sx-grant-${esc(k)}" ${on ? "checked" : ""} ${off ? "disabled" : ""}> <span>${label}${off && why ? ` <small class="sub">${esc(why)}</small>` : ""}</span></label>`;
   const any = want.model || want.mesh || want.prepare || want.runs.length;

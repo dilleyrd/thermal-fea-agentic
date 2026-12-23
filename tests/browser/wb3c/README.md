@@ -17,13 +17,21 @@ Use a new output folder for each run: `lib.mjs` empties it first. Run each drive
 
 | File | Rows |
 |---|---|
-| `drive.mjs` | owner journey by direct controls |
-| `ledger_geometry.mjs` | C02 to C06, C09 to C13 |
-| `ledger_physics.mjs` | C01, C07, C14 to C18, C24 to C29 |
-| `ledger_mesh_run.mjs` | C19 to C23, C30 to C32 |
-| `ledger_results.mjs` | C33 to C41, N02 to N08 |
-| `ledger_files.mjs` | C08, C12, catalog examples, portable copies, N01 |
-| `ledger_assistant.mjs` | UX-02, N09, N10, authority and faults |
+| `walkthrough.mjs` | owner walkthrough W1 to W5, UX-02, UX-04 |
+| `drive.mjs` | short owner journey by direct controls |
+| `ledger_plate.mjs` | plate template: two jobs, comparison, access to runs (3B regression) |
+| `ledger_assistant.mjs` | UX-01, UX-02, N09, N10, authority and faults |
+| `ledger_geometry.mjs`, `_2`, `_3`, `_4` | C02 to C06, C09 to C13, UX-03 |
+| `ledger_physics.mjs`, `ledger_library.mjs`, `ledger_solve.mjs` | C01, C07, C14 to C18, C24 to C27, with solved numbers |
+| `ledger_flow.mjs` | C25, C28, C29 |
+| `ledger_mesh.mjs`, `ledger_run.mjs` | C19 to C23, C30 to C32, UX-04 |
+| `ledger_results.mjs`, `ledger_plots.mjs`, `ledger_exports.mjs` | C33 to C41, N02 to N08 |
+| `ledger_exports_noffmpeg.mjs` | C40, C41 on a computer without FFmpeg |
+| `ledger_files.mjs`, `ledger_examples.mjs` | C08, C12, catalog examples, portable copies, N01 |
+
+`help_*.mjs` and `lib.mjs` are shared helpers. `coverage.py` reads the logs of all drivers and writes
+the tests, evidence and verdicts of `docs/3c/coverage.csv`. A row passes only when checks that name
+its ID pass at both sizes and none fails.
 
 ## Rules for a driver
 
@@ -38,21 +46,3 @@ Use a new output folder for each run: `lib.mjs` empties it first. Run each drive
 - Keep a driver under about two minutes at one size. Split it when it grows.
 - Save a screenshot at each state an engineer would judge, named with the ledger ID.
 - Nothing may leave the computer, and the page may not log errors. `finish()` checks both.
-
-## Parallel work: who edits what
-
-| Domain | Driver | Web files it may change |
-|---|---|---|
-| geometry | `ledger_geometry.mjs` | `wb_canvas.js`, `wb_page.js`, `wb_layout.js`, `wb_tree.js`, `wb.css` |
-| physics | `ledger_physics.mjs` | `wb_props.js`, `wb_props.css`, `wb_tools.js`, `wb_tools.css` |
-| mesh and runs | `ledger_mesh_run.mjs` | `wb_review.js`, `study_views.js`, `study_model.js` |
-| results | `ledger_results.mjs` | `wb_eval.js`, `wb_eval.css`, `wb_chart.js` |
-| files | `ledger_files.mjs` | `wb_files.js` |
-
-- `study.js`, `study.html`, `study.css` and `lib.mjs` are shared. Make small exact edits only, and
-  read the lines again just before each edit. Never rewrite or reformat them.
-- `src/` belongs to the primary agent. Report a server defect with the route, body and reply.
-- Never commit, stash, reset or check out files. Other agents work in the same folder.
-- Write per-domain helpers in your own driver, or in a new file `help_<domain>.mjs`.
-- Ports: geometry 8820/9420 and 8821/9421, physics 8830/9430 and 8831/9431, mesh and runs 8840/9440
-  and 8841/9441, results 8850/9450 and 8851/9451, files 8860/9460 and 8861/9461.

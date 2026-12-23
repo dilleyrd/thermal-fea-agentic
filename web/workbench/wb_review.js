@@ -58,7 +58,7 @@ export function reviewPanelHtml({ view, updating, blockers, issues, lastApply })
     return `<div class="sx-card" data-testid="sx-review-empty"><h3 data-testid="sx-saved">Saved r${esc(rev)}</h3><p>You approved this revision. No analysis was started.</p>
       <details><summary>View execution details</summary>${kv("Review", `<span class="sx-mono" data-testid="sx-saved-review">${esc(lastApply.proposal_id)}</span>`)}${kv("Owner approval", `<span class="sx-mono" data-testid="sx-saved-approval">${esc(lastApply.approval_id)}</span>`)}${kv("Journal entry", `<span data-testid="sx-saved-journal">${esc(lastApply.journal_seq)}</span>`)}${lastApply.replayed ? kv("Outcome", "recorded save returned; not saved twice") : ""}</details></div>`;
   }
-  return `<div class="sx-card" data-testid="sx-review-empty"><h3>Nothing to review</h3><p>${updating ? "The draft is being checked." : view.native?.dirty ? "Choose Review changes to see the draft against the saved revision." : rev ? `The draft matches saved r${esc(rev)}.` : "The study is blank. Create the model in Define."}</p>${list}</div>`;
+  return `<div class="sx-card" data-testid="sx-review-empty"><h3>${view.native?.dirty ? "Changes not reviewed yet" : "Nothing to review"}</h3><p>${updating ? "The draft is being checked." : view.native?.dirty ? "Choose Review changes to see the draft against the saved revision." : rev ? `The draft matches saved r${esc(rev)}.` : "The study is blank. Create the model in Define."}</p>${view.native?.dirty && !updating && !view.study.needs_reconcile ? btn("preview", "Review changes", { cls: "p", id: "sx-preview" }) : ""}${list}</div>`;
 }
 
 /* ------------------------------------------------------------------ Inspect: mesh */
@@ -80,8 +80,42 @@ export function meshPlanHtml(plan) {
     <div class="row sx-meshacts">${goto("mesh:settings", "Edit mesh settings and rules")}</div>`;
 }
 
+/** Cell counts of equal width over the values (cells without a value are not counted). */
+export function histogram(values, bins = 10) {
+  const xs = (values || []).filter((v) => typeof v === "number" && Number.isFinite(v));
+  if (!xs.length) return null;
+  const lo = xs.reduce((a, b) => Math.min(a, b)), hi = xs.reduce((a, b) => Math.max(a, b));
+  const flat = !(hi - lo > 1e-9 * Math.max(1, Math.abs(hi)));
+  const counts = new Array(flat ? 1 : bins).fill(0);
+  for (const v of xs) counts[flat ? 0 : Math.min(bins - 1, Math.floor(((v - lo) / (hi - lo)) * bins))] += 1;
+  return { lo, hi, counts, total: xs.length };
+}
+
+const COLORS = [["", "none"], ...MEASURES.map(([k, label]) => [k, label])];
+
+/** The per-cell quality of a mesh drawing as a canvas field (one color per cell), or null. */
+export function qualityField(drawn, measure) {
+  const q = drawn?.quality?.[measure], h = histogram(q);
+  if (!h) return null;
+  const [, label, , unit] = MEASURES.find(([k]) => k === measure);
+  return { nodes: drawn.nodes, triangles: drawn.triangles, edges: drawn.outlines, values_at: "corner",
+    values: drawn.triangle_element.map((e) => [q[e], q[e], q[e]]), min: h.lo, max: h.hi, label, unit };
+}
+
+/** Choice of a quality measure: its histogram here and its color on the cells of the drawing. */
+function qualityHtml(drawn, measure) {
+  if (!drawn?.quality) return "";
+  const pick = `<label class="sx-continue">Color cells by <select data-sx-quality data-testid="sx-quality-color">${COLORS.map(([v, t]) => `<option value="${v}"${v === measure ? " selected" : ""}>${esc(t)}</option>`).join("")}</select></label>`;
+  const shown = measure || "min_angle_deg", h = histogram(drawn.quality[shown]);
+  if (!h) return pick;
+  const [, label, , unit] = MEASURES.find(([k]) => k === shown);
+  const most = Math.max(...h.counts), w = (h.hi - h.lo) / h.counts.length;
+  const bars = h.counts.map((n, i) => `<li data-count="${n}"><span>${num(h.lo + i * w, 3)}${unit} to ${num(i === h.counts.length - 1 ? h.hi : h.lo + (i + 1) * w, 3)}${unit}</span><i style="width:${Math.round((60 * n) / most)}%"></i><b>${n.toLocaleString("en-US")}</b></li>`).join("");
+  return `${pick}<div class="sx-caps">Cells by ${esc(label.toLowerCase())}</div><ul class="sx-histogram" data-testid="sx-histogram">${bars}</ul>`;
+}
+
 /** Measured facts of one mesh (``native_mesh.inspect`` without its arrays). */
-export function meshStatsHtml(g) {
+export function meshStatsHtml(g, drawn = null, measure = "") {
   if (!g) return "";
   const q = g.quality || {};
   const worst = MEASURES.filter(([k]) => g.worst?.[k]).map(([k, label, q_, unit]) => `<tr><td>${label}</td><td>${num(q[q_], 4)}${unit}</td><td>${btn("worst", `Locate element ${esc(g.worst[k].element)}`, { cls: "link", id: `sx-worst-${k}`, attrs: `data-measure="${k}"` })}</td></tr>`).join("");
@@ -91,29 +125,32 @@ export function meshStatsHtml(g) {
     <div class="sx-caps">Shape of the cells</div><table class="sx-table" data-testid="sx-mesh-quality"><tbody>${worst}</tbody></table>
     <div class="sx-caps">Per part: target and side min / median / max</div><table class="sx-table" data-testid="sx-mesh-parts"><tbody>${parts}</tbody></table>
     ${edges ? `<div class="sx-caps">Controlled boundaries: requested, segments, realized</div><table class="sx-table" data-testid="sx-boundaries"><tbody>${edges}</tbody></table>` : ""}
+    ${qualityHtml(drawn, measure)}
     <p class="sub">${esc(g.note || "Shape measures describe the cells. They do not establish solution accuracy.")}</p></div>`;
 }
 
 /**
  * Inspect: the saved inspection mesh and the draft preview mesh, clearly apart from a run's.
- * ``saved`` {busy, error, data, hold}; ``preview`` {busy, error, data}.
+ * ``saved`` {busy, error, data, hold}; ``preview`` {busy, error, data}; ``quality`` the measure
+ * that colors the cells; ``cleared`` the operation whose saved mesh the owner cleared.
  */
-export function meshPanelHtml({ view, plan, saved, preview }) {
-  const rev = view.study.saved_revision, cur = view.inspection?.current;
+export function meshPanelHtml({ view, plan, saved, preview, quality = "", cleared = null }) {
+  const rev = view.study.saved_revision;
+  const cur = view.inspection?.current?.operation_id === cleared ? null : view.inspection?.current;
   const dirty = !!view.native?.dirty || !!view.preview;
   const why = saved.hold || (dirty ? "The draft has unsaved changes. Save or discard them to mesh the saved revision." : !rev ? "Nothing is saved yet." : "");
   const savedCard = `<div class="sx-card" data-testid="sx-mesh-card"><h3>${cur && !why ? esc(sourceLabel({ kind: "inspection", revision: cur.revision }, view)) : `Inspection mesh of saved r${esc(rev)}`}</h3>
     ${why ? `<p class="sub" data-testid="sx-mesh-why">${esc(why)}</p>`
     : `${saved.error ? `<p class="sx-note" role="alert" data-testid="sx-mesh-error">${esc(saved.error)}</p>` : ""}
-    ${saved.busy || view.inspection?.busy ? '<p role="status" data-testid="sx-mesh-busy">Generating the mesh…</p>' : cur ? `${saved.data ? meshStatsHtml(saved.data.general) : '<p role="status">Loading the drawing…</p>'}<small class="sub" data-testid="sx-mesh-origin">Generated ${cur.initiator?.kind === "assistant" ? "at the assistant's request" : "by you"} in ${seconds(cur.elapsed_s)}. Kept in memory until you edit, save or close. A run builds its own mesh.</small>`
+    ${saved.busy || view.inspection?.busy ? '<p role="status" data-testid="sx-mesh-busy">Generating the mesh…</p>' : cur ? `${saved.data ? meshStatsHtml(saved.data.general, saved.data.drawn, quality) : '<p role="status">Loading the drawing…</p>'}<small class="sub" data-testid="sx-mesh-origin">Generated ${cur.initiator?.kind === "assistant" ? "at the assistant's request" : "by you"} in ${seconds(cur.elapsed_s)}. Kept in memory until you edit, save or close. A run builds its own mesh.</small><div class="row">${btn("clear-mesh", "Clear mesh", { id: "sx-clear-mesh" })}</div>`
       : `${view.inspection?.dropped ? `<p class="sub" data-testid="sx-mesh-dropped">The mesh of r${esc(view.inspection.dropped.revision)} was dropped: ${esc(view.inspection.dropped.reason)}.</p>` : ""}<p class="sub">Look at the cells before solving. Nothing is saved, and solving does not need it.</p>
       <div class="row">${btn("mesh", "Generate mesh", { cls: "p", id: "sx-generate-mesh" })}</div>`}`}
     ${activeJob(view) ? '<small class="sub">A job is running. Inspection does not affect it.</small>' : ""}</div>`;
   const draftCard = dirty || preview.data ? `<div class="sx-card" data-testid="sx-draft-mesh-card"><h3>Draft preview mesh</h3>
     <p class="sub">Of the unsaved draft, in memory only. A run never uses it.</p>
     ${preview.error ? `<p class="sx-note" role="alert">${esc(preview.error)}</p>` : ""}
-    ${preview.busy ? '<p role="status">Generating the preview…</p>' : `<div class="row">${btn("draft-mesh", preview.data ? "Preview again" : "Preview mesh of draft", { id: "sx-draft-mesh" })}</div>`}
-    ${preview.data ? meshStatsHtml(preview.data.general) : ""}</div>` : "";
+    ${preview.busy ? '<p role="status">Generating the preview…</p>' : `<div class="row">${btn("draft-mesh", preview.data ? "Preview again" : "Preview mesh of draft", { id: "sx-draft-mesh" })}${preview.data ? btn("clear-preview", "Clear preview", { id: "sx-clear-preview" }) : ""}</div>`}
+    ${preview.data ? meshStatsHtml(preview.data.general, preview.data.drawn, quality) : ""}</div>` : "";
   return `${dirty ? draftCard + savedCard : savedCard + draftCard}<div class="sx-card" data-testid="sx-mesh-plan"><h3>Mesh settings${dirty ? " of the draft" : ""}</h3>${meshPlanHtml(plan)}</div>
     <p class="sub">The mesh that a run used is shown in Evaluate, under Mesh.</p>`;
 }
@@ -157,10 +194,23 @@ export function selectionHtml({ view, model, selected, entity }) {
 }
 
 /** Saved revisions, newest first, below the model tree. */
-export function historyHtml({ view, selected, shut }) {
+export function historyHtml({ view, selected, shut, variants = null }) {
   if (!view?.revisions?.length) return "";
   const items = [...view.revisions].reverse().map((r) => `<button type="button" class="sx-node${selected === `rev:${r.revision}` ? " sel" : ""}" data-sx-sel="rev:${esc(r.revision)}" data-testid="sx-node-rev-${esc(r.revision)}"><span class="sx-node-label">r${esc(r.revision)}</span><small>${esc(revisionStatus(view, r))}</small></button>`).join("");
-  return `<div class="sx-group"><button type="button" data-sx-group="history" aria-expanded="${!shut}" data-testid="sx-group-history">${shut ? "▸" : "▾"} History</button>${shut ? "" : items}</div>`;
+  return `<div class="sx-group"><button type="button" data-sx-group="history" aria-expanded="${!shut}" data-testid="sx-group-history">${shut ? "▸" : "▾"} History</button>${shut ? "" : items}</div>${variants ? variantsHtml(view, variants) : ""}`;
+}
+
+/** Named alternatives: keep the saved revision or the draft under a name, open one again. */
+export function variantsHtml(view, { list = [], name = "", error = null, busy = false, shut = false, readOnly = false }) {
+  const head = `<button type="button" data-sx-group="variants" aria-expanded="${!shut}" data-testid="sx-group-variants">${shut ? "▸" : "▾"} Variants${list.length ? ` (${list.length})` : ""}</button>`;
+  if (shut) return `<div class="sx-group">${head}</div>`;
+  const off = busy || readOnly;
+  const rows = list.map((v, i) => `<li data-testid="sx-variant-${i}"><b>${esc(v.name)}</b><small>${v.source_revision ? `from r${esc(v.source_revision)}` : "from the draft"} · ${v.changes?.length ? esc(v.changes.join("; ")) : "same as the saved revision"}</small>${btn("variant-open", "Open in draft", { id: `sx-variant-open-${i}`, attrs: `data-name="${esc(v.name)}"${off ? " disabled" : ""}` })}</li>`).join("");
+  return `<div class="sx-group">${head}<div class="sx-variants" data-testid="sx-variants">
+    <input type="text" data-sx-variant-name data-testid="sx-variant-name" aria-label="Name of the new variant" placeholder="Variant name" maxlength="60" value="${esc(name)}">
+    <div class="row">${btn("variant-saved", "Keep saved", { id: "sx-variant-saved", attrs: off || !view.study.saved_revision ? "disabled" : "" })}${btn("variant-draft", "Keep draft", { id: "sx-variant-draft", attrs: off ? "disabled" : "" })}</div>
+    ${error ? `<p class="sx-note" role="alert" data-testid="sx-variant-error">${esc(error)}</p>` : ""}
+    ${rows ? `<ul>${rows}</ul>` : '<p class="sub">No variant yet.</p>'}</div></div>`;
 }
 
 /* ------------------------------------------------------------------ banners and starts */

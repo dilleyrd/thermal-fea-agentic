@@ -9,7 +9,8 @@
  * a function of its state. A sequence number per section drops late replies.
  */
 
-import { drawChart, fmt } from "./wb_chart.js";
+import { colorAt, contourBands } from "./wb_canvas.js";
+import { chartSvg, copyCells, drawChart, fmt, selectCell, svgPng } from "./wb_chart.js";
 
 const ESC = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
 export const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ESC[c]);
@@ -17,7 +18,7 @@ export const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ESC[c]);
 export const LENGTH = { m: 1, mm: 0.001, in: 0.0254 };
 export const TIME = { s: 1, min: 60, h: 3600 };
 export const SECTIONS = [["contour", "Contour"], ["probes", "Probes"], ["paths", "Paths"], ["histories", "Histories"],
-  ["heat", "Heat and energy"], ["flow", "Flow"], ["convergence", "Convergence"], ["mesh", "Mesh"], ["compare", "Compare"], ["export", "Export"]];
+  ["heat", "Heat and energy"], ["flow", "Flow"], ["checks", "Checks"], ["convergence", "Convergence"], ["mesh", "Mesh"], ["compare", "Compare"], ["export", "Export"]];
 /** Public quantity id to the native field key that the export functions take. */
 export const NATIVE = { temperature: "T", flux_magnitude: "qmag", flux_x: "qx", flux_y: "qy", gradient_magnitude: "gradmag", gradient_x: "gradx", gradient_y: "grady" };
 const QUANTITIES = Object.keys(NATIVE).map((id) => ({ id, label: id.replace(/_/g, " ") }));
@@ -93,27 +94,90 @@ export function worstElements(mesh, measure, count = 1) {
 export const runUsable = (r) => !!r && r.solution_available !== false && !problems(r).length;
 const problems = (r) => [r?.evidence_problems ?? []].flat().filter(Boolean);
 
+const clock = (d, seconds) => `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}${seconds ? `:${String(d.getSeconds()).padStart(2, "0")}` : ""}`;
+const day = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+
+/** Short names of runs, "r1 · 14:32"; the date and then seconds are added only to tell runs apart. */
+export function runLabels(runs) {
+  const at = (r) => (Number.isFinite(r.finished) ? new Date(r.finished * 1000) : null);
+  const dated = new Set(runs.map(at).filter(Boolean).map(day)).size > 1;
+  const text = (r, seconds) => {
+    const d = at(r);
+    return d ? `r${r.revision} · ${dated ? `${day(d)} ` : ""}${clock(d, seconds)}` : `r${r.revision}`;
+  };
+  const count = (list) => list.reduce((m, t) => m.set(t, (m.get(t) || 0) + 1), new Map());
+  const short = count(runs.map((r) => text(r, false)));
+  const names = runs.map((r) => (short.get(text(r, false)) > 1 ? text(r, true) : text(r, false)));
+  const total = count(names), seen = new Map();
+  return new Map(runs.map((r, i) => {
+    const t = names[i];
+    seen.set(t, (seen.get(t) || 0) + 1);
+    return [r.run_id, total.get(t) > 1 ? `${t} (${seen.get(t)})` : t];
+  }));
+}
+
+/** Index of the node nearest a picked point [m]; for selecting a node, not for reading values. */
+export function nearestNode(nodes, x, y) {
+  let best = -1, d = Infinity;
+  nodes.forEach(([a, b], i) => {
+    const q = (a - x) ** 2 + (b - y) ** 2;
+    if (q < d) { d = q; best = i; }
+  });
+  return best;
+}
+
+/** What the MP4 writer is given: the typed image size, else a fixed frame whatever the model. */
+export function mp4Size(e) {
+  const typed = e.width !== "" || e.height !== "", w = typed ? +e.width : 7.5, h = typed ? +e.height : 5.5, dpi = +e.animDpi;
+  return `MP4 frames are ${w} × ${h} in (${Math.round(w * dpi)} × ${Math.round(h * dpi)} pixels) ${typed ? "as set under Images › Options" : "whatever the model's shape; set Width and Height under Images › Options to change it. GIF follows the model's shape"}.`;
+}
+
+/** The request that renames, duplicates or deletes a named plot; null when there is nothing to do. */
+export function viewRequest(views, action, name, newName = "") {
+  const view = (views || []).find((v) => v.name === name), next = String(newName).trim();
+  if (!view) return null;
+  if (action === "delete") return { action, view };
+  if (action === "rename") return next && next !== name ? { action, view: { ...view, new_name: next } } : null;
+  const used = new Set(views.map((v) => v.name));
+  let copy = `${name} copy`, n = 2;
+  while (used.has(copy)) copy = `${name} copy ${n++}`;
+  return { action: "save", view: { name: copy, kind: view.kind, settings: view.settings } };
+}
+
 export function runWording(r) {
   if (!r) return "Unknown run";
   const when = r.current ? "current: solved from the saved revision" : "historical: solved from an earlier revision";
   const evidence = runUsable(r) ? String(r.evidence ?? "") : `not usable: ${problems(r).join("; ") || "no stored solution"}`;
-  return [`${r.label || r.run_id} · revision r${r.revision}`, when, evidence].filter(Boolean).join(" · ");
+  const solved = Number.isFinite(r.finished) ? `finished ${clock(new Date(r.finished * 1000), false)}` : null;
+  return [`revision r${r.revision}`, solved, when, evidence].filter(Boolean).join(" · ");
+}
+
+/** The panel state after a change of the display length unit: typed positions keep their place. */
+export function inLengthUnit(state, unit) {
+  const ratio = LENGTH[state.lenUnit] / LENGTH[unit];
+  const n = (v) => (String(v).trim() === "" || !Number.isFinite(+v) ? v : String(+(+v * ratio).toPrecision(9)));
+  return {
+    ...state, lenUnit: unit,
+    probe: { ...state.probe, x: n(state.probe.x), y: n(state.probe.y) },
+    history: { ...state.history, x: n(state.history.x), y: n(state.history.y) },
+    path: { ...state.path, points: String(state.path.points).replace(/[-+]?\d*\.?\d+(?:e[-+]?\d+)?/gi, n) },
+  };
 }
 
 export function defaultState(units = {}) {
   return {
-    runIds: [], view: 0, section: "contour", step: null, stepB: "",
+    runIds: [], view: 0, section: "contour", step: null, time_s: null, stepB: "",
     lenUnit: LENGTH[units.length] ? units.length : "mm", timeUnit: TIME[units.time] ? units.time : "s",
     rate: 200, loop: false,
-    contour: { quantity: "temperature", averaging: "nodal", range: "step", min: "", max: "", levels: 12, banded: true, smooth: true, extrema: true, mesh: false, colormap: "viridis", hidden: [], vectors: false, scale: 1, arrows: 500, symbols: true, common: true },
+    contour: { quantity: "temperature", averaging: "nodal", range: "step", min: "", max: "", minSI: null, maxSI: null, rangeUnit: "", density: 30, levels: 12, banded: true, smooth: true, extrema: true, mesh: false, colormap: "viridis", hidden: [], vectors: false, fill: true, scale: 1, symbols: true, common: true },
     probe: { x: "", y: "", node: "", name: "", kept: [] },
     path: { kind: "two_points", points: "", selection: "", side: "", samples: 100, snap: false, reverse: false, axis: "distance", quantity: "temperature", times: "", drawn: false },
-    history: { type: "node", nodes: "", x: "", y: "", quantity: "temperature", selection: "", stat: "mean", names: [], columns: [], stream: "", drawn: false },
+    history: { type: "node", nodes: "", points: [], markers: true, csvFlows: [], x: "", y: "", quantity: "temperature", selection: "", stat: "mean", names: [], columns: [], stream: "", drawn: false },
     flow: { stream: "" },
     mesh: { measure: "min_angle_deg", count: 1 },
     compare: { loads: [] },
-    export: { steps: "current", list: "", image: "png", dpi: 200, width: "", height: "", fps: 5, animation: "gif", fields: ["temperature"], chart: "" },
-    viewName: "",
+    export: { steps: "current", list: "", vtuName: "", image: "png", dpi: 200, width: "", height: "", vectorScale: "", fps: 5, animation: "gif", animSteps: "all", animList: "", animDpi: 100, fields: null, chart: "" },
+    viewName: "", openView: "", hiddenView: false, renaming: "",
   };
 }
 
@@ -127,7 +191,7 @@ const input = (k, value, { type = "text", id = tid(k), extra = "" } = {}) => `<i
 const check = (k, label, on, { list = null, id = tid(k) } = {}) => `<label class="wbe-check"><input type="checkbox" data-k="${k}" data-testid="${id}"${list === null ? "" : ` data-item="${esc(list)}"`}${on ? " checked" : ""}> ${esc(label)}</label>`;
 const button = (act, label, { id = `wbe-${act}`, arg = null, cls = "", off = false } = {}) => `<button type="button" class="${cls}" data-act="${act}" data-testid="${esc(id)}"${arg === null ? "" : ` data-arg="${esc(arg)}"`}${off ? " disabled" : ""}>${esc(label)}</button>`;
 const shown = (v) => (v?.value === null || v?.value === undefined ? "—" : `${fmt(v.value)}${v.unit && v.unit !== "-" ? ` ${v.unit}` : ""}`);
-const table = (id, head, rows) => `<div class="wbe-scroll"><table class="wbe-table" data-testid="wbe-table-${id}"><thead><tr>${head.map((h) => `<th>${esc(h)}</th>`).join("")}</tr></thead><tbody>${rows.map((r) => `<tr>${r.map((c) => `<td>${esc(c)}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
+const table = (id, head, rows) => `<div class="wbe-block"><button type="button" class="wbe-copy" data-copy data-testid="wbe-copy-${id}" title="Click a cell and shift-click another to copy only that block">Copy cells</button><div class="wbe-scroll"><table class="wbe-table" data-testid="wbe-table-${id}"><thead><tr>${head.map((h) => `<th>${esc(h)}</th>`).join("")}</tr></thead><tbody>${rows.map((r) => `<tr>${r.map((c) => `<td>${esc(c)}</td>`).join("")}</tr>`).join("")}</tbody></table></div></div>`;
 const note = (text) => `<p class="wbe-note">${esc(text)}</p>`;
 const multi = (k, items, chosen) => `<div class="wbe-list">${items.map((n) => check(k, n, chosen.includes(n), { list: n, id: `${tid(k)}-${n}` })).join("")}</div>`;
 
@@ -135,8 +199,8 @@ const multi = (k, items, chosen) => `<div class="wbe-list">${items.map((n) => ch
 
 export function createEvaluate(host, lowerHost, ctx) {
   const units = () => ctx.units?.() || {};
-  let S = defaultState(units()), D = {}, errors = {}, charts = [], mounted = [], lowerKey = "", playing = false, timer = null, playToken = 0;
-  const seq = sequencer(), infos = new Map(), fields = new Map(), cache = {}, chartStore = new Map();
+  let S = defaultState(units()), shownLength = S.lenUnit, D = {}, errors = {}, charts = [], mounted = [], lowerKey = "", playing = false, timer = null, playToken = 0;
+  const seq = sequencer(), infos = new Map(), fields = new Map(), ranges = new Map(), cache = {}, chartStore = new Map();
   const canvas = ctx.canvas;
 
   host.innerHTML = `<div class="wbe-root">${["runs", "play", "step", "tabs", "body", "views"].map((r) => `<div data-wbe-region="${r}" class="wbe-${r}"></div>`).join("")}</div>`;
@@ -147,6 +211,7 @@ export function createEvaluate(host, lowerHost, ctx) {
   const runs = () => ctx.runs?.() || [];
   const runOf = (id) => runs().find((r) => r.run_id === id);
   const runId = () => S.runIds[S.view] ?? S.runIds[0] ?? null;
+  const labelOf = (id) => runLabels(runs()).get(id) || "a run that is no longer available";
   const info = () => infos.get(runId()) || null;
   const steps = () => info()?.steps || [];
   const stepIndex = () => Math.min(Math.max(0, S.step ?? steps().length - 1), Math.max(0, steps().length - 1));
@@ -232,6 +297,8 @@ export function createEvaluate(host, lowerHost, ctx) {
     D.field = got;
     D.range = null;
     const c = S.contour;
+    if (got) await syncLimits();
+    if (!seq.fresh("contour", token)) return;
     if (got && c.common && S.runIds.length === 2 && S.runIds.every((r) => infos.has(r))) {
       const both = [];
       for (let i = 0; i < 2; i += 1) {
@@ -241,23 +308,81 @@ export function createEvaluate(host, lowerHost, ctx) {
       }
       if (both.length === 2) D.range = { ...outer(both), why: "common to both runs at the compared steps" };
     } else if (got && c.range === "all") {
-      const all = [];
-      for (let i = 0; i < steps().length; i += 1) {
-        const f = await fetchField("contour", token, id, i);
-        if (f === STALE) return;
-        if (!f) break;
-        all.push(f);
-      }
-      if (all.length === steps().length) D.range = { ...outer(all), why: `over all ${all.length} stored steps` };
+      const range = await allStepsRange(id);
+      if (!seq.fresh("contour", token)) return;
+      D.range = range;
     }
     D.vectors = null;
     if (got && c.vectors) {
-      const v = await req("contour", token, "result/vectors", { run_id: id, step: stepIndex(), max_arrows: Math.max(1, Math.round(+c.arrows) || 500) });
+      const v = await req("contour", token, "result/vectors", { run_id: id, step: stepIndex(), density: across() });
       if (v === STALE) return;
       D.vectors = v;
     }
     paintCanvas();
     render();
+  }
+
+  const across = () => Math.min(200, Math.max(1, Math.round(+S.contour.density) || 30));
+
+  /** Color limits over every stored step; fetched once, so playback cannot cancel it. */
+  function allStepsRange(id) {
+    const { step, ...rest } = fieldBody(id, 0), key = JSON.stringify(rest), count = infos.get(id).steps.length;
+    if (!ranges.has(key)) {
+      const section = `range ${key}`, token = start(section);
+      ranges.set(key, (async () => {
+        const all = [];
+        for (let i = 0; i < count; i += 1) {
+          const f = await fetchField(section, token, id, i);
+          if (!f || f === STALE) {
+            ranges.delete(key);
+            if (errors[section]) errors.contour = errors[section];
+            return null;
+          }
+          all.push(f);
+        }
+        return { ...outer(all), why: `over all ${count} stored steps` };
+      })());
+    }
+    return ranges.get(key);
+  }
+
+  /* Manual color limits are kept in SI; only the server converts them. */
+  const siUnit = () => (S.contour.quantity === "temperature" ? "K" : S.contour.quantity.startsWith("flux") ? "W/m^2" : "K/m");
+  async function convertLimit(section, token, value, from, to) {
+    if (from === to) return value;
+    if (siUnit() === "K/m") return convertGradient(section, token, value, from, to);
+    const quantity = siUnit() === "K" ? "temperature" : "heat_flux";
+    const got = await req(section, token, "tools/convert", { value, quantity, from, to, difference: false });
+    if (!got || got === STALE) return null;
+    return to === siUnit() ? got.si ?? got.value : got.value;
+  }
+  /** A gradient unit is "temperature difference / length"; the server converts each part. */
+  async function convertGradient(section, token, value, from, to) {
+    const [degrees, length] = (from === "K/m" ? to : from).split("/");
+    const t = await req(section, token, "tools/convert", { value: 1, quantity: "temperature_difference", from: degrees, to: "K", difference: true });
+    const l = await req(section, token, "tools/convert", { value: 1, quantity: "length", from: "m", to: length, difference: false });
+    if (!t || !l || t === STALE || l === STALE) return null;
+    const factor = t.value * l.value;
+    return from === "K/m" ? value / factor : value * factor;
+  }
+  async function limitsTyped() {
+    const c = S.contour, unit = D.field?.unit, token = start("limits");
+    if (!unit) return;
+    c.rangeUnit = unit;
+    for (const k of ["min", "max"]) {
+      c[`${k}SI`] = c[k] !== "" && Number.isFinite(+c[k]) ? await convertLimit("limits", token, +c[k], unit, siUnit()) : null;
+    }
+  }
+  /** After a change of display units, show the same SI limits in the new unit. */
+  async function syncLimits() {
+    const c = S.contour, unit = D.field.unit;
+    if (!c.rangeUnit || c.rangeUnit === unit) return;
+    const token = start("limits");
+    for (const k of ["min", "max"]) {
+      const si = c[`${k}SI`], v = si === null ? null : await convertLimit("limits", token, si, siUnit(), unit);
+      c[k] = v === null ? "" : String(+v.toPrecision(10));
+    }
+    c.rangeUnit = unit;
   }
 
   async function loadProbes() {
@@ -347,6 +472,9 @@ export function createEvaluate(host, lowerHost, ctx) {
       const nodes = h.nodes.split(/[\s,]+/).filter(Boolean).map(Number);
       if (!nodes.length || !nodes.every((n) => Number.isInteger(n) && n >= 0)) throw new Error("Give node numbers, separated by commas.");
       spec.nodes = nodes;
+    } else if (h.type === "point" && h.x === "" && h.y === "" && h.points?.length) {
+      const [x_m, y_m] = h.points[0];
+      Object.assign(spec, { x_m, y_m, quantity: h.quantity });
     } else if (h.type === "point") {
       const [[x_m, y_m]] = parsePoints(`${h.x}, ${h.y}`, S.lenUnit);
       Object.assign(spec, { x_m, y_m, quantity: h.quantity });
@@ -356,6 +484,17 @@ export function createEvaluate(host, lowerHost, ctx) {
     else if (h.names.length) spec.names = h.names;
     return spec;
   }
+
+  async function needMesh(section, token) {
+    const id = runId();
+    if (cache.meshRun === id && D.mesh) return true;
+    const got = await req(section, token, "result/mesh", { run_id: id });
+    if (got === STALE || !got) return false;
+    D.mesh = got;
+    cache.meshRun = id;
+    return true;
+  }
+  const chosenNodes = () => S.history.nodes.split(/[\s,]+/).filter(Boolean).map(Number).filter((n) => Number.isInteger(n) && n >= 0);
 
   async function loadHistory() {
     const token = start("histories");
@@ -368,10 +507,65 @@ export function createEvaluate(host, lowerHost, ctx) {
       D.history = null;
       return render();
     }
-    const got = await req("histories", token, "result/history", { run_id: runId(), spec });
+    let got = await req("histories", token, "result/history", { run_id: runId(), spec });
     if (got === STALE) return;
+    const h = S.history;
+    if (got && h.type === "point" && h.x === "" && h.y === "" && h.points?.length > 1) {
+      const series = [];
+      for (const [i, [x_m, y_m]] of h.points.entries()) {
+        const one = i ? await req("histories", token, "result/history", { run_id: runId(), spec: { ...spec, x_m, y_m } }) : got;
+        if (one === STALE || !one) return;
+        series.push(...one.series.map((q) => ({ ...q, name: `${q.name} (point ${i + 1})` })));
+      }
+      got = { ...got, series };
+    }
     D.history = got;
     S.history.drawn = !!got;
+    if (got && S.history.type === "node" && !(await needMesh("histories", token))) return render();
+    paintCanvas();
+    render();
+  }
+
+  /** Chosen temperatures and heat flows as one CSV (the values are the server's). */
+  async function historyCsv() {
+    const token = start("histories"), id = runId(), h = S.history;
+    let specs;
+    try {
+      specs = [historySpec(), ...(h.csvFlows.length ? [{ type: "heat_flow", names: h.csvFlows }] : [])];
+    } catch (e) {
+      errors.histories = e.message;
+      return render();
+    }
+    const series = [];
+    for (const spec of specs) {
+      const got = await req("histories", token, "result/history", { run_id: id, spec });
+      if (got === STALE || !got) return render();
+      const prefix = spec.type === "heat_flow" ? "heat " : spec.type === "node" || h.quantity === "temperature" ? "T " : "";
+      series.push(...got.series.map((s) => ({ label: `${prefix}${s.name}`, x: got.times, y: s.values, x_unit: got.time_unit, y_unit: s.unit })));
+    }
+    const got = await req("histories", token, "export/chart_csv", { run_id: id, series, name: "history" });
+    if (got === STALE) return;
+    finishExport(got, id);
+  }
+
+  async function loadHeat() {
+    const token = await loadGroup("heat", ["heat_flows", "contacts", "films", "energy"]);
+    if (!token) return;
+    D.energyHistory = null;
+    if (steps().length > 1) {
+      const got = await req("heat", token, "result/history", { run_id: runId(), spec: { type: "energy" } });
+      if (got === STALE) return;
+      D.energyHistory = got;
+    }
+    render();
+  }
+
+  async function loadChecks() {
+    const token = start("checks");
+    if (!info()) return;
+    const got = await req("checks", token, "result/checks", { run_id: runId() });
+    if (got === STALE) return;
+    D.checks = got;
     render();
   }
 
@@ -432,6 +626,7 @@ export function createEvaluate(host, lowerHost, ctx) {
     const got = await req("views", token, "result/views", body);
     if (got === STALE) return;
     if (got) D.views = got.views || [];
+    if (got) ctx.onViews?.(D.views);
     render();
   }
 
@@ -439,7 +634,9 @@ export function createEvaluate(host, lowerHost, ctx) {
     const s = S.section;
     if (s === "paths" && S.path.drawn) return loadPath();
     if (s === "histories" && S.history.drawn) return loadHistory();
-    if (s === "heat") return loadGroup("heat", ["heat_flows", "contacts", "films", "energy"]).then((t) => t && render());
+    if (s === "heat") return loadHeat();
+    if (s === "checks") return loadChecks();
+    if (s === "histories" && S.history.type === "node" && chosenNodes().length) return needMesh("histories", start("histories")).then(() => { paintCanvas(); render(); });
     if (s === "flow") return loadFlow();
     if (s === "mesh") return loadMesh();
     if (s === "compare") return loadCompare();
@@ -477,7 +674,7 @@ export function createEvaluate(host, lowerHost, ctx) {
     const n = steps().length;
     if (!n) return;
     S.step = Math.min(n - 1, Math.max(0, i));
-    for (const k of ["contour", "probes", "heat", "flow", "compare", "paths"]) seq.next(k);
+    for (const k of ["contour", "probes", "heat", "flow", "compare", "paths", "checks"]) seq.next(k);
     await reload();
   }
 
@@ -509,27 +706,32 @@ export function createEvaluate(host, lowerHost, ctx) {
 
   function paintCanvas() {
     if (!canvas) return;
-    const c = S.contour, f = S.section === "mesh" ? null : D.field || null;
+    const c = S.contour, f = S.section === "mesh" || S.hiddenView ? null : D.field || null;
     const manual = c.range === "manual" && !D.range?.why?.startsWith("common");
     const bound = (v) => (v !== "" && Number.isFinite(+v) ? +v : undefined);
     canvas.setVisibility?.({ symbols: c.symbols, hiddenParts: [...c.hidden] });
-    canvas.setField(f, {
+    canvas.setField(c.vectors && c.fill === false && S.section !== "mesh" ? null : f, {
       min: manual ? bound(c.min) : D.range?.min, max: manual ? bound(c.max) : D.range?.max,
       levels: Math.round(+c.levels) || 12, banded: c.banded, smooth: c.smooth, colormap: c.colormap, showMesh: c.mesh, extrema: c.extrema,
     });
-    const v = c.vectors && S.section !== "mesh" ? D.vectors : null;
+    const v = c.vectors && S.section !== "mesh" && !S.hiddenView ? D.vectors : null;
     canvas.setVectors(v ? { points: v.points, vectors: v.q, unit: v.unit, label: "Heat flux" } : null, { scale: +c.scale || 1 });
     const m = D.mesh;
     canvas.setMesh(S.section === "mesh" && m ? { nodes: m.nodes, outlines: m.outlines, highlight: worstElements(m, S.mesh.measure, +S.mesh.count) } : null);
-    canvas.setOverlays({
-      paths: S.section === "paths" && D.path ? [{ points: D.path.points, label: "A" }] : [],
+    const line = S.section === "paths" && D.path && !S.hiddenView ? D.path : null;
+    const nodes = S.section === "histories" && S.history.type === "node" && S.history.markers && !S.hiddenView && m ? chosenNodes().filter((n) => m.nodes[n]) : [];
+    canvas.setOverlays(S.hiddenView ? {} : {
+      paths: line ? [{ points: line.points, label: "A" }] : [],
       probes: S.probe.kept.map((p, i) => {
         const r = D.probes?.[i]?.probe === p ? D.probes[i].result : null;
         const at = r?.sides?.length === 1 ? r.sides[0].values[c.quantity] : null;
         const value = r?.node !== undefined && c.quantity === "temperature" ? r.temperature : at;
         return { x: p.x_m, y: p.y_m, label: p.name, ...(value?.value === null || value?.value === undefined ? {} : { value: value.value, unit: value.unit }) };
       }),
-      markers: [],
+      markers: [
+        ...(line ? [{ at: line.points[line.points.length - 1], label: "B" }] : []),
+        ...nodes.map((n) => ({ x: m.nodes[n][0], y: m.nodes[n][1], label: `node ${n}` })),
+      ],
     });
   }
 
@@ -540,26 +742,27 @@ export function createEvaluate(host, lowerHost, ctx) {
   const at = (x_m, y_m) => `(${fmt(x_m / LENGTH[S.lenUnit])}, ${fmt(y_m / LENGTH[S.lenUnit])}) ${S.lenUnit}`;
 
   function runsHtml() {
-    const all = runs(), list = all.map((r) => [r.run_id, `${r.label || r.run_id} (r${r.revision})`]);
+    const all = runs(), names = runLabels(all), list = all.map((r) => [r.run_id, names.get(r.run_id)]);
     const two = S.runIds.length === 2;
     return `${field(two ? "Baseline" : "Run", select("run.0", [["", "choose a run"], ...list], S.runIds[0] ?? "", "wbe-run-baseline"))}
 ${field("Comparison", select("run.1", [["", "none"], ...list.filter(([v]) => v !== S.runIds[0])], S.runIds[1] ?? "", "wbe-run-comparison"))}
 ${two ? `<div class="wbe-row">${button("swap", "Swap")}${field("Shown on canvas", select("view", [[0, "baseline"], [1, "comparison"]], S.view, "wbe-view-run"))}</div>` : ""}
 ${S.runIds.map((id, i) => `<p class="wbe-run${runUsable(runOf(id)) ? "" : " bad"}" data-testid="wbe-run-facts-${i}">${two ? `<b>${i ? "Comparison" : "Baseline"}:</b> ` : ""}${esc(runWording(runOf(id)))}</p>`).join("")}
+${S.runIds.length ? `<details class="wbe-ids"${S.idsOpen ? " open" : ""}><summary data-act="ids-toggle" data-testid="wbe-run-ids">Run details</summary>${S.runIds.map((id) => `<p class="wbe-note">${esc(labelOf(id))}: ${esc(id)}</p>`).join("")}</details>` : ""}
 ${ctx.assistantAllowed ? note(ctx.assistantAllowed() ? "The assistant may read results." : "The assistant has not been given these results.") : ""}
 ${errors.run ? `<p class="wbe-error" role="alert" data-testid="wbe-run-error">${esc(errors.run)}</p>` : ""}`;
   }
 
   function playHtml() {
-    const off = steps().length < 2;
-    return `<div class="wbe-row">${button("prev", "Previous", { off })}${button("play", playing ? "Stop" : "Play", { off })}${button("next", "Next", { off })}
+    if (steps().length < 2) return "";
+    return `<div class="wbe-row">${button("prev", "Previous")}${button("play", playing ? "Pause" : "Play")}${button("next", "Next")}
 ${check("loop", "Loop", S.loop)}</div><div class="wbe-row">${field("Frame interval [ms]", input("rate", S.rate, { type: "number", extra: 'min="10" max="10000" step="10"' }))}
 ${field("Time unit", select("timeUnit", Object.keys(TIME).map((u) => [u, u]), S.timeUnit, "wbe-time-unit"))}</div>`;
   }
 
   function stepHtml() {
     const list = steps();
-    if (!list.length) return "";
+    if (list.length < 2) return "";
     const i = stepIndex();
     return `${field("Step", select("step", list.map((_, k) => [k, stepLabel(list, k, S.timeUnit)]), i))}
 <input type="range" min="0" max="${list.length - 1}" value="${i}" data-k="step" data-testid="wbe-step-slider" aria-label="Step" aria-valuetext="${esc(stepLabel(list, i, S.timeUnit))}">
@@ -576,9 +779,9 @@ ${c.quantity === "temperature" ? "" : field("Values", select("contour.averaging"
 ${S.runIds.length === 2 ? check("contour.common", "Common color scale for both runs", c.common) : ""}
 ${common ? "" : field("Color range", select("contour.range", [["step", "auto, this step"], ["all", "auto, all steps"], ["manual", "manual"]], c.range, "wbe-range"))}
 ${!common && c.range === "manual" ? `<div class="wbe-row">${field(`Minimum [${D.field?.unit || ""}]`, input("contour.min", c.min))}${field(`Maximum [${D.field?.unit || ""}]`, input("contour.max", c.max))}</div>` : ""}
-<div class="wbe-row">${field("Levels", input("contour.levels", c.levels, { type: "number", extra: 'min="1" max="64"' }))}${field("Colormap", select("contour.colormap", ["viridis", "cividis", "inferno", "heat", "gray"].map((m) => [m, m]), c.colormap, "wbe-colormap"))}</div>
+<div class="wbe-row">${field("Levels (1 to 256)", input("contour.levels", c.levels, { type: "number", extra: 'min="1" max="256"' }))}${field("Colormap", select("contour.colormap", ["viridis", "cividis", "inferno", "heat", "gray"].map((m) => [m, m]), c.colormap, "wbe-colormap"))}</div>
 <div class="wbe-checks">${check("contour.banded", "Banded", c.banded)}${check("contour.smooth", "Smooth interpolation", c.smooth)}${check("contour.extrema", "Min and max markers", c.extrema)}${check("contour.mesh", "Mesh overlay", c.mesh)}${check("contour.symbols", "Load symbols", c.symbols)}${check("contour.vectors", "Heat-flux vectors", c.vectors)}</div>
-${c.vectors ? `<div class="wbe-row">${field("Arrow scale", input("contour.scale", c.scale, { type: "number", extra: 'min="0.1" max="10" step="0.1"' }))}${field("Most arrows", input("contour.arrows", c.arrows, { type: "number", extra: 'min="1" max="5000"' }))}</div>` : ""}
+${c.vectors ? `${check("contour.fill", "Color field under the arrows", c.fill !== false)}<div class="wbe-row">${field("Arrow scale", input("contour.scale", c.scale, { type: "number", extra: 'min="0.1" max="10" step="0.1"' }))}${field("Arrows across (about)", input("contour.density", c.density, { type: "number", extra: 'min="1" max="200"' }))}</div>` : ""}
 ${c.vectors && D.vectors?.simplified ? note(D.vectors.reason) : ""}
 ${parts.length > 1 ? `<fieldset><legend>Parts shown</legend>${parts.map((p) => check("contour.hidden", p.name, !c.hidden.includes(p.address), { list: p.address, id: `wbe-part-${p.address}` })).join("")}</fieldset>` : ""}`;
     },
@@ -586,7 +789,8 @@ ${parts.length > 1 ? `<fieldset><legend>Parts shown</legend>${parts.map((p) => c
       const p = S.probe;
       return `${lengthSelect()}<div class="wbe-row">${field(`x [${S.lenUnit}]`, input("probe.x", p.x))}${field(`y [${S.lenUnit}]`, input("probe.y", p.y))}</div>
 ${field("Name (optional)", input("probe.name", p.name))}
-<div class="wbe-row">${button("probe-add", "Probe point", { cls: "p" })}${button("probe-pick", "Pick on canvas")}</div>
+<div class="wbe-row">${button("probe-add", "Probe point", { cls: "p" })}${button("probe-pick", "Click points on canvas")}</div>
+${note("Each click adds a probe. Esc stops.")}
 <div class="wbe-row">${field("Node number", input("probe.node", p.node, { type: "number", extra: 'min="0"' }))}${button("probe-node", "Probe node")}</div>
 ${p.kept.map((k) => `<div class="wbe-row wbe-item"><span>${esc(k.name)} ${esc(at(k.x_m, k.y_m))}${k.node === undefined ? "" : esc(` node ${k.node}`)}</span>${button("probe-remove", "Remove", { id: `wbe-probe-remove-${k.name}`, arg: k.name })}</div>`).join("")}
 ${note("Named probes follow the step. Outside the model nothing is extrapolated.")}`;
@@ -608,16 +812,22 @@ ${check("path.reverse", "Reverse direction", p.reverse)}<div class="wbe-row">${b
       const h = S.history, i = info();
       const names = h.type === "heat_flow" ? i?.heat_flows : h.type === "contact" ? i?.contacts.map((c) => c.name) : h.type === "h_mean" ? i?.term_results.filter((t) => t.startsWith("h_mean:")).map((t) => t.slice(7)) : null;
       let more = "";
-      if (h.type === "node") more = field("Node numbers", input("history.nodes", h.nodes));
+      if (h.type === "node") {
+        more = `<div class="wbe-row">${button("node-pick", "Pick nodes on canvas")}${check("history.markers", "Show markers", h.markers)}</div>
+${field("Node numbers", input("history.nodes", h.nodes))}
+${chosenNodes().map((n) => `<div class="wbe-row wbe-item"><span>node ${n}${D.mesh?.nodes[n] ? esc(` ${at(...D.mesh.nodes[n])}`) : ""}</span>${button("node-remove", "Remove", { id: `wbe-node-remove-${n}`, arg: n })}</div>`).join("")}`;
+      }
       else if (h.type === "point") more = `${lengthSelect()}<div class="wbe-row">${field(`x [${S.lenUnit}]`, input("history.x", h.x))}${field(`y [${S.lenUnit}]`, input("history.y", h.y))}</div>${field("Quantity", select("history.quantity", quantityList(), h.quantity, "wbe-history-quantity"))}`;
       else if (h.type === "selection_stat") more = `${field("Selection", select("history.selection", (i?.selections || []).map((s) => [s.name, s.name]), h.selection, "wbe-history-selection"))}${field("Statistic (nodes)", select("history.stat", ["min", "max", "mean"].map((s) => [s, s]), h.stat, "wbe-history-stat"))}`;
       else if (h.type === "energy") more = `${multi("history.columns", ENERGY, h.columns)}${note("None checked means every term.")}`;
       else if (h.type === "stream") more = `${field("Stream", select("history.stream", (i?.streams || []).map((s) => [s.name, s.name]), h.stream, "wbe-history-stream"))}${multi("history.columns", STREAM, h.columns)}${note("None checked means outlet temperature and heat.")}`;
       else more = names?.length ? `${multi("history.names", names, h.names)}${note("None checked means all.")}` : note("This run stores none.");
-      return `${field("History of", select("history.type", HISTORY_TYPES, h.type, "wbe-history-type"))}${more}<div class="wbe-row">${button("history-plot", "Plot history", { cls: "p" })}</div>${i && i.steps.length < 2 ? note("A steady run has one step.") : ""}`;
+      const csv = ["node", "point"].includes(h.type) ? `<details class="wbe-options"${S.csvOpen ? " open" : ""}><summary data-act="csv-toggle" data-testid="wbe-history-options">Options: CSV with heat flows</summary>${multi("history.csvFlows", i?.heat_flows || [], h.csvFlows)}${button("history-csv", "Temperatures and heat flows CSV")}</details>` : "";
+      return `${field("History of", select("history.type", HISTORY_TYPES, h.type, "wbe-history-type"))}${more}<div class="wbe-row">${button("history-plot", "Plot history", { cls: "p" })}</div>${i && i.steps.length < 2 ? note("A steady run has one step, so a table is shown.") : ""}${csv}`;
     },
     heat: () => note("Reactions and boundary heat flows, contact transfer with both side temperatures, convection films and the energy balance of the shown step are listed below."),
     flow: () => (D.streams?.streams?.length ? field("Stream curve", select("flow.stream", D.streams.streams.map((s) => [s.name, s.name]), S.flow.stream, "wbe-flow-stream")) : note("Streams and the flow network of the shown step are listed below. This run has no stream results.")),
+    checks: () => note("The run's own checks and, where a textbook case applies, the expected values."),
     convergence: () => note("Iterations and time steps as stored. Residual histories are not stored in the results."),
     mesh: () => `${field("Quality measure", select("mesh.measure", MEASURES.map((m) => [m[0], m[1]]), S.mesh.measure, "wbe-mesh-measure"))}
 ${field("Worst elements highlighted", input("mesh.count", S.mesh.count, { type: "number", extra: 'min="1" max="50"' }))}${note("Measured shapes only; no pass or fail limit is applied, and shape does not show solution accuracy.")}`,
@@ -631,28 +841,47 @@ ${note("Named probes are compared too. Every difference is comparison minus base
     },
     export() {
       const e = S.export, list = [...chartStore.keys()];
-      const fieldsList = quantityList();
+      const fieldsList = quantityList(), chosen = e.fields ?? [S.contour.quantity];
+      const options = (name, body) => `<details class="wbe-options"${S[`${name}Open`] ? " open" : ""}><summary data-act="options-toggle" data-arg="${name}" data-testid="wbe-options-${name}">Options</summary>${body}</details>`;
       return `<fieldset><legend>Data</legend>${field("Steps", select("export.steps", [["current", "shown step"], ["all", "all steps"], ["selected", "listed steps"]], e.steps, "wbe-export-steps"))}
 ${e.steps === "selected" ? field("Step numbers, e.g. 0, 3, 5-8", input("export.list", e.list)) : ""}
-<div class="wbe-row">${button("export", "Nodal CSV", { id: "wbe-export-nodal-csv", arg: "nodal_csv" })}${button("export", "VTU", { id: "wbe-export-vtu", arg: "vtu" })}</div></fieldset>
-<fieldset><legend>Images and animation</legend><div class="wbe-row">${field("Image format", select("export.image", [["png", "PNG"], ["svg", "SVG"]], e.image, "wbe-export-image-format"))}${field("dpi", input("export.dpi", e.dpi, { type: "number", extra: 'min="50" max="600"' }))}</div>
+<div class="wbe-row">${button("export", "Nodal CSV", { id: "wbe-export-nodal-csv", arg: "nodal_csv" })}${button("export", "VTU for ParaView", { id: "wbe-export-vtu", arg: "vtu" })}</div>
+${note("Values in these files are in SI units.")}
+${options("data", field("VTU file name (optional)", input("export.vtuName", e.vtuName)))}</fieldset>
+<fieldset><legend>Images</legend><div class="wbe-row">${button("export", "Contour image", { id: "wbe-export-contour", arg: "contour_image" })}${button("export", "Arrow image", { id: "wbe-export-vectors", arg: "vector_image" })}${button("view-image", "Picture of this view")}</div>
+${options("image", `<div class="wbe-row">${field("Image format", select("export.image", [["png", "PNG"], ["svg", "SVG"]], e.image, "wbe-export-image-format"))}${field("dpi", input("export.dpi", e.dpi, { type: "number", extra: 'min="50" max="600"' }))}</div>
 <div class="wbe-row">${field("Width [in]", input("export.width", e.width))}${field("Height [in]", input("export.height", e.height))}</div>
-<div class="wbe-row">${button("export", "Contour image", { id: "wbe-export-contour", arg: "contour_image" })}</div>
-${S.contour.colormap === "viridis" ? "" : note("Exported images use viridis; other colormaps are for the screen.")}
-<div class="wbe-row">${field("Animation", select("export.animation", [["gif", "GIF"], ["mp4", "MP4"]], e.animation, "wbe-export-animation-format"))}${field("Frames per second", input("export.fps", e.fps, { type: "number", extra: 'min="0.5" max="60" step="0.5"' }))}</div>
+<div class="wbe-row">${field("Arrows across", input("contour.density", S.contour.density, { id: "wbe-export-density", type: "number", extra: 'min="1" max="200"' }))}${field("Arrow scale (empty = automatic)", input("export.vectorScale", e.vectorScale))}</div>`)}
+${note("Quantity, levels, limits, banding, markers and mesh follow the Contour tab. The picture of this view is always a PNG.")}
+${S.contour.colormap === "viridis" ? "" : note("Exported images use viridis; other colormaps are for the screen.")}</fieldset>
+${steps().length > 1 ? `<fieldset><legend>Animation</legend><div class="wbe-row">${field("Format", select("export.animation", [["gif", "GIF"], ["mp4", "MP4"]], e.animation, "wbe-export-animation-format"))}${field("Steps", select("export.animSteps", [["all", "all steps"], ["selected", "listed steps"]], e.animSteps, "wbe-export-animation-steps"))}</div>
+${e.animSteps === "selected" ? field("Step numbers, e.g. 0, 3, 5-8", input("export.animList", e.animList)) : ""}
 ${D.ffmpeg && !D.ffmpeg.available ? `<p class="wbe-note" data-testid="wbe-export-ffmpeg">${esc(D.ffmpeg.message)}</p>` : ""}
-${button("export", "Animate quantity over the chosen steps", { id: "wbe-export-animation", arg: "animation", off: e.animation === "mp4" && D.ffmpeg?.available === false })}
-${note('Animations use "Steps" above; choose all steps for the whole run.')}</fieldset>
+${e.animation === "mp4" ? `<p class="wbe-note" data-testid="wbe-export-mp4size">${esc(mp4Size(e))}</p>` : ""}
+${button("export", "Animate the quantity", { id: "wbe-export-animation", arg: "animation", off: e.animation === "mp4" && D.ffmpeg?.available === false })}
+${options("animation", `<div class="wbe-row">${field("Frames per second", input("export.fps", e.fps, { type: "number", extra: 'min="0.5" max="60" step="0.5"' }))}${field("dpi", input("export.animDpi", e.animDpi, { id: "wbe-export-animation-dpi", type: "number", extra: 'min="50" max="600"' }))}</div>`)}
+${note("One color range for all frames.")}</fieldset>` : ""}
 <fieldset><legend>Charts</legend>${list.length ? `${field("Chart", select("export.chart", list.map((n) => [n, n]), e.chart, "wbe-export-chart"))}<div class="wbe-row">${button("export", "Chart image", { id: "wbe-export-chart-image", arg: "chart_image" })}${button("export", "Chart CSV", { id: "wbe-export-chart-csv", arg: "chart_csv" })}</div>` : note("Plot a path, history or other chart first.")}</fieldset>
-<fieldset><legend>HTML report of the shown step</legend>${fieldsList.map(([v, l]) => check("export.fields", l, e.fields.includes(v), { list: v, id: `wbe-export-field-${v}` })).join("")}${button("export", "HTML report", { id: "wbe-export-report", arg: "report_html" })}</fieldset>`;
+<fieldset><legend>HTML report of the shown step</legend>${button("export", "HTML report", { id: "wbe-export-report", arg: "report_html" })}
+${options("report", `<p class="wbe-note">Contour figures in the report:</p>${fieldsList.map(([v, l]) => check("export.fields", l, chosen.includes(v), { list: v, id: `wbe-export-field-${v}` })).join("")}`)}</fieldset>
+<fieldset><legend>Text summary</legend>${field("Step", select("summaryStep", [["", "shown step"], ...steps().map((_, k) => [k, stepLabel(steps(), k, S.timeUnit)])], S.summaryStep ?? "", "wbe-summary-step"))}${button("summary", "Show summary")}</fieldset>`;
     },
   };
 
+  const kindName = (kind) => (SECTIONS.find(([id]) => id === kind) || [kind, kind])[1].toLowerCase();
   function viewsHtml() {
+    const row = (v) => {
+      if (S.renaming === v.name) {
+        return `<div class="wbe-row wbe-item">${field("New name", input("renameTo", S.renameTo, { id: "wbe-view-new-name" }))}${button("view-rename-ok", "Rename", { arg: v.name })}${button("view-rename-cancel", "Cancel")}</div>`;
+      }
+      const hidden = v.settings?.visible === false, open = S.openView === v.name && !hidden;
+      return `<div class="wbe-row wbe-item" data-testid="wbe-view-row-${esc(v.name)}"><span>${esc(v.name)} <small>${esc(kindName(v.kind))} · ${esc((v.settings?.run_ids || []).map(labelOf).join(", ") || "current run")}${hidden ? " · hidden" : open ? " · shown" : ""}</small></span>
+${button("view-open", "Show", { id: `wbe-view-open-${v.name}`, arg: v.name })}${button("view-hide", "Hide", { id: `wbe-view-hide-${v.name}`, arg: v.name, off: hidden })}${button("view-rename", "Rename", { id: `wbe-view-rename-${v.name}`, arg: v.name })}${button("view-duplicate", "Duplicate", { id: `wbe-view-duplicate-${v.name}`, arg: v.name })}${button("view-delete", "Delete", { id: `wbe-view-delete-${v.name}`, arg: v.name })}</div>`;
+    };
     return `<details${S.viewsOpen ? " open" : ""}><summary data-act="views-toggle" data-testid="wbe-views">Named plots (${(D.views || []).length})</summary>
 <div class="wbe-row">${field("Name", input("viewName", S.viewName, { id: "wbe-view-name" }))}${button("view-save", "Save plot")}</div>
-${(D.views || []).map((v) => `<div class="wbe-row wbe-item"><span>${esc(v.name)} <small>${esc(v.kind)} · ${esc(v.settings?.run_ids?.join(", "))}</small></span>${button("view-open", "Open", { id: `wbe-view-open-${v.name}`, arg: v.name })}${button("view-rename", "Rename", { id: `wbe-view-rename-${v.name}`, arg: v.name })}${button("view-delete", "Delete", { id: `wbe-view-delete-${v.name}`, arg: v.name })}</div>`).join("")}
-${errors.views ? `<p class="wbe-error" role="alert">${esc(errors.views)}</p>` : ""}</details>`;
+${(D.views || []).map(row).join("")}
+${errors.views ? `<p class="wbe-error" role="alert" data-testid="wbe-views-error">${esc(errors.views)}</p>` : ""}</details>`;
   }
 
   /* ---------------- lower panel: tables and charts */
@@ -663,7 +892,30 @@ ${errors.views ? `<p class="wbe-error" role="alert">${esc(errors.views)}</p>` : 
     return `<div data-wbe-chart="${charts.length - 1}" data-testid="wbe-chart-${esc(name.replace(/\W+/g, "-"))}"></div>`;
   };
 
+  const historyCharts = (h, prefix, title) => {
+    const byUnit = new Map();
+    for (const s of h.series) byUnit.set(s.unit, [...(byUnit.get(s.unit) || []), s]);
+    return [...byUnit].map(([unit, list]) => chart(byUnit.size > 1 ? `${prefix} ${unit === "-" ? "relative" : unit}` : prefix, {
+      title: byUnit.size > 1 && unit === "-" ? `${title} (relative)` : title, x_label: `Time [${h.time_unit}]`,
+      y_label: list.length === 1 ? `${list[0].name} [${unit}]` : `Value [${unit}]`,
+      series: list.map((s) => ({ label: s.name, x: h.times, y: s.values, x_unit: h.time_unit, y_unit: unit })),
+      markers: steps()[stepIndex()] && h.times.length > 1 ? [{ x: h.times[stepIndex()], label: "shown" }] : [],
+    })).join("");
+  };
+
   const outputs = {
+    checks() {
+      const c = D.checks;
+      if (!c) return "";
+      const words = (v) => String(v ?? "—").replace(/_/g, " ");
+      const value = (f) => (f.observed && typeof f.observed === "object"
+        ? `computed ${fmt(f.observed.value)}, expected ${fmt(f.observed.reference)}, difference ${fmt(f.observed.difference)}`
+        : typeof f.observed === "number" ? fmt(f.observed) : words(f.observed));
+      const rows = (list) => list.map((f) => [words(f.test), words(f.status), `${value(f)}${f.unit && f.unit !== "1" ? ` ${f.unit}` : ""}`, f.criterion, f.implication || ""]);
+      const head = ["Check", "Result", "Observed", "Passes when", "Consequence"];
+      return `<h4>Run checks</h4>${table("checks", head, rows(c.findings))}
+<h4>Textbook reference</h4>${c.references.length ? c.references.map((r) => `${note(r.method === "series_slabs" ? "Slabs in series (one-dimensional conduction)." : "Counterflow heat exchanger (effectiveness-NTU).")}${table(`reference-${r.method}`, head, rows(r.findings))}`).join("") : note("No textbook case applies to this model.")}`;
+    },
     contour() {
       const f = D.field;
       if (!f) return "";
@@ -703,14 +955,8 @@ ${jumps.length ? `<h4>Interface values on both sides</h4>${table("interfaces", [
     histories() {
       const h = D.history;
       if (!h) return "";
-      const byUnit = new Map();
-      for (const s of h.series) byUnit.set(s.unit, [...(byUnit.get(s.unit) || []), s]);
-      return [...byUnit].map(([unit, list]) => chart(byUnit.size > 1 ? `history ${unit}` : "history", {
-        title: `${(HISTORY_TYPES.find((t) => t[0] === h.type) || [h.type, h.type])[1]} history`, x_label: `Time [${h.time_unit}]`,
-        y_label: list.length === 1 ? `${list[0].name} [${unit}]` : `Value [${unit}]`,
-        series: list.map((s) => ({ label: s.name, x: h.times, y: s.values, x_unit: h.time_unit, y_unit: unit })),
-        markers: steps()[stepIndex()] && h.times.length > 1 ? [{ x: h.times[stepIndex()], label: "shown" }] : [],
-      })).join("");
+      if (h.times.length < 2) return table("history", ["Item", "Value"], h.series.map((s) => [s.name, shown({ value: s.values[0], unit: s.unit })]));
+      return historyCharts(h, "history", `${(HISTORY_TYPES.find((t) => t[0] === h.type) || [h.type, h.type])[1]} history`);
     },
     heat() {
       const { heat_flows: q, contacts: c, films: f, energy: e } = D;
@@ -722,6 +968,7 @@ ${jumps.length ? `<h4>Interface values on both sides</h4>${table("interfaces", [
       }
       if (f) out += `<h4>Films</h4>${f.films.length ? table("films", ["Name", "Type", "h", "Wall T", "Fluid T", "Heat", "Note"], f.films.map((x) => [x.name, x.type, shown(x.h), shown(x.wall_temperature), shown(x.fluid_temperature), shown(x.heat), x.reasons.join("; ")])) : note("No convection films.")}`;
       if (e) out += `<h4>Energy balance</h4>${note(e.convention)}${table("energy", ["Term", "Value"], Object.entries(e.terms).map(([k, v]) => [k.replace(/_/g, " "), shown(v)]))}`;
+      if (e && D.energyHistory?.times.length > 1) out += historyCharts(D.energyHistory, "energy", "Energy balance against time");
       return out;
     },
     flow() {
@@ -767,15 +1014,16 @@ ${chart("quality", { title: `${label} by element`, x_label: label, y_label: "Ele
       if (!c) return "";
       const row = (name, r, unit) => [name, shown({ value: r.baseline, unit }), shown({ value: r.comparison, unit }),
         r.delta === null ? `not given: ${r.reason}` : shown({ value: r.delta, unit: unit === c.unit ? c.delta_unit : unit })];
-      return `<p data-testid="wbe-compare-facts">Baseline ${esc(c.baseline.run_id)} step ${esc(c.baseline.step)} (t = ${esc(fmt(c.baseline.time_s / TIME[S.timeUnit]))} ${esc(S.timeUnit)}) · comparison ${esc(c.comparison.run_id)} step ${esc(c.comparison.step)} (t = ${esc(fmt(c.comparison.time_s / TIME[S.timeUnit]))} ${esc(S.timeUnit)})</p>
+      return `<p data-testid="wbe-compare-facts">Baseline ${esc(labelOf(c.baseline.run_id))} step ${esc(c.baseline.step)} (t = ${esc(fmt(c.baseline.time_s / TIME[S.timeUnit]))} ${esc(S.timeUnit)}) · comparison ${esc(labelOf(c.comparison.run_id))} step ${esc(c.comparison.step)} (t = ${esc(fmt(c.comparison.time_s / TIME[S.timeUnit]))} ${esc(S.timeUnit)})</p>
 ${c.compatible ? "" : `<p class="wbe-error" data-testid="wbe-compare-reason">No differences: ${esc(c.reason)}</p>`}
 ${table("compare", ["Item", "Baseline", "Comparison", "Comparison minus baseline"], [row("Minimum", c.min, c.unit), row("Maximum", c.max, c.unit),
     ...c.probes.map((p) => row(`Probe ${p.name}`, p, c.unit)), ...c.loads.map((l) => row(`Heat ${l.name}`, l, l.unit))])}`;
     },
     export() {
-      const t = D.trace;
-      if (!t) return note("Each export lists its run, revision, step and SHA-256 here.");
-      return `<h4>Last export</h4><div data-testid="wbe-trace">${table("trace", ["Item", "Value"], [["File", t.name], ["Bytes", t.bytes], ["Run id", t.run_id], ["Revision", t.revision], ["Step", t.step ?? "—"], ["SHA-256", t.sha256]])}</div>${[t.notes || []].flat().map(note).join("")}`;
+      const t = D.trace, text = D.summary;
+      const summary = text ? `<h4>Summary of step ${esc(text.step)}</h4><pre class="wbe-summary" data-testid="wbe-summary">${esc(text.text)}</pre>` : "";
+      if (!t) return `${summary}${note("Each export is listed here with its run, revision and step.")}`;
+      return `${summary}<h4>Last export</h4><div data-testid="wbe-trace">${table("trace", ["Item", "Value"], [["File", t.name], ["Bytes", t.bytes], ["Run", t.run_id ? labelOf(t.run_id) : "—"], ["Revision", t.revision ?? "—"], ["Step", t.step ?? "—"]])}<details class="wbe-ids"><summary data-testid="wbe-trace-ids">Identifiers</summary><p class="wbe-note">Run ${esc(t.run_id)} · SHA-256 ${esc(t.sha256)}</p></details></div>${[t.notes || []].flat().map(note).join("")}`;
     },
   };
 
@@ -787,7 +1035,12 @@ ${table("compare", ["Item", "Baseline", "Comparison", "Comparison minus baseline
     regions[name].innerHTML = html;
   }
 
+  // Leaving a typed field redraws the panel. While a button is held down that redraw waits,
+  // or the button would be replaced under the pointer and the click lost.
+  let held = false;
+
   function render() {
+    if (held) return;
     const doc = host.ownerDocument, focused = doc?.activeElement;
     const focusId = focused?.getAttribute?.("data-testid"), caret = focused?.selectionStart;
     const s = S.section, err = errors[s];
@@ -798,7 +1051,8 @@ ${table("compare", ["Item", "Baseline", "Comparison", "Comparison minus baseline
     put("body", `<div role="tabpanel" data-testid="wbe-panel-${s}">${bodies[s]()}${err ? `<p class="wbe-error" role="alert" data-testid="wbe-error">${esc(err)}</p>` : ""}</div>`);
     put("views", viewsHtml());
     charts = [];
-    const html = info() ? (outputs[s]?.() || "") : note(S.runIds.length ? "No readable results for this run." : "Choose a run to evaluate.");
+    const html = !info() ? note(S.runIds.length ? "No readable results for this run." : "Choose a run to evaluate.")
+      : S.hiddenView ? note("This plot is hidden. Choose Show in Named plots.") : (outputs[s]?.() || "");
     const key = html + JSON.stringify(charts);
     if (key !== lowerKey) {
       lowerKey = key;
@@ -825,12 +1079,16 @@ ${table("compare", ["Item", "Baseline", "Comparison", "Comparison minus baseline
     let body;
     try {
       const picked = () => (e.steps === "all" ? null : e.steps === "current" ? [stepIndex()] : parseSteps(e.list, steps().length));
+      const animated = () => (e.animSteps === "all" ? null : parseSteps(e.animList, steps().length));
       const size = e.width !== "" || e.height !== "" ? { size_in: [+e.width, +e.height] } : {};
-      const look = { quantity: NATIVE[c.quantity], levels: Math.round(+c.levels) || 12, banded: c.banded, extrema: c.extrema, mesh_overlay: c.mesh, cmap: "viridis", dpi: +e.dpi, ...size };
-      if (kind === "nodal_csv" || kind === "vtu") body = { run_id: id, steps: picked() };
-      else if (kind === "report_html") body = { run_id: id, step: stepIndex(), fields: e.fields.map((f) => NATIVE[f]) };
+      const look = { quantity: NATIVE[c.quantity], levels: Math.round(+c.levels) || 12, banded: c.banded, extrema: c.extrema, mesh_overlay: c.mesh, cmap: "viridis", dpi: +(kind === "animation" ? e.animDpi : e.dpi), ...size };
+      if (kind === "nodal_csv") body = { run_id: id, steps: picked() };
+      else if (kind === "vtu") body = { run_id: id, steps: picked(), ...(e.vtuName.trim() ? { name: e.vtuName.trim() } : {}) };
+      else if (kind === "report_html") body = { run_id: id, step: stepIndex(), fields: (e.fields ?? [c.quantity]).map((f) => NATIVE[f]) };
+      else if (kind === "vector_image") body = { run_id: id, step: stepIndex(), density: across(), ...(e.vectorScale === "" ? {} : { scale: +e.vectorScale }), fmt: e.image, dpi: +e.dpi, ...size };
       else if (kind === "chart_image" || kind === "chart_csv") {
         const name = chartStore.has(e.chart) ? e.chart : chartStore.keys().next().value, spec = chartStore.get(name);
+        if (kind === "chart_image" && spec.series.some((q) => q.bars)) return await barImage(name, spec, id);
         // nulls are sent as they are, so that the exported chart keeps its gaps
         const series = spec.series.map(({ label, x, y, x_unit, y_unit }) => ({ label, x, y, x_unit, y_unit }));
         body = kind === "chart_csv" ? { run_id: id, series, name }
@@ -838,20 +1096,19 @@ ${table("compare", ["Item", "Baseline", "Comparison", "Comparison minus baseline
       } else {
         body = { run_id: id, ...look };
         if (kind === "contour_image") Object.assign(body, { step: stepIndex(), fmt: e.image });
-        else Object.assign(body, { steps: picked(), fmt: e.animation, fps: +e.fps });
-        const bounds = {};
-        if (D.range?.why?.startsWith("common") || (c.range === "all" && D.range)) Object.assign(bounds, { vmin: D.range.min, vmax: D.range.max });
-        else if (c.range === "manual") Object.assign(bounds, { vmin: c.min, vmax: c.max });
-        for (const [key, value] of Object.entries(bounds)) {
-          if (value === "" || value === null) continue;
-          const unit = D.field?.unit;
-          if (unit === "K" || unit === "K/m" || unit === "W/m^2") body[key] = +value;
-          else {
-            const quantity = c.quantity === "temperature" ? "temperature" : c.quantity.startsWith("flux") ? "heat_flux" : null;
-            if (!quantity) throw new Error(`A color range in ${unit} cannot be exported; use the automatic range.`);
-            const got = await req("export", token, "tools/convert", { value: +value, quantity, from: unit, to: quantity === "temperature" ? "K" : "W/m^2", difference: false });
-            if (got === STALE || !got) return render();
-            body[key] = got.si ?? got.value;
+        else Object.assign(body, { steps: animated(), fmt: e.animation, fps: +e.fps });
+        const refuse = () => new Error(`A color range in ${D.field?.unit} cannot be exported; use the automatic range.`);
+        if (D.range?.why?.startsWith("common") || (c.range === "all" && D.range)) {
+          for (const [key, value] of [["vmin", D.range.min], ["vmax", D.range.max]]) {
+            const si = await convertLimit("export", token, value, D.field.unit, siUnit());
+            if (si === null) throw refuse();
+            body[key] = si;
+          }
+        } else if (c.range === "manual") {
+          for (const [key, typed, si] of [["vmin", c.min, c.minSI], ["vmax", c.max, c.maxSI]]) {
+            if (typed === "") continue;
+            if (si === null) throw refuse();
+            body[key] = si;
           }
         }
       }
@@ -859,20 +1116,117 @@ ${table("compare", ["Item", "Baseline", "Comparison", "Comparison minus baseline
       errors.export = x.message;
       return render();
     }
-    const revision = runOf(id)?.revision;
     const got = await req("export", token, `export/${kind}`, body);
     if (got === STALE) return;
+    finishExport(got, id);
+  }
+
+  function finishExport(got, id) {
     if (got?.file) {
       ctx.download?.(got.file);
       const t = got.trace || {};
-      D.trace = { name: got.file.name, bytes: got.file.bytes, sha256: got.file.sha256, run_id: t.run_id ?? id, revision: t.revision ?? revision, step: t.steps ? t.steps.join(", ") : t.step, notes: got.notes };
+      D.trace = { name: got.file.name, bytes: got.file.bytes, sha256: got.file.sha256, run_id: t.run_id ?? id, revision: t.revision ?? runOf(id)?.revision, step: t.steps ? t.steps.join(", ") : t.step, notes: got.notes };
       ctx.notify?.(`Exported ${got.file.name}`);
     }
     render();
   }
 
-  const settings = () => ({ run_ids: [...S.runIds], view: S.view, step: S.step, stepB: S.stepB, lenUnit: S.lenUnit, timeUnit: S.timeUnit,
+  /* Files drawn in the browser from what is already on screen: bar charts and the view. */
+  async function saveDrawn(name, mediaType, bytes, id) {
+    const hash = await crypto.subtle.digest("SHA-256", bytes);
+    let text = "";
+    for (let i = 0; i < bytes.length; i += 32768) text += String.fromCharCode(...bytes.subarray(i, i + 32768));
+    finishExport({ file: { name, media_type: mediaType, bytes: bytes.length, sha256: [...new Uint8Array(hash)].map((b) => b.toString(16).padStart(2, "0")).join(""), data_base64: btoa(text) }, trace: { step: stepIndex() } }, id);
+  }
+  const drawnDpi = () => Math.min(600, Math.max(50, +S.export.dpi || 200));
+
+  async function barImage(name, spec, id) {
+    const e = S.export, w = +e.width > 0 ? Math.round(+e.width * 96) : 720, h = +e.height > 0 ? Math.round(+e.height * 96) : 528;
+    const style = "text{font-family:sans-serif}.wbe-grid{stroke:#e6edf2}.wbe-axis{fill:none;stroke:#526a7d;stroke-width:1.2}.wbe-tick{font-size:11px;fill:#526a7d}.wbe-label{font-size:12px;fill:#0b263c}.wbe-chart-title{font-size:13px;font-weight:650;fill:#0b263c}";
+    const svg = chartSvg(spec, w, h).svg.replace(/<line class="wbe-cross"[^>]*>/, "")
+      .replace(/^<svg ([^>]*)>/, `<svg xmlns="http://www.w3.org/2000/svg" $1><style>${style}</style><rect width="100%" height="100%" fill="white"/>`);
+    const file = name.replace(/\W+/g, "_");
+    try {
+      if (e.image === "svg") await saveDrawn(`${file}.svg`, "image/svg+xml", new TextEncoder().encode(svg), id);
+      else await saveDrawn(`${file}.png`, "image/png", await svgPng(svg, w, h, drawnDpi() / 96), id);
+    } catch (x) {
+      errors.export = `The picture could not be made: ${x.message}`;
+      render();
+    }
+  }
+
+  /** The canvas as it looks now (drawing, field, labels and color scale) as a PNG. */
+  async function viewImage() {
+    const doc = host.ownerDocument, root = doc.querySelector(".wb-canvas"), raster = root?.querySelector(".wb-raster"), svg = root?.querySelector(".wb-svg");
+    const box = svg?.getBoundingClientRect();
+    if (!box?.width || !D.field) {
+      errors.export = "There is no view to picture.";
+      return render();
+    }
+    const win = doc.defaultView, copy = svg.cloneNode(true), from = [svg, ...svg.querySelectorAll("*")], to = [copy, ...copy.querySelectorAll("*")];
+    from.forEach((el, i) => {
+      const cs = win.getComputedStyle(el);
+      to[i].setAttribute("style", ["fill", "stroke", "stroke-width", "stroke-dasharray", "opacity", "fill-opacity", "stroke-opacity", "font-family", "font-size", "font-weight", "text-anchor", "paint-order", "visibility", "display"].map((p) => `${p}:${cs.getPropertyValue(p)}`).join(";"));
+    });
+    const w = Math.round(box.width), h = Math.round(box.height), foot = 52;
+    copy.setAttribute("xmlns", "http://www.w3.org/2000/svg");
+    copy.setAttribute("width", w);
+    copy.setAttribute("height", h);
+    const f = D.field, c = S.contour, manual = c.range === "manual" && !D.range?.why?.startsWith("common");
+    const lo = (manual && c.min !== "" ? +c.min : D.range?.min) ?? f.min, hi = (manual && c.max !== "" ? +c.max : D.range?.max) ?? f.max;
+    const bands = contourBands(lo, hi, Math.round(+c.levels) || 12);
+    const over = (g) => {
+      g.fillStyle = "#0b263c";
+      g.font = "13px sans-serif";
+      g.fillText(`${f.label} · ${stepLabel(steps(), f.step, S.timeUnit)}`, 10, h + 16);
+      const bar = Math.min(400, w - 20), n = 120;
+      for (let i = 0; i < n; i += 1) {
+        const v = lo + ((hi - lo) * (i + 0.5)) / n;
+        g.fillStyle = `rgb(${colorAt(bands.flat ? 0.5 : c.banded ? bands.mid(bands.index(v)) : (i + 0.5) / n, c.colormap).join(",")})`;
+        g.fillRect(10 + (bar * i) / n, h + 22, bar / n + 0.5, 12);
+      }
+      g.fillStyle = "#0b263c";
+      g.font = "11px sans-serif";
+      g.fillText(fmt(lo), 10, h + 46);
+      g.textAlign = "right";
+      g.fillText(`${fmt(hi)} ${f.unit}`, 10 + bar, h + 46);
+    };
+    try {
+      const png = await svgPng(new win.XMLSerializer().serializeToString(copy), w, h + foot, drawnDpi() / 96, { under: raster, width: w, height: h, over });
+      await saveDrawn(`view_step${f.step}.png`, "image/png", png, runId());
+    } catch (x) {
+      errors.export = `The picture could not be made: ${x.message}`;
+      render();
+    }
+  }
+
+  const settings = () => keepPlaces({ run_ids: [...S.runIds], view: S.view, visible: true, step: S.step, stepB: S.stepB, lenUnit: S.lenUnit, timeUnit: S.timeUnit,
     ...JSON.parse(JSON.stringify({ contour: S.contour, probe: S.probe, path: S.path, history: S.history, flow: S.flow, mesh: S.mesh, compare: S.compare })) });
+
+  /** A model file stores a time and node positions, not step and node numbers. */
+  function keepPlaces(out) {
+    out.time_s = S.step === null ? null : steps()[stepIndex()]?.time_s ?? null;
+    const nodes = out.history.type === "node" ? chosenNodes() : [];
+    if (nodes.length && D.mesh && nodes.every((n) => D.mesh.nodes[n])) out.history.points = nodes.map((n) => D.mesh.nodes[n].slice(0, 2));
+    return out;
+  }
+
+  /** A plot from a model file names a time and positions: find the stored step and nodes. */
+  async function place() {
+    let again = false;
+    if (Number.isFinite(S.time_s) && S.step === null && steps().length) {
+      S.step = nearestStep(steps(), S.time_s);
+      again = true;
+    }
+    const h = S.history;
+    if (h.type === "node" && !h.nodes && h.points?.length) {
+      const token = start("histories");
+      if (!(await needMesh("histories", token))) return;
+      h.nodes = [...new Set(h.points.map(([x, y]) => nearestNode(D.mesh.nodes, x, y)))].join(", ");
+      again = true;
+    }
+    if (again) await reload();
+  }
 
   function apply(saved) {
     for (const [k, v] of Object.entries(saved || {})) {
@@ -884,14 +1238,17 @@ ${table("compare", ["Item", "Baseline", "Comparison", "Comparison minus baseline
 
   /* ---------------- events */
 
-  function pick(multiple, done) {
-    canvas?.startPick({ dim: 0, mode: "coordinate", multi: multiple, initial: [], onFinish: done, onCancel: () => paintCanvas() });
+  function pick(multiple, done, each) {
+    canvas?.startPick({ dim: 0, mode: "coordinate", multi: multiple, initial: [], onChange: each, onFinish: done, onCancel: () => paintCanvas() });
   }
 
   const actions = {
     section(id) {
       if (S.section === id) return undefined;
+      canvas?.cancelPick?.();
       S.section = id;
+      S.hiddenView = false;
+      S.openView = "";
       paintCanvas();
       render();
       return loadSection().then(render);
@@ -920,7 +1277,57 @@ ${table("compare", ["Item", "Baseline", "Comparison", "Comparison minus baseline
       }
       return addProbe({ x_m: p[0], y_m: p[1] });
     },
-    "probe-pick": () => pick(false, (pts) => (pts[0] ? addProbe({ x_m: pts[0].x_m, y_m: pts[0].y_m }) : null)),
+    "probe-pick"() {
+      // one probe per click until Esc (or Enter)
+      let done = 0, chain = Promise.resolve();
+      pick(true, () => {}, (pts) => {
+        for (const p of pts.slice(done)) chain = chain.then(() => addProbe({ x_m: p.x_m, y_m: p.y_m }));
+        done = pts.length;
+        return chain;
+      });
+    },
+    async "node-pick"() {
+      const token = start("histories");
+      if (!(await needMesh("histories", token))) return render();
+      let done = 0;
+      pick(true, () => {}, (pts) => {
+        const added = pts.slice(done).map((p) => nearestNode(D.mesh.nodes, p.x_m, p.y_m));
+        done = pts.length;
+        S.history.nodes = [...new Set([...chosenNodes(), ...added])].join(", ");
+        S.history.points = [];
+        paintCanvas();
+        render();
+      });
+      return render();
+    },
+    "node-remove"(n) {
+      S.history.nodes = chosenNodes().filter((k) => k !== +n).join(", ");
+      S.history.points = [];
+      paintCanvas();
+      render();
+      return S.history.drawn && S.history.nodes ? loadHistory() : null;
+    },
+    "history-csv": () => historyCsv(),
+    "view-image": () => viewImage(),
+    async summary() {
+      const token = start("export"), step = S.summaryStep === undefined || S.summaryStep === "" ? stepIndex() : +S.summaryStep;
+      const got = await req("export", token, "result/summary", { run_id: runId(), step });
+      if (got === STALE) return;
+      D.summary = got;
+      render();
+    },
+    "ids-toggle"() {
+      S.idsOpen = !S.idsOpen;
+      render();
+    },
+    "csv-toggle"() {
+      S.csvOpen = !S.csvOpen;
+      render();
+    },
+    "options-toggle"(name) {
+      S[`${name}Open`] = !S[`${name}Open`];
+      render();
+    },
     "probe-node"() {
       const node = +S.probe.node;
       if (S.probe.node === "" || !Number.isInteger(node) || node < 0) {
@@ -961,25 +1368,62 @@ ${table("compare", ["Item", "Baseline", "Comparison", "Comparison minus baseline
       return loadViews({ action: "save", view: { name, kind: S.section, settings: settings() } });
     },
     "view-rename"(name) {
-      const next = S.viewName.trim(), view = D.views.find((v) => v.name === name);
-      if (!view || !next || next === name) {
-        errors.views = "Type the new name in the name box, then choose Rename.";
-        return render();
-      }
-      return loadViews({ action: "rename", view: { ...view, new_name: next } });
+      Object.assign(S, { renaming: name, renameTo: name });
+      delete errors.views;
+      render();
     },
-    "view-delete": (name) => loadViews({ action: "delete", view: D.views.find((v) => v.name === name) }),
+    "view-rename-cancel"() {
+      S.renaming = "";
+      render();
+    },
+    "view-rename-ok"(name) {
+      const next = String(S.renameTo || "").trim(), body = viewRequest(D.views, "rename", name, next);
+      S.renaming = "";
+      if (!body) return render();
+      if (S.openView === name) S.openView = next;
+      return loadViews(body);
+    },
+    "view-duplicate"(name) {
+      const body = viewRequest(D.views, "duplicate", name);
+      return body ? loadViews(body) : null;
+    },
+    "view-hide"(name) {
+      const view = D.views.find((v) => v.name === name);
+      if (!view) return null;
+      if (S.openView === name) {
+        S.hiddenView = true;
+        stop();
+        paintCanvas();
+      }
+      return loadViews({ action: "save", view: { name, kind: view.kind, settings: { ...view.settings, visible: false } } });
+    },
+    "view-delete"(name) {
+      const body = viewRequest(D.views, "delete", name);
+      if (S.openView === name) Object.assign(S, { openView: "", hiddenView: false });
+      paintCanvas();
+      return body ? loadViews(body) : null;
+    },
     async "view-open"(name) {
       const view = D.views.find((v) => v.name === name);
       if (!view) return;
       stop();
+      canvas?.cancelPick?.();
+      const before = S.runIds;
       S = { ...defaultState(units()), viewsOpen: true, viewName: view.name };
       apply(view.settings);
+      // a plot from a model file names no run: show it on the open one, else the current one
+      if (!S.runIds.length) {
+        const usable = runs().filter(runUsable);
+        S.runIds = before.length ? before : [(usable.find((r) => r.current) || usable.at(-1))?.run_id].filter(Boolean);
+      }
+      S.openView = view.name;
       S.section = SECTIONS.some(([id]) => id === view.kind) ? view.kind : "contour";
       const missing = S.runIds.filter((id) => !runOf(id));
       await setRuns(S.runIds);
+      await place();
+      if (view.settings?.visible === false) await loadViews({ action: "save", view: { name, kind: view.kind, settings: { ...view.settings, visible: true } } });
       if (missing.length) {
-        errors.run = `The plot was saved for run ${missing.join(", ")}, which is not available.`;
+        errors.run = `The plot was saved for a run that is not available (${missing.join(", ")}).`;
         render();
       }
     },
@@ -1011,17 +1455,24 @@ ${table("compare", ["Item", "Baseline", "Comparison", "Comparison minus baseline
       return reload();
     }
     const parts = k.split("."), target = parts.length > 1 ? S[parts[0]] : S, key = parts[parts.length - 1];
+    if (k === "export.fields") S.export.fields ??= [S.contour.quantity];
     if (el.dataset.item !== undefined) {
       const item = el.dataset.item, on = k === "contour.hidden" ? !el.checked : el.checked;
       target[key] = on ? [...new Set([...target[key], item])] : target[key].filter((v) => v !== item);
     } else target[key] = value;
+    if (["history.x", "history.y", "history.nodes", "history.type"].includes(k)) S.history.points = [];
     if (k === "contour.quantity") {
       for (const s of ["contour", "compare"]) seq.next(s);
       D.field = D.compare = null;
-      S.contour.min = S.contour.max = "";
+      Object.assign(S.contour, { min: "", max: "", minSI: null, maxSI: null, rangeUnit: "" });
       return reload();
     }
-    if (["contour.averaging", "contour.hidden", "contour.common", "contour.range", "contour.vectors", "contour.arrows"].includes(k)) return reload();
+    if (["contour.averaging", "contour.hidden", "contour.common", "contour.range", "contour.vectors", "contour.density"].includes(k)) return reload();
+    if (k === "contour.min" || k === "contour.max") {
+      paintCanvas();
+      render();
+      return limitsTyped();
+    }
     if (k === "stepB") return reload();
     if (k === "compare.loads") return loadCompare();
     if (k === "flow.stream") return loadFlow();
@@ -1040,7 +1491,7 @@ ${table("compare", ["Item", "Baseline", "Comparison", "Comparison minus baseline
     const el = event.target.closest?.("[data-act]") || event.target;
     const act = el.dataset?.act;
     if (!act || el.disabled) return undefined;
-    if (act === "views-toggle") event.preventDefault?.();
+    if (act.endsWith("-toggle")) event.preventDefault?.();
     return actions[act]?.(el.dataset.arg);
   };
   const onChange = (event) => (event.target.dataset?.k ? changed(event.target.dataset.k, event.target) : undefined);
@@ -1064,11 +1515,33 @@ ${table("compare", ["Item", "Baseline", "Comparison", "Comparison minus baseline
   };
   const listeners = [["click", onClick], ["change", onChange], ["input", onInput], ["keydown", onKey]];
   for (const [type, fn] of listeners) host.addEventListener(type, fn);
+  // tables below the drawing: click a cell, shift-click another, then "Copy cells"
+  const onTable = async (event) => {
+    const el = event.target, cell = el.closest?.("td");
+    if (cell && cell.closest(".wbe-block")) return selectCell(cell, event.shiftKey);
+    if (el.dataset?.copy === undefined) return undefined;
+    const n = await copyCells(el.closest(".wbe-block").querySelector("table"));
+    el.textContent = n ? `Copied ${n} cell${n === 1 ? "" : "s"}` : "Copy failed";
+    return undefined;
+  };
+  lowerHost.addEventListener?.("click", onTable);
+  const onDown = (e) => { held = !!e.target.closest?.("button, summary, label"); };
+  const onUp = () => { if (held) setTimeout(() => { held = false; render(); }, 0); };
+  host.addEventListener("pointerdown", onDown);
+  for (const type of ["pointerup", "pointercancel"]) host.ownerDocument?.addEventListener(type, onUp);
   render();
 
   return {
     async show(run_ids, facts) {
       D.facts = facts;
+      // every visit reads again: a run may be withdrawn and display units may have changed
+      infos.clear();
+      fields.clear();
+      ranges.clear();
+      if (LENGTH[units().length] && units().length !== shownLength) {
+        S = inLengthUnit(S, units().length);
+        shownLength = units().length;
+      }
       const ids = [run_ids ?? []].flat();
       if (ids.join() !== S.runIds.join()) {
         S.step = null;
@@ -1080,8 +1553,15 @@ ${table("compare", ["Item", "Baseline", "Comparison", "Comparison minus baseline
     refresh() {
       infos.clear();
       fields.clear();
+      ranges.clear();
       return setRuns(S.runIds);
     },
+    /** For the Explorer tree: show a named plot, or take up a change made there. */
+    async openView(name) {
+      await loadViews();
+      return actions["view-open"](name);
+    },
+    reloadViews: () => loadViews(),
     saveState: () => JSON.parse(JSON.stringify(S)),
     restoreState(saved) {
       if (!saved) return Promise.resolve();
@@ -1105,6 +1585,9 @@ ${table("compare", ["Item", "Baseline", "Comparison", "Comparison minus baseline
       this.hide();
       for (const c of mounted) c.destroy();
       for (const [type, fn] of listeners) host.removeEventListener?.(type, fn);
+      lowerHost.removeEventListener?.("click", onTable);
+      host.removeEventListener?.("pointerdown", onDown);
+      for (const type of ["pointerup", "pointercancel"]) host.ownerDocument?.removeEventListener(type, onUp);
       host.innerHTML = lowerHost.innerHTML = "";
     },
   };

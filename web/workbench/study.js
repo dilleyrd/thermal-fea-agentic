@@ -11,10 +11,10 @@ import {
   draftStatus, hasUnsaved, isLeaseConflict, keepNewerReading, pairKey, revisionStatus, shortRun, solutionStatus,
   sourceLabel, stageInfo, unconfirmedCurrent, withSolutionFacts,
 } from "./study_model.js";
-import { btn, esc, mono, solveHtml, stageNav, studiesHtml } from "./study_views.js";
+import { btn, esc, mono, outdatedHtml, solveHtml, stageNav, studiesHtml } from "./study_views.js";
 import { createAssistant, noWant } from "./wb_chat.js";
-import { createEvaluate } from "./wb_eval.js";
-import { openExport, openImportGeometry, openNew, openSummary } from "./wb_files.js";
+import { createEvaluate, viewRequest } from "./wb_eval.js";
+import { openExport, openImportGeometry, missingFile, openNew, openRelink, openSummary } from "./wb_files.js";
 import { initLayout } from "./wb_layout.js";
 import { createWorkspace } from "./wb_page.js";
 import { historyHtml, meshPanelHtml, qualityField, recoveryHtml, reviewPanelHtml, selectionHtml, startsHtml } from "./wb_review.js";
@@ -32,7 +32,7 @@ const S = {
   stage: "define", tabs: firstTabs(), collapsed: {}, handoff: null, copied: "", refreshed: "",
   evaluate: noEvaluate(), run: noRun(),
   mesh: { op: null, data: null, busy: false, error: null }, draftMesh: { data: null, busy: false, error: null },
-  quality: "", clearedMesh: null, variants: { list: [], name: "", error: null, busy: false },
+  quality: "", clearedMesh: null, stored: null, changes: [], variants: { list: [], name: "", error: null, busy: false },
   captured: [], autoPending: false, reviewing: false, applying: false, notice: null, op: null,
   chat: { handle: null, conv: null, items: [], busy: false, n: 0, revision: null, expired: null },
   want: noWant(), // capabilities ticked, not yet allowed
@@ -170,15 +170,41 @@ async function mayLeave(next) {
   const typed = await flushTyped({ tell: false });
   const dirty = !!S.view.native?.dirty;
   if (!unsaved() && typed.ok) return { discard: false };
+  const canSave = (dirty || !!S.view.preview) && !readOnly();
   const choice = await ask({
     title: "Unsaved work",
     html: `<p><b>${esc(S.view.study.title)}</b> has work that is not saved. Saved r${esc(S.view.study.saved_revision)} is not affected.</p>
       ${dirty ? `<p>${esc(next)} can keep the draft: it is offered again when you reopen this study.</p>` : ""}
       ${typed.ok ? "" : `<p data-testid="sx-leave-unsent">Typed but not sent, and lost if you leave: ${esc(fieldNames(typed.unsent))}.</p>`}`,
-    actions: [["stay", "Keep working", "p"], ["leave", dirty ? "Keep the draft and leave" : "Give up the draft"], ...(dirty ? [["discard", "Discard the draft and leave"]] : [])],
+    actions: [["stay", "Keep working", "p"], ...(canSave ? [["save", "Save…"]] : []), ["leave", dirty ? "Keep the draft and leave" : "Give up the draft"], ...(dirty ? [["discard", "Discard the draft and leave"]] : [])],
   });
+  if (choice === "save") await reviewDraft(); // saving stays the owner's approval in Review
   if (choice !== "leave" && choice !== "discard") return false;
   return { discard: choice === "discard" };
+}
+
+/** Close every open menu, except the one that holds ``target``. */
+function closeMenus(target = null) {
+  for (const d of document.querySelectorAll("details.sx-menu[open], details.wbg-menu[open]")) if (!d.contains(target)) d.open = false;
+  if (!target?.closest?.(".wbp-menu, [data-menu]")) workspace?.tree.closeMenu();
+}
+
+/** Stay in this study and show the draft in Review (nothing is approved or saved). */
+async function reviewDraft() {
+  for (const id of ["sx-dialog", "sx-tool"]) if ($(id).open) $(id).close();
+  await openReview();
+}
+
+/** Ctrl+S and Ctrl+O. Ctrl+N is reserved by the browser (new window), so it has none. */
+async function shortcut(key) {
+  if ($("sx-confirm").open) return; // a question is waiting for its answer
+  if (key === "o") {
+    if ($("sx-tool").open) $("sx-tool").close();
+    return openStudies();
+  }
+  if (S.view && !(await flushTyped()).ok) return;
+  if (S.view && (S.view.native?.dirty || S.view.preview)) return reviewDraft();
+  banner("Nothing to save: there are no unsaved changes.");
 }
 
 async function setStage(id, { tab } = {}) {
@@ -223,7 +249,7 @@ function takeStash() {
 function applyView(data) {
   if (data.lease) { S.lease = data.lease; S.leaseLost = false; }
   const changedStudy = S.view?.study?.study_key !== data.study?.study_key;
-  if (changedStudy) { dropWorkspace(); S.evaluate = noEvaluate(); S.lastApply = null; S.lastIssues = []; S.want = noWant(); S.run = noRun(); S.quality = ""; S.variants = { list: [], name: "", error: null, busy: false, shut: true }; }
+  if (changedStudy) { dropWorkspace(); S.evaluate = noEvaluate(); S.lastApply = null; S.lastIssues = []; S.want = noWant(); S.run = noRun(); S.quality = ""; S.stored = null; S.changes = []; S.variants = { list: [], name: "", error: null, busy: false, shut: true }; }
   S.view = keepNewerReading(S.view, data);
   if (S.view.inspection?.current?.operation_id !== S.mesh.op) S.mesh = { op: null, data: null, busy: false, error: S.mesh.error };
   const reread = !changedStudy && !!S.evaluate.results && S.stage === "evaluate"; // shown numbers follow the study
@@ -235,6 +261,7 @@ function applyView(data) {
     window.history.replaceState(null, "", u);
   }
   ensureWorkspace();
+  loadPlots();
   loadModel();
   loadVariants();
   if (reread) loadResults();
@@ -259,7 +286,47 @@ function ensureWorkspace() {
     view: () => S.view,
     openTool,
     navigate,
+    resultAction,
   });
+}
+
+// ------------------------------------------------------------------ named plots in the Explorer
+let plots = { key: "", list: [] }, wantedPlot = null;
+
+function showPlots(list) {
+  plots = { ...plots, list };
+  workspace?.tree.decorate({ results: list });
+}
+
+/** Read once per study and saved revision (an imported file brings its plots with it). */
+async function loadPlots() {
+  const key = `${S.view?.study?.study_key}|${S.view?.study?.saved_revision}`;
+  if (!S.view?.study?.study_key || plots.key === key) return showPlots(plots.list);
+  plots = { key, list: [] };
+  const res = await studyApi("result/views", {});
+  if (res.ok && plots.key === key) showPlots(res.data.views || []);
+}
+
+async function resultAction(name, action, newName) {
+  if (action === "show") {
+    wantedPlot = name;
+    if (S.stage !== "evaluate" || !evaluate || !S.evaluate.results) return setStage("evaluate");
+    return openWantedPlot();
+  }
+  const body = viewRequest(plots.list, action, name, newName);
+  if (!body) return showPlots(plots.list);
+  const res = await studyApi("result/views", body);
+  if (!res.ok) return banner(esc(res.data?.error || "The plot could not be changed."), "warn");
+  showPlots(res.data.views || []);
+  if (S.stage === "evaluate") evaluate?.reloadViews();
+}
+
+async function openWantedPlot() {
+  const name = wantedPlot;
+  wantedPlot = null;
+  if (name === null || !evaluate) return;
+  if (!S.evaluate.results?.runs?.some((r) => r.eligible)) return banner("Solve the model to show this plot.", "warn");
+  await evaluate.openView(name);
 }
 
 function dropWorkspace() {
@@ -460,10 +527,13 @@ function handleError(res, what) {
 }
 
 // ------------------------------------------------------------------ study lifecycle
+const RECENT = "thermalfea.recentCleared"; // a preference of this browser; the studies and their history stay
+const clearedAt = () => { try { return +localStorage.getItem(RECENT) || 0; } catch { return 0; } };
 async function openStudies() {
   const res = await api("/api/study/list", S.view ? auth() : {});
   if (!res.ok) return handleError(res, "Studies");
-  const studies = [...(res.data.studies || [])].sort((a, b) => (b.last_opened || b.time || 0) - (a.last_opened || a.time || 0));
+  const since = clearedAt();
+  const studies = (res.data.studies || []).map((s) => (s.last_opened > since ? s : { ...s, last_opened: null })).sort((a, b) => (b.last_opened || b.time || 0) - (a.last_opened || a.time || 0));
   $("sx-dialog-title").textContent = "Studies";
   $("sx-dialog-body").innerHTML = studiesHtml({ studies, sources: res.data.read_only_sources, folder: res.data.folder_label, currentKey: S.view?.study?.study_key || "", unsaved: unsaved() });
   if (!$("sx-dialog").open) $("sx-dialog").showModal();
@@ -471,6 +541,7 @@ async function openStudies() {
 
 /** Open a new context, then release the study this tab leaves (it never blocks itself). */
 async function enter(res, message, previous) {
+  closeMenus();
   leaveContext();
   if ($("sx-dialog").open) $("sx-dialog").close();
   await assistant.captureEvidence("the study was left");
@@ -536,6 +607,7 @@ async function closeStudy({ forSolve = false } = {}) {
   const res = await api("/api/study/close", { ...auth(), ...(leave.discard ? { discard_draft: true } : {}) });
   if (!drafts.latest(t)) return;
   if (!res.ok) return handleError(res, "Close study");
+  closeMenus();
   leaveContext();
   await assistant.captureEvidence("the study was closed");
   dropWorkspace();
@@ -596,6 +668,7 @@ function download(file) {
 const panelContext = (close, discard = false) => ({
   api: studyApi,
   edit: (operations, label) => draftStep("model/edit", { operations, label }),
+  relink: (address, asset) => draftStep("model/relink", { address, asset }),
   notify: (text) => banner(esc(text)),
   close,
   model: () => S.model,
@@ -703,6 +776,39 @@ async function loadResults() {
   if (E.results && S.stage === "evaluate") await showRuns();
 }
 
+/** What changed in the model since each shown run was solved (asked again on every showing). */
+async function loadChanges() {
+  const key = ctxKey(), ids = [...shownRunIds];
+  const replies = await Promise.all(ids.map((run_id) => studyApi("result/changes", { run_id })));
+  if (key !== ctxKey() || ids.join() !== shownRunIds.join()) return;
+  S.changes = replies.filter((r) => r.ok).map((r) => r.data);
+  if (S.stage === "evaluate") render();
+}
+
+// ------------------------------------------------------------------ stored steps of a cancelled run
+/** Read one stored step; the server labels it as no finished solution. Nothing is solved. */
+async function readStored(run_id, step = null) {
+  const key = ctxKey();
+  const kept = S.stored?.run_id === run_id ? S.stored : { run_id };
+  S.stored = { ...kept, busy: true, error: null };
+  render();
+  const info = kept.steps ? null : await studyApi("result/info", { run_id, partial: true });
+  const fail = (r) => (!r.ok ? r.data?.error || "The server did not answer." : r.data.eligible === false ? (r.data.reasons || []).join("; ") : null);
+  let error = info ? fail(info) : null;
+  const steps = info && !error ? info.data.result.steps : kept.steps || [];
+  const at = step ?? steps.at(-1)?.index;
+  let field = null, flows = null;
+  if (!error) {
+    const [f, q] = await Promise.all([studyApi("result/field", { run_id, partial: true, step: at, quantity: "temperature" }), studyApi("result/heat_flows", { run_id, partial: true, step: at })]);
+    error = fail(f) || fail(q);
+    if (!error) { field = f.data.result; flows = q.data.result; }
+    if (!error) S.stored.note = f.data.source?.note || "";
+  }
+  if (key !== ctxKey() || S.stored?.run_id !== run_id) return;
+  S.stored = { ...S.stored, busy: false, error, steps, step: at, field, flows };
+  render();
+}
+
 const evalRuns = () => (S.view?.runs || []).map((r) => ({ run_id: r.run_id, label: shortRun(r.run_id), finished: S.evaluate.results?.runs?.find((x) => x.run_id === r.run_id)?.finished, revision: r.revision, solution_available: r.solution_available, current: r.binding === "current", evidence: r.evidence, evidence_problems: r.evidence_problems }));
 
 function ensureEvaluate() {
@@ -714,11 +820,13 @@ function ensureEvaluate() {
     canvas: workspace.canvas,
     download,
     notify: (text) => banner(esc(text)),
+    onViews: showPlots,
     assistantAllowed: () => !!S.chat.grants?.results?.length && !S.chat.expired,
     onRuns: (ids) => {
       shownRunIds = ids;
       if (S.stage !== "evaluate") return;
       setPair({ baseline: ids[0], comparison: ids[1] });
+      loadChanges();
       render();
     },
   });
@@ -729,10 +837,14 @@ async function showRuns(want = null) {
   ensureEvaluate();
   if (!evaluate) return;
   const E = S.evaluate, ok = new Set((E.results?.runs || []).filter((r) => r.eligible).map((r) => r.run_id));
-  const picks = [E.picks.baseline, E.picks.comparison].filter((id) => ok.has(id));
+  // a run solved since the last visit is shown first, unless runs are shared with the assistant
+  const newest = [...ok].at(-1), solved = E.newest && E.newest !== newest && (S.chat.expired || !S.chat.grants?.results?.length);
+  E.newest = newest;
+  const picks = solved ? [] : [E.picks.baseline, E.picks.comparison].filter((id) => ok.has(id));
   const ids = picks.length ? picks : [...ok].slice(-1);
   syncCanvas();
   await evaluate.show(ids, E.results?.facts);
+  loadChanges();
   if (want && S.stage === "evaluate") {
     const state = evaluate.saveState();
     state.runIds = [want.run_id];
@@ -741,10 +853,12 @@ async function showRuns(want = null) {
     if (Number.isInteger(want.step) && want.step >= 0) state.step = want.step;
     await evaluate.restoreState(state);
   }
+  await openWantedPlot();
   render();
 }
 
 function leaveEvaluate() {
+  S.changes = [];
   if (!evaluate) return;
   evaluate.hide();
   shownRunIds = [];
@@ -1210,7 +1324,7 @@ function renderPanels() {
     keepOpen("sx-review", () => setHtml($("sx-review"), v ? reviewPanelHtml({ view: v, updating: S.reviewing, blockers: currentBlockers(), issues: S.lastIssues || [], lastApply: S.lastApply }) : ""));
   }
   if (show("sx-solve", S.stage === "solve" && (tab === "run" || !v))) {
-    keepOpen("sx-solve", () => setHtml($("sx-solve"), solveHtml({ view: v, handoff: S.handoff, unsaved: unsaved() || applies.uncertain, copied: S.copied, refreshed: S.refreshed, run: S.run })));
+    keepOpen("sx-solve", () => setHtml($("sx-solve"), solveHtml({ view: v, handoff: S.handoff, unsaved: unsaved() || applies.uncertain, copied: S.copied, refreshed: S.refreshed, run: S.run, stored: S.stored })));
   }
   const results = S.stage === "evaluate" && tab === "results" && !!v;
   if (show("sx-evaluate", S.stage === "evaluate" && tab === "results")) {
@@ -1219,7 +1333,7 @@ function renderPanels() {
     setHtml($("sx-eval-note"), !v ? '<div class="sx-card"><h3>No study open</h3></div>'
       : E.busy ? '<div class="sx-card" role="status">Reading stored results…</div>'
         : E.error ? `<div class="sx-card" data-testid="sx-eval-error"><h3>Stored results could not be read</h3><p>${esc(E.error)}</p><p>The solution status of this study is not confirmed until a read succeeds. Nothing was changed.</p>${btn("refresh-results", "Read again")}</div>`
-          : `${E.results && !E.results.runs.some((r) => r.eligible) ? '<div class="sx-card" data-testid="sx-eval-none">There is no verified result yet. Solve a saved revision first.</div>' : ""}${out.length ? `<details class="sx-card" data-testid="sx-excluded"><summary>${out.length} run(s) not available</summary><ul class="sx-plain">${out.map((r) => `<li><b>${r.revision != null ? `r${esc(r.revision)}` : "No revision"}</b> ${mono(r.run_id)} · ${esc(r.binding)} · recorded ${esc(r.lifecycle)}<small class="sx-issue">${esc(r.reasons.join("; "))}</small></li>`).join("")}</ul></details>` : ""}`);
+          : `${outdatedHtml(S.changes)}${E.results && !E.results.runs.some((r) => r.eligible) ? '<div class="sx-card" data-testid="sx-eval-none">There is no verified result yet. Solve a saved revision first.</div>' : ""}${out.length ? `<details class="sx-card" data-testid="sx-excluded"><summary>${out.length} run(s) not available</summary><ul class="sx-plain">${out.map((r) => `<li><b>${r.revision != null ? `r${esc(r.revision)}` : "No revision"}</b> ${mono(r.run_id)} · ${esc(r.binding)} · recorded ${esc(r.lifecycle)}<small class="sx-issue">${esc(r.reasons.join("; "))}</small></li>`).join("")}</ul></details>` : ""}`);
     $("sx-eval").hidden = !E.results;
   }
   $("sx-lower").hidden = !results || !S.evaluate.results;
@@ -1295,6 +1409,8 @@ function renderRecovery() {
   else if (S.run.submit && !S.run.busy) html = `<b>It is not known whether the job started.</b> Checking sends the same decision again; it can never start twice. ${btn("run", "Check run status", { cls: "p", id: "sx-run-check" })}`;
   else if (S.op) { html = `${esc(S.op.label)}. Editing is paused until the server answers.`; id = "sx-op-pending"; }
   else if (S.view?.native?.recovery) { html = recoveryHtml(S.view.native.recovery, S.recovering); id = "sx-draft-recovery"; }
+  const lost = html ? null : missingFile(S.view && !readOnly() ? S.model : null);
+  if (lost) { html = `<b>A file this model reads is missing: ${esc(lost.file)}.</b> Choose it again to go on. ${btn("relink", "Choose the file…", { cls: "p", id: "sx-relink", attrs: `data-address="${esc(lost.address)}"` })}`; id = "sx-missing-file"; }
   el.hidden = !html;
   setHtml(el, html ? `<span role="status" data-testid="${id}">${html}</span>` : "");
 }
@@ -1377,13 +1493,15 @@ function wire() {
         prepare: () => { S.run.error = null; preparePlan(); render(); },
         goto: () => goTo(act.dataset.address),
         restore: () => restoreRevision(act.dataset.revision),
+        "clear-recent": () => { try { localStorage.setItem(RECENT, String(Date.now() / 1000)); } catch { /* storage unavailable: nothing to remember */ } return openStudies(); },
         "clear-mesh": () => clearMesh("saved"), "clear-preview": () => clearMesh("preview"),
+        "stored-steps": () => readStored(act.dataset.run),
         "variant-saved": () => keepVariant("saved"), "variant-draft": () => keepVariant("draft"), "variant-open": () => openVariant(act.dataset.name),
         "recover-continue": () => recover("continue"), "recover-discard": () => recover("discard"),
         "start-geometry": () => goTo("add:geometry"), "start-example": () => openFiles("new"), "start-import": importChoice,
         "start-assistant": async () => { await setStage("define", { tab: "assistant" }); $("sx-ask")?.focus(); },
         "files-new": () => openFiles("new"), "files-cad": () => openFiles("cad"), "files-export": () => openFiles("export"), "files-copy": () => openFiles("copy"),
-        "tool-materials": () => openTool("materials"), "tool-htc": () => openTool("htc"), "tool-units": () => openTool("units"), "tool-summary": () => openTool("summary"),
+        "tool-materials": () => openTool("materials"), "tool-htc": () => openTool("htc"), "tool-units": () => openTool("units"), "tool-summary": () => openTool("summary"), relink: () => openRelink(toolDialog(), panelContext(closeTool), act.dataset.address),
         adopt: () => adopt(act.dataset.apid), "keep-draft": () => assistant.keepDraft(act.dataset.apid),
         "compare-draft": () => { for (const m of S.chat.items) if ((m.proposals || []).some((p) => p.proposal_id === act.dataset.apid)) { m.compare = act.dataset.apid; m.kept = false; } render(); },
         "request-once": () => assistant.answerRequest(true), "request-session": () => assistant.answerRequest(false), "request-decline": assistant.decline,
@@ -1432,6 +1550,7 @@ function wire() {
       document.querySelector(`[data-sx-grant="${k}"]`)?.focus();
       return;
     }
+    if (t.dataset.sxStoredStep !== undefined && S.stored) { readStored(S.stored.run_id, Number(t.value)); return; }
     if (t.dataset.sxQuality !== undefined) { S.quality = t.value; render(); return; }
     if (t.dataset.sxContinue !== undefined) {
       S.run = { ...S.run, from: t.value, error: null };
@@ -1446,11 +1565,18 @@ function wire() {
     if (ev.target.id === "sx-ask" && ev.key === "Enter" && (ev.ctrlKey || ev.metaKey)) assistant.send();
     const typing = ev.target.closest?.("input, textarea, select, dialog");
     const key = ev.key.toLowerCase();
+    if (key === "escape") closeMenus();
+    if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && !ev.shiftKey && (key === "s" || key === "o")) {
+      ev.preventDefault();
+      if (!ev.repeat) shortcut(key);
+      return;
+    }
     if (!typing && (ev.ctrlKey || ev.metaKey) && (key === "z" || key === "y") && S.view && ["define", "inspect", "review"].includes(S.stage)) {
       ev.preventDefault();
       history_(key === "y" || ev.shiftKey ? "redo" : "undo");
     }
   });
+  document.addEventListener("click", (ev) => closeMenus(ev.target));
   window.addEventListener("beforeunload", (ev) => { if (unsaved() || applies.uncertain || workspace?.pending()) ev.preventDefault(); });
   window.addEventListener("pagehide", stashTab);
   window.addEventListener("pageshow", (ev) => { if (ev.persisted) takeStash(); });

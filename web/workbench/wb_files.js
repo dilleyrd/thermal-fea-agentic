@@ -68,18 +68,37 @@ export function assetSummary(asset) {
   const rows = [["File", asset.name], ["Format", asset.format], ["SHA-256 of the source", asset.sha256 || "not reported"],
     ...["title", "analysis", "schema_version"].filter((k) => s[k]).map((k) => [k.replace("_", " "), s[k]]),
     ...Object.entries(s.counts || {}).map(([k, v]) => [k, v])];
-  return `<table class="wbt-table" data-testid="wbt-summary"><tbody>${rows.map(([k, v]) => `<tr><th scope="row">${esc(k)}</th><td>${esc(v)}</td></tr>`).join("")}</tbody></table>
+  return `<table class="wbt-table" data-testid="wbt-summary"><tbody>${rows.map(([k, v]) => `<tr><th scope="row">${esc(k[0].toUpperCase() + k.slice(1))}</th><td>${esc(v)}</td></tr>`).join("")}</tbody></table>
     ${asset.warnings.length ? `<h4>Warnings</h4>${messages(asset.warnings)}` : ""}
     ${asset.missing.length ? `<h4>Missing dependencies</h4>${messages(asset.missing.map(describe))}` : ""}`;
+}
+
+/** The stored results of an uploaded file, in words. */
+export function resultRows(info) {
+  if (!info) return [];
+  const names = (list) => (list || []).map((x) => x.label || x.name || x.key || x).filter((x) => typeof x === "string").join(", ");
+  const last = info.steps?.at?.(-1);
+  return [
+    ["Run status", info.status],
+    ["Solution", [info.analysis, info.kind].filter(Boolean).join(", ")],
+    ["Mesh", `${info.n_nodes} nodes, ${info.n_elements} elements`],
+    ["Stored steps", info.n_steps],
+    ["Last stored time [s]", info.kind === "transient" && last ? num(last.time_s) : ""],
+    ["Quantities", names(info.quantities)],
+    ["Parts", names(info.parts)],
+    ["Streams", names(info.streams)],
+    ["Contacts", names(info.contacts)],
+  ].filter(([, v]) => v !== "" && v !== undefined && v !== null);
 }
 
 /** Read-only summary of an inspected upload: model tree labels and result facts. */
 export function inspectionHtml({ model, results }) {
   const groups = (model?.tree?.groups || []).map((g) => `<li><b>${esc(g.label)}</b> (${esc(g.summary)})${g.children?.length ? `<ul>${g.children.map((c) => `<li>${esc(c.label)}: ${esc(c.summary)}</li>`).join("")}</ul>` : ""}</li>`).join("");
-  const facts = results ? Object.entries(results).map(([k, v]) => `<li>${esc(k)}: ${esc(typeof v === "object" ? JSON.stringify(v).slice(0, 300) : v)}</li>`).join("") : "";
+  const rows = resultRows(results).map(([k, v]) => `<tr><th scope="row">${esc(k)}</th><td>${esc(v)}</td></tr>`).join("");
   return `<section data-testid="wbt-inspection"><h3>Read-only inspection: ${esc(model?.name || "upload")}</h3>
     <p class="wbt-note">Nothing was created or changed; the source file is unchanged.</p>
-    ${model ? `<p>Analysis: ${esc(model.analysis || "–")}</p>` : ""}<ul>${groups}</ul>${facts ? `<h4>Stored results</h4><ul>${facts}</ul>` : "<p>No stored results.</p>"}</section>`;
+    ${results ? `<h4>Stored results</h4><table class="wbt-table" data-testid="wbt-results"><tbody>${rows}</tbody></table>` : "<p>No stored results.</p>"}
+    ${model ? `<p>Analysis: ${esc(model.analysis || "–")}</p>` : ""}<ul>${groups}</ul></section>`;
 }
 
 /* ------------------------------------------------------------------ new study */
@@ -233,7 +252,7 @@ export async function openImportGeometry(host, ctx) {
     await preview();
   };
   ui = mount(host, ctx, {
-    title: "Import CAD geometry", testid: "wbt-import", state, view: geometryView, drop: take,
+    title: "Import CAD geometry", testid: "wbt-cad", state, view: geometryView, drop: take,
     onField(key, value) {
       if (key === "file") take(value);
       else if (key === "scale") ui.render();
@@ -248,6 +267,94 @@ export async function openImportGeometry(host, ctx) {
       },
     },
   });
+  return ui;
+}
+
+/* ------------------------------------------------------------------ model summary */
+
+/** Counts of the draft as the server lists them (what ``thermalfea info`` prints). */
+export function summaryRows(model) {
+  const groups = Object.fromEntries((model?.tree?.groups || []).map((g) => [g.key, g]));
+  const count = (key) => groups[key]?.children?.length ?? 0;
+  const d = model?.drawing || {};
+  return [
+    ["Analysis", [model?.analysis, groups.analysis?.summary].filter(Boolean).join(", ")],
+    ["Geometry", [["surfaces", "surface"], ["curves", "curve"], ["points", "point"]].map(([key, one]) => { const n = d[key]?.length ?? 0; return `${n} ${n === 1 ? one : key}`; }).join(", ")],
+    ["Parts", count("parts")],
+    ["Materials", count("materials")],
+    ["Loads and boundary conditions", count("loads")],
+    ["Contacts", count("contacts")],
+    ["Streams", groups.flow?.summary || "none"],
+  ];
+}
+
+/** Mesh size and shape facts of one ``model/mesh`` reply. */
+export function meshRows(mesh) {
+  if (!mesh) return [];
+  const q = mesh.quality || {};
+  const fixed = (v, digits) => (v === null || v === undefined ? "–" : Number(v).toFixed(digits));
+  return [
+    ["Nodes", mesh.nodes],
+    ["Elements", `${mesh.cells} (${Object.entries(mesh.families || {}).map(([k, v]) => `${v} ${k}`).join(", ")})`],
+    ["Smallest angle [degrees]", fixed(q.min_angle_deg, 1)],
+    ["Largest aspect ratio", fixed(q.max_aspect_ratio, 2)],
+  ];
+}
+
+const rowsTable = (rows, id) => `<table class="wbt-table" data-testid="${id}"><tbody>${rows.map(([k, v]) => `<tr><th scope="row">${esc(k)}</th><td>${esc(v)}</td></tr>`).join("")}</tbody></table>`;
+
+export function summaryView(state) {
+  const { model, mesh } = state;
+  if (!model) return "<p>The model is still being read.</p>";
+  return `<p class="wbt-note">The working draft of this study. Reading it saves and solves nothing.</p>
+    ${model.build && !model.build.ok ? `<p class="wbt-warn" role="alert">The geometry cannot be built: ${esc(model.build.error)}</p>` : ""}
+    <h3>${esc(model.name)}</h3>${rowsTable(summaryRows(model), "wbt-counts")}
+    <h3>Mesh</h3>${mesh ? rowsTable(meshRows(mesh), "wbt-mesh") : `<p data-testid="wbt-mesh-none">${esc(state.meshText)}</p>`}`;
+}
+
+export async function openSummary(host, ctx) {
+  const state = { model: ctx.model(), mesh: null, meshText: "Meshing the draft…" };
+  const ui = mount(host, ctx, { title: "Model summary", testid: "wbt-model-summary", state, view: summaryView });
+  ui.render();
+  if (!state.model?.drawing?.surfaces?.length) state.meshText = "There are no surfaces to mesh.";
+  else {
+    const data = await ui.call("model/mesh");
+    state.mesh = data?.mesh || null;
+    if (!state.mesh) state.meshText = "No mesh: see the message above.";
+  }
+  ui.render();
+  return ui;
+}
+
+/* ------------------------------------------------------------------ missing files */
+
+/** The first file the model cannot find: ``{address, file}`` of one server model, or null. */
+export function missingFile(model) {
+  const row = (model?.issues || []).find((i) => i.missing_file && i.address);
+  return row ? { address: row.address, file: row.missing_file } : null;
+}
+
+export function relinkView(state) {
+  return `<p class="wbt-note">${esc(state.file)} was not sent with the model. Choose it from your computer; the study keeps its own copy.</p>
+    ${fileControl(state.types, `The ${state.types.join(" or ")} file`)}`;
+}
+
+export async function openRelink(host, ctx, address) {
+  const file = missingFile(ctx.model())?.file || "The file";
+  const ext = file.toLowerCase().split(".").pop();
+  const types = address === "initial:settings" ? [".h5"] : ext === "stp" || ext === "step" ? [".step", ".stp"] : [`.${ext}`];
+  const state = { file, types };
+  let ui;
+  const take = async (chosen) => {
+    const asset = await upload(ui, chosen, types);
+    if (!asset) return;
+    const reply = await ctx.relink(address, asset.id);
+    if (!reply?.ok) return ui.fail(reply?.error || reply?.data?.error || "The file was refused.");
+    ctx.notify(`${asset.name}: added to the working draft. Review and save to keep it.`);
+    ctx.close();
+  };
+  ui = mount(host, ctx, { title: "Choose the missing file", testid: "wbt-relink", state, view: relinkView, drop: take, onField(key, value) { if (key === "file") take(value); } });
+  ui.render();
   return ui;
 }
 

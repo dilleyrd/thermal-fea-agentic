@@ -456,6 +456,25 @@ def test_named_plots_travel_with_models_copies_and_portable_studies(tab: Tab) ->
     assert got["Probes"] == []  # an independent copy has none of the original's runs
 
 
+def test_a_missing_file_of_stored_temperatures_can_be_chosen_again(tab: Tab) -> None:
+    tab.edit(*two_parts(contact=False))
+    tab.save()
+    rid = tab.run()
+    stored = next(tab.svc.root.glob(f"*/runs/{rid}/case.tfea.h5")).read_bytes()
+    results = {"name": "start.h5", "data_base64": base64.b64encode(stored).decode()}
+    first = tab.call("files/upload", results)["asset"]["id"]
+    tab.edit({"op": "set_initial", "kind": "from_results", "asset": first})
+    file = tab.call("export/model", {"which": "draft"})["file"]["data_base64"]
+    lone = tab.call("files/upload", {"name": "m.tfea", "data_base64": file})["asset"]["id"]
+    tab.call("files/new-from", {"source": "asset", "id": lone})
+    lost = [i for i in tab.call("model")["model"]["issues"] if i.get("missing_file")]
+    assert [(i["address"], i["missing_file"]) for i in lost] == [("initial:settings", "start.h5")]
+    again = tab.call("files/upload", results)["asset"]["id"]
+    view = tab.call("model/relink", {"address": "initial:settings", "asset": again})["model"]
+    assert not [i for i in view["issues"] if i.get("missing_file")]
+    tab.save()
+
+
 def test_a_thousands_comma_is_refused_not_read_as_a_decimal_point(tab: Tab) -> None:
     view = tab.edit({"op": "add_material", "name": "Solid", "fields": {
         "k": {"value": "1,000", "unit": "W/(m K)"}}})["model"]

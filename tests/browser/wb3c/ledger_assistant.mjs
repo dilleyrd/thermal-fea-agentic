@@ -132,6 +132,26 @@ try {
   await a.shot("a3-late");
   check("authority: none of this changed the study", same(facts(key), { rev: 1, approvals: 1, journal: 1, jobs: 0 }), facts(key));
 
+  // ---- unfinished text stays with its object across a selection change and an assistant turn
+  await a.click("sx-stage-define");
+  await a.click('.wbp-row[data-id="material:Solid"]');
+  await a.waitId("wbp-field-k");
+  await a.type("wbp-field-k", "5e", { leave: false });
+  await a.click('.wbp-row[data-id="material:Solid"] ~ .wbp-row, .wbp-row[data-id^="part:"]');
+  await sleep(300);
+  await fresh(a);
+  await ask(a, "What can you do?");
+  await a.click('.wbp-row[data-id="material:Solid"]');
+  if (!(await a.vis("wbp-field-k"))) await a.click("sx-tab-properties");
+  await a.waitId("wbp-field-k");
+  const kept = await a.ev(`document.querySelector('[data-testid="wbp-field-k"]').value`);
+  check("UX-01 unfinished text is still there after another selection and an assistant turn", kept === "5e", kept);
+  const held = (await a.replies("/api/study/model/edit")).at(-1).data.model;
+  const row = held.issues.filter((i) => i.address === "material:Solid");
+  check("UX-01 the unfinished value is an error of its object, not a number in the model", row.some((i) => i.severity === "error" && /onductivity.*5e/.test(i.message)) && !JSON.stringify(held.tree).includes("5e "), row);
+  await a.type("wbp-field-k", "50");
+  await sleep(300);
+
   // ---- a review that arrives late does not replace a newer edit
   await a.click("sx-stage-define");
   const material = '.wbp-row[data-id="material:Solid"]';

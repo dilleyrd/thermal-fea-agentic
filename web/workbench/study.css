@@ -248,3 +248,5 @@ body.sx { --sx-l: 252px; --sx-r: 404px; }
 .sx .sx-variants li { margin: 0 0 6px; }
 .sx .sx-variants small { display: block; color: var(--muted); }
 .sx .sx-progress { width: 100%; }
+.sx .sx-times { max-height: 220px; overflow: auto; }
+.sx .sx-residual svg { max-width: 100%; height: auto; }

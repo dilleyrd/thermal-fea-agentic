@@ -6,6 +6,7 @@
  * only through ``ctx``. No engineering numerics here: values, conversions and correlations come
  * from the server; numbers are read in the browser only to draw curves. All text is escaped.
  */
+import { decimalComma, plainLabel } from "./wb_props.js";
 
 export const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 
@@ -19,7 +20,7 @@ export function num(v) {
 
 /** Text of an entry as a number where it is one, else the text itself (the server refuses it). */
 export function entry(text) {
-  const t = String(text ?? "").trim().replace(",", ".");
+  const t = decimalComma(text);
   return t !== "" && Number.isFinite(Number(t)) ? Number(t) : String(text ?? "").trim();
 }
 
@@ -91,7 +92,7 @@ export function mount(host, ctx, { title, testid, state, view, actions = {}, onF
       }
       return reply.data;
     },
-    async edit(operations, label) {
+    async edit(operations, label, said) {
       state.busy = true;
       state.error = "";
       const reply = await ctx.edit(operations, label);
@@ -101,7 +102,7 @@ export function mount(host, ctx, { title, testid, state, view, actions = {}, onF
         ui.render();
         return false;
       }
-      ctx.notify(`${label}: added to the working draft. Review and save to keep it.`);
+      ctx.notify(said || `${label}: added to the working draft. Review and save to keep it.`);
       return true;
     },
     fail(text) { state.error = text; ui.render(); },
@@ -311,7 +312,7 @@ function tablePreview(f, key) {
 export function materialsView(state) {
   const { f } = state;
   const tab = state.tab;
-  const tabs = `<div class="wbt-tabs">${[["solids", "Solids"], ["fluids", "Fluids"], ["model", "In this model"], ["custom", "New custom material"]]
+  const tabs = `<div class="wbt-tabs">${[["solids", "Built-in solids"], ["user", "My library"], ["fluids", "Fluids"], ["model", "In this model"], ["custom", "New custom material"]]
     .map(([id, label]) => `<button type="button" class="wbt-btn${tab === id ? " wbt-on" : ""}" data-act="tab" data-arg="${id}" aria-pressed="${tab === id}" ${testId(`tab-${id}`)}>${label}</button>`).join("")}</div>`;
   const warn = messages(state.warnings);
   if (tab === "custom") return tabs + warn + customForm(state);
@@ -322,12 +323,14 @@ export function materialsView(state) {
       ${button("save-user", "Save to user library", { id: `save-${i}`, arg: n })}</li>`).join("")}</ul>` : "<p>The model has no materials yet.</p>"}
       <p class="wbt-note">${esc(state.saved || "")}</p>`;
   }
-  const list = filterEntries(state[tab], f.search);
+  const mine = tab === "user";
+  const list = filterEntries(tab === "fluids" ? state.fluids : state.solids.filter((m) => (m.library === "user") === mine), f.search);
   const chosen = list.find((m) => `${m.library}:${m.name}` === state.pick) || list[0];
   return `${tabs}${warn}${input("search", f.search || "", "Search", { type: "search" })}
     <div class="wbt-split"><ul class="wbt-list wbt-scroll" aria-label="Library entries">${list.map((m, i) => `<li><button type="button" class="wbt-row${m === chosen ? " wbt-on" : ""}" data-act="pick" data-arg="${esc(`${m.library}:${m.name}`)}" ${testId(`entry-${i}`)}>${esc(m.name)}<small>${esc(m.library)}</small></button></li>`).join("") || "<li>No match.</li>"}</ul>
     <div class="wbt-detail">${chosen ? entryDetail(chosen, f.plot) : ""}
-      ${chosen && tab === "solids" ? button("copy", state.assignTo ? "Copy into model and assign to the part" : "Copy into model", { primary: true, arg: `${chosen.library}:${chosen.name}` }) : ""}
+      ${chosen && mine ? button("remove-user", "Remove from my library", { arg: chosen.name }) : ""}
+      ${chosen && tab !== "fluids" ? button("copy", state.assignTo ? "Copy into model and assign to the part" : "Copy into model", { primary: true, arg: `${chosen.library}:${chosen.name}` }) : ""}
       ${chosen && tab === "fluids" ? '<p class="wbt-note">Streams and film loads use a fluid by its name; nothing is copied into the model.</p>' : ""}</div></div>`;
 }
 
@@ -355,6 +358,11 @@ export async function openMaterials(host, ctx, { assignTo } = {}) {
       },
       async restore(name) {
         if (await ui.edit([{ op: "edit_material", material: name, restore: true }], `Restore library values of ${name}`)) ui.render();
+      },
+      async "remove-user"(name) {
+        if (!(await ui.call("tools/library-remove", { name }))) return;
+        ctx.notify(`${name} is removed from your library. Models that copied it keep their values.`);
+        await load();
       },
       async "save-user"(name) {
         if (!(await ui.call("tools/library-save", { material: `material:${name}` }))) return;
@@ -406,6 +414,8 @@ export function htcSpec(c, f, units) {
   for (const i of c.inputs) {
     const raw = f[`in.${i.name}`];
     if (!filled(raw)) continue;
+    // a ratio left in the form from an annulus does not apply to another cross-section
+    if (i.name === "diameter_ratio" && !String(f["in.cross_section"] || "").startsWith("annulus")) continue;
     if (CHOICES[i.name]) spec.inputs[i.name] = raw;
     else if (i.quantity) spec.inputs[i.name] = { value: entry(raw), unit: unitOf(`in.${i.name}`, i.quantity) };
     else spec.inputs[i.name] = entry(raw);
@@ -431,7 +441,7 @@ function htcInput(state, i) {
   const { f } = state;
   const key = `in.${i.name}`;
   const label = `${i.label}${i.required ? "" : " (optional)"}`;
-  if (CHOICES[i.name]) return select(key, f[key] ?? "", i.name === "face_direction" ? CHOICES[i.name] : [["", "Default"], ...CHOICES[i.name]], label);
+  if (CHOICES[i.name]) return select(key, f[key] ?? "", i.name === "face_direction" ? CHOICES[i.name] : [["", "Default"], ...CHOICES[i.name].map((v) => [v, plainLabel(v)])], label);
   if (!i.quantity) return input(key, f[key] || "", `${label}${i.unit && i.unit !== "-" ? ` [${i.unit}]` : ""}`);
   const info = unitsFor(state.units, i.quantity);
   return `<div class="wbt-pair">${input(key, f[key] || "", label)}${select(`${key}.unit`, f[`${key}.unit`] || info?.unit, (info?.units || []).map((u) => [u.id, u.label]), "Unit", { id: `${key}.unit` })}</div>`;
@@ -440,6 +450,18 @@ function htcInput(state, i) {
 function htcTemperature(state, key, label) {
   const info = unitsFor(state.units, "temperature");
   return `<div class="wbt-pair">${input(key, state.f[key] || "", label)}${select(`${key}.unit`, state.f[`${key}.unit`] || info?.unit, (info?.units || []).map((u) => [u.id, u.label]), "Unit", { id: `${key}.unit` })}</div>`;
+}
+
+const FIELD_WORDS = { T_inf: "Fluid temperature", char_length: "Characteristic length", h: "h", face_direction: "Face direction", mass_flow: "Mass flow", wetted_perimeter: "Wetted perimeter", cross_section: "Cross-section", diameter_ratio: "Diameter ratio", nu_option: "Nusselt option", wall_T_mode: "Wall temperature", params: "Other inputs" };
+
+/** One line of the load preview in plain words; the operation itself is sent unchanged. */
+export function previewLine(key, value, c) {
+  const label = FIELD_WORDS[key] || `${key[0].toUpperCase()}${key.slice(1).replaceAll("_", " ")}`;
+  if (key === "correlation") return `${label}: ${value === c?.id ? c.title : value}`;
+  if (key === "fluid") return `${label}: ${value}`;
+  if (value && typeof value === "object" && !("value" in value))
+    return `${label}: ${Object.entries(value).map(([k, v]) => `${k.replaceAll("_", " ")} ${describe(v)}`).join(", ")}`;
+  return `${label}: ${typeof value === "string" ? plainLabel(value) : describe(value)}`;
 }
 
 function htcResult(state, c) {
@@ -456,7 +478,7 @@ function htcResult(state, c) {
       const op = loadOperation(r, state.load, { type, target, name: state.f.loadName });
       const note = type === "convection" ? `h stays fixed at the value for surface temperature ${num(r.T_surface_K)} K.` : "h follows the wall temperature during the solve.";
       preview = `<div class="wbt-preview" data-testid="wbt-load-preview"><p>Will add a <b>${esc(type === "convection" ? "convection (fixed h)" : "correlation convection")}</b> load on boundary <b>${esc(target)}</b>:</p>
-        <ul>${Object.entries(op.fields).map(([k, v]) => `<li>${esc(k)} = ${esc(describe(v))}</li>`).join("")}</ul><p>${esc(note)}</p>${messages(state.load?.type === type ? state.load.warnings : [])}</div>`;
+        <ul>${Object.entries(op.fields).filter(([, v]) => !(v && typeof v === "object" && !Object.keys(v).length)).map(([k, v]) => `<li>${esc(previewLine(k, v, c))}</li>`).join("")}</ul><p>${esc(note)}</p>${messages(state.load?.type === type ? state.load.warnings : [])}</div>`;
       ready = true;
     } catch (err) { preview = `<p class="wbt-warn">${esc(err.message)}</p>`; }
   }
@@ -564,7 +586,7 @@ export function unitsView(state) {
   }).join("");
   const changed = unitsOperation(info.current, state.chosen);
   return `<p class="wbt-note" data-testid="wbt-units-note">Units change only how values are shown and entered. Stored values stay in SI with temperature in kelvin, so the physics does not change and no new solution is needed.</p>
-    ${select("preset", state.f.preset || "", [["", "Keep current choices"], ...Object.keys(info.presets)], "Preset (temperature is kept)")}
+    ${select("preset", state.f.preset || "", [["", "Custom (keep current choices)"], ...Object.keys(info.presets)], "Preset (temperature is kept)")}
     <table class="wbt-table wbt-units"><tbody>${rows}</tbody></table>
     ${button("apply", "Apply units", { primary: true, disabled: !changed })}`;
 }
@@ -582,7 +604,7 @@ export async function openUnits(host, ctx) {
     actions: {
       async apply() {
         const op = unitsOperation(state.units.current, state.chosen);
-        if (op && (await ui.edit([op], "Change display units"))) ctx.close();
+        if (op && (await ui.edit([op], "Change display units", "Display units changed. Stored values did not."))) ctx.close();
       },
     },
   });

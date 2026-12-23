@@ -198,6 +198,14 @@ class NativeModelRoutes:
                         "message": f"Mesh rule on {r['label']} ({r['text']}): {r['reason']}",
                         "address": r["address"], "stage": "mesh",
                         "remedy": "Change the rule or the target that overrides it."})
+        initial = model.initial_condition
+        if initial.kind == "from_results" and (initial.results_path or "").startswith(
+                nf.UNRESOLVED):  # validation does not open the file: say it before a solve fails
+            issues.insert(0, {
+                "severity": "error", "code": "file-missing", "address": "initial:settings",
+                "message": f"The results file '{initial.results_path}' with the starting "
+                           "temperatures is missing.", "stage": "analysis",
+                "remedy": "Choose the file again or set another starting temperature."})
         issues = nf.named(issues, names or {})
         for i in issues:  # a file the upload could not bring along: say its name, not the marker
             lost = _MISSING_FILE.search(i["message"])
