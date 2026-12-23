@@ -1174,7 +1174,13 @@ def drawing(model: Model, built: BuiltGeometry) -> dict[str, Any]:
             put(address("meshrule", (_REFINEMENT, i)), selection.dim,
                 _tags(model, built, ref.selection))  # fmt: skip
 
-    xy = [p for c in curves for p in c["points"]] + [[p["x"], p["y"]] for p in points]
+    construction = [{
+        "object": f"geometry:{c.op_id}", "kind": "point" if c.dim == 0 else "curve",
+        "points": [[float(p[0]), float(p[1])] for p in c.line],
+        "length_m": float(c.length) if c.dim else None,
+    } for c in built.construction]  # fmt: skip
+    xy = [p for c in curves for p in c["points"]] + [[p["x"], p["y"]] for p in points] \
+        + [p for c in construction for p in c["points"]]
     if xy:
         bbox = [min(p[0] for p in xy), min(p[1] for p in xy),
                 max(p[0] for p in xy), max(p[1] for p in xy)]  # fmt: skip
@@ -1183,7 +1189,7 @@ def drawing(model: Model, built: BuiltGeometry) -> dict[str, Any]:
     return {
         "bbox_m": bbox, "axisymmetric": model.axisymmetric, "points": points,
         "curves": curves, "surfaces": surfaces, "entities": entities, "symbols": symbols,
-        "paths": paths,
+        "paths": paths, "construction": construction,
     }  # fmt: skip
 
 

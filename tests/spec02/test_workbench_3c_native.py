@@ -463,3 +463,43 @@ def test_messages_functions_summary_and_vector_exports(tab: Tab) -> None:
     assert tab.call("messages", {"after": got["last"]})["records"] == []
     assert all(m["revision"] == 1 for m in got["runs"])
     assert clean(r"cannot read C:\Users\me\x\part.step now") == "cannot read part.step now"
+
+
+def test_construction_points_and_lines_are_drawn_before_they_bound_a_part(tab: Tab) -> None:
+    assert tab.call("model")["model"]["drawing"]["construction"] == []
+    out = tab.edit(
+        {"op": "add_geometry", "kind": "point", "id": "mark", "fields": {
+            "x": mm(10), "y": mm(20)}},
+        {"op": "add_geometry", "kind": "point", "id": "a", "fields": {"x": mm(0), "y": mm(0)}},
+        {"op": "add_geometry", "kind": "point", "id": "b", "fields": {"x": mm(30), "y": mm(40)}},
+        {"op": "add_geometry", "kind": "line", "id": "edge", "fields": {"p1": "a", "p2": "b"}})
+    drawing = out["model"]["drawing"]
+    shapes = {c["object"]: c for c in drawing["construction"]}
+    assert set(shapes) == {"geometry:mark", "geometry:a", "geometry:b", "geometry:edge"}
+    assert shapes["geometry:mark"]["points"] == [[pytest.approx(0.01), pytest.approx(0.02)]]
+    edge = shapes["geometry:edge"]
+    assert edge["length_m"] == pytest.approx(0.05)
+    assert edge["points"][-1] == [pytest.approx(0.03), pytest.approx(0.04)]
+    x0, y0, x1, y1 = drawing["bbox_m"]
+    assert (x0, y0) == (0, 0) and x1 >= 0.03 - 1e-9 and y1 >= 0.04 - 1e-9
+    # a loose line over a part does not divide it: it stays construction, the part has 4 edges
+    out = tab.edit({"op": "add_geometry", "kind": "rectangle", "id": "plate", "fields": {
+        "x": mm(0), "y": mm(0), "width": mm(30), "height": mm(40)}})
+    after = out["model"]["drawing"]
+    assert {c["object"] for c in after["construction"]} == set(shapes)
+    assert len(after["curves"]) == 4 and len(after["surfaces"]) == 1
+
+
+def test_the_study_list_is_ordered_by_the_last_opening(tab: Tab) -> None:
+    first = tab.call("state")["study"]["study_key"]
+    tab.call("close")
+    tab.auth = {}
+    second = tab.call("create", {"title": "Second"})["study"]["study_key"]
+    keys = [s["study_key"] for s in tab.call("list")["studies"]]
+    assert keys == [second, first]
+    tab.call("close")
+    tab.auth = {}
+    tab.call("reopen", {"study_key": first})
+    listed = tab.call("list")["studies"]
+    assert [s["study_key"] for s in listed] == [first, second]
+    assert listed[0]["last_opened"] > listed[1]["last_opened"]

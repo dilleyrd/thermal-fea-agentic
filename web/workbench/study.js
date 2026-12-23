@@ -14,10 +14,10 @@ import {
 import { btn, esc, mono, solveHtml, stageNav, studiesHtml } from "./study_views.js";
 import { createAssistant, noWant } from "./wb_chat.js";
 import { createEvaluate } from "./wb_eval.js";
-import { openExport, openImportGeometry, openNew } from "./wb_files.js";
+import { openExport, openImportGeometry, openNew, openSummary } from "./wb_files.js";
 import { initLayout } from "./wb_layout.js";
 import { createWorkspace } from "./wb_page.js";
-import { historyHtml, meshPanelHtml, recoveryHtml, reviewPanelHtml, selectionHtml, startsHtml } from "./wb_review.js";
+import { historyHtml, meshPanelHtml, qualityField, recoveryHtml, reviewPanelHtml, selectionHtml, startsHtml } from "./wb_review.js";
 import { openHtc, openMaterials, openUnits } from "./wb_tools.js";
 
 const $ = (id) => document.getElementById(id);
@@ -32,6 +32,7 @@ const S = {
   stage: "define", tabs: firstTabs(), collapsed: {}, handoff: null, copied: "", refreshed: "",
   evaluate: noEvaluate(), run: noRun(),
   mesh: { op: null, data: null, busy: false, error: null }, draftMesh: { data: null, busy: false, error: null },
+  quality: "", clearedMesh: null, variants: { list: [], name: "", error: null, busy: false },
   captured: [], autoPending: false, reviewing: false, applying: false, notice: null, op: null,
   chat: { handle: null, conv: null, items: [], busy: false, n: 0, revision: null, expired: null },
   want: noWant(), // capabilities ticked, not yet allowed
@@ -43,7 +44,7 @@ const meshes = createReplyGuard();
 const plans = createReplyGuard();
 const models = createReplyGuard();
 const applies = createApplyTracker(() => crypto.getRandomValues(new Uint32Array(3)).join("-"));
-let workspace = null, workspaceKey = "", evaluate = null, shownRunIds = [];
+let workspace = null, workspaceKey = "", evaluate = null, shownRunIds = [], qualityShown = "";
 
 /**
  * 3A.1 correction (C1/C3): a visible interlock. While an adoption or Discard is pending, or
@@ -82,6 +83,7 @@ function dropNative() {
   meshes.next(""); plans.next("");
   S.mesh = { op: null, data: null, busy: false, error: null };
   S.draftMesh = { data: null, busy: false, error: null };
+  S.clearedMesh = null;
   S.run.error = null; S.run.busy = false;
   if (S.view) {
     S.view.run_plan = null;
@@ -103,6 +105,7 @@ async function api(path, body) {
       body: JSON.stringify(body || {}),
     });
     const data = await res.json().catch(() => ({}));
+    if (path.startsWith("/api/study/")) window.dispatchEvent(new CustomEvent("sx-reply", { detail: { path, ok: res.ok, data } }));
     return { ok: res.ok, status: res.status, data };
   } catch (err) {
     console.warn(path, err);
@@ -220,7 +223,7 @@ function takeStash() {
 function applyView(data) {
   if (data.lease) { S.lease = data.lease; S.leaseLost = false; }
   const changedStudy = S.view?.study?.study_key !== data.study?.study_key;
-  if (changedStudy) { dropWorkspace(); S.evaluate = noEvaluate(); S.lastApply = null; S.lastIssues = []; S.want = noWant(); S.run = noRun(); }
+  if (changedStudy) { dropWorkspace(); S.evaluate = noEvaluate(); S.lastApply = null; S.lastIssues = []; S.want = noWant(); S.run = noRun(); S.quality = ""; S.variants = { list: [], name: "", error: null, busy: false, shut: true }; }
   S.view = keepNewerReading(S.view, data);
   if (S.view.inspection?.current?.operation_id !== S.mesh.op) S.mesh = { op: null, data: null, busy: false, error: S.mesh.error };
   const reread = !changedStudy && !!S.evaluate.results && S.stage === "evaluate"; // shown numbers follow the study
@@ -233,6 +236,7 @@ function applyView(data) {
   }
   ensureWorkspace();
   loadModel();
+  loadVariants();
   if (reread) loadResults();
   else render();
   watchJob();
@@ -252,6 +256,7 @@ function ensureWorkspace() {
     redo: () => history_("redo"),
     readOnly,
     notify: (text) => banner(esc(text), "warn"),
+    view: () => S.view,
     openTool,
     navigate,
   });
@@ -263,6 +268,7 @@ function dropWorkspace() {
   evaluate = null;
   workspace?.destroy();
   workspace = null;
+  qualityShown = "";
   S.model = null;
   S.saved = null;
 }
@@ -370,6 +376,36 @@ async function restoreRevision(revision) {
   banner(res.data.changed ? `r${esc(revision)} is in your draft. Review and save it to make a new revision.` : `The draft already matches r${esc(revision)}.`);
 }
 
+// ------------------------------------------------------------------ named variants
+/** The study's variants, or one change of them (``create``); nothing is saved or solved. */
+async function loadVariants(body = { action: "list" }) {
+  if (!S.view || S.leaseLost) return false;
+  const key = S.view.study.study_key;
+  const res = await studyApi("variants", body);
+  if (S.view?.study?.study_key !== key) return false;
+  if (res.ok) S.variants = { ...S.variants, list: res.data.variants, error: null, name: body.action === "create" ? "" : S.variants.name };
+  else if (body.action !== "list") S.variants = { ...S.variants, error: res.data?.error || "The server did not answer." };
+  render();
+  return res.ok;
+}
+
+async function keepVariant(from) {
+  if (S.variants.busy || !(await flushTyped()).ok) return;
+  S.variants = { ...S.variants, busy: true, error: null };
+  const name = S.variants.name;
+  if (await loadVariants({ action: "create", name, from })) banner(`Kept the ${from === "draft" ? "draft" : "saved revision"} as variant <b>${esc(name.trim())}</b>.`);
+  S.variants.busy = false;
+  render();
+}
+
+async function openVariant(name) {
+  await flushTyped();
+  const res = await draftStep("variants", { action: "open", name });
+  if (!res.ok) return banner(esc(res.error), "error");
+  await refreshState();
+  banner(`Variant <b>${esc(name)}</b> is in your draft. Review and save it before solving it.`);
+}
+
 async function recover(choice) {
   S.recovering = true;
   render();
@@ -425,7 +461,7 @@ function handleError(res, what) {
 async function openStudies() {
   const res = await api("/api/study/list", S.view ? auth() : {});
   if (!res.ok) return handleError(res, "Studies");
-  const studies = [...(res.data.studies || [])].sort((a, b) => (b.time || 0) - (a.time || 0));
+  const studies = [...(res.data.studies || [])].sort((a, b) => (b.last_opened || b.time || 0) - (a.last_opened || a.time || 0));
   $("sx-dialog-title").textContent = "Studies";
   $("sx-dialog-body").innerHTML = studiesHtml({ studies, sources: res.data.read_only_sources, folder: res.data.folder_label, currentKey: S.view?.study?.study_key || "", unsaved: unsaved() });
   if (!$("sx-dialog").open) $("sx-dialog").showModal();
@@ -555,7 +591,7 @@ function download(file) {
   URL.revokeObjectURL(a.href);
 }
 
-const panelContext = (close) => ({
+const panelContext = (close, discard = false) => ({
   api: studyApi,
   edit: (operations, label) => draftStep("model/edit", { operations, label }),
   notify: (text) => banner(esc(text)),
@@ -563,7 +599,7 @@ const panelContext = (close) => ({
   model: () => S.model,
   download,
   openStudy: async (view) => {
-    const previous = S.view && S.view.study.study_key !== view.study.study_key ? auth() : null;
+    const previous = S.view && S.view.study.study_key !== view.study.study_key ? { ...auth(), ...(discard ? { discard_draft: true } : {}) } : null;
     newContext();
     await enter({ data: view }, `Opened <b>${esc(view.study.title)}</b>.`, previous);
   },
@@ -585,7 +621,7 @@ const closeTool = () => { if ($("sx-tool").open) $("sx-tool").close(); };
 async function openTool(name, options = {}) {
   $("sx-menu").open = false;
   if (!S.view) return banner("Open a study first.", "info");
-  const open = { materials: openMaterials, htc: openHtc, units: openUnits }[name];
+  const open = { materials: openMaterials, htc: openHtc, units: openUnits, summary: openSummary }[name];
   if (open) await open(toolDialog(), panelContext(closeTool), options);
 }
 
@@ -593,9 +629,7 @@ async function openFiles(kind) {
   if (kind === "new") {
     const leave = await mayLeave("Opening another study");
     if (!leave) return;
-    const ctx = panelContext(closeTool);
-    if (leave.discard) await api("/api/study/close", { ...auth(), discard_draft: true });
-    return openNew(toolDialog(), ctx);
+    return openNew(toolDialog(), panelContext(closeTool, leave.discard));
   }
   if (!S.view) return;
   if (kind === "cad") return openImportGeometry(toolDialog(), panelContext(closeTool));
@@ -667,7 +701,7 @@ async function loadResults() {
   if (E.results && S.stage === "evaluate") await showRuns();
 }
 
-const evalRuns = () => (S.view?.runs || []).map((r) => ({ run_id: r.run_id, label: shortRun(r.run_id), revision: r.revision, solution_available: r.solution_available, current: r.binding === "current", evidence: r.evidence, evidence_problems: r.evidence_problems }));
+const evalRuns = () => (S.view?.runs || []).map((r) => ({ run_id: r.run_id, label: shortRun(r.run_id), finished: S.evaluate.results?.runs?.find((x) => x.run_id === r.run_id)?.finished, revision: r.revision, solution_available: r.solution_available, current: r.binding === "current", evidence: r.evidence, evidence_problems: r.evidence_problems }));
 
 function ensureEvaluate() {
   if (evaluate || !workspace) return;
@@ -719,6 +753,7 @@ const cleanSaved = () => !!S.view && !S.leaseLost && !applies.uncertain && !S.vi
 
 async function generateMesh() {
   if (!cleanSaved() || S.mesh.busy) return;
+  S.clearedMesh = null;
   const t = meshes.next(ctxKey()), gen = drafts.gen;
   S.mesh = { op: null, data: null, busy: true, error: null };
   render();
@@ -752,7 +787,14 @@ async function loadMesh() {
 /** The mesh that may be drawn in Inspect: the draft's preview, else the saved inspection mesh. */
 function inspectMesh() {
   if (S.view?.native?.dirty || S.view?.preview) return S.draftMesh.data;
-  return S.mesh.data && cleanSaved() && S.view.inspection?.current?.operation_id === S.mesh.op ? S.mesh.data : null;
+  return S.mesh.data && cleanSaved() && S.mesh.op !== S.clearedMesh && S.view.inspection?.current?.operation_id === S.mesh.op ? S.mesh.data : null;
+}
+
+/** Take the mesh off the screen. The model, its rules and every saved run stay as they are. */
+function clearMesh(which) {
+  if (which === "preview") S.draftMesh = { data: null, busy: false, error: null };
+  else S.clearedMesh = S.view?.inspection?.current?.operation_id || null;
+  render();
 }
 
 function locateWorst(measure) {
@@ -1138,7 +1180,8 @@ function renderLeft() {
   const v = S.view;
   $("sx-tree").hidden = !v;
   $("sx-none").hidden = !!v;
-  setHtml($("sx-history"), v ? historyHtml({ view: v, selected: workspace?.selected, shut: !!S.collapsed.history }) : "");
+  if (v) workspace?.status();
+  setHtml($("sx-history"), v ? historyHtml({ view: v, selected: workspace?.selected, shut: !!S.collapsed.history, variants: { ...S.variants, readOnly: !!readOnly() } }) : "");
   setHtml($("sx-selection-body"), v ? selectionHtml({ view: v, model: S.model, selected: workspace?.selected, entity: workspace?.entity }) : "");
 }
 
@@ -1159,7 +1202,7 @@ function renderPanels() {
   if (show("sx-assistant", !!v && tab === "assistant")) assistant.render();
   if (show("sx-inspect", S.stage === "inspect" && tab === "mesh" && !!v)) {
     const hold = S.leaseLost ? "Editing moved to another tab, so no mesh can be generated here." : applies.uncertain ? "The outcome of your save is unknown. Check it before generating a mesh." : v.study.needs_reconcile ? "The last save is not confirmed on disk. Reconcile it before generating a mesh." : "";
-    keepOpen("sx-inspect", () => setHtml($("sx-inspect"), meshPanelHtml({ view: v, plan: S.model?.mesh_plan, saved: { ...S.mesh, hold }, preview: S.draftMesh })));
+    keepOpen("sx-inspect", () => setHtml($("sx-inspect"), meshPanelHtml({ view: v, plan: S.model?.mesh_plan, saved: { ...S.mesh, hold }, preview: S.draftMesh, quality: S.quality, cleared: S.clearedMesh })));
   }
   if (show("sx-review", S.stage === "review")) {
     keepOpen("sx-review", () => setHtml($("sx-review"), v ? reviewPanelHtml({ view: v, updating: S.reviewing, blockers: currentBlockers(), issues: S.lastIssues || [], lastApply: S.lastApply }) : ""));
@@ -1202,6 +1245,10 @@ function syncCanvas() {
   if (S.stage !== "evaluate") workspace.setMesh(S.stage === "inspect" ? inspectMesh()?.drawn || null : null);
   else workspace.setMesh(null);
   workspace.setDrawing(drawing);
+  // cells colored by the chosen quality measure (Inspect only; Evaluate draws its own fields)
+  const colored = S.stage === "inspect" && S.quality ? qualityField(inspectMesh()?.drawn, S.quality) : null;
+  const key = colored ? `${S.quality}|${inspectMesh().general?.mesh_id || S.mesh.op}|${drafts.gen}` : "";
+  if (key !== qualityShown) { workspace.canvas.setField(colored); qualityShown = key; }
 }
 
 function renderCenter() {
@@ -1275,7 +1322,7 @@ function renderActions() {
   let html = "";
   if (!v && !(S.stage === "solve" && S.handoff)) html = btn("studies", "Open Studies", { cls: "p" });
   else if (S.stage === "define") html = `${v.native?.dirty || v.preview ? btn("discard", "Discard draft", { id: "sx-discard", attrs: off(locked() || S.leaseLost) }) : v.study.saved_revision ? btn("stage-solve", "Go to Solve") : ""}${btn("preview", "Review changes", { cls: "p", id: "sx-preview", attrs: off(locked() || S.leaseLost || !(v.native?.dirty || v.preview)) })}`;
-  else if (S.stage === "inspect") html = v.preview || v.native?.dirty ? btn("preview", "Review changes", { cls: "p" }) : `${btn("stage-define", "Edit in Define")}${v.study.saved_revision ? btn("stage-solve", "Go to Solve", { cls: "p" }) : ""}`;
+  else if (S.stage === "inspect") html = v.preview || v.native?.dirty ? btn("preview", "Review changes", { cls: "p", id: "sx-preview" }) : `${btn("stage-define", "Edit in Define")}${v.study.saved_revision ? btn("stage-solve", "Go to Solve", { cls: "p" }) : ""}`;
   else if (S.stage === "review" && v.preview) {
     html = `${btn("discard", "Discard draft", { id: "sx-discard", attrs: off(locked() || S.applying || S.leaseLost) })}${btn("stage-edit", "Back to editing", { id: "sx-edit" })}${btn("apply", S.applying ? "Saving…" : `Approve and save r${v.preview.base_revision + 1}`, { cls: "p", id: "sx-apply", attrs: off(currentBlockers().length || S.leaseLost) })}`;
   } else if (S.stage === "review") html = `${btn("stage-edit", "Go to Define")}${v.study.saved_revision && !v.native?.dirty ? btn("stage-solve", "Go to Solve", { cls: "p" }) : ""}`;
@@ -1328,11 +1375,13 @@ function wire() {
         prepare: () => { S.run.error = null; preparePlan(); render(); },
         goto: () => goTo(act.dataset.address),
         restore: () => restoreRevision(act.dataset.revision),
+        "clear-mesh": () => clearMesh("saved"), "clear-preview": () => clearMesh("preview"),
+        "variant-saved": () => keepVariant("saved"), "variant-draft": () => keepVariant("draft"), "variant-open": () => openVariant(act.dataset.name),
         "recover-continue": () => recover("continue"), "recover-discard": () => recover("discard"),
         "start-geometry": () => goTo("add:geometry"), "start-example": () => openFiles("new"), "start-import": importChoice,
         "start-assistant": async () => { await setStage("define", { tab: "assistant" }); $("sx-ask")?.focus(); },
         "files-new": () => openFiles("new"), "files-cad": () => openFiles("cad"), "files-export": () => openFiles("export"), "files-copy": () => openFiles("copy"),
-        "tool-materials": () => openTool("materials"), "tool-htc": () => openTool("htc"), "tool-units": () => openTool("units"),
+        "tool-materials": () => openTool("materials"), "tool-htc": () => openTool("htc"), "tool-units": () => openTool("units"), "tool-summary": () => openTool("summary"),
         adopt: () => adopt(act.dataset.apid), "keep-draft": () => assistant.keepDraft(act.dataset.apid),
         "compare-draft": () => { for (const m of S.chat.items) if ((m.proposals || []).some((p) => p.proposal_id === act.dataset.apid)) { m.compare = act.dataset.apid; m.kept = false; } render(); },
         "request-once": () => assistant.answerRequest(true), "request-session": () => assistant.answerRequest(false), "request-decline": assistant.decline,
@@ -1351,6 +1400,7 @@ function wire() {
     const stage = ev.target.closest("[data-sx-stage]");
     if (stage) { setStage(stage.dataset.sxStage); return; }
     const grp = ev.target.closest("[data-sx-group]");
+    if (grp && grp.dataset.sxGroup === "variants") { S.variants.shut = !S.variants.shut; render(); return; }
     if (grp) { S.collapsed[grp.dataset.sxGroup] = !S.collapsed[grp.dataset.sxGroup]; render(); return; }
     const sel = ev.target.closest("[data-sx-sel]");
     if (sel) { workspace?.select(sel.dataset.sxSel); return; }
@@ -1368,6 +1418,7 @@ function wire() {
   });
   document.body.addEventListener("input", (ev) => {
     if (ev.target.id === "sx-ask") S.askText = ev.target.value;
+    if (ev.target.dataset.sxVariantName !== undefined) S.variants.name = ev.target.value;
   });
   document.body.addEventListener("change", (ev) => {
     const t = ev.target;
@@ -1379,6 +1430,7 @@ function wire() {
       document.querySelector(`[data-sx-grant="${k}"]`)?.focus();
       return;
     }
+    if (t.dataset.sxQuality !== undefined) { S.quality = t.value; render(); return; }
     if (t.dataset.sxContinue !== undefined) {
       S.run = { ...S.run, from: t.value, error: null };
       if (S.view) S.view.run_plan = null;

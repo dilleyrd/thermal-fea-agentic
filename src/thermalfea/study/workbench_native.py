@@ -68,7 +68,8 @@ _FIELD_OPTIONS = {"averaging", "parts"}
 
 def _blank_drawing(model: Model) -> dict[str, Any]:
     return {"bbox_m": list(_BLANK_BOX), "axisymmetric": model.axisymmetric, "points": [],
-            "curves": [], "surfaces": [], "entities": {}, "symbols": [], "paths": []}
+            "curves": [], "surfaces": [], "entities": {}, "symbols": [], "paths": [],
+            "construction": []}
 
 
 def _unresolved_rows(model: Model, unresolved: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:

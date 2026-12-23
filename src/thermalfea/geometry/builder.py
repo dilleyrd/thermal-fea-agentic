@@ -49,6 +49,16 @@ POLYLINE_POINTS = 40
 SIGNATURE_TOL = 1e-7
 
 
+@dataclass(frozen=True)
+class ConstructionShape:
+    """A point or curve that bounds no surface: its operation, sampled line [m], length [m]."""
+
+    op_id: str
+    dim: int
+    line: ndarray
+    length: float
+
+
 @dataclass
 class BuiltGeometry:
     """Result of building a model's geometry.
@@ -87,6 +97,8 @@ class BuiltGeometry:
     boolean_maps: tuple[BooleanMap, ...] = ()
     reidentifications: tuple[Reidentification, ...] = ()
     selection_resolution: dict[str, dict[str, Any]] = field(default_factory=dict)
+    #: points and curves that bound no surface; they are drawn but never meshed
+    construction: tuple[ConstructionShape, ...] = ()
 
     @property
     def diagonal(self) -> float:
@@ -111,6 +123,7 @@ class BuildContext:
         self.pre_fragment: Topology = Topology()
         self.topology: Topology = Topology()
         self.fragment_map: tuple[EntityMap, ...] = ()
+        self.construction: list[ConstructionShape] = []
         self.boolean_maps: list[BooleanMap] = []
         self.reidentifications: list[Reidentification] = []
 
@@ -584,12 +597,32 @@ def _fragment_and_clean(ctx: BuildContext) -> None:
             if len(model.getAdjacencies(dim, tag)[0]) == 0
         ]
         if dangling:
+            ctx.construction += _construction(ctx, dangling)
             occ.remove(dangling, recursive=False)
             occ.synchronize()
     alive = {(int(d), int(t)) for d, t in model.getEntities()}
     for op_id, owned in ctx.op_entities.items():
         ctx.op_entities[op_id] = [e for e in owned if e in alive]
     ctx.topology = capture_topology(ctx.gmsh, ctx.op_entities)
+
+
+def _construction(ctx: BuildContext, dangling: list[DimTag]) -> list[ConstructionShape]:
+    """Display data of points and curves an operation made that bound no surface yet."""
+    model = ctx.gmsh.model
+    owners = {e: op_id for op_id, owned in ctx.op_entities.items() for e in owned}
+    out = []
+    for dim, tag in dangling:
+        if (dim, tag) not in owners:
+            continue  # the end point of a line, not something the owner made by itself
+        if dim == POINT_DIM:
+            line, length = np.asarray(model.getValue(dim, tag, [])).reshape(1, -1), 0.0
+        else:
+            lo, hi = model.getParametrizationBounds(dim, tag)
+            line = np.asarray(model.getValue(dim, tag, np.linspace(
+                lo[0], hi[0], POLYLINE_POINTS))).reshape(POLYLINE_POINTS, -1)
+            length = float(ctx.occ.getMass(dim, tag))
+        out.append(ConstructionShape(owners[(dim, tag)], dim, line, length))
+    return out
 
 
 def _fingerprint(ctx: BuildContext, dim: int, tag: int) -> Fingerprint:
@@ -616,6 +649,7 @@ def _describe(ctx: BuildContext, serial: int) -> BuiltGeometry:
         fragment_map=ctx.fragment_map,
         boolean_maps=tuple(ctx.boolean_maps),
         reidentifications=tuple(ctx.reidentifications),
+        construction=tuple(ctx.construction),
     )
     for dim in (POINT_DIM, CURVE_DIM, SURFACE_DIM):
         target = built.entities(dim)

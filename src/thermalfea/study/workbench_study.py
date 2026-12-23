@@ -487,6 +487,8 @@ class WritableStudyService(NativeModelRoutes, NativeOperations):
                       "other_process" if ost is None else
                       "current_tab" if self._owns(ost, body) else "other_tab")
             saved_at = (revs.get(rev) or {}).get("time") if rev else None
+            opened = [float(h["time"]) for h in data.get("history") or []
+                      if h.get("kind") == "workbench_opened" and h.get("time")]
             studies.append({
                 "study_key": data["study_id"], "title": data.get("title"),
                 "saved_revision": rev, "status": data.get("status"),
@@ -495,8 +497,9 @@ class WritableStudyService(NativeModelRoutes, NativeOperations):
                 "solution": self._solution_status(data, rev),
                 "time": saved_at or data.get("created"),
                 "time_basis": "last saved" if saved_at else "created",
+                "last_opened": max(opened, default=None),
             })
-        studies.sort(key=lambda x: -float(x["time"] or 0.0))
+        studies.sort(key=lambda x: -float(x["last_opened"] or x["time"] or 0.0))
         return 200, {"folder_label": self.root.name, "studies": studies,
                      "read_only_sources": copy.deepcopy(self.read_only_sources)}
 
