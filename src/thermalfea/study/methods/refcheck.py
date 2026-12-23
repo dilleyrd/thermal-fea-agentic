@@ -36,7 +36,10 @@ def _rect(model: Model, part_name: str) -> Rectangle:
     ops = {getattr(op, "id", None): op for op in model.geometry}
     for sel_name in part.selections:
         recipe = model.selections[sel_name].recipe or {}
-        op = ops.get(recipe.get("op"))
+        named = recipe.get("op")
+        if isinstance(named, (list, tuple)):  # 3C selectors keep a list of feature ids
+            named = named[0] if len(named) == 1 else None
+        op = ops.get(named)
         if isinstance(op, Rectangle):
             return op
     raise ModelError(f"part {part_name} is not a single rectangle")
@@ -48,6 +51,9 @@ def slab_inputs(model: Model) -> dict[str, Any]:
         raise ModelError("series_slabs applies to planar slabs only")
     if len(model.parts) != 2:
         raise ModelError("series_slabs needs exactly two parts")
+    if any(not isinstance(op, Rectangle) for op in model.geometry):
+        # 3C: a hole or cut keeps the rectangle's name but is no longer a plain slab
+        raise ModelError("series_slabs needs two plain rectangles without cuts")
     p1, p2 = model.parts
     r1, r2 = _rect(model, p1.name), _rect(model, p2.name)
     # the joint: a shared vertical (x) or horizontal (y) face

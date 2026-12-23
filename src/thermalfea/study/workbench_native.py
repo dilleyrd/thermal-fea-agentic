@@ -35,6 +35,7 @@ from . import native_ops, run_identity
 from . import native_results as nres
 from . import native_tools as ntools
 from . import native_view as nview
+from . import plate_definition as pdef
 from . import workbench_results as wres
 from .jobs import results_path
 from .native_draft import NativeDraft
@@ -367,6 +368,72 @@ class NativeModelRoutes:
             if changed:
                 self._changed(ost, f"r{rev} was restored into the draft")
             return 200, {"changed": changed, "model": self._payload(ost)}
+
+    def variants(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """Named alternatives of this study: list, keep one, or bring one into the draft.
+
+        A variant never replaces the saved baseline and is not solved on its own here: bring it
+        into the draft, review and save it as a revision, then run that revision.
+        """
+        action = body.get("action", "list")
+        with self._held(body) as ost:
+            session, data = ost.study.session, ost.study.record.data
+            if action == "create":
+                self._writable(ost)
+                name = str(body.get("name") or "").strip()
+                if not re.fullmatch(r"[A-Za-z0-9 _\-.()]{1,60}", name):
+                    raise StudyRouteError(400, "invalid_name", "Use letters, digits, spaces and "
+                                          "_-.() (at most 60 characters).")
+                if name in data["variants"]:
+                    raise StudyRouteError(409, "name_used", f"A variant {name!r} already exists.")
+                draft = body.get("from") == "draft"
+                if draft and ost.native.unresolved:
+                    raise StudyRouteError(409, "draft_incomplete", "Enter the open values before "
+                                          "keeping this draft as a variant.")
+                if not draft and not session.revision():
+                    raise StudyRouteError(409, "not_saved", "Save a revision first, or keep the "
+                                          "draft as a variant.")
+                session.create_variant(
+                    name, description=str(body.get("description") or "")[:400],
+                    content=ost.native.model_json if draft else None)
+            elif action == "open":
+                self._editable(ost, body, "variant")
+                var = data["variants"].get(str(body.get("name")))
+                if var is None:
+                    raise StudyRouteError(404, "unknown_variant", "This study has no such variant.")
+                if ost.native.put(ost.study.record.get_model(var["model_hash"]), {},
+                                  label=f"Use variant {var['name']}",
+                                  source={"variant": var["name"]}):
+                    self._changed(ost, "a variant was brought into the draft")
+            elif action != "list":
+                raise StudyRouteError(400, "invalid_action", "Choose list, create or open.")
+            base = to_json(session.snapshot()[0])
+            units = self._units(ost, ost.native.model())
+            rows = [{"name": v["name"], "description": v.get("description"),
+                     "source_revision": v["source_revision"], "created": v["created"],
+                     "changes": model_changes(
+                         base, ost.study.record.get_model(v["model_hash"]), units)}
+                    for v in ost.study.record.data["variants"].values()]
+            return 200, {"variants": rows, "model": self._payload(ost)}
+
+    def result_checks(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """Native findings of one run and any independent analytical reference that applies."""
+        from . import checks
+        from .methods import refcheck
+
+        def read(ost: OpenStudy, run_id: str) -> dict[str, Any]:
+            res = self._open_run(ost, run_id)
+            run = ost.study.record.data["runs"][run_id]
+            references = []
+            for method in ("series_slabs", "counterflow_entu"):
+                try:
+                    references.append(refcheck.check(method, res.model, res))
+                except (ThermalFEAError, KeyError, ValueError, IndexError):
+                    continue  # the method does not describe this model
+            return {"result": {"findings": checks.run_findings(run, run.get("energy_balance")),
+                               "references": references},
+                    "source": self.result_source(ost, run_id)}
+        return self._read(body, read)
 
     def model_recover(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         """The owner's choice about unfinished work of an earlier session."""
@@ -808,7 +875,11 @@ class NativeModelRoutes:
                           analysis="axisymmetric" if body.get("analysis") == "axisymmetric"
                           else "planar")
         elif source == "plate":
-            model = Model(name=title or "Plate study")
+            norm, _issues = pdef.validate_definition(copy.deepcopy(pdef.PLATE_TEMPLATE))
+            assert norm is not None
+            model, _targets = pdef.build_plate_model(norm)
+            model.name = title or "Plate study"
+            label = "Start from the plate template"
         elif source == "example":
             model, label = nf.load_example(key), f"Start from example {key}"
             facts["example"] = key
@@ -848,7 +919,7 @@ class NativeModelRoutes:
         with ost.lock:
             if assets is not None and assets.is_dir():
                 shutil.copytree(assets, ost.path / "assets", dirs_exist_ok=True)
-            if source != "plate" and (label or model.analysis != "planar"):
+            if label or model.analysis != "planar":
                 from ..model.identity import ensure_ids
 
                 ensure_ids(model)
@@ -914,7 +985,8 @@ class NativeModelRoutes:
             "model/undo": self.model_undo, "model/redo": self.model_redo,
             "model/review": self.model_review, "model/restore": self.model_restore,
             "model/recover": self.model_recover, "model/relink": self.model_relink,
-            "model/mesh": self.model_mesh, "catalog": self.catalog,
+            "model/mesh": self.model_mesh, "variants": self.variants,
+            "result/checks": self.result_checks, "catalog": self.catalog,
             "tools/library-save": self.library_save, "result/views": self.result_views,
             "files/upload": self.upload, "files/geometry-preview": self.geometry_preview,
             "files/examples": self.examples, "files/new-from": self.new_from,

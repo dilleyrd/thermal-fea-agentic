@@ -382,6 +382,9 @@ def _unused_entities(path: Path, fmt: str) -> list[str]:
     ]
 
 
+_MAX_OUTLINE = 2000
+
+
 def geometry_preview(path: str | Path, format: str, scale: float = 1.0) -> dict[str, Any]:
     """What the native importer makes of a STEP, BREP or DXF file.
 
@@ -393,7 +396,7 @@ def geometry_preview(path: str | Path, format: str, scale: float = 1.0) -> dict[
     dict
         ``ok``, ``error``, ``format``, ``scale``, ``counts`` (surfaces, curves, points),
         ``bbox_m`` ([x0, y0, x1, y1] or None), ``plane_ok`` (None if unknown),
-        ``declared_unit``, ``warnings``.
+        ``declared_unit``, ``warnings``, and ``curves`` (outline points [m]) when read.
     """
     path = Path(path)
     unit, warnings = _declared_units(path, format)
@@ -413,12 +416,17 @@ def geometry_preview(path: str | Path, format: str, scale: float = 1.0) -> dict[
     logger.addHandler(collect)
     session = GmshSession.get()
     try:
+        outline: list[list[list[float]]] = []
         with session.fresh_model(session.next_model_name("preview")) as gm:
             shapes = import_shapes(gm.model.occ, str(path), format, float(scale))
             gm.model.occ.synchronize()
             boxes = [gm.model.getBoundingBox(d, t) for d, t in shapes]
             boundary = gm.model.getBoundary(shapes, combined=False, oriented=False)
             curves = sorted({(d, abs(t)) for d, t in boundary})
+            for d, t in curves[:_MAX_OUTLINE]:
+                lo, hi = (v[0] for v in gm.model.getParametrizationBounds(d, t))
+                xyz = gm.model.getValue(d, t, [lo + (hi - lo) * i / 24 for i in range(25)])
+                outline.append([[xyz[3 * i], xyz[3 * i + 1]] for i in range(25)])
             points = {
                 t for c in curves for _d, t in gm.model.getBoundary([c], False, False)
             }
@@ -429,6 +437,10 @@ def geometry_preview(path: str | Path, format: str, scale: float = 1.0) -> dict[
             max(b[3] for b in boxes),
             max(b[4] for b in boxes),
         ]
+        out["curves"] = outline
+        if len(curves) > _MAX_OUTLINE:
+            warnings.append(f"The outline shows {_MAX_OUTLINE} of {len(curves)} curves; the "
+                            "import keeps all of them.")
         out["ok"] = out["plane_ok"] = True
         if format != "dxf":
             warnings += _unused_entities(path, format)

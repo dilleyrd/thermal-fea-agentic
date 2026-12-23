@@ -21,16 +21,33 @@ Working checklist: [coverage.csv](3c/coverage.csv) (every row needs PASS with ev
 | Original | `42e50de`, clean checkout at `../thermal-fea` |
 | Python suite at start | 3,699 passed |
 
-## State
+## State (updated 2026-12-23)
 
 | Work item | State | Commit | Notes |
 |---|---|---|---|
-| Ledger, seed CSV, spec in repo | done | - | |
-| Source and option inventory | in progress | - | |
+| Ledger, seed CSV, spec, source drift audit | done | `3ea2f42` | drift actions listed below |
+| Part mesh sizes in the native mesher | done | `2bd665b` | `MeshSettings.part_sizes` |
+| Typed operations, readings, exports, files, tools, view services | done | `f91d528` | `study/native_*.py` |
+| Native draft, HTTP routes, general jobs, evidence for all cases, continuation | done | `aa26787` | `workbench_native.py`, `native_draft.py`, `native_mesh.py` |
+| Browser modules (canvas, tree, Properties, Evaluate, dialogs, panes) | written, unit tested | `aa26787` | `web/workbench/wb_*.js` |
+| Assistant: general proposals, scoped reading, once, scripted fixture | done | `c6fd6a8` | `workbench_model_tools.py`, `workbench_fixture_model.py` |
+| Variants, plate template, checks and reference, import outline | done | next commit | routes `variants`, `result/checks` |
+| Page integration (`study.html`, `study.js`) and browser journey | in progress | - | delegated (Sonnet); review every line |
+| Tests for operations, draft, mesh, corruption, failed writes | in progress | - | delegated (Sonnet); review every line |
+| Drift actions, full-suite check | open | - | see `docs/3c/source-drift.md` |
+| Browser drivers for every ledger row, both sizes | open | - | `tests/browser/wb3c/` |
+| Guide, decision register, capability trace, CONTINUE | open | - | |
+| Coverage verdicts, evidence ZIP, owner report | open | - | |
 
 ## Next concrete action
 
-Build the modules of the architecture document in parallel (results, files, tools/view, canvas), with the draft/operations core and authority done by the primary agent.
+Review the page integration in a real browser, then write the ledger drivers (one per domain) and
+fill `docs/3c/coverage.csv`.
+
+## Remaining IDs
+
+All rows of `docs/3c/coverage.csv` without PASS (UX-01 to UX-04, C01 to C41, N01 to N10). Service
+behavior exists for C07 to C41; the browser proof is missing.
 
 ## Decisions
 
@@ -39,6 +56,15 @@ Build the modules of the architecture document in parallel (results, files, tool
 - D3 Unresolved required inputs are stored beside the revision, never as invented values; they block Solve and are suppressed on export.
 - D4 Named plots, units display choice and layout are presentation state, kept out of the physical model until export.
 
+- D5 A variant is a named alternative. It is brought into the draft, reviewed and saved as a revision before it is solved, so there is one approval path.
+- D6 Without the owner's model permission the assistant gets no study data: a proposal that does not fit is refused without naming the objects.
+- D7 "Allow once" ends with the first question that uses it. The server checks it on every tool call.
+
 ## Test evidence
 
-(command, commit, result)
+| What | Result |
+|---|---|
+| `tests/spec02/test_workbench_3*.py`, `tests/unit/test_native_*.py`, `test_layers.py` | pass (file by file, 2026-12-23) |
+| Owner walkthrough, service level (`test_workbench_3c_native.py`, `test_workbench_3c_assistant.py`) | 13.3333 W, 366.667/333.333 K; control 20 W, 350 K; variant with 2,000 W/(m²·K) 16 W |
+| Fixed-step continuation against an uninterrupted run | equal within 1e-8 K; parent bytes unchanged |
+| Full suite in one process | not yet run on 3C (3,699 passed before 3C) |

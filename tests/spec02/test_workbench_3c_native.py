@@ -306,3 +306,31 @@ def test_examples_exports_and_portable_copy(tab: Tab) -> None:
                                        "title": "Copy"})
     assert copy["study"]["title"] == "Copy" and copy["study"]["model_state"] == "solved"
     assert heat(tab, rid)
+
+
+def test_variants_template_and_checks(tab: Tab) -> None:
+    tab.edit(*two_parts())
+    tab.call("variants", {"action": "create", "name": "Better joint", "from": "saved"}, 409)
+    tab.save()
+    rid = tab.run()
+    found = tab.call("result/checks", {"run_id": rid})["result"]
+    assert found["findings"]
+    slabs = next(r for r in found["references"] if r["method"] == "series_slabs")
+    assert slabs
+    tab.edit({"op": "edit_contact", "contact": "Joint",
+              "conductance": {"value": 2000, "unit": "W/(m²·K)"}})
+    out = tab.call("variants", {"action": "create", "name": "Better joint", "from": "draft"})
+    assert [v["name"] for v in out["variants"]] == ["Better joint"]
+    assert out["variants"][0]["changes"]
+    tab.call("model/undo")
+    assert not tab.call("model")["model"]["dirty"]
+    out = tab.call("variants", {"action": "open", "name": "Better joint"})
+    assert out["model"]["undo"][0] == "Use variant Better joint"
+    assert tab.save() == 2
+    r2 = tab.run()
+    # 2.5 + 2.5 + 1.25 K/W
+    assert heat(tab, r2)["Hot side"] == pytest.approx(16.0, rel=1e-9)
+    view = tab.call("files/new-from", {"source": "plate", "title": "Plate"})
+    assert view["native"]["dirty"]
+    assert tab.save() == 1
+    assert sorted(heat(tab, tab.run()).values()) == pytest.approx([-20.0, 20.0], rel=1e-9)

@@ -549,14 +549,19 @@ class StudySession:
 
     # --------------------------------------------------------------- variants
     def create_variant(self, name: str, *, source: str | None = None,
-                       description: str = "") -> dict[str, Any]:
-        """Copy the baseline (or another variant) into an isolated named variant."""
+                       description: str = "", content: dict[str, Any] | None = None
+                       ) -> dict[str, Any]:
+        """Copy the baseline (or another variant) into an isolated named variant.
+
+        ``content`` (3C) keeps this model JSON instead, for example an owner's unsaved draft of
+        the same baseline; its origin stays recorded.
+        """
         if not name or not isinstance(name, str):
             raise ModelError("variant name must be a non-empty string")
         if name in self.record.data["variants"]:
             raise ModelError(f"variant {name!r} already exists")
         model, rev = self.snapshot(source)
-        data = to_json(model)
+        data = to_json(model) if content is None else copy.deepcopy(content)
         sha = self.record.put_model(data)
         var = {
             "name": name, "model_hash": sha, "revision": 0, "physical": physical_digest(data),

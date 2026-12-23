@@ -2,6 +2,9 @@
 
 Start with [PROJECT_DIRECTION.md](../PROJECT_DIRECTION.md), [2C architectural decisions](DECISIONS-2C.md) and [AGENTS.md](../AGENTS.md). Work only on the owner's latest request. If no increment is assigned, there is no standing implementation queue.
 
+
+**In progress: 3C, the full 2D Workbench.** Resume from [IMPLEMENTATION-STATUS.md](IMPLEMENTATION-STATUS.md). It names the finished parts, the remaining IDs and the next action.
+
 ---
 
 ## 1. Current baseline (`workbench-web`)

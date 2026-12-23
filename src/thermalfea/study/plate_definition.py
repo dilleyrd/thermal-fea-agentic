@@ -212,6 +212,20 @@ def edge_ranges(norm: dict[str, Any]) -> dict[str, dict[str, list[float]]]:
             "bottom": {"y": [0.0, 0.0]}, "top": {"y": [h, h]}}
 
 
+#: the plate template's starting values (every one is shown and editable before saving)
+PLATE_TEMPLATE: dict[str, Any] = {
+    "width": {"value": 100, "unit": "mm"}, "height": {"value": 40, "unit": "mm"},
+    "depth": {"value": 10, "unit": "mm"},
+    "material": {"name": "Plate material", "k": {"value": 50, "unit": "W/(m K)"}},
+    "edges": [
+        {"edge": "left", "kind": "fixed_temperature", "temperature": {"value": 400, "unit": "K"}},
+        {"edge": "right", "kind": "fixed_temperature",
+         "temperature": {"value": 300, "unit": "K"}},
+        {"edge": "top", "kind": "adiabatic"}, {"edge": "bottom", "kind": "adiabatic"}],
+    "mesh_size": {"value": 5, "unit": "mm"},
+}
+
+
 def build_plate_model(norm: dict[str, Any]) -> tuple[Model, list[dict[str, Any]]]:
     """Compose the complete native model for a normalized definition (no Gmsh)."""
     model, assumptions = build.create_from_dimensions({
