@@ -1,0 +1,84 @@
+/* 3C canvas (wb_canvas.js) and resizable layout (wb_layout.js). Uses the Workbench variables. */
+
+/* ---------------------------------------------------------------- canvas */
+.wb-canvas { display: flex; flex: 1 1 auto; width: 100%; height: 100%; min-width: 0; min-height: 0; }
+.wb-stage { position: relative; flex: 1 1 auto; min-width: 0; min-height: 0; overflow: hidden; background: #fbfdfe; border: 1px solid var(--line); border-radius: 8px; }
+.wb-raster, .wb-svg { position: absolute; inset: 0; width: 100%; height: 100%; }
+.wb-svg { touch-action: none; user-select: none; cursor: default; }
+.wb-stage.panning .wb-svg { cursor: grab; }
+.wb-svg:focus-visible { outline: 3px solid #1b7fb8; outline-offset: -3px; }
+.wb-surface { fill: #eef1f4; stroke: none; }
+.wb-surface.wb-part-0 { fill: #e4f2f6; }
+.wb-surface.wb-part-1 { fill: #f6ecd9; }
+.wb-surface.wb-part-2 { fill: #ece6f5; }
+.wb-surface.wb-part-3 { fill: #e3f1e4; }
+.wb-surface.wb-part-4 { fill: #f8e6e2; }
+.wb-surface.wb-part-5 { fill: #e6eaf6; }
+.wb-surface.clear { fill: transparent; }
+.wb-surface.hover { stroke: #1b7fb8; stroke-width: 1.5; }
+.wb-surface.sel { fill: #f2b13b55; stroke: #9a5b00; stroke-width: 2; stroke-dasharray: 8 4; }
+.wb-surface.focus { stroke: #1b7fb8; stroke-width: 4; }
+.wb-curve { fill: none; stroke: #21475b; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.wb-curve.inner { stroke: #6f7d88; stroke-width: 1.3; }
+.wb-curve.hover { stroke: #1b7fb8; stroke-width: 4; }
+.wb-curve.sel { stroke: #0b263c; stroke-width: 4; }
+.wb-curve.focus { stroke: #1b7fb8; stroke-width: 6; }
+.wb-halo { fill: none; stroke: #f2b13b; stroke-width: 11; stroke-linecap: round; }
+.wb-point { fill: #fff; stroke: #0b263c; stroke-width: 1.4; }
+.wb-point.hover { stroke: #1b7fb8; stroke-width: 3; }
+.wb-point.sel { fill: #f2b13b; stroke-width: 2; }
+.wb-point.focus { stroke: #1b7fb8; stroke-width: 4; }
+.wb-load-line { fill: none; stroke-width: 4; stroke-dasharray: 10 5; pointer-events: none; }
+.wb-load-line.inactive, .wb-symbol.inactive { opacity: 0.45; }
+.wb-load-line.inactive { stroke-dasharray: 2 6; }
+.wb-symbol { cursor: pointer; }
+.wb-symbol circle { fill: #fff; stroke-width: 2; }
+.wb-symbol.sel circle { fill: #ffe7b3; stroke-width: 3; }
+.wb-symbol text { font-size: 12px; font-weight: 700; text-anchor: middle; }
+.wb-svg :is(.wb-label, .wb-axis-text) { font-size: 12.5px; font-weight: 650; fill: var(--ink); stroke: #fff; stroke-width: 3.5; paint-order: stroke; pointer-events: none; }
+.wb-svg .wb-label { text-anchor: middle; }
+.wb-leader { stroke: #526a7d; stroke-width: 1; pointer-events: none; }
+.wb-axis { stroke: #526a7d; stroke-width: 1.2; stroke-dasharray: 12 4 2 4; }
+.wb-path { fill: none; stroke: #7b2fa0; stroke-width: 2.5; stroke-dasharray: 7 3; pointer-events: none; }
+.wb-path-start { fill: #7b2fa0; stroke: #fff; }
+.wb-mark { fill: #ffffffcc; stroke: #0b263c; stroke-width: 1.8; }
+.wb-box { fill: #1b7fb81f; stroke: #1b7fb8; stroke-width: 1.5; }
+.wb-box.touching { fill: #2f8f4e1f; stroke: #2f8f4e; stroke-dasharray: 6 4; }
+.wb-empty { fill: var(--muted); font-size: 15px; text-anchor: middle; }
+.wb-badge { position: absolute; top: 8px; left: 8px; background: #fff1cf; color: #6a4a00; border: 1px solid #e7c873; border-radius: 6px; padding: 3px 9px; font-size: 12.5px; font-weight: 650; }
+.wb-pickbar { position: absolute; top: 8px; right: 8px; display: flex; gap: 8px; align-items: center; background: var(--card); border: 1px solid var(--accent); border-radius: 8px; padding: 5px 9px; font-size: 13px; font-weight: 650; }
+.wb-pickbar button { padding: 3px 9px; font-size: 12.5px; }
+.wb-readout { position: absolute; left: 8px; bottom: 8px; max-width: calc(100% - 16px); background: #ffffffea; border: 1px solid var(--line); border-radius: 6px; padding: 2px 8px; font-size: 12.5px; font-variant-numeric: tabular-nums; pointer-events: none; }
+.wb-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+.wb-legend { flex: 0 0 122px; display: flex; flex-direction: column; gap: 5px; padding: 8px 4px 4px 10px; font-size: 12.5px; min-height: 0; overflow: auto; }
+.wb-bar-row { display: flex; gap: 8px; flex: 1 1 auto; min-height: 130px; max-height: 300px; }
+.wb-bar-row i { width: 16px; flex: none; border: 1px solid #6c7a86; border-radius: 2px; }
+.wb-bar-row ol { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; justify-content: space-between; font-variant-numeric: tabular-nums; }
+.wb-legend small { color: var(--muted); font-size: 12px; }
+
+/* ---------------------------------------------------------------- resizable layout */
+.wb-layout { display: grid; position: relative; grid-template-columns: var(--wb-left, 252px) minmax(0, 1fr) var(--wb-right, 404px); }
+.wb-layout .wb-selection.wb-selection.wb-sized { flex: 0 0 var(--wb-split); height: var(--wb-split); max-height: none; min-height: 0; overflow: auto; }
+.wb-layout .wb-collapsed.wb-collapsed { visibility: hidden; }
+.wb-layout .wb-selection.wb-selection.wb-collapsed { flex: 0 0 0px; height: 0; max-height: 0; min-height: 0; padding-top: 0; padding-bottom: 0; }
+.wb-sep { background: transparent; touch-action: none; z-index: 10; }
+.wb-sep-left, .wb-sep-right { position: absolute; top: 0; bottom: 0; width: 7px; cursor: col-resize; }
+.wb-sep-left { left: var(--wb-left, var(--sx-l, 252px)); }
+.wb-sep-right { right: var(--wb-right, var(--sx-r, 404px)); }
+.wb-sep-split { flex: 0 0 7px; cursor: row-resize; border-top: 1px solid var(--line); }
+.wb-sep:hover, .wb-sep.dragging { background: #9fd4d1; }
+.wb-sep:focus-visible { background: var(--accent); outline: 2.5px solid #319cd8; outline-offset: 0; }
+.wb-sep-tools { display: flex; gap: 3px; z-index: 11; }
+.wb-sep-tools button { padding: 0; width: 18px; height: 26px; line-height: 1; font-size: 13px; }
+.wb-tools-left, .wb-tools-right { position: absolute; bottom: 6px; flex-direction: column; }
+.wb-tools-left { left: max(0px, calc(var(--wb-left, var(--sx-l, 252px)) - 5px)); }
+.wb-tools-right { right: max(0px, calc(var(--wb-right, var(--sx-r, 404px)) - 5px)); }
+.wb-tools-split { position: relative; height: 0; justify-content: flex-end; padding-right: 8px; }
+.wb-tools-split button { height: 16px; width: 30px; transform: translateY(-12px); }
+@media (max-width: 1020px) {
+  .wb-sep-left, .wb-sep-right, .wb-tools-left, .wb-tools-right { display: none; }
+  .wb-layout .wb-collapsed.wb-collapsed { visibility: visible; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .wb-sep { transition: background-color 0.15s; }
+}

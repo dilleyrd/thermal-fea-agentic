@@ -26,6 +26,7 @@ thread applies completion, the time limit and overdue cancellations without brow
 from __future__ import annotations
 
 import copy
+import hashlib
 import logging
 import re
 import secrets
@@ -34,13 +35,17 @@ import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
-from ..core.errors import MeshError, ModelError
+from ..core.errors import ThermalFEAError
+from ..model.compare import model_changes
+from ..model.serialize import to_json
+from . import native_mesh as nmesh
 from . import plate_definition as pdef
 from . import run_identity
 from . import workbench_mesh as wmesh
 from . import workbench_results as wres
 from . import workbench_solve as wsolve
 from .authority import AuthorityError
+from .jobs import results_path
 from .record import now
 
 if TYPE_CHECKING:
@@ -53,6 +58,28 @@ _TAGS = "of the mesh just generated"
 #: Inspection operations kept per open study (memory only, oldest dropped).
 MAX_MESH_LOG = 40
 OWNER = {"kind": "owner"}
+
+
+def _sha256(path: Any) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for part in iter(lambda: f.read(1 << 20), b""):
+            h.update(part)
+    return h.hexdigest()
+
+
+def _general_summary(general: dict[str, Any]) -> dict[str, Any]:
+    """The compact facts every mesh has, in the keys the page and the tools share."""
+    q = general["quality"]
+    return {
+        "mesh_id": general["mesh_id"], "element_type": ", ".join(
+            f"{n:,} {etype}" for etype, n in sorted(general["families"].items())),
+        "nodes": general["nodes"], "triangles": general["cells"], "cells": general["cells"],
+        "families": general["families"], "invalid_triangles": 0,
+        "shortest_side_m": general["sides"]["min_m"], "longest_side_m": general["sides"]["max_m"],
+        "min_angle_deg": q["min_angle_deg"], "max_aspect_ratio": q["max_aspect_ratio"],
+        "boundaries": [],
+    }
 
 
 class StudyRouteError(Exception):
@@ -89,7 +116,10 @@ class NativeOperations:
         if ost.preview is not None:
             return "unsaved_changes", ("A review is open. Accept and save it, or discard it, "
                                        "first.")
-        if ost.draft.get("source") != "saved":
+        if ost.recovery is not None:
+            return "recovery_pending", ("Unfinished work from an earlier session is waiting. "
+                                        "Continue it or discard it first.")
+        if ost.draft.get("source") != "saved" or ost.native.dirty:
             return "unsaved_changes", "The draft has unsaved changes. Save or discard them first."
         return None
 
@@ -131,7 +161,8 @@ class NativeOperations:
             "current": None if cur is None else {
                 **{k: cur[k] for k in ("operation_id", "revision", "model_hash", "generated",
                                        "elapsed_s", "initiator")},
-                "summary": copy.deepcopy(cur["summary"]), "revision_solved": solved},
+                "summary": copy.deepcopy(cur["summary"]),
+                "general": copy.deepcopy(cur["general"]), "revision_solved": solved},
             "operations": copy.deepcopy(ost.mesh_log[-12:]),
             "lifetime": "in memory only; dropped by an edit, a save, a transfer, Close or a "
                         "restart",
@@ -170,15 +201,19 @@ class NativeOperations:
                 refuse(409, "stale_revision", f"The study is now at r{rev}, not r{expected}. "
                        "No mesh was generated.")
             norm, _issues = pdef.validate_definition(definition) if definition else (None, [])
-            if norm is None:
-                refuse(409, "not_a_plate", "The saved revision is not an editable plate.")
             op["model_hash"] = ost.study.record.data["baseline"]["model_hash"]
             if ost.mesh is not None and ost.mesh["model_hash"] == op["model_hash"]:
                 op.update(reused_from=ost.mesh["operation_id"], elapsed_s=0.0,
                           mesh_id=ost.mesh["summary"]["mesh_id"])
                 self._mesh_event(op, "reused", source=ost.mesh["operation_id"])
                 return 200, self._mesh_reply(ost, op)
-            limit = wmesh.inspection_limit_problem(norm)
+            if not model.geometry:
+                refuse(409, "no_geometry", "The saved revision has no geometry to mesh.")
+            plan = self._payload(ost, "saved")["mesh_plan"]
+            if plan is None:
+                refuse(422, "geometry_failed", "The saved geometry cannot be built. Correct the "
+                       "feature marked in Define.")
+            limit = wmesh.inspection_limit_problem(norm) if norm else plan["too_large"]
             if limit is not None:
                 refuse(413, "mesh_too_large", limit)
             if ost.mesh_op is not None:
@@ -195,9 +230,15 @@ class NativeOperations:
             if self.mesh_hook is not None:
                 self.mesh_hook(ost)
             with self._build_lock, self._gmsh():
-                native = api.mesh(model, api.build(model))
-            summary, arrays = wmesh.project(native, norm, tag_source=_TAGS)
-        except (ModelError, MeshError) as exc:
+                built = api.build(model)
+                native = api.mesh(model, built)
+                general = nmesh.inspect(native, model, built)
+            drawn = general.pop("arrays")
+            if norm is not None:
+                summary, arrays = wmesh.project(native, norm, tag_source=_TAGS)
+            else:
+                summary, arrays = _general_summary(general), {}
+        except ThermalFEAError as exc:
             failure = (type(exc).__name__, str(exc))
         except Exception as exc:  # noqa: BLE001 - native failure: report it, publish nothing
             log.exception("inspection mesh failed")
@@ -225,6 +266,7 @@ class NativeOperations:
             ost.mesh = {"operation_id": op["operation_id"], "initiator": who, "revision": rev,
                         "model_hash": op["model_hash"], "generated": now(),
                         "elapsed_s": op["elapsed_s"], "summary": summary, "arrays": arrays,
+                        "general": general, "drawn": drawn,
                         "edges": copy.deepcopy((ost.reopen_check or {}).get("edges") or [])}
             return 200, self._mesh_reply(ost, op)
 
@@ -243,6 +285,7 @@ class NativeOperations:
                 "source": {"kind": "inspection", **{k: cur[k] for k in (
                     "operation_id", "revision", "model_hash", "generated")}},
                 "mesh": copy.deepcopy(cur["summary"]), "arrays": cur["arrays"],
+                "general": copy.deepcopy(cur["general"]), "drawn": cur["drawn"],
                 "case": {"definition": self._saved(ost)[2], "edges": copy.deepcopy(cur["edges"])}}
 
     # ------------------------------------------------------------------ jobs
@@ -257,27 +300,70 @@ class NativeOperations:
                 "job": wsolve.job_view(rec, jobs, show) if show else None,
                 "attempts": [{"run_id": r["run_id"], "state": r["state"]} for r in past]}
 
-    def _build_plan(self, ost: OpenStudy) -> dict[str, Any]:
+    def _build_plan(self, ost: OpenStudy, restart_from: str | None = None) -> dict[str, Any]:
         """The job for the saved revision with its preflight findings (nothing is written)."""
         from .. import api
         from .workbench_study import edge_report
 
         model, rev, definition = self._saved(ost)
         norm, issues = pdef.validate_definition(definition) if definition else (None, [])
-        if norm is None:
-            raise StudyRouteError(409, "not_a_plate",
-                                  "The saved revision is not an editable plate and cannot be "
-                                  "solved here.")
-        with self._build_lock, self._gmsh():
-            built = api.build(model)
-            found = [(i.code, i.message) for i in api.validate(model, built)
-                     if i.severity == "error"]
-            edges, edge_issues = edge_report(model, built, norm)
-        found += [(i["code"], i["message"]) for i in edge_issues]
+        payload = self._payload(ost, "saved")
+        found = [{"code": i["code"], "message": i["message"], "stage": "define",
+                  "address": i.get("address")} for i in payload["issues"]
+                 if i["severity"] == "error"]
+        settings = wsolve.model_settings(model, payload["mesh_plan"])
+        if norm is not None:
+            with self._build_lock, self._gmsh():
+                edges, edge_issues = edge_report(model, api.build(model), norm)
+            settings.update(wsolve.plate_settings(norm, edges))
+            found += [{"code": i["code"], "message": i["message"], "stage": "define"}
+                      for i in edge_issues]
+        continuation = self._continuation(ost, model, restart_from) if restart_from else None
+        if continuation and continuation["problem"]:
+            found.append({"code": "cannot_continue", "stage": "solve",
+                          "message": continuation["problem"]})
         return wsolve.plan(
-            ost.study.record, revision=rev, norm=norm, definition=norm["entered"], edges=edges,
-            problems=[{"code": c, "message": m, "stage": "define"} for c, m in found],
-            wall_time_s=self.run_wall_time_s)
+            ost.study.record, revision=rev, settings=settings,
+            definition=norm["entered"] if norm else None, problems=found,
+            warnings=[{"code": i["code"], "message": i["message"]} for i in payload["issues"]
+                      if i["severity"] == "warning"],
+            continuation=continuation, wall_time_s=self.run_wall_time_s)
+
+    def _continuation(self, ost: OpenStudy, model: Any, run_id: str) -> dict[str, Any]:
+        """Whether the saved revision can continue ``run_id``, by the native rules (3C).
+
+        The saved model is meshed exactly as the worker will and compared with the stored run:
+        mesh, materials, thickness, orientation and streams must match, the last stored step
+        must have converged and the new end time must be later. The source is only read.
+        """
+        from .. import api
+        from ..model.serialize import from_json
+        from ..solver.compile import compile as compile_problem
+        from ..solver.run import read_restart_state
+
+        run = ost.study.record.data["runs"].get(run_id)
+        cls = run and run_identity.classify_run(ost.study.record.data, run,
+                                                record=ost.study.record)
+        out: dict[str, Any] = {"run_id": run_id, "revision": run and run.get("revision"),
+                               "state": run and run.get("state"), "problem": None}
+        if run is None:
+            return {**out, "problem": "This study has no such run."}
+        path = results_path(ost.study.record, run)
+        if path is None or run["state"] not in ("complete", "cancelled") or (
+                run["state"] == "complete" and not cls["solution_available"]):
+            return {**out, "problem": f"Run {run_id} has no verified stored steps to continue."}
+        try:
+            with self._build_lock, self._gmsh():
+                built = api.build(model)
+                state = read_restart_state(
+                    compile_problem(model, built, api.mesh(model, built)), path)
+        except ThermalFEAError as exc:
+            return {**out, "problem": f"Run {run_id} cannot be continued: {exc}."}
+        old = from_json(ost.study.record.get_model(run["case_hash"]))
+        changed = [c for c in model_changes(to_json(old), to_json(model), model.display_units)]
+        return {**out, "from_time_s": state.t, "end_time_s": float(model.solution.end_time),
+                "stored_steps": state.steps + 1, "file_sha256": _sha256(path),
+                "changes": changed, "changes_effective_from_s": state.t}
 
     def _settled(self, ost: OpenStudy, prior: dict[str, Any]) -> dict[str, Any]:
         """Report the job or result that already exists for the saved revision."""
@@ -308,7 +394,11 @@ class NativeOperations:
             if prior is not None:
                 ost.run_plan = None
                 return 200, self._settled(ost, prior)
-            ost.run_plan = {**self._build_plan(ost), "plan_id": f"plan-{secrets.token_hex(8)}",
+            source = body.get("continue_from")
+            if source is not None and not isinstance(source, str):
+                raise StudyRouteError(400, "invalid_run", "Choose a run from this study's list.")
+            ost.run_plan = {**self._build_plan(ost, source),
+                            "plan_id": f"plan-{secrets.token_hex(8)}",
                             "prepared": now(), "prepared_by": initiator or OWNER}
             return 200, {"status": "prepared", "submitted": False,
                          "run_plan": self.public_plan(ost), **self.job_reply(ost)}
@@ -349,7 +439,9 @@ class NativeOperations:
                 ost.run_plan = None
                 return 200, self._settled(ost, prior)
             plan = ost.run_plan
-            fresh = self._build_plan(ost) if plan and plan["plan_id"] == plan_id else None
+            source = ((plan or {}).get("continuation") or {}).get("run_id")
+            fresh = self._build_plan(ost, source) if plan and (
+                plan["plan_id"] == plan_id) else None
             if fresh is None or not fresh["plan_digest"] == plan["plan_digest"] == shown:
                 ost.run_plan = None
                 raise StudyRouteError(409, "plan_stale",
@@ -366,7 +458,8 @@ class NativeOperations:
                     ost.study, revision=plan["revision"], model_hash=plan["model_hash"],
                     basis=plan["basis_physical"], channel="workbench", event=wsolve.RUN_EVENT,
                     operation_id=plan["operation_id"], label=f"Workbench run r{plan['revision']}",
-                    purpose="3B run authorized in the browser",
+                    purpose="continuation" if source else "run authorized in the browser",
+                    restart_from=source,
                     wall_time_s=plan["wall_time_s"], plan_id=plan_id, plan_digest=shown,
                     prepared_by=plan["prepared_by"])
             except AuthorityError as exc:

@@ -1,0 +1,49 @@
+/* 3C Evaluate stage (wb_eval.js, wb_chart.js). Uses the Workbench variables. */
+.wbe-root { display: flex; flex-direction: column; gap: 8px; min-width: 0; padding: 8px 10px; overflow: auto; height: 100%; font-size: 13px; }
+.wbe-root > div:empty { display: none; }
+.wbe-root :is(select, input[type="text"], input[type="number"], textarea) { width: 100%; min-width: 0; max-width: 100%; padding: 4px 6px; }
+.wbe-root textarea { border: 1px solid var(--line); border-radius: 6px; font: inherit; resize: vertical; }
+.wbe-root button { padding: 4px 9px; font-size: 12.5px; }
+.wbe-root input[type="range"] { width: 100%; }
+.wbe-field { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1 1 110px; margin: 3px 0; }
+.wbe-field > span { color: var(--muted); font-size: 12px; }
+.wbe-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: flex-end; margin: 3px 0; }
+.wbe-check { display: inline-flex; gap: 5px; align-items: center; margin-right: 10px; overflow-wrap: anywhere; }
+.wbe-checks, .wbe-list { display: flex; flex-wrap: wrap; gap: 3px 4px; margin: 4px 0; }
+.wbe-root fieldset { border: 1px solid var(--line); border-radius: 8px; padding: 4px 8px 8px; margin: 6px 0; min-width: 0; }
+.wbe-root legend { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); font-weight: 650; }
+.wbe-run { margin: 2px 0; font-size: 12.5px; color: var(--muted); overflow-wrap: anywhere; }
+.wbe-run.bad { color: #b0261b; }
+.wbe-note { color: var(--muted); font-size: 12px; margin: 4px 0; }
+.wbe-error { color: #b0261b; background: #fde7e4; border-radius: 6px; padding: 5px 8px; margin: 5px 0; overflow-wrap: anywhere; }
+.wbe-tabbar { display: flex; flex-wrap: wrap; gap: 3px; border-bottom: 1px solid var(--line); padding-bottom: 5px; }
+.wbe-tabbar button[aria-selected="true"] { background: var(--accent-tint); border-color: var(--accent); color: var(--accent-dark); }
+.wbe-item { align-items: center; border-bottom: 1px dashed var(--line); padding: 3px 0; }
+.wbe-item > span { flex: 1 1 130px; min-width: 0; overflow-wrap: anywhere; }
+.wbe-views summary { cursor: pointer; font-weight: 650; }
+
+/* lower panel */
+.wbe-lower { padding: 8px 12px; overflow: auto; height: 100%; font-size: 13px; min-width: 0; }
+.wbe-lower h4 { margin: 10px 0 4px; font-size: 13px; }
+.wbe-scroll { overflow-x: auto; max-width: 100%; }
+.wbe-table { border-collapse: collapse; font-size: 12.5px; font-variant-numeric: tabular-nums; }
+.wbe-table :is(th, td) { text-align: left; padding: 3px 9px; border-bottom: 1px solid var(--line); vertical-align: top; }
+.wbe-table th { color: var(--muted); font-weight: 650; }
+
+/* chart */
+.wbe-chart { position: relative; max-width: 900px; min-width: 0; margin: 6px 0; }
+.wbe-chart-tools { display: flex; justify-content: flex-end; }
+.wbe-chart-tools button { padding: 2px 8px; font-size: 12px; }
+.wbe-plot { overflow: hidden; }
+.wbe-svg { display: block; }
+.wbe-chart-title { font-size: 13px; font-weight: 650; fill: var(--ink); }
+.wbe-grid { stroke: #e6edf2; stroke-width: 1; }
+.wbe-axis { fill: none; stroke: var(--muted); stroke-width: 1.2; }
+.wbe-tick { font-size: 11px; fill: var(--muted); font-variant-numeric: tabular-nums; }
+.wbe-label { font-size: 12px; fill: var(--ink); }
+.wbe-line { fill: none; stroke-width: 2; stroke-linejoin: round; }
+.wbe-marker { stroke: #526a7d; stroke-dasharray: 3 3; }
+.wbe-cross { stroke: var(--ink); stroke-width: 1; }
+.wbe-readout { min-height: 1.45em; font-size: 12px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.wbe-legend { display: flex; flex-wrap: wrap; gap: 3px 14px; list-style: none; padding: 0; margin: 3px 0; font-size: 12px; }
+.wbe-tablewrap { max-height: 280px; overflow: auto; }

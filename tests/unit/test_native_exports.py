@@ -25,7 +25,9 @@ EVIL = "<script>alert(1)</script>"
 def results(tmp_path_factory):
     model = load_example("V-16")  # transient
     model.name = EVIL
-    return api.solve(model, path=tmp_path_factory.mktemp("run") / "r.tfea.h5")
+    built = api.build(model)
+    path = tmp_path_factory.mktemp("run") / "r.tfea.h5"
+    return api.solve(model, api.mesh(model, built), built=built, path=path)
 
 
 def _check(record, media):

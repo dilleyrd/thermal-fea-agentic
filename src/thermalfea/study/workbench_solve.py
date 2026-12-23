@@ -19,6 +19,7 @@ from __future__ import annotations
 from typing import Any
 
 from ..core.errors import ModelError
+from ..model.model import Model, part_name
 from ..model.serialize import to_json
 from . import analyst, authority, run_identity
 from .jobs import FINAL_STATES
@@ -53,11 +54,13 @@ def recorded_outcome(record: StudyRecord, revision: int) -> dict[str, Any] | Non
 
 def submit_saved(st: Any, *, revision: int, model_hash: str, basis: str, channel: str,
                  event: str, operation_id: str, label: str, purpose: str,
-                 wall_time_s: float | None = None, **facts: Any) -> dict[str, Any]:
+                 wall_time_s: float | None = None, restart_from: str | None = None,
+                 **facts: Any) -> dict[str, Any]:
     """Authorize and start exactly one job for the saved baseline ``revision``.
 
     The caller holds the study's writer. ``operation_id`` identifies the owner's decision:
-    repeating it records no second authorization and returns the same job.
+    repeating it records no second authorization and returns the same job. ``restart_from``
+    names a stored run whose last step starts this one; its files are copied, never changed.
     """
     data = st.record.data
     prior = next((r for r in data["runs"].values()
@@ -78,9 +81,11 @@ def submit_saved(st: Any, *, revision: int, model_hash: str, basis: str, channel
     if not any(h.get("kind") == event and h.get("operation_id") == operation_id
                for h in st.record.data["history"]):
         st.record.event(event, channel=channel, revision=revision, basis_physical=basis,
-                        model_hash=model_hash, operation_id=operation_id, **facts)
+                        model_hash=model_hash, operation_id=operation_id,
+                        **({"continued_from": restart_from} if restart_from else {}), **facts)
     return st.jobs.submit(case, label=label, basis_physical=basis, operation_id=operation_id,
-                          purpose=purpose, revision=revision, wall_time_s=wall_time_s)
+                          purpose=purpose, revision=revision, wall_time_s=wall_time_s,
+                          restart_from=restart_from)
 
 
 # ------------------------------------------------------------------ the browser's one decision
@@ -91,8 +96,48 @@ def attempts(data: dict[str, Any], revision: int) -> list[dict[str, Any]]:
                   key=lambda r: r.get("submitted") or 0.0)
 
 
-def plan(record: StudyRecord, *, revision: int, norm: dict[str, Any], definition: dict[str, Any],
-         edges: list[dict[str, Any]], problems: list[dict[str, Any]],
+def plate_settings(norm: dict[str, Any], edges: list[dict[str, Any]]) -> dict[str, Any]:
+    """The plate rows of a plan (3B)."""
+    return {
+        "width_m": norm["width_m"], "height_m": norm["height_m"], "depth_m": norm["depth_m"],
+        "mesh_target_m": norm["mesh_size_m"], "material": norm["material"]["name"],
+        "k_W_mK": norm["material"]["k_W_mK"],
+        "edges": [{"edge": e["edge"], "label": e["label"], "kind": e["kind"],
+                   "temperature_K": e["temperature_K"]} for e in edges],
+        "element_type": "linear triangle (T3)", "analysis": "steady planar conduction"}
+
+
+def model_settings(model: Model, mesh_plan: dict[str, Any] | None) -> dict[str, Any]:
+    """The saved inputs of any model, as the owner reads them before authorizing (3C)."""
+    from . import native_view
+
+    units, sol = model.display_units, model.solution
+    transient = sol.kind == "transient"
+    out: dict[str, Any] = {
+        "analysis": f"{sol.kind} {model.analysis}",
+        "parts": [{"name": part_name(r), "material": r.material, "thickness_m": r.thickness,
+                   "angle_rad": r.material_angle} for r in model.regions],
+        "loads": [{"name": b.name, "text": native_view._load_summary(b, units),
+                   "active": b.active} for b in model.bcs],
+        "contacts": [{"name": c.name, "text": native_view._load_summary(c, units)}
+                     for c in model.contacts],
+        "streams": [s.name for s in model.streams],
+        "network": None if model.network is None else {
+            "nodes": len(model.network.nodes), "branches": len(model.network.branches)},
+        "solution": {k: v for k, v in sorted(vars(sol).items())
+                     if isinstance(v, (int, float, str, bool)) or v is None},
+        "initial": (model.initial_condition.kind if transient else None),
+        "mesh": None if mesh_plan is None else {
+            "settings": mesh_plan["settings"], "rules": [
+                {k: r[k] for k in ("label", "kind", "text", "status", "reason")}
+                for r in mesh_plan["rules"]], "estimate": mesh_plan["estimate"]["cells"]}}
+    return out
+
+
+def plan(record: StudyRecord, *, revision: int, settings: dict[str, Any],
+         definition: dict[str, Any] | None, problems: list[dict[str, Any]],
+         warnings: list[dict[str, Any]] | None = None,
+         continuation: dict[str, Any] | None = None,
          wall_time_s: float = RUN_WALL_TIME_S) -> dict[str, Any]:
     """The exact job the owner may authorize (a description; nothing is started or written).
 
@@ -119,23 +164,19 @@ def plan(record: StudyRecord, *, revision: int, norm: dict[str, Any], definition
         "attempt": n, "model_hash": base["model_hash"], "basis_physical": base.get("physical"),
         "operation_id": f"wb-r{revision}-{str(base.get('physical'))[:16]}-a{n}",
         "settings": {
-            "width_m": norm["width_m"], "height_m": norm["height_m"], "depth_m": norm["depth_m"],
-            "mesh_target_m": norm["mesh_size_m"], "material": norm["material"]["name"],
-            "k_W_mK": norm["material"]["k_W_mK"],
-            "edges": [{"edge": e["edge"], "label": e["label"], "kind": e["kind"],
-                       "temperature_K": e["temperature_K"]} for e in edges],
-            "element_type": "linear triangle (T3)", "analysis": "steady planar conduction",
+            **settings,
             "execution": "one local worker process on this computer",
-            "meshing": "the worker builds and meshes the saved plate itself; an inspection mesh "
+            "meshing": "the worker builds and meshes the saved model itself; an inspection mesh "
                        "is never used"},
         "definition": definition, "wall_time_s": limit,
         "attempts_left": int(left["solve_attempts"]),
         "previous_attempts": [{"run_id": r["run_id"], "state": r["state"]} for r in past],
-        "problems": problems, "ready": not problems,
+        "problems": problems, "ready": not problems, "warnings": list(warnings or []),
+        "continuation": continuation,
     }
     out["plan_digest"] = digest({k: out[k] for k in (
         "study_key", "revision", "attempt", "model_hash", "basis_physical", "settings",
-        "wall_time_s")})
+        "wall_time_s", "continuation")})
     return out
 
 
@@ -171,4 +212,6 @@ def job_view(record: StudyRecord, jobs: Any, run: dict[str, Any]) -> dict[str, A
         or ("; ".join(cls["evidence_problems"]) or None),
         "mesh": run.get("mesh"), "results_run_id": run.get("results_run_id"),
         "current": cls["current"], "evidence": cls["evidence"],
+        "continued_from": run.get("continued_from"), "progress": run.get("progress"),
+        "time_s": run.get("time"), "steps": run.get("n_steps"),
     }

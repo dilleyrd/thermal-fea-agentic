@@ -127,7 +127,10 @@ def compare(a: dict[str, Any] | None, b: dict[str, Any] | None) -> dict[str, Any
         return {"rows": [], "input_differences": [], "attribution": None}
     ca, cb = (a or {}).get("case", {}), (b or {}).get("case", {})
     rows = [_row(k, label, "input", unit, ca.get(k), cb.get(k)) for k, label, unit in _INPUTS]
-    diffs = [label for k, label, _u in _INPUTS if a and b and not _close(ca[k], cb[k])]
+    rows = [r for r in rows if r["baseline"] is not None or r["comparison"] is not None]
+    diffs = [label for k, label, _u in _INPUTS if a and b and (
+        (k in ca) != (k in cb) or (k in ca and not _close(ca[k], cb[k])))]
+    general = a and b and not (a["edges"] and b["edges"])
     ea = {e["edge"]: e for e in (a or {}).get("edges", [])}
     eb = {e["edge"]: e for e in (b or {}).get("edges", [])}
     if a and b:
@@ -147,11 +150,12 @@ def compare(a: dict[str, Any] | None, b: dict[str, Any] | None) -> dict[str, Any
     if pa and pb and not all(_close(x, y) for x, y in zip(pa["point_m"], pb["point_m"],
                                                           strict=True)):
         why = "the plate center is at a different physical point in each case"
-    rows.append(_row("T_center", "Temperature at the plate center", "measured", "K",
-                     (pa or {}).get("T_K"), (pb or {}).get("T_K"), reason=why,
-                     baseline_point_m=(pa or {}).get("point_m"),
-                     comparison_point_m=(pb or {}).get("point_m"),
-                     method=(pa or pb or {}).get("method")))
+    if pa or pb:
+        rows.append(_row("T_center", "Temperature at the plate center", "measured", "K",
+                         (pa or {}).get("T_K"), (pb or {}).get("T_K"), reason=why,
+                         baseline_point_m=(pa or {}).get("point_m"),
+                         comparison_point_m=(pb or {}).get("point_m"),
+                         method=(pa or pb or {}).get("method")))
     ra = {x["source"]: x for x in (a or {}).get("reactions", [])}
     rb = {x["source"]: x for x in (b or {}).get("reactions", [])}
     for source in [*ra, *(s for s in rb if s not in ra)]:
@@ -169,6 +173,9 @@ def compare(a: dict[str, Any] | None, b: dict[str, Any] | None) -> dict[str, Any
     if a and b:
         if a["run_id"] == b["run_id"]:
             text = "Both selections are the same run."
+        elif general:
+            text = ("The input differences of these models are listed with their revisions; "
+                    "compare fields, probes and heat rates in Evaluate.")
         elif not diffs:
             text = "No input differs between the two saved cases."
         elif len(diffs) == 1:

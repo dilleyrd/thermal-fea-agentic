@@ -34,6 +34,14 @@ test("unset sizes stay with the stylesheet and collapsed panes take no width", (
   assert.equal(off.max.right, 1366 - 14 - 360);
 });
 
+test("a stylesheet default counts at its measured width and gives way only if needed", () => {
+  const natural = { left: 252, right: 404 };
+  const c = clampLayout({ left: 712, right: null, split: null }, { ...space, natural });
+  assert.equal(c.right, 280);
+  assert.equal(c.left, 1366 - 14 - 360 - 280);
+  assert.equal(clampLayout({ left: 300, right: null, split: null }, { ...space, natural }).right, null);
+});
+
 test("keys resize in the direction of the separator", () => {
   const at = (key, dir, shift = false) => keyStep(300, key, { min: 180, max: 500, shift, dir });
   assert.equal(at("ArrowRight", "ArrowRight"), 310);

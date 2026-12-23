@@ -41,7 +41,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from ..core.errors import ModelError
+from ..core.assets import add_asset_folder, remove_asset_folder
+from ..core.errors import ModelError, ThermalFEAError
 from ..model.compare import model_changes
 from ..model.model import Model
 from ..model.serialize import from_json, to_json
@@ -49,7 +50,9 @@ from . import Study, authority, open_study, run_identity
 from . import plate_definition as pdef
 from .authority import AuthorityError
 from .jobs import FINAL_STATES
+from .native_draft import NativeDraft
 from .record import SUFFIX, StudyRecord, WriterLock, now, physical_digest
+from .workbench_native import MODEL_TOOL, NativeModelRoutes, revision_unresolved
 from .workbench_operations import NativeOperations, StudyRouteError
 from .workbench_solve import AUTHORIZATION_EVENTS
 
@@ -57,6 +60,8 @@ log = logging.getLogger(__name__)
 
 ORIGIN = "workbench-writable/1"
 PROPOSAL_TOOL = "workbench_plate_definition"
+#: Tools whose proposals are owner reviews of this editor (plate form, any model).
+REVIEW_TOOLS = (PROPOSAL_TOOL, MODEL_TOOL)
 APPLY_TOOL = "workbench_apply_and_save"
 CHANNEL = "workbench"
 #: Fields whose origin (owner, assistant, saved revision) is tracked per value.
@@ -126,6 +131,12 @@ class OpenStudy:
     #: 3B: the prepared, not yet authorized run and the thread watching active jobs
     run_plan: dict[str, Any] | None = None
     supervisor: threading.Thread | None = None
+    #: 3C: the working draft, unfinished work found on disk, and cached page data
+    native: NativeDraft | None = None
+    recovery: dict[str, Any] | None = None
+    draft_problem: str | None = None
+    payloads: dict[str, Any] = field(default_factory=dict)
+    last_drawing: dict[str, Any] | None = None
 
 
 def field_values(definition: dict[str, Any] | None) -> dict[str, Any]:
@@ -285,7 +296,7 @@ def edge_report(model: Model, built: Any, norm: dict[str, Any]) -> tuple[list[di
     return edges, issues
 
 
-class WritableStudyService(NativeOperations):
+class WritableStudyService(NativeModelRoutes, NativeOperations):
     """Create, review, save and reopen writable local studies (one server process).
 
     Parameters
@@ -539,7 +550,7 @@ class WritableStudyService(NativeOperations):
                     self._expire_scope(existing, "editing was taken over in another tab")
                     # 3A.2: the previous tab's unsaved work does not transfer
                     self._supersede_preview(existing, "editing was transferred to another tab")
-                    self._reset_draft(existing)
+                    self._reset_draft(existing)  # 3C: a stored draft is offered, not adopted
                     self._clear_native(existing, "editing was transferred to another tab")
                     existing.notices.append({"time": now(), "kind": "lease_taken_over"})
                     return 200, {"lease": existing.lease, **self._view(existing)}
@@ -565,6 +576,7 @@ class WritableStudyService(NativeOperations):
             self._open[ost.handle] = ost
         try:
             with ost.lock:
+                add_asset_folder(ost.path / "assets")
                 ost.study.record.event("workbench_opened", channel=CHANNEL,
                                        revision=ost.study.session.revision())
                 self._reset_draft(ost)
@@ -580,14 +592,9 @@ class WritableStudyService(NativeOperations):
         model, rev, definition = self._saved(ost)
         if rev == 0:
             return None
-        if definition is None:
-            _d, problems = pdef.definition_from_model(model)
-            return {"revision": rev, "ok": False, "issues": [
-                {"field": "definition", "code": "not_editable", "severity": "error",
-                 "message": f"The saved model is not a 3A plate: {p}."} for p in problems]}
-        norm, issues = pdef.validate_definition(definition)
+        norm, _issues = pdef.validate_definition(definition) if definition else (None, [])
         if norm is None:
-            return {"revision": rev, "ok": False, "issues": issues}
+            return self._reopen_native(ost, model, rev)
         with self._build_lock, self._gmsh():
             from .. import api
 
@@ -598,9 +605,32 @@ class WritableStudyService(NativeOperations):
         return {"revision": rev, "ok": not edge_issues, "issues": edge_issues, "edges": edges,
                 "snapshot": snap}
 
+    def _reopen_native(self, ost: OpenStudy, model: Model, rev: int) -> dict[str, Any]:
+        """Rebuild any saved model and check its named references and open entries (3C)."""
+        from .. import api
+        from . import native_view
+
+        open_ = list(revision_unresolved(ost.study.record.data, rev))
+        snap = None
+        with self._build_lock, self._gmsh():
+            try:
+                built = api.build(model)
+                found = native_view.issues(model, built, open_)["issues"]
+                snap = self._snapshot(model, built, {
+                    "kind": "engineering_saved", "label": f"Saved revision r{rev}"})
+            except ThermalFEAError as exc:
+                found = [{"severity": "error", "code": "geometry-failed", "message": str(exc),
+                          "address": None}]
+        issues = [{"field": i.get("address"), "code": i["code"], "severity": i["severity"],
+                   "message": i["message"]} for i in found]
+        return {"revision": rev, "ok": not any(i["severity"] == "error" for i in issues),
+                "issues": issues, "edges": [], "snapshot": snap}
+
     def close(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         with self._held(body) as ost:
             self._no_job(ost, "Close study")
+            if body.get("discard_draft") is True:
+                self._forget_draft(ost)
             handoff = {"study_key": ost.study_id, "title": ost.study.record.data.get("title"),
                        "external_solve": self._external_solve(ost, self._runs(ost))}
             self._release(ost)
@@ -689,6 +719,7 @@ class WritableStudyService(NativeOperations):
                 ost.study.record.event("workbench_closed", channel=CHANNEL)
             except Exception:  # noqa: BLE001 - closing must still release the writer
                 log.exception("could not record the close event")
+            remove_asset_folder(ost.path / "assets")
             try:
                 ost.study.close()
             finally:
@@ -706,9 +737,10 @@ class WritableStudyService(NativeOperations):
     def _reset_draft(self, ost: OpenStudy) -> None:
         _m, rev, definition = self._saved(ost)
         ost.draft = {"definition": copy.deepcopy(definition) if definition else None,
-                     "source": "saved" if definition else "blank"}
+                     "source": "saved" if rev else "blank"}
         ost.assistant = None
         ost.preview = None
+        self._new_native(ost)
 
     def _runs(self, ost: OpenStudy, withdrawn: dict[str, list[str]] | None = None
               ) -> list[dict[str, Any]]:
@@ -792,11 +824,14 @@ class WritableStudyService(NativeOperations):
             pending, step = "reconcile", "Reconcile the study with the saved file."
         elif ost.preview is not None:
             pending = "review"
-            step = ("Review the plate, then accept or discard it."
+            step = ("Review the change, then accept or discard it."
                     if not ost.preview["blocking"] else
-                    "Fix the highlighted problems; this plate cannot be saved.")
+                    "Fix the highlighted problems; this change cannot be saved.")
         elif rev == 0:
-            pending, step = "define", "Enter the plate or ask the assistant."
+            pending, step = "define", ("Add geometry, start from an example or ask the "
+                                       "assistant.")
+        elif ost.native.dirty:
+            pending, step = "define", f"The draft differs from saved r{rev}. Review it to save."
         else:
             pending = "none"
             step = ("Saved and solved (verified results)." if solved_current else
@@ -835,7 +870,7 @@ class WritableStudyService(NativeOperations):
                       "assistant": ({k: ost.assistant[k] for k in (
                           "proposal_id", "conversation_id", "request_id")}
                           if ost.assistant else None)},
-            "preview": copy.deepcopy(ost.preview),
+            "preview": copy.deepcopy(ost.preview), "native": self.native_summary(ost),
             "external_solve": facts["external_solve"], "jobs": facts["jobs"],
             "inspection": self.mesh_state(ost), "run_plan": self.public_plan(ost),
             "timeline": self._timeline(rec),
@@ -855,7 +890,7 @@ class WritableStudyService(NativeOperations):
                   if r.get("variant") is None and r.get("proposal_id")}
         out: list[dict[str, Any]] = []
         for p in rec["proposals"].values():
-            if p.get("tool") != PROPOSAL_TOOL:
+            if p.get("tool") not in REVIEW_TOOLS:
                 continue
             org = (p.get("args") or {}).get("origin") or {}
             if p["id"] not in approved and not org.get("proposal_id"):
@@ -955,6 +990,10 @@ class WritableStudyService(NativeOperations):
 
         session = ost.study.session
         self._clear_native(ost, "the draft changed")
+        if ost.recovery is not None and self.require_freshness:
+            raise StudyRouteError(409, "recovery_pending", "This study has unfinished work from an "
+                                  "earlier session. Continue it or discard it first.",
+                                  recovery=copy.deepcopy(ost.recovery))
         base_model, rev, saved = self._saved(ost)
         ost.draft = {"definition": copy.deepcopy(definition) if isinstance(definition, dict)
                      else None, "source": source if source in ("direct", "assistant") else
@@ -968,6 +1007,16 @@ class WritableStudyService(NativeOperations):
         if rev > 0:
             cand_json = pdef.carry_identity(to_json(base_model), cand_json)
             cand = from_json(copy.deepcopy(cand_json))
+        same = rev > 0 and physical_digest(cand_json) == session.current_digest()
+        # 3C: the plate form is one more way to change the native draft (undoable, stored)
+        by = ost.assistant if source == "assistant" else None
+        ost.native.put(to_json(base_model) if same else cand_json, {},
+                       label="Plate from the assistant" if by else "Plate form",
+                       actor="assistant" if by else "owner",
+                       source={k: by.get(k) for k in ("proposal_id", "conversation_id",
+                                                      "request_id", "adoption")} if by else {})
+        self._store_draft(ost)
+        if rev > 0:
             if physical_digest(cand_json) == session.current_digest():
                 self._supersede_preview(ost, "the draft matches the saved revision")
                 ost.draft["source"] = "saved"  # nothing unsaved is left
@@ -1011,7 +1060,7 @@ class WritableStudyService(NativeOperations):
         blocking = [i for i in all_issues if i["severity"] == "error"]
         changes = model_changes(to_json(base_model), cand_json, cand.display_units)
         ost.preview = {
-            "proposal_id": prop["id"], "digest": prop["digest"],
+            "kind": "plate", "proposal_id": prop["id"], "digest": prop["digest"],
             "candidate_hash": prop["after_hash"], "candidate_physical": prop["after_physical"],
             "base_revision": prop["base_revision"], "base_physical": prop["base_physical"],
             "title": prop["title"], "changes": changes,
@@ -1067,7 +1116,9 @@ class WritableStudyService(NativeOperations):
             if ost.assistant:
                 self._link(ost, {"decision": "discarded", "actor": "owner",
                                  "native_proposal_id": pid})
+            self._forget_draft(ost)
             self._reset_draft(ost)
+            self._clear_native(ost, "the draft was discarded")
             return 200, {"discarded": pid, **self._view(ost)}
 
     # ------------------------------------------------------------------ apply
@@ -1084,7 +1135,9 @@ class WritableStudyService(NativeOperations):
             replay = prior is not None and prior.get("outcome") is not None
             if not replay:
                 self._no_job(ost, "Apply and save")
-            if self.require_freshness and body.get("definition") is None:
+            reviewed = record.data["proposals"].get(pid) if isinstance(pid, str) else None
+            if (self.require_freshness and body.get("definition") is None
+                    and (reviewed or {}).get("tool") != MODEL_TOOL):
                 raise StudyRouteError(
                     400, "definition_required",
                     "Apply and save needs the definition displayed with the review. Reload "
@@ -1135,6 +1188,7 @@ class WritableStudyService(NativeOperations):
                                      "revision": outcome["revision"],
                                      "approval_id": outcome.get("approval_id"),
                                      "journal_seq": outcome.get("journal_seq")})
+                self._forget_draft(ost)
                 self._reset_draft(ost)
                 self._clear_native(ost, f"r{outcome['revision']} was saved")
                 ost.reopen_check = self._reopen_check(ost)
@@ -1172,9 +1226,11 @@ class WritableStudyService(NativeOperations):
             raise AuthorityError("candidate_mismatch",
                                  "the definition shown with Apply is not the reviewed definition; "
                                  "review the current draft", changed=["definition"])
+        cand = from_json(record.get_model(prop["after_hash"]))
+        if prop.get("tool") == MODEL_TOOL:
+            return self._commit_model(ost, prop, cand, op_id)
         if not prop["changed"]:
             raise AuthorityError("no_change", "the proposal does not change the saved model")
-        cand = from_json(record.get_model(prop["after_hash"]))
         definition = prop["args"]["definition"]
         norm, issues = pdef.validate_definition(definition)
         if norm is None:
@@ -1186,6 +1242,32 @@ class WritableStudyService(NativeOperations):
         if errors or edge_issues:
             raise AuthorityError("validation_failed",
                                  "the candidate no longer passes validation; review again")
+        return self._commit(ost, prop, op_id)
+
+    def _commit_model(self, ost: OpenStudy, prop: dict[str, Any], cand: Model, op_id: str
+                      ) -> dict[str, Any]:
+        """Commit a reviewed general model; it may be incomplete, but its geometry must build."""
+        from .. import api
+
+        if ost.native.current != ost.native.base_key and (
+                physical_digest(ost.native.model_json) != prop["after_physical"]):
+            raise AuthorityError("candidate_mismatch", "the draft changed after the review; review "
+                                 "it again", changed=["draft"])
+        saved_open = revision_unresolved(ost.study.record.data, ost.study.session.revision())
+        if not prop["changed"] and prop["args"].get("unresolved") == saved_open:
+            raise AuthorityError("no_change", "the proposal does not change the saved model")
+        try:
+            with self._build_lock, self._gmsh():
+                api.build(cand)
+        except ThermalFEAError as exc:
+            raise AuthorityError("validation_failed", "the geometry of this review cannot be "
+                                 f"built: {exc}") from exc
+        return self._commit(ost, prop, op_id)
+
+    def _commit(self, ost: OpenStudy, prop: dict[str, Any], op_id: str) -> dict[str, Any]:
+        """Grant the one approval of this Apply and commit it."""
+        session, record = ost.study.session, ost.study.record
+        pid, rev = prop["id"], session.revision()
         appr = authority.grant_approval(record, pid, channel=CHANNEL, analyst="owner",
                                         note=f"Apply and save (operation {op_id})")
         if self.apply_hook is not None:
@@ -1299,7 +1381,7 @@ class WritableStudyService(NativeOperations):
             return "the study already has a saved revision"
         if ost.preview is not None:
             return "another review is already open"
-        if ost.draft.get("definition") is not None:
+        if ost.draft.get("definition") is not None or ost.native.dirty or ost.recovery:
             return "the study already has a draft"
         if rec.get("question_proposal_count") != 1:
             return "the reply contains more than one proposal"
@@ -1492,12 +1574,13 @@ class WritableStudyService(NativeOperations):
                     return fn(body)
                 except StudyRouteError as exc:
                     return exc.status, exc.payload()
-                except ModelError as exc:
+                except ThermalFEAError as exc:
                     return 400, {"error_code": getattr(exc, "code", "model_error"),
                                  "error": str(exc)}
             return call
 
-        return {f"/api/study/{name}": wrap(fn) for name, fn in (
+        out = {f"/api/study/{name}": wrap(fn) for name, fn in self.native_routes().items()}
+        out.update({f"/api/study/{name}": wrap(fn) for name, fn in (
             ("list", self.list_studies), ("create", self.create), ("reopen", self.reopen),
             ("close", self.close), ("state", self.state), ("check", self.check),
             ("preview", self.preview), ("discard", self.discard), ("apply", self.apply),
@@ -1507,4 +1590,5 @@ class WritableStudyService(NativeOperations):
             ("mesh/view", self.mesh_view), ("run/prepare", self.run_prepare),
             ("run/submit", self.run_submit), ("run/status", self.run_status),
             ("run/cancel", self.run_cancel), ("field", self.field), ("probe", self.probe),
-            ("boundary", self.boundary))}
+            ("boundary", self.boundary))})
+        return out

@@ -70,6 +70,20 @@ def _revision_entry(data: dict[str, Any], revision: int) -> dict[str, Any]:
     raise ModelError(f"the study has no saved revision r{revision}")
 
 
+def _blocking(data: dict[str, Any], revision: int, model_json: dict[str, Any]) -> list[str]:
+    """Open entries and validation errors that prevent a solve of a saved revision."""
+    from .. import api
+    from .workbench_native import revision_unresolved
+
+    model = from_json(model_json)
+    try:
+        found = [i.message for i in api.validate(model, api.build(model))
+                 if i.severity == "error"]
+    except ModelError as exc:
+        found = [str(exc)]
+    return [f"{key} has no value" for key in revision_unresolved(data, revision)] + found
+
+
 def solve(path: Path, revision: int, *, authorize: bool, wait_s: float = 600.0
           ) -> dict[str, Any]:
     """Explicitly solve one saved revision once (see module docstring)."""
@@ -80,9 +94,10 @@ def solve(path: Path, revision: int, *, authorize: bool, wait_s: float = 600.0
         raise ModelError("this command only solves studies created by the browser editor")
     entry = _revision_entry(data, revision)
     model_json = StudyRecord.open(path).get_model(entry["model_hash"])
-    definition, problems = pdef.definition_from_model(from_json(model_json))
-    if definition is None:
-        raise ModelError("the saved revision is not a 3A plate: " + "; ".join(problems))
+    definition, _problems = pdef.definition_from_model(from_json(model_json))
+    blocked = _blocking(data, revision, model_json)
+    if blocked:
+        raise ModelError(f"r{revision} cannot be solved yet: " + "; ".join(blocked))
     basis = physical_digest(model_json)
     plan = {"study_key": data["study_id"], "revision": revision,
             "model_hash": entry["model_hash"], "basis_physical": basis,
@@ -174,13 +189,17 @@ def read_run(record: StudyRecord, run: dict[str, Any]) -> dict[str, Any]:
     out["mesh"] = {"nodes": n_nodes, "elements": n_elems,
                    "job_reported": run.get("mesh")}
     out["field"] = {"T_min_K": float(temps.min()), "T_max_K": float(temps.max())}
-    g = next(x for x in to_json(case)["geometry"] if x.get("type") == "rectangle")
-    probe = (g["x"] + g["width"] / 2.0, g["y"] + g["height"] / 2.0)
-    out["probe"] = {"point_m": list(probe), "T_K": value_at(res, -1, probe, "T"),
-                    "method": "shape-function interpolation (post.path.value_at)"}
+    plate = pdef.definition_from_model(case)[0] is not None
+    g = next((x for x in to_json(case)["geometry"] if x.get("type") == "rectangle"), None)
+    out["probe"] = None
+    if plate and g is not None:
+        probe = (g["x"] + g["width"] / 2.0, g["y"] + g["height"] / 2.0)
+        out["probe"] = {"point_m": list(probe), "T_K": value_at(res, -1, probe, "T"),
+                        "method": "shape-function interpolation (post.path.value_at)"}
     reactions = []
+    named = set(res.heat_flow_names)
     for bc in case.bcs:
-        if type(bc).__name__ != "FixedTemperature":
+        if bc.name not in named:
             continue
         m = api.measure(res, {"quantity": "boundary_heat", "source": bc.name},
                         run_id=res.run_id)
@@ -188,9 +207,14 @@ def read_run(record: StudyRecord, run: dict[str, Any]) -> dict[str, Any]:
                           "method": m.get("method"), "aggregation": m.get("aggregation"),
                           "sign": m.get("sign")})
     out["reactions"] = reactions
-    out["checks"]["reactions_present"] = len(reactions) >= 1
+    need = run_identity.required_terms(to_json(case))
+    out["checks"]["reactions_present"] = set(need["heat"]) <= named
     eb = res.energy_balance()
     out["energy_balance"] = {k: float(v[-1]) for k, v in eb.items()}
+    if not plate or g is None:
+        out["case"] = {"name": case.name, "analysis": f"{case.solution.kind} {case.analysis}",
+                       "mesh_target_m": case.mesh_settings.global_size}
+        return out
     mat = next(iter(case.materials.values()))
     out["case"] = {"k_W_mK": float(mat.k.value), "depth_m": float(case.regions[0].thickness),
                    "width_m": g["width"], "height_m": g["height"],
@@ -284,12 +308,17 @@ def _fmt(report: dict[str, Any]) -> str:
                          + (f" ({r['error']})" if r.get("error") else ""))
             continue
         tag = _run_label(r)
-        lines.append(f"  {r['run_id']}  r{r['revision']} ({tag})  k={r['case']['k_W_mK']:g} "
-                     f"W/(m K)  mesh {r['mesh']['nodes']} nodes / {r['mesh']['elements']} "
-                     "elements")
-        lines.append(f"    T at centre {r['probe']['T_K']:.4f} K "
-                     f"({r['probe']['point_m'][0] * 1000:g}, {r['probe']['point_m'][1] * 1000:g}"
-                     " mm, interpolated)")
+        what = (f"k={r['case']['k_W_mK']:g} W/(m K)" if "k_W_mK" in r["case"]
+                else r["case"]["analysis"])
+        lines.append(f"  {r['run_id']}  r{r['revision']} ({tag})  {what}  "
+                     f"mesh {r['mesh']['nodes']} nodes / {r['mesh']['elements']} elements")
+        if r["probe"]:
+            x_mm, y_mm = (c * 1000 for c in r["probe"]["point_m"])
+            lines.append(f"    T at centre {r['probe']['T_K']:.4f} K "
+                         f"({x_mm:g}, {y_mm:g} mm, interpolated)")
+        else:
+            lines.append(f"    T from {r['field']['T_min_K']:.4f} to "
+                         f"{r['field']['T_max_K']:.4f} K at the last stored step")
         for x in r["reactions"]:
             lines.append(f"    {x['source']:<16} {x['W']:+.4f} W  (positive into the solid)")
         eb = r["energy_balance"]

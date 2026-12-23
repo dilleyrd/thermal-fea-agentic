@@ -168,7 +168,8 @@ def _study(tmp_path: Path) -> Path:
     run = record.run_dir("run-1")
     run.mkdir()
     api.save(model, run / "case.tfea")
-    api.solve(model, path=run / "results.tfea.h5")
+    built = api.build(model)
+    api.solve(model, api.mesh(model, built), built=built, path=run / "results.tfea.h5")
     (run / "job.json").write_text(json.dumps({"p": str(tmp_path)}), "utf-8")
     (record.root / "writer.lock").write_text("x", "utf-8")
     with record.update() as data:

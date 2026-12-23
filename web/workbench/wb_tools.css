@@ -1,0 +1,39 @@
+/* 3C reference-tool and file dialogs (wb_tools.js, wb_files.js). */
+.wbt { display: flex; flex-direction: column; gap: 8px; padding: 0 18px 14px; color: var(--ink); font-size: 14px; }
+.wbt h2 { margin: 0; font-size: 18px; }
+.wbt h3 { margin: 10px 0 6px; font-size: 14px; }
+.wbt h4 { margin: 8px 0 4px; font-size: 13px; }
+.wbt-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 12px 0 8px; border-bottom: 1px solid var(--line); position: sticky; top: 0; background: var(--card); }
+.wbt-body { max-height: 70vh; overflow: auto; }
+.wbt-error:not(:empty), .wbt-warn { color: #7a3b00; background: #fff4e0; border-radius: 6px; padding: 6px 10px; }
+ul.wbt-warn { padding-left: 26px; }
+.wbt-note { color: var(--muted); font-size: 13px; }
+.wbt-busy { min-height: 18px; color: var(--muted); font-size: 12px; }
+.wbt-btn { padding: 5px 11px; border: 1px solid var(--line); border-radius: 6px; background: var(--card); color: var(--ink); font: inherit; cursor: pointer; }
+.wbt-btn.wbt-primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.wbt-btn.wbt-on, .wbt-row.wbt-on { background: var(--accent-tint); border-color: var(--accent); color: var(--ink); }
+.wbt-btn:disabled { opacity: 0.5; cursor: default; }
+.wbt :focus-visible { outline: 2px solid var(--accent-dark); outline-offset: 1px; }
+.wbt-tabs, .wbt-actions { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0; }
+.wbt-field { display: flex; flex-direction: column; gap: 2px; margin: 4px 0; font-size: 13px; }
+.wbt-field input, .wbt-field select, .wbt-field textarea { padding: 5px 7px; border: 1px solid #c4d1db; border-radius: 6px; font: inherit; max-width: 100%; }
+.wbt-check { display: flex; gap: 6px; align-items: center; margin: 6px 0; }
+.wbt-pair { display: grid; grid-template-columns: 1fr 160px; gap: 8px; }
+.wbt-set { border: 1px solid var(--line); border-radius: 8px; margin: 8px 0; }
+.wbt-split { display: grid; grid-template-columns: minmax(180px, 1fr) 2fr; gap: 12px; }
+.wbt-list { list-style: none; margin: 0; padding: 0; }
+.wbt-list li { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 3px 0; border-bottom: 1px solid var(--line); }
+.wbt-list small { display: block; color: var(--muted); }
+.wbt-scroll { max-height: 320px; overflow: auto; }
+.wbt-row { display: flex; justify-content: space-between; width: 100%; padding: 4px 8px; border: 1px solid transparent; border-radius: 6px; background: none; color: var(--ink); font: inherit; text-align: left; cursor: pointer; }
+.wbt-table { border-collapse: collapse; width: 100%; font-size: 13px; }
+.wbt-table th, .wbt-table td { text-align: left; vertical-align: middle; padding: 3px 8px; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+.wbt-units .wbt-field > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.wbt-info, .wbt-preview, .wbt-card { border: 1px solid var(--line); border-radius: 8px; padding: 6px 12px; margin: 8px 0; background: var(--bg); }
+.wbt-plot { width: 100%; max-width: 420px; font-size: 9px; fill: var(--muted); }
+.wbt-axis { fill: none; stroke: var(--line); }
+.wbt-curve { fill: none; stroke: var(--accent); stroke-width: 2; }
+.wbt-outline { width: 100%; max-width: 300px; border: 1px solid var(--line); border-radius: 8px; }
+.wbt-outline polyline { fill: none; stroke: var(--navy); stroke-width: 1.2; }
+.wbt-drop { display: flex; flex-direction: column; gap: 6px; border: 2px dashed var(--line); border-radius: 8px; padding: 12px; margin: 6px 0; }
+@media (max-width: 760px) { .wbt-split, .wbt-pair { grid-template-columns: 1fr; } }

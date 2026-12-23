@@ -1,0 +1,72 @@
+/* 3C Model Explorer (wb_tree.js) and Properties (wb_props.js). Uses the Workbench variables. */
+
+/* ---------------------------------------------------------------- tree */
+.wbp-tree, .wbp-tree ul { list-style: none; margin: 0; padding: 0; }
+.wbp-tree ul { padding-left: 12px; }
+.wbp-ti { outline: none; }
+.wbp-row { display: flex; align-items: center; gap: 3px; padding: 2px 3px; border: 1px solid transparent; border-radius: 6px; cursor: pointer; }
+.wbp-row:hover { background: #f1f6f9; }
+.wbp-sel > .wbp-row { background: var(--accent-tint); border-color: #9fd4d1; }
+.wbp-ti:focus-visible > .wbp-row { outline: 2.5px solid #319cd8; outline-offset: -2px; }
+.wbp-row .wbp-twist { flex: 0 0 18px; width: 18px; padding: 0; border: 0; background: none; color: var(--muted); cursor: pointer; }
+.wbp-tbody { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; }
+.wbp-tlabel { display: flex; align-items: center; gap: 5px; min-width: 0; font-weight: 600; }
+.wbp-name, .wbp-summary { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wbp-summary { color: var(--muted); font-size: 12px; }
+.wbp-ico { flex: none; width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.7; }
+.wbp-state { flex: none; font-size: 11px; font-weight: 650; white-space: nowrap; }
+.wbp-state-error { color: #b0261b; }
+.wbp-state-warning { color: #6a4a00; }
+.wbp-state-unresolved { color: #7b2fa0; }
+.wbp-state-suppressed { color: var(--muted); }
+.wbp-badge { flex: none; min-width: 16px; padding: 0 4px; border-radius: 999px; background: #fff1cf; color: #6a4a00; font-size: 11px; font-weight: 700; text-align: center; }
+.wbp-row .wbp-mini, .wbp-mini { flex: 0 0 auto; min-width: 24px; padding: 0 5px; line-height: 20px; }
+.wbp-menu { display: flex; flex-wrap: wrap; gap: 4px; margin: 2px 0 4px 22px; padding: 5px; border: 1px solid var(--line); border-radius: 6px; background: var(--card); }
+.wbp-rename { width: 100%; min-width: 0; }
+.wbp-reason { flex-basis: 100%; color: var(--muted); font-size: 12px; }
+
+/* ---------------------------------------------------------------- properties */
+.wbp-head h3 { margin: 0; font-size: 15px; overflow-wrap: anywhere; }
+.wbp-head small { color: var(--muted); }
+.wbp-field { margin: 8px 0; min-width: 0; }
+.wbp-label { display: block; font-size: 12.5px; font-weight: 650; }
+.wbp-field input[type="text"], .wbp-field select, .wbp-field textarea, .wbp-units select { min-width: 0; max-width: 100%; box-sizing: border-box; font: inherit; font-size: 13px; }
+.wbp-line { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; margin: 3px 0; min-width: 0; }
+.wbp-line > input[type="text"] { flex: 1 1 70px; width: 70px; }
+.wbp-line > select { flex: 0 1 auto; }
+.wbp-unit { max-width: 130px; }
+.wbp-fixed { color: var(--muted); font-size: 12.5px; }
+.wbp-key { flex: 0 0 110px; overflow-wrap: anywhere; font-size: 12.5px; }
+.wbp-field textarea { width: 100%; }
+.wbp-modes { display: flex; flex-wrap: wrap; gap: 10px; font-size: 12.5px; }
+.wbp-table { border-left: 3px solid var(--line); padding-left: 6px; }
+.wbp-table label { font-size: 12.5px; }
+.wbp-plot { margin: 4px 0; }
+.wbp-plot svg { width: 100%; height: 80px; background: #fbfdfe; border: 1px solid var(--line); border-radius: 4px; }
+.wbp-plot polyline { fill: none; stroke: var(--accent); stroke-width: 2; vector-effect: non-scaling-stroke; }
+.wbp-plot figcaption, .wbp-hint, .wbp-note { display: block; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.wbp-note { color: #6a4a00; }
+.wbp-mixed { color: #7b2fa0; font-weight: 600; }
+.wbp-pending > .wbp-label::after { content: " • pending"; color: #6a4a00; font-weight: 600; }
+.wbp-invalid input, .wbp-invalid select { border-color: #b0261b; }
+.wbp-error { display: block; color: #b0261b; font-size: 12.5px; overflow-wrap: anywhere; }
+.wbp-link { padding: 0; border: 0; background: none; color: var(--accent-dark); text-decoration: underline; cursor: pointer; font-size: inherit; }
+.wbp-advanced { margin: 8px 0; border-top: 1px solid var(--line); }
+.wbp-advanced summary { cursor: pointer; padding: 5px 0; font-size: 12.5px; font-weight: 650; }
+.wbp-chips { list-style: none; display: flex; flex-wrap: wrap; gap: 4px; margin: 3px 0; padding: 0; }
+.wbp-chips li { display: flex; align-items: center; gap: 3px; padding: 1px 4px 1px 8px; border: 1px solid var(--line); border-radius: 999px; font-size: 12.5px; overflow-wrap: anywhere; }
+.wbp-units { min-width: 0; border: 1px solid var(--line); border-radius: 6px; }
+.wbp-pickstrip { position: sticky; top: 0; z-index: 2; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 6px 8px; border: 1px solid var(--accent); border-radius: 6px; background: var(--card); font-size: 12.5px; }
+.wbp-banner { padding: 5px 8px; border-radius: 6px; background: #fff4d8; font-size: 12.5px; }
+.wbp-kinds { display: flex; flex-wrap: wrap; gap: 4px; }
+.wbp-kinds button[aria-pressed="true"], .wbp-primary { background: var(--accent); border-color: var(--accent-dark); color: #fff; }
+.wbp-collection, .wbp-rules, .wbp-issues ul, .wbp-objissues { list-style: none; margin: 6px 0; padding: 0; }
+.wbp-collection button { width: 100%; text-align: left; overflow-wrap: anywhere; }
+.wbp-rules li, .wbp-issues li { padding: 6px 0; border-bottom: 1px dashed var(--line); font-size: 12.5px; overflow-wrap: anywhere; }
+.wbp-issue-error b, .wbp-objissues .wbp-issue-error { color: #b0261b; }
+.wbp-issue-warning b, .wbp-objissues .wbp-issue-warning { color: #6a4a00; }
+.wbp-objissues li { font-size: 12.5px; }
+.wbp-source { font-size: 12.5px; overflow-wrap: anywhere; }
+.wbp-consumers button { margin: 2px 0; }
+.wbp-undo { display: flex; gap: 5px; min-width: 0; }
+.wbp-undo button { flex: 0 1 auto; min-width: 0; max-width: 170px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

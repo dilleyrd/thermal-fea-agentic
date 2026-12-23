@@ -20,13 +20,14 @@ reported separately.
 
 Evidence is a third, separate axis (3A.1 correction, C4). A *recorded* complete run solves a
 revision only when its stored results are **verified** by :func:`check_evidence`: the results
-file opens, names the job's own results run ID, reports a complete and converged last step,
-stores a nonempty mesh with an aligned temperature field and a heat-flow reaction for every
-fixed-temperature condition, and the run folder's ``case.tfea`` is byte-identical to the
+file opens, names the job's own results run ID, reports a complete run whose stored steps all
+converged, stores a nonempty mesh with an aligned temperature field, a heat flow for every
+active load that exchanges heat, a transfer for every contact and an outlet for every stream
+(3C: :func:`required_terms`), and the run folder's ``case.tfea`` is byte-identical to the
 recorded case hash with the recorded physical basis. Unreadable, substituted or failed
 evidence never contributes to solved status, while the run keeps its revision binding.
 The header, dataset shapes and last convergence flag are checked first (preliminary); only
-then are the mesh, the final temperature row and the named reactions actually decoded, once
+then are the mesh, every stored step and the named terms actually decoded, once
 per result and case file identity (cached), so a refresh never re-reads field data and a
 damaged compressed chunk behind a valid header is never called verified. Without
 a study record (metadata-only projection) evidence is ``pending``: "recorded complete,
@@ -56,6 +57,13 @@ EVIDENCE_CHECKS = ("results_readable", "job_matches_file_run_id", "complete", "c
                    "stored_case_matches_hash", "basis_matches_case", "mesh_nonempty",
                    "field_aligned", "reactions_present", "required_data_readable")
 
+#: Conditions that exchange no heat by definition, so the solver stores none for them.
+_NO_HEAT = ("adiabatic", "symmetry")
+#: Relative tolerance of the end time a complete transient run must reach.
+_TIME_REL = 1e-9
+#: Rows of a large temperature history decoded at once.
+_ROWS = 64
+
 _CACHE: dict[tuple[Any, ...], dict[str, Any]] = {}
 _CACHE_LOCK = threading.Lock()
 _CACHE_MAX = 512
@@ -68,6 +76,23 @@ def _stat_key(path: Any) -> tuple[Any, ...] | None:
         return None
     # change time and file index too: a copy that preserves size and mtime is still new
     return (str(path), st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino)
+
+
+def required_terms(case: dict[str, Any]) -> dict[str, list[str]]:
+    """Names of the stored quantities a complete run of ``case`` must contain.
+
+    ``heat``: one heat flow per active load that exchanges heat and per stream; ``terms``: the
+    transfer of every contact and the mean coefficient of every correlation film; ``fluid``:
+    every stream.
+    """
+    loads = [b for b in case.get("bcs") or [] if b.get("active", True)]
+    streams = [str(s.get("name")) for s in case.get("streams") or []]
+    return {
+        "heat": [str(b.get("name")) for b in loads if b.get("type") not in _NO_HEAT] + streams,
+        "terms": [f"contact_heat:{c.get('name')}" for c in case.get("contacts") or []]
+        + [f"h_mean:{b.get('name')}" for b in loads if b.get("type") == "correlation_convection"],
+        "fluid": streams,
+    }
 
 
 def _header_checks(h5: Any, case_text: str | None, run: dict[str, Any]
@@ -93,10 +118,12 @@ def _header_checks(h5: Any, case_text: str | None, run: dict[str, Any]
             problems.append(f"the results file status is {str(attrs.get('status', 'unknown'))!r}")
         conv = f["steps/converged"]
         n_steps = int(conv.shape[0])
-        checks["converged"] = n_steps > 0 and bool(conv[n_steps - 1])
+        failed = [i for i, ok in enumerate(conv[()]) if not ok]
+        checks["converged"] = n_steps > 0 and not failed
         if not checks["converged"]:
-            problems.append("the last stored step did not converge" if n_steps
-                            else "the results file stores no step")
+            problems.append("the results file stores no step" if not n_steps else
+                            "the last stored step did not converge" if failed[-1] == n_steps - 1
+                            else f"stored step {failed[0]} did not converge")
         n_nodes = int(f["mesh/nodes"].shape[0])
         n_elems = sum(int(g["conn"].shape[0]) for g in f["mesh/blocks"].values())
         checks["mesh_nonempty"] = n_nodes > 0 and n_elems > 0
@@ -108,7 +135,13 @@ def _header_checks(h5: Any, case_text: str | None, run: dict[str, Any]
                                    and int(temp.shape[1]) == n_nodes and n_nodes > 0)
         if not checks["field_aligned"]:
             problems.append("the stored temperature field does not match the mesh and steps")
-        stored = {str(ds.attrs.get("name")): int(ds.shape[0]) for ds in f["reactions"].values()}
+        def named(group: str) -> dict[str, int]:
+            return ({str(ds.attrs.get("name")): int(ds.shape[0]) for ds in f[group].values()}
+                    if group in f else {})
+
+        stored = {"heat": named("reactions"), "terms": named("terms"), "fluid": {
+            str(g.attrs.get("name")): n_steps for g in f["fluid"].values()}
+            if "fluid" in f else {}}
     case = None
     if case_text is not None:
         sha = hashlib.sha256(case_text.encode("utf-8")).hexdigest()[:20]
@@ -123,14 +156,17 @@ def _header_checks(h5: Any, case_text: str | None, run: dict[str, Any]
     if case is not None:
         checks["basis_matches_case"] = bool(run.get("basis_physical")) and (
             physical_digest(case) == run.get("basis_physical"))
-        fixed = [b.get("name") for b in case.get("bcs") or []
-                 if b.get("type") == "fixed_temperature" and b.get("active", True)]
-        checks["reactions_present"] = bool(fixed) and all(
-            stored.get(str(n)) == n_steps for n in fixed)
+        missing = [(kind, n) for kind, names in required_terms(case).items() for n in names
+                   if stored[kind].get(n) != n_steps]
+        checks["reactions_present"] = not missing
     if not checks["basis_matches_case"]:
         problems.append("the stored case does not have the run's physical basis")
-    if not checks["reactions_present"]:
-        problems.append("a fixed-temperature reaction is missing from the results")
+    if case is None:
+        problems.append("the terms the run must contain could not be determined")
+    elif not checks["reactions_present"]:
+        what = {"heat": "the heat flow of", "terms": "the stored result", "fluid": "the stream"}
+        problems.append("missing from the results: " + ", ".join(
+            f"{what[kind]} {n}" for kind, n in missing))
     return checks, problems
 
 
@@ -138,10 +174,11 @@ def _read_required(path: Any, case_text: str | None) -> list[str]:
     """Read the data a solution claim rests on, through the normal results reader.
 
     3A.1 correction (C4, second review): a valid header can hide an unreadable compressed
-    field. The mesh, the final temperature row and the final heat flow of every named
-    fixed-temperature condition are decoded once (the caller caches the outcome per result
-    and case file identity), so a refresh never re-reads them.
+    field. 3C: every stored step is decoded (not only the last one), with the times, the energy
+    balance and every term the case requires. The caller caches the outcome per result and
+    case file identity, so a refresh never re-reads them.
     """
+    import h5py
     import numpy as np
 
     from ..post.results import Results
@@ -151,20 +188,54 @@ def _read_required(path: Any, case_text: str | None) -> list[str]:
     mesh = res.mesh
     if mesh.n_nodes <= 0:
         problems.append("the stored mesh could not be read")
-    temp = res.temperature(-1)
-    if temp.shape[0] != mesh.n_nodes or not np.all(np.isfinite(temp)):
-        problems.append("the final temperature field is not finite or not aligned")
+    with h5py.File(path, "r") as f:
+        temp = f["steps/fields/T"]
+        bad = []
+        for i in range(0, temp.shape[0], _ROWS):
+            rows = temp[i:i + _ROWS]
+            bad += [i + int(k) for k in np.flatnonzero(~np.isfinite(rows).all(axis=1))]
+    if temp_problem := (mesh.n_nodes != res.temperature(-1).shape[0] or bool(bad)):
+        last = res.n_steps - 1
+        problems.append("the final temperature field is not finite or not aligned"
+                        if not bad or last in bad else
+                        f"the temperature field of stored step {bad[0]} is not finite")
     case = json.loads(case_text) if case_text else {}
-    for bc in case.get("bcs") or []:
-        if bc.get("type") == "fixed_temperature" and bc.get("active", True):
-            q = res.heat_flow(str(bc.get("name")))
-            if not np.isfinite(q[-1]):
-                problems.append(f"the heat flow of {bc.get('name')} is not finite")
+    need = required_terms(case)
+    solution = case.get("solution") or {}
+    transient = solution.get("kind") == "transient"
+    times = np.asarray(res.times, dtype=float)
+    if transient and not temp_problem:
+        end = float(solution.get("end_time") or 0.0)
+        if not np.all(np.isfinite(times)) or np.any(np.diff(times) <= 0.0):
+            problems.append("the stored times do not increase")
+        elif abs(times[-1] - end) > _TIME_REL * max(1.0, abs(end)):
+            problems.append(f"the stored steps end at {times[-1]:g} s, not at the end time "
+                            f"{end:g} s")
+    if case and (res.model is None or physical_digest(json.loads(res._attr("meta", "model")))
+                 != physical_digest(case)):
+        problems.append("the results file was computed for a different model")
+    # a transient file starts with the initial state, which has no completed heat balance
+    first = 1 if transient and times.size > 1 else 0
+    history = res.run_manifest.get("history") or []
+    if history:  # a continued run: loads added since have no value in the earlier steps
+        first = max(first, int(history[-1]["step_range"][1]))
+
+    def check(values: Any, what: str) -> None:
+        if not np.all(np.isfinite(np.asarray(values, dtype=float)[first:])):
+            problems.append(f"{what} is not finite")
+
+    for name in need["heat"]:
+        check(res.heat_flow(name), f"the heat flow of {name}")
+    for name in need["terms"]:
+        check(res.term_result(name), f"the stored result {name}")
+    for name in need["fluid"]:
+        check(res.stream(name)["heat"], f"the heat gain of stream {name}")
+    check(res.energy_balance()["imbalance"], "the energy balance")
     return problems
 
 
 def check_evidence(record: StudyRecord, run: dict[str, Any]) -> dict[str, Any]:
-    """Validate one recorded complete run's stored results (header only, cached).
+    """Validate one recorded complete run's stored results (every stored step, cached).
 
     Returns ``{"status": verified | invalid | unavailable | not_applicable, "checks",
     "problems"}``. Never repairs, relinks or writes anything.

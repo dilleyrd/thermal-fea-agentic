@@ -344,7 +344,7 @@ def _declared_units(path: Path, fmt: str) -> tuple[str | None, list[str]]:
         elif found := re.search(r"SI_UNIT\s*\(\s*(\$|\.\w+\.)\s*,\s*\.METRE\.", text):
             unit = {"$": "m", ".MILLI.": "mm", ".CENTI.": "cm"}.get(found[1], found[1])
         return unit, [
-            "STEP coordinates are read in millimetres whatever the file declares: "
+            "STEP lengths are converted from the declared unit to millimetres when read: "
             "use scale 0.001"
         ]
     if fmt == "dxf":

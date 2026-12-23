@@ -664,13 +664,23 @@ def _part_values(ctx: OpContext, region: RegionAssignment, values: dict[str, Any
     ensure_ids(m)
 
 
+def _library_solid(name: str) -> Material:
+    """A copy of a library solid: the owner's own entries first, then the built-in ones."""
+    user, _fluids = library.load_user_library()
+    if name in user:
+        mat = copy.deepcopy(user[name])
+        mat.source = MaterialSource("user", name)
+        return mat
+    return copy.deepcopy(library.solid(name))
+
+
 def _material_name(ctx: OpContext, key: str) -> str:
     m = ctx.model
     key = key.removeprefix("material:")
     if key in m.materials:
         return key
     try:
-        mat = library.solid(key)
+        mat = _library_solid(key)
     except ThermalFEAError:
         raise ModelError(f"{key!r} is neither a material of this model nor in the library "
                          f"(model: {', '.join(m.materials) or 'none'})") from None
@@ -698,7 +708,7 @@ def _edit_part(ctx: OpContext, a: dict[str, Any]) -> dict[str, Any]:
 def _add_material(ctx: OpContext, a: dict[str, Any]) -> dict[str, Any]:
     m = ctx.model
     if a.get("library"):
-        mat = copy.deepcopy(library.solid(a["library"]))
+        mat = _library_solid(a["library"])
     elif a.get("copy_of"):
         mat = copy.deepcopy(m.materials[material_key(m, a["copy_of"])])
     else:

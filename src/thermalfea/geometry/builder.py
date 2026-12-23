@@ -431,6 +431,9 @@ def _spline(ctx: BuildContext, op: ops.Spline) -> list[DimTag]:
 def _rectangle(ctx: BuildContext, op: ops.Rectangle) -> list[DimTag]:
     if op.width <= 0.0 or op.height <= 0.0:
         raise GeometryError("rectangle width and height must be positive")
+    if not 0.0 <= op.corner_radius < 0.5 * min(op.width, op.height):
+        # OpenCASCADE builds a self-overlapping face for a larger radius without an error
+        raise GeometryError("the corner radius must be less than half the shorter side")
     tag = ctx.occ.addRectangle(
         op.x, op.y, 0.0, op.width, op.height, roundedRadius=op.corner_radius
     )

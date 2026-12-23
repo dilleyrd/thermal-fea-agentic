@@ -1,0 +1,308 @@
+"""3C general models through the study service: draft, review, mesh, jobs, results, files."""
+
+from __future__ import annotations
+
+import base64
+import json
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from thermalfea.study.workbench import build_workbench_snapshot
+from thermalfea.study.workbench_study import WritableStudyService
+
+
+@pytest.fixture(autouse=True)
+def _isolate_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("APPDATA", str(tmp_path / "appdata"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "appdata"))
+
+
+class Tab:
+    """One browser tab: adds the handle, the lease and the draft sequence to every request."""
+
+    def __init__(self, root: Path) -> None:
+        self.svc = WritableStudyService(
+            root, build_lock=threading.Lock(), require_freshness=True,
+            snapshot_builder=lambda m, b, src: build_workbench_snapshot(m, b, source=src))
+        self.auth: dict[str, Any] = {}
+        self.seq = 0
+
+    def call(self, name: str, body: dict[str, Any] | None = None, status: int = 200
+             ) -> dict[str, Any]:
+        self.seq += 1
+        got, out = self.svc.routes()[f"/api/study/{name}"](
+            {**self.auth, "draft_seq": self.seq, **(body or {})})
+        json.dumps(out, allow_nan=False)  # every reply is plain JSON
+        assert got == status, (name, got, out.get("error"), out.get("error_code"))
+        if "lease" in out:
+            self.auth = {"study_handle": out["study"]["handle"], "lease": out["lease"]}
+            self.seq = out["study"]["draft_seq"]
+        return out
+
+    def edit(self, *operations: dict[str, Any], status: int = 200) -> dict[str, Any]:
+        return self.call("model/edit", {"operations": list(operations), "label": "test"}, status)
+
+    def save(self) -> int:
+        view = self.call("model/review")
+        assert view["ok"], view["issues"]
+        pv = view["preview"]
+        assert not pv["blocking"]
+        out = self.call("apply", {
+            "proposal_id": pv["proposal_id"], "candidate_hash": pv["candidate_hash"],
+            "expected_revision": pv["base_revision"], "operation_id": f"apply-{self.seq:06d}"})
+        return out["revision"]
+
+    def run(self, **prepare: Any) -> str:
+        plan = self.call("run/prepare", prepare)["run_plan"]
+        assert plan["ready"], plan["problems"]
+        rid = self.call("run/submit", {"plan_id": plan["plan_id"],
+                                       "plan_digest": plan["plan_digest"]})["run_id"]
+        for _ in range(600):
+            job = self.call("run/status")["jobs"]
+            if job["active"] is None and job["job"]["final"]:
+                assert job["job"]["phase"] == "verified", job["job"]
+                return rid
+            time.sleep(0.1)
+        raise AssertionError("the job did not finish")
+
+
+def mm(v: float) -> dict[str, Any]:
+    return {"value": v, "unit": "mm"}
+
+
+def kelvin(v: float) -> dict[str, Any]:
+    return {"value": v, "unit": "K"}
+
+
+def two_parts(contact: bool = True, size: float = 5) -> list[dict[str, Any]]:
+    """The owner's two 50 x 40 x 10 mm parts, 400 K left, 300 K right."""
+    ops: list[dict[str, Any]] = [
+        {"op": "add_geometry", "kind": "rectangle", "id": "left", "fields": {
+            "x": mm(0), "y": mm(0), "width": mm(50), "height": mm(40)}},
+        {"op": "add_geometry", "kind": "rectangle", "id": "right", "fields": {
+            "x": mm(50), "y": mm(0), "width": mm(50), "height": mm(40)}},
+        {"op": "add_material", "name": "Solid", "fields": {
+            "k": {"value": 50, "unit": "W/(m·K)"}}},
+        {"op": "add_part", "name": "Left part", "target": {"geometry": ["left"]},
+         "material": "Solid", "thickness": mm(10)},
+        {"op": "add_part", "name": "Right part", "target": {"geometry": ["right"]},
+         "material": "Solid", "thickness": mm(10)},
+        {"op": "add_load", "kind": "fixed_temperature", "name": "Hot side",
+         "target": {"part": "Left part", "status": "exterior", "x": [0, 0], "unit": "mm"},
+         "fields": {"T": kelvin(400)}},
+        {"op": "add_load", "kind": "fixed_temperature", "name": "Cold side",
+         "target": {"part": "Right part", "status": "exterior", "x": [100, 100], "unit": "mm"},
+         "fields": {"T": kelvin(300)}},
+        {"op": "set_mesh", "fields": {"global_size": mm(size)}},
+    ]
+    if contact:
+        ops.append({"op": "add_contact", "name": "Joint",
+                    "target": {"between": ["Left part", "Right part"]},
+                    "conductance": {"value": 1000, "unit": "W/(m²·K)"}})
+    return ops
+
+
+def heat(tab: Tab, rid: str) -> dict[str, float]:
+    flows = tab.call("result/heat_flows", {"run_id": rid})["result"]["flows"]
+    return {f["name"]: f["value_W"] for f in flows}
+
+
+@pytest.fixture()
+def tab(tmp_path: Path):
+    t = Tab(tmp_path / "studies")
+    t.call("create", {"title": "Two parts"})
+    yield t
+    t.svc.shutdown()
+
+
+def test_two_parts_contact_then_drilled_and_refined(tab: Tab) -> None:
+    out = tab.edit(*two_parts())
+    assert out["model"]["errors"] == 0, out["model"]["issues"]
+    assert tab.save() == 1
+    mesh = tab.call("mesh")["inspection"]["current"]
+    assert mesh["general"]["families"] == {"T3": mesh["general"]["cells"]}
+    r1 = tab.run()
+    q = heat(tab, r1)
+    # A = 0.0004 m2; 2.5 K/W in each solid and in the contact: Q = 100 / 7.5
+    assert q["Hot side"] == pytest.approx(100 / 7.5, rel=1e-9)
+    assert q["Cold side"] == pytest.approx(-100 / 7.5, rel=1e-9)
+    joint = tab.call("result/contacts", {"run_id": r1})["result"]["contacts"][0]
+    sides = {s["part_name"]: s["mean"]["value"] for s in joint["sides"]}
+    assert sides["Left part"] == pytest.approx(400 - 100 / 3, abs=1e-6)
+    assert sides["Right part"] == pytest.approx(300 + 100 / 3, abs=1e-6)
+
+    # a drilled hole in the left part: named references must survive or be reported
+    out = tab.edit({"op": "cut_hole", "object": "left", "x": mm(43), "y": mm(20),
+                    "radius": mm(5)})
+    model = out["model"]
+    assert model["build"]["ok"]
+    lost = [i for i in model["issues"] if i["severity"] == "error"]
+    assert not lost, lost
+    out = tab.edit(
+        {"op": "set_mesh_rule", "rule": "part_sizes", "target": "Left part", "size": mm(2)},
+        {"op": "set_refinement", "target": {"name": "Rim", "part": "Left part",
+                                            "status": "exterior", "x": [38, 48], "y": [15, 25],
+                                            "unit": "mm"},
+         "size_min": mm(0.25), "size_max": mm(2), "dist_min": mm(0.5), "dist_max": mm(8)})
+    plan = out["model"]["mesh_plan"]
+    assert {s["part"]: s["target_m"] for s in plan["surfaces"]} == {
+        "Left part": pytest.approx(0.002), "Right part": pytest.approx(0.005)}
+    assert tab.save() == 2
+    general = tab.call("mesh")["inspection"]["current"]["general"]
+    rim = next(b for b in general["controlled_boundaries"] if b["rule"] == "refinement")
+    assert rim["sides"]["max_m"] < 0.0003
+    r2 = tab.run()
+    q2 = heat(tab, r2)
+    assert 0 < q2["Hot side"] < q["Hot side"]
+    assert q2["Hot side"] + q2["Cold side"] == pytest.approx(0, abs=1e-6)
+
+    cmp_ = tab.call("result/compare", {"run_ids": [r1, r2], "loads": ["Hot side"]})
+    assert cmp_["eligible"] and cmp_["baseline"]["run_id"] == r1
+
+    # restart: same history, no new job
+    jobs = len(tab.call("state")["runs"])
+    key = tab.call("state")["study"]["study_key"]
+    tab.call("close")
+    view = tab.call("reopen", {"study_key": key})
+    assert len(view["runs"]) == jobs == 2
+    assert view["study"]["model_state"] == "solved"
+    assert heat(tab, r2) == q2
+
+
+def test_perfect_joint_control(tab: Tab) -> None:
+    tab.edit(*two_parts(contact=False))
+    tab.save()
+    rid = tab.run()
+    assert heat(tab, rid)["Hot side"] == pytest.approx(20.0, rel=1e-9)
+    at = tab.call("result/probe", {"run_id": rid, "x_m": 0.05, "y_m": 0.02})["result"]
+    values = [s["values"]["temperature"]["value"] for s in at["sides"]]
+    assert values == pytest.approx([350.0] * len(values), abs=1e-7)
+
+
+def test_draft_is_stored_and_the_owner_chooses(tab: Tab, tmp_path: Path) -> None:
+    tab.edit(*two_parts())
+    tab.edit({"op": "edit_load", "load": "Hot side", "fields": {"T": ""}})
+    model = tab.call("model")["model"]
+    assert [u["field"] for u in model["unresolved"]] == ["T"]
+    key = tab.call("state")["study"]["study_key"]
+    tab.svc.shutdown()  # a crash or restart: nothing was saved
+    other = Tab(tmp_path / "studies")
+    view = other.call("reopen", {"study_key": key})
+    assert view["study"]["saved_revision"] == 0
+    assert view["native"]["recovery"]["steps"] == ["test", "test"]
+    other.edit(*two_parts(), status=409)  # the choice comes first
+    model = other.call("model/recover", {"choice": "continue"})["model"]
+    assert [u["field"] for u in model["unresolved"]] == ["T"]
+    assert model["undo"] == ["test", "test"]
+    # an incomplete revision may be saved, but not solved
+    assert other.save() == 1
+    plan = other.call("run/prepare")["run_plan"]
+    assert not plan["ready"] and plan["problems"][0]["code"] == "unresolved-input"
+    other.edit({"op": "edit_load", "load": "Hot side", "fields": {"T": kelvin(410)}})
+    other.call("model/undo")
+    assert not other.call("model")["model"]["dirty"]
+    other.svc.shutdown()
+
+
+def test_undo_redo_restore_units_and_refused_batch(tab: Tab) -> None:
+    tab.edit(*two_parts())
+    before = tab.call("model")["model"]
+    bad = tab.edit({"op": "edit_load", "load": "Hot side", "fields": {"T": kelvin(500)}},
+                   {"op": "edit_load", "load": "nothing", "fields": {}}, status=422)
+    assert bad["operation_index"] == 1
+    assert tab.call("model")["model"] == before
+    tab.save()
+    r1 = tab.call("state")["study"]
+    tab.edit({"op": "set_units", "units": {"length": "mm", "temperature": "degC"}})
+    state = tab.call("state")
+    assert not state["native"]["dirty"] and state["study"]["baseline_hash"] == r1["baseline_hash"]
+    assert tab.call("model")["model"]["units"]["length"] == "mm"
+    tab.edit({"op": "edit_load", "load": "Hot side", "fields": {"T": kelvin(500)}})
+    assert tab.save() == 2
+    out = tab.call("model/restore", {"revision": 1})
+    assert out["model"]["undo"] == ["Restore r1"]
+    assert tab.save() == 3
+    revs = tab.call("state")["revisions"]
+    assert revs[0]["model_hash"] == revs[2]["model_hash"]
+
+
+def test_broken_geometry_names_the_feature_and_blocks_saving(tab: Tab) -> None:
+    tab.edit(*two_parts())
+    out = tab.edit({"op": "edit_geometry", "feature": "left", "fields": {"corner_radius": mm(30)}})
+    build = out["model"]["build"]
+    assert not build["ok"] and build["feature"] == "geometry:left"
+    assert out["model"]["drawing"]["stale"] and out["model"]["drawing"]["surfaces"]
+    pv = tab.call("model/review")["preview"]
+    assert pv["blocking"]
+    tab.call("apply", {"proposal_id": pv["proposal_id"], "candidate_hash": pv["candidate_hash"],
+                       "expected_revision": 0, "operation_id": "apply-broken"}, 409)
+    assert tab.call("state")["study"]["saved_revision"] == 0
+
+
+def test_a_change_after_the_review_cannot_be_saved(tab: Tab) -> None:
+    tab.edit(*two_parts())
+    pv = tab.call("model/review")["preview"]
+    tab.edit({"op": "edit_load", "load": "Hot side", "fields": {"T": kelvin(420)}})
+    tab.call("apply", {"proposal_id": pv["proposal_id"], "candidate_hash": pv["candidate_hash"],
+                       "expected_revision": 0, "operation_id": "apply-stale0"}, 409)
+    assert tab.call("state")["study"]["saved_revision"] == 0
+
+
+def test_transient_continuation_matches_an_uninterrupted_run(tab: Tab) -> None:
+    solution = {"kind": "transient", "end_time": {"value": 20, "unit": "s"}, "auto_timestep": False,
+                "initial_dt": {"value": 1, "unit": "s"}}
+    tab.edit(*two_parts(contact=False),
+             {"op": "edit_material", "material": "Solid", "fields": {
+                 "rho": {"value": 8000, "unit": "kg/m³"},
+                 "cp": {"value": 500, "unit": "J/(kg·K)"}}},
+             {"op": "set_analysis", "fields": solution},
+             {"op": "set_initial", "kind": "uniform", "value": kelvin(300)})
+    tab.save()
+    first = tab.run()
+    source = next((tab.svc.root).glob(f"*/runs/{first}/case.tfea.h5"))
+    data = source.read_bytes()
+    tab.edit({"op": "set_analysis", "fields": {"end_time": {"value": 40, "unit": "s"}}})
+    tab.save()
+    plan = tab.call("run/prepare", {"continue_from": first})["run_plan"]
+    assert plan["continuation"]["from_time_s"] == pytest.approx(20)
+    second = tab.run(continue_from=first)
+    assert source.read_bytes() == data  # the parent is untouched
+    tab.edit({"op": "rename_object", "object": "material:Solid", "name": "Same solid"})
+    tab.save()
+    whole = tab.run()
+    ask = {"spec": {"type": "point", "x_m": 0.05, "y_m": 0.02, "quantity": "temperature"}}
+    a = tab.call("result/history", {"run_id": second, **ask})["result"]
+    b = tab.call("result/history", {"run_id": whole, **ask})["result"]
+    assert a["series"][0]["values"] == pytest.approx(b["series"][0]["values"], abs=1e-8)
+    # a different mesh cannot be continued
+    tab.edit({"op": "set_mesh", "fields": {"global_size": mm(4)}},
+             {"op": "set_analysis", "fields": {"end_time": {"value": 60, "unit": "s"}}})
+    tab.save()
+    plan = tab.call("run/prepare", {"continue_from": first})["run_plan"]
+    assert not plan["ready"] and "mesh" in plan["continuation"]["problem"]
+
+
+def test_examples_exports_and_portable_copy(tab: Tab) -> None:
+    ids = [e["id"] for e in tab.call("files/examples")["examples"]]
+    assert "V-35" in ids
+    view = tab.call("files/new-from", {"source": "example", "id": "V-35"})
+    assert view["study"]["saved_revision"] == 0 and view["native"]["dirty"]
+    tab.save()
+    rid = tab.run()
+    for kind, extra, head in (("nodal_csv", {}, b""), ("vtu", {}, b"<?xml"),
+                              ("contour_image", {"quantity": "T"}, b"\x89PNG"),
+                              ("report_html", {}, b"<!DOCTYPE")):
+        out = tab.call(f"export/{kind}", {"run_id": rid, **extra})
+        raw = base64.b64decode(out["file"]["data_base64"])
+        assert raw.lower().startswith(head.lower()) and len(raw) == out["file"]["bytes"]
+        assert out["trace"]["run_id"] == rid and out["trace"]["revision"] == 1
+    zipped = tab.call("export/portable", {"include_results": True})["file"]
+    up = tab.call("files/upload", {"name": "copy.zip", "data_base64": zipped["data_base64"]})
+    copy = tab.call("files/new-from", {"source": "asset", "id": up["asset"]["id"],
+                                       "title": "Copy"})
+    assert copy["study"]["title"] == "Copy" and copy["study"]["model_state"] == "solved"
+    assert heat(tab, rid)

@@ -67,6 +67,7 @@ from .workbench_live import (
     make_offline_fixture_config,
     make_offline_fixture_transport,
 )
+from .workbench_native import MAX_EDIT_BODY, MAX_UPLOAD_BODY
 from .workbench_runner import RunnerService, default_runner_output_root
 from .workbench_study import WritableStudyService, default_studies_root
 from .workbench_suites import SuiteStore
@@ -2091,6 +2092,8 @@ def create_workbench_server(
             body, bcode, bmsg = self._read_json_body(
                 _MAX_SUITE_POST_BYTES
                 if route == "/api/live/runner/suites/save"
+                else MAX_UPLOAD_BODY if route == "/api/study/files/upload"
+                else MAX_EDIT_BODY if route.startswith("/api/study/")
                 else _MAX_LIVE_POST_BYTES
             )
             if body is None:
