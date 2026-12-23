@@ -1,0 +1,68 @@
+# 3C architecture and module contracts
+
+The native `Model` (`thermalfea.model.model`) is the only model. The plate definition of 3A/3B
+stays as a template and as the legacy `/api/study/preview` route.
+
+## Flow
+
+```
+Properties / canvas / assistant proposal
+   -> typed operations  (study/native_ops.py: registry, unit parsing, native validators)
+   -> working draft     (study/native_draft.py: model JSON, undo/redo, unresolved inputs, draft.json)
+   -> review            (session.propose on the saved base; workbench_study preview/apply)
+   -> saved revision    (journal, approval; may be incomplete)
+   -> inspection mesh / run plan / worker (unchanged authority; general model)
+   -> verified run -> study/native_results.py (read), native_exports.py (files)
+```
+
+## Rules for every module
+
+- Pure Python services in `src/thermalfea/study/`. No Qt import. No HTTP in the service modules:
+  functions take a `Model`, `BuiltGeometry`, `Results` or paths and return JSON-ready dicts.
+- SI and K inside. Each JSON number either has an SI key suffix (`_m`, `_K`, `_W`) or sits beside
+  a `unit`. Display conversion is done on the server with `core.units` (`from_si`, `UnitSettings`).
+- Errors are `ModelError` with a plain message that names the object and the remedy.
+- Never truncate silently: bounded transfers carry `"simplified": true` with the reason and totals.
+- Browser modules (`web/workbench/wb_*.js`) are ES modules with no dependency and no build step.
+  They export functions that receive a DOM element plus callbacks. No numerics beyond drawing
+  transforms. All text goes through an escaper. `data-testid` on every control.
+
+## Object addresses
+
+`"<kind>:<key>"`. Kinds and keys: `geometry:<op id>`, `selection:<name>`, `part:<region uid>`,
+`material:<name>`, `load:<bc uid>`, `contact:<uid>`, `stream:<uid>`, `node:<id>`, `branch:<id>`,
+`mesh:settings`, `analysis:settings`, `initial:settings`, `model:settings`.
+Mesh rules are `meshrule:<table>:<selection>` with table `part_sizes`, `curve_sizes`, `point_sizes`,
+`curve_divisions`, `structured` and `meshrule:refinement:<index>`.
+
+## Quantities in operation arguments
+
+- number field: `{"value": 5, "unit": "mm"}`; a bare number is refused for a dimensional quantity
+  unless the caller names its unit; text `"5 mm"` is accepted.
+- function field: as above, or `{"expression": "300 + 5*t", "unit": "K"}` (result unit), or
+  `{"table": {"variable": "T", "x": [..], "y": [..], "x_unit": "K", "unit": "W/(m·K)"}}`.
+- `null` clears an optional field. For a required field it makes the object unresolved: the draft
+  records `address/field`, review shows it, and Solve is blocked until it is set.
+
+## Drawing data (`native_view.drawing`)
+
+```
+{"bbox_m": [x0,y0,x1,y1], "axisymmetric": bool,
+ "points":   [{"tag", "x", "y", "ops": [ids]}],
+ "curves":   [{"tag", "points": [[x,y],..], "length_m", "surfaces": [tags], "exterior": bool, "ops"}],
+ "surfaces": [{"tag", "loops": [[[x,y],..],..], "center_m", "area_m2", "part": address|null, "ops"}],
+ "entities": {address: {"dim": 0|1|2, "tags": [..]}},
+ "symbols":  [{"object": address, "kind", "dim", "tags", "label", "active"}]}
+```
+
+## Result field data (`native_results.field`)
+
+```
+{"run_id","step","time_s","quantity","unit","label","min","max","min_at":[x,y],"max_at":[x,y],
+ "nodes": [[x,y],..] (m), "triangles": [[a,b,c],..], "values": [per node or per corner],
+ "values_at": "node"|"corner", "edges": [[a,b,..],..] element outlines, "triangle_part": [index],
+ "parts": [{"address","name"}], "simplified": false}
+```
+
+Quadratic elements are subdivided for drawing with native shape functions. Contact interfaces keep
+their duplicate nodes, so both side temperatures survive.
