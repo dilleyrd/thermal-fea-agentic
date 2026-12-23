@@ -361,9 +361,9 @@ export async function openRelink(host, ctx, address) {
 /* ------------------------------------------------------------------ export */
 
 export const EXPORTS = [
-  ["model", "Native model (.tfea)", "The complete model. The list below says what the original ThermalFEA reader cannot represent."],
+  ["model", "Native model (.tfea)", "The complete model. The list below says what the original ThermalFEA reader cannot represent. Load groups are names kept with the study: their loads are in this file, the groups only in a portable study."],
   ["model_schema1", "Schema-1 compatible model", "A file for the original application, if nothing physical would be lost; otherwise it is refused with reasons."],
-  ["portable", "Portable study archive (.zip)", "The study with revisions, assets and, if chosen, results. No locks, grants or paths."],
+  ["portable", "Portable study archive (.zip)", "The study with revisions, load groups, assets and, if chosen, results. No locks, grants or paths."],
 ];
 
 export function exportView(state) {

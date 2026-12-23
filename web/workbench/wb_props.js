@@ -10,7 +10,8 @@
  * ``add:loads:<kind>``), ``issues``, or a list of addresses of one kind.
  */
 
-import { actionOp, esc, issueList, menuActions, tid } from "./wb_tree.js";
+import { icon, typeInfo } from "./wb_symbols.js";
+import { actionOp, esc, issueList, menuActions, plainIssue, tid } from "./wb_tree.js";
 
 /* ------------------------------------------------------------------ units and numbers */
 
@@ -196,6 +197,19 @@ export function payloadFromEntry(field, e) {
   return String(e.v);
 }
 
+/** Stored lists and tables in words; the exact data stay under Technical details. */
+function dataText(value) {
+  if (Array.isArray(value)) {
+    if (!value.length) return "none";
+    if (value.every((v) => typeof v !== "object" || v === null)) return value.length > 12 ? `${value.length} values` : value.map(fmt).join(", ");
+    if (value.every((v) => Array.isArray(v) && v.length === 2 && v.every((n) => typeof n === "number"))) return `${value.length} points`;
+    return `${value.length} entries`;
+  }
+  const entries = Object.entries(value);
+  if (!entries.length) return "none";
+  return entries.every(([, v]) => typeof v !== "object" || v === null) ? entries.map(([k, v]) => `${k.replace(/_/g, " ")}: ${fmt(v)}`).join(", ") : `${entries.length} settings`;
+}
+
 /** Text of a field value for "saved", consumers and summaries. */
 export function valueText(field, value = field.value) {
   if (value === null || value === undefined || value === "") return field.empty_text ? `empty (${field.empty_text})` : "empty";
@@ -207,7 +221,7 @@ export function valueText(field, value = field.value) {
     return found ? choiceText(field, found) : String(value);
   }
   if (typeof value === "boolean") return value ? "yes" : "no";
-  if (typeof value === "object") return JSON.stringify(value);
+  if (typeof value === "object") return `${dataText(value)}${field.unit && Array.isArray(value) ? ` ${unitText(field.unit)}` : ""}`;
   return `${fmt(value)} ${field.unit ? unitText(field.unit) : ""}`.trim();
 }
 
@@ -382,6 +396,9 @@ export function placement(kind, points) {
   if (kind === "cut_hole") return { x: v(a[0]), y: v(a[1]), radius };
   return null;
 }
+const mark = (name, word) => `${icon(name, "wbp-warnico")}<span class="wbp-sr">${word}: </span>`;
+const issueMark = (severity) => (severity === "error" ? mark("error", "Error") : mark("warning", "Warning"));
+const MODE_WORD = { constant: "Constant", expression: "Expression", table: "Table", none: "Not set" };
 const PLACE_CLICKS = { point: 1, rectangle: 2, circle: 2, cut_hole: 2, polygon: 0 };
 
 /* ------------------------------------------------------------------ widgets */
@@ -404,7 +421,7 @@ export function widget(field, e, env = {}) {
 
   if (field.kind === "function") {
     const modes = [...(field.modes || ["constant", "expression", "table"]), ...(field.optional && !field.mixed ? ["none"] : [])];
-    let html = `<div class="wbp-modes" role="radiogroup" aria-label="${esc(label)} input mode" data-testid="wbp-mode-${id}">${modes.map((m) => `<label><input type="radio" name="wbp-mode-${id}" data-p="mode" value="${m}" data-testid="wbp-mode-${id}-${m}"${m === e.mode ? " checked" : ""}${dis}>${m}</label>`).join("")}</div>`;
+    let html = `<div class="wbp-modes" role="radiogroup" aria-label="${esc(label)} input mode" data-testid="wbp-mode-${id}">${modes.map((m) => `<label><input type="radio" name="wbp-mode-${id}" data-p="mode" value="${m}" data-testid="wbp-mode-${id}-${m}"${m === e.mode ? " checked" : ""}${dis}>${MODE_WORD[m] || m}</label>`).join("")}</div>`;
     const vars = field.variables || [];
     if (e.mode === "none") html += `<small class="wbp-hint">Not set${field.empty_text ? `: ${esc(field.empty_text)}` : ""}.</small>`;
     else if (e.mode === "constant") html += `<div class="wbp-line">${main("v", e.v)}${units(e.unit)}</div>`;
@@ -467,7 +484,7 @@ export function fieldHtml(field, state = {}) {
   const id = tid(field.name), draft = state.draft;
   const head = `<label class="wbp-label" for="wbp-in-${id}">${esc(field.label)}${field.mixed ? ' <em class="wbp-mixed">mixed</em>' : ""}</label>`;
   if (state.readOnly || field.read_only) {
-    const value = field.kind === "object" && field.value ? Object.entries(field.value).map(([k, v]) => `${k}: ${fmt(v)}`).join(", ") : valueText(field);
+    const value = valueText(field);
     return `<div class="wbp-field wbp-ro" data-f="${esc(field.name)}">${head}<output data-testid="wbp-field-${id}" id="wbp-in-${id}">${esc(value)}</output>${field.tooltip ? `<small class="wbp-hint">${esc(field.tooltip)}</small>` : ""}</div>`;
   }
   const error = draft?.error || state.message;
@@ -475,13 +492,38 @@ export function fieldHtml(field, state = {}) {
   return `<div class="wbp-field${error ? " wbp-invalid" : ""}${pending ? " wbp-pending" : ""}" data-f="${esc(field.name)}">${head}
 ${widget(field, state.entry || entryFromField(field), { dis: state.dis, check: state.check })}
 ${draft?.dirty ? `<small class="wbp-note" data-testid="wbp-pending-${id}">Pending, not applied. Saved: ${esc(field.mixed ? "mixed" : valueText(field))} ${button(`class="wbp-link" data-do="revert" data-testid="wbp-revert-${id}"`, "Revert")}</small>` : field.unresolved ? `<small class="wbp-note" data-testid="wbp-unresolved-${id}">Unresolved: the entry is kept and Solve is blocked until it is set.</small>` : ""}
-${error ? `<small class="wbp-error" role="alert" data-testid="wbp-error-${id}">✖ ${esc(error)}${state.remedy ? ` ${esc(state.remedy)}` : ""}</small>` : ""}
+${error ? `<small class="wbp-error" role="alert" data-testid="wbp-error-${id}">${mark("error", "Error")}${esc(plainIssue(error))}${state.remedy ? ` ${esc(state.remedy)}` : ""}</small>` : ""}
 ${field.suggestions ? `<small class="wbp-hint">${field.suggestions.map((s) => button(`class="wbp-link" data-do="suggest" data-v="${esc(fmt(s.value))}" data-testid="wbp-suggest-${id}-${tid(fmt(Math.round(s.value * 100) / 100))}"${state.dis ? " disabled" : ""}`, esc(s.label))).join(" ")}</small>` : ""}
 ${field.tooltip ? `<small class="wbp-hint">${esc(field.tooltip)}</small>` : ""}</div>`;
 }
 
+/** Headings over the settings of each kind of object: [heading, field names]; the rest follow under the last. */
+const HEADINGS = {
+  geometry: [["Name", ["id", "name"]], ["Shape and position", null]],
+  part: [["Name", ["name"]], ["Surfaces", ["selection"]], ["Material and depth", null]],
+  material: [["Name", ["name"]], ["Heat conduction", ["k", "orthotropic", "k2"]], ["Heat storage", ["rho", "cp"]], ["Other", null]],
+  load: [["Name and state", ["name", "active"]], ["Where it acts", ["selection"]], ["What it applies", null]],
+  contact: [["Name and state", ["name", "active"]], ["Where it acts", ["selection", "sides"]], ["Conductance", null]],
+  stream: [["Name", ["name", "active"]], ["Fluid and flow", ["fluid", "mode", "mass_flow", "T_inlet"]], ["Walls and channel", null]],
+  node: [["Name", ["id"]], ["Prescribed values", null]],
+  branch: [["Name", ["id"]], ["Connection", ["node_from", "node_to"]], ["Resistance", null]],
+  meshrule: [["Where it acts", ["selection"]], ["Element size", null]],
+  mesh: [["Element size", ["global_size"]], ["Elements", null]],
+  analysis: [["Problem", ["analysis", "kind"]], ["Time", ["end_time", "initial_dt", "dt_min", "dt_max", "auto_timestep", "time_tol", "max_dT_per_step", "theta", "lumped_capacitance"]],
+    ["Saved output", ["output", "output_every", "output_times"]], ["Solver", null]],
+};
+
+/** Fields under their headings, in the order of the headings. A lone group needs no heading. */
+export function grouped(fields, kind) {
+  const plan = HEADINGS[kind];
+  if (!plan) return [["", fields]];
+  const named = new Set(plan.flatMap(([, names]) => names || []));
+  const out = plan.map(([title, names]) => [title, fields.filter((f) => (names ? names.includes(f.name) : !named.has(f.name)))]).filter(([, list]) => list.length);
+  return out.length > 1 ? out : [["", fields]];
+}
+
 /** Visible fields, the advanced ones inside a <details> that names what differs from default. */
-export function fieldsHtml(fields, stateOf, open = false) {
+export function fieldsHtml(fields, stateOf, open = false, kind = "") {
   const values = {};
   for (const f of fields) {
     const s = stateOf(f), e = s.entry;
@@ -491,7 +533,7 @@ export function fieldsHtml(fields, stateOf, open = false) {
   const advanced = shown.filter((f) => f.advanced);
   const changed = changedAdvanced(advanced);
   const render = (list) => list.map((f) => fieldHtml(f, stateOf(f))).join("");
-  return render(shown.filter((f) => !f.advanced)) + (advanced.length
+  return grouped(shown.filter((f) => !f.advanced), kind).map(([title, list]) => (title ? `<section class="wbp-set"><h4>${title}</h4>${render(list)}</section>` : render(list))).join("") + (advanced.length
     ? `<details class="wbp-advanced" data-testid="wbp-advanced"${open ? " open" : ""}><summary>Advanced settings · ${changed.length ? `${changed.length} changed from default: ${esc(changed.join(", "))}` : "all at default"}</summary>${render(advanced)}</details>`
     : "");
 }
@@ -554,7 +596,7 @@ export function issuesHtml(model) {
   const list = issueList(model);
   if (!list.length) return '<p class="wbp-hint" data-testid="wbp-no-issues">No errors or warnings.</p>';
   const stages = [...new Set(list.map((i) => i.stage || "model"))];
-  return `<div class="wbp-issues" data-testid="wbp-issues">${stages.map((stage) => `<h4>${esc(stage)}</h4><ul>${list.map((issue, i) => [issue, i]).filter(([x]) => (x.stage || "model") === stage).map(([x, i]) => `<li class="wbp-issue-${esc(x.severity)}"><b>${x.severity === "error" ? "✖ Error" : "⚠ Warning"}</b> ${esc(x.message)}${x.remedy ? `<br><small>Remedy: ${esc(x.remedy)}</small>` : ""}${x.address || x.entity ? `<br>${button(`data-issue="${i}" data-testid="wbp-issue-${i}"`, x.address ? `Open ${esc(x.address.split(":")[0])}` : "Show in drawing")}` : ""}</li>`).join("")}</ul>`).join("")}</div>`;
+  return `<div class="wbp-issues" data-testid="wbp-issues">${stages.map((stage) => `<h4>${esc(stage)}</h4><ul>${list.map((issue, i) => [issue, i]).filter(([x]) => (x.stage || "model") === stage).map(([x, i]) => `<li class="wbp-issue-${esc(x.severity)}"><b>${icon(x.severity === "error" ? "error" : "warning", "wbp-warnico")} ${x.severity === "error" ? "Error" : "Warning"}</b> <span title="${esc(x.message)}">${esc(plainIssue(x.message))}</span>${x.remedy ? `<br><small>Remedy: ${esc(x.remedy)}</small>` : ""}${x.address || x.entity ? `<br>${button(`data-issue="${i}" data-testid="wbp-issue-${i}"`, x.address ? `Open ${esc(x.address.split(":")[0])}` : "Show in drawing")}` : ""}</li>`).join("")}</ul>`).join("")}</div>`;
 }
 
 /** Standalone issues list; ``ctx`` is {select, canvas}. */
@@ -812,6 +854,16 @@ export function addOp(group, v) {
   return null;
 }
 
+/** A condition, contact or part whose selection has no member now: its value is kept, not applied. */
+export function lostHtml(node) {
+  if (node?.target?.ok !== false) return "";
+  return `<p class="wbp-lost" data-testid="wbp-lost"><b>Not applied: missing target.</b> ${esc(node.target.why || "Its boundary is not found")}.${node.stored ? ` The entered ${esc(node.stored)} is kept.` : ""} Pick a target below, or change the selection${node.target.label ? ` “${esc(node.target.label)}”` : ""}. No other target is chosen for you.</p>`;
+}
+
+const findNode = (model, address) => {
+  const walk = (n) => (n.address === address ? n : (n.children || []).reduce((hit, c) => hit || walk(c), null));
+  return (model?.tree?.groups || []).reduce((hit, g) => hit || walk(g), null);
+};
 const NOUN = { geometry: "geometry feature", selections: "selection", parts: "part", materials: "material", loads: "load", contacts: "contact", streams: "stream", nodes: "network node", branches: "network branch", meshrules: "mesh rule" };
 
 /* ------------------------------------------------------------------ panel */
@@ -821,28 +873,33 @@ const NOUN = { geometry: "geometry feature", selections: "selection", parts: "pa
  * draft step (``edit_loads``) that Review shows and Undo takes back.
  * ``form``: ``{was, name, picked: Set}`` of the group being made (``was`` null) or changed.
  */
-export function loadGroupsHtml(model, form = null, dis = false) {
+export function loadGroupsHtml(model, form = null, dis = false, named = null) {
   const groups = model.load_groups || [], loads = (model.tree?.groups || []).find((g) => g.key === "loads")?.children || [];
   if (!loads.length && !groups.length) return "";
   const off = dis ? " disabled" : "";
   const act = (g, i, action, text, no) => button(`data-do="group-${action}" data-group="${i}" data-testid="wbp-group-${action}-${i}"${dis || no ? " disabled" : ""}`, text);
+  // the model checker decides this; the group only points at it
+  const reference = issueList(model).find((x) => x.code === "no-temperature-reference");
   const list = groups.map((g, i) => {
-    const on = g.loads.filter((x) => x.active).length, n = g.loads.length;
-    return `<li data-testid="wbp-loadgroup-${i}"><b>${esc(g.name)}</b> <small>${n ? `${n} load${n === 1 ? "" : "s"}, ${on === n ? "all active" : on ? `${on} active` : "all suppressed"}` : "no load of this model"}</small>
+    const on = g.loads.filter((x) => x.active).length, n = g.loads.length, many = `${n} load${n === 1 ? "" : "s"}`;
+    return `<li data-testid="wbp-loadgroup-${i}"${g.name === named ? ' class="wbp-here"' : ""}><b>${esc(g.name)}</b> <small>${n ? `${n} load${n === 1 ? "" : "s"}, ${on === n ? "all active" : on ? `${on} active` : "all suppressed"}` : "no load of this model: the empty group is kept until you ungroup it"}</small>
 <div class="wbp-line">${g.loads.map((x) => button(`data-goto="${esc(x.address)}"`, `${esc(x.label)}${x.active ? "" : " (suppressed)"}`)).join("")}</div>
-<div class="wbp-line">${act(g, i, "off", "Suppress all", !on)}${act(g, i, "on", "Activate all", on === n)}${act(g, i, "remove", "Remove loads", !n)}${act(g, i, "edit", "Change group")}${act(g, i, "drop", "Ungroup")}</div></li>`;
+<div class="wbp-line">${act(g, i, "off", "Suppress all", !on)}${act(g, i, "on", "Activate all", on === n)}${act(g, i, "edit", "Change group")}</div>
+<div class="wbp-line wbp-apart">${act(g, i, "drop", "Ungroup, keep loads")}${act(g, i, "remove", n ? `Delete ${n === 1 ? "the member load" : `the ${n} member loads`}` : "Delete member loads", !n)}</div>
+<small class="wbp-hint" data-testid="wbp-group-effect-${i}">${n ? `Ungrouping removes only the name. Deleting removes ${many} from the model: ${esc(g.loads.map((x) => x.label).join(", "))}.` : "Nothing to delete."}</small></li>`;
   }).join("");
   const boxes = loads.filter((c) => c.address).map((c) => `<label class="wbp-line"><input type="checkbox" data-groupload="${esc(c.address)}" data-testid="wbp-group-pick-${tid(c.address)}"${form?.picked.has(c.address) ? " checked" : ""}${off}> ${esc(c.label)}</label>`).join("");
   const edit = form ? `<div class="wbp-field" data-testid="wbp-group-form"><label class="wbp-label" for="wbp-group-name">Group name</label><input type="text" id="wbp-group-name" data-groupname data-testid="wbp-group-name" maxlength="60" value="${esc(form.name)}"${off}>${boxes}
 <div class="wbp-line">${button(`data-do="group-save" data-testid="wbp-group-save"${off}`, form.was === null ? "Group these loads" : "Keep changes")}${button('data-do="group-cancel" data-testid="wbp-group-cancel"', "Cancel")}</div></div>`
     : button(`data-do="group-new" data-testid="wbp-group-new"${dis || !loads.length ? " disabled" : ""}`, "New load group");
-  return `<section class="wbp-loadgroups" data-testid="wbp-loadgroups"><h4>Load groups</h4><p class="wbp-hint">A group names existing loads so you can change them together. Naming loads changes no physics. Suppressing or removing them is a model change that you review before saving.</p>${list ? `<ul class="wbp-objissues">${list}</ul>` : ""}${edit}</section>`;
+  return `<section class="wbp-loadgroups" data-testid="wbp-loadgroups"><h4>Load groups</h4><p class="wbp-hint">A group names existing loads so you can change them together. Naming loads changes no physics. Suppressing or removing them is a model change that you review before saving.</p>${reference ? `<p class="wbp-issue-${esc(reference.severity)} wbp-objissues" data-testid="wbp-group-reference">${issueMark(reference.severity)}No active temperature reference: ${esc(plainIssue(reference.message))}</p>` : ""}${list ? `<ul class="wbp-objissues">${list}</ul>` : ""}${edit}</section>`;
 }
 
 export function createProps(host, ctx) {
   const drafts = new Map(); // key -> {entry, dirty, error, seq, sent, addresses, field, propsList}
   const views = new Map(); // key -> {unit..., sig, field}
   let current = null, shown = null, loadSeq = 0, chain = Promise.resolve(), pick = null;
+  let technicalOpen = false;
   let library = null, fluids = null, correlations = null, note = "";
   let search = "", chosen = "", checkTimer = null, groupForm = null;
   const films = new Map(); // load address -> {T, unit, length, x, Tinf, result, error, sig}
@@ -940,7 +997,7 @@ export function createProps(host, ctx) {
     const address = shown.addresses[0], kind = address.split(":")[0];
     if (shown.type === "mesh") {
       const fields = props.fields.filter((x) => !["dict", "table", "selection_list"].includes(x.kind)).map(descriptor);
-      return `<h3>Mesh</h3><section><h4>Global settings</h4>${fieldsHtml(fields, stateOf, advancedOpen())}</section>${meshRulesHtml(model(), dis)}`;
+      return `<h3>Mesh</h3><section><h4>Whole model</h4>${fieldsHtml(fields, stateOf, advancedOpen())}</section>${meshRulesHtml(model(), dis)}${technicalHtml(props)}`;
     }
     const round = model().drawing?.axisymmetric;
     const fields = (multi ? mergeFields(shown.propsList) : props.fields).filter((x) => x.kind !== "units" && !(kind === "material" && x.name === "source")).map(descriptor)
@@ -951,10 +1008,11 @@ export function createProps(host, ctx) {
     const issues = issueList(model()).filter((i) => shown.addresses.includes(i.address));
     const actions = multi || address.endsWith(":settings") ? [] : menuActions(props).filter((a) => a.action !== "rename");
     const source = props.source;
-    return `<header class="wbp-head"><h3 data-testid="wbp-title">${multi ? `${shown.addresses.length} objects` : esc(props.label)}</h3><small>${esc(props.title)}${props.description ? ` · ${esc(props.description)}` : ""}</small></header>
+    const type = typeInfo(props.type || (kind === "selection" ? `selection_${props.fields.find((x) => x.name === "dim")?.value}` : kind)), known = type.word !== kind;
+    return `<header class="wbp-head"><h3>${icon(type.icon)}<span data-testid="wbp-title">${multi ? `${shown.addresses.length} objects` : esc(props.label)}</span></h3><small>${esc(props.alias && !multi ? `${props.alias} · ` : "")}${esc(known ? type.word : props.title)}${props.description && !props.meaning && kind !== "selection" ? ` · ${esc(props.description)}` : ""}</small>${props.meaning && !multi ? `<p class="wbp-meaning" data-testid="wbp-meaning">${esc(props.meaning)}</p>` : ""}${multi ? "" : lostHtml(findNode(model(), address))}</header>
 ${actions.length ? `<div class="wbp-line">${actions.map((a) => button(`data-op="${a.action}" data-on="${esc(address)}" data-testid="wbp-action-${a.action}" title="${esc(a.enabled ? "" : a.reason)}"${a.enabled && !dis ? "" : " disabled"}`, a.label)).join("")}</div>${actions.filter((a) => !a.enabled).map((a) => `<small class="wbp-hint">${esc(a.label)}: ${esc(a.reason)}</small>`).join("")}` : ""}
-${issues.length ? `<ul class="wbp-objissues">${issues.map((i) => `<li class="wbp-issue-${esc(i.severity)}">${i.severity === "error" ? "✖" : "⚠"} ${esc(i.message)}${i.remedy ? ` <small>${esc(i.remedy)}</small>` : ""}</li>`).join("")}</ul>` : ""}
-${fieldsHtml(fields, stateOf, advancedOpen())}
+${issues.length ? `<ul class="wbp-objissues">${issues.map((i) => `<li class="wbp-issue-${esc(i.severity)}" title="${esc(i.message)}">${issueMark(i.severity)}${esc(plainIssue(i.message))}${i.remedy ? ` <small>${esc(i.remedy)}</small>` : ""}</li>`).join("")}</ul>` : ""}
+${kind === "selection" && !multi ? fieldsHtml(fields.filter((x) => x.name === "name"), stateOf) : fieldsHtml(fields, stateOf, advancedOpen(), kind)}
 ${units ? unitsHtml(units, dis) : ""}
 ${kind === "material" && !multi ? fromLibraryHtml(dis) : ""}
 ${kind === "load" && !multi && props.type === "correlation_convection" ? filmHtml(props, dis) : ""}
@@ -962,7 +1020,26 @@ ${kind === "selection" && !multi ? selectionEditHtml(dis) : ""}
 ${address === "initial:settings" ? fileHtml("results", "Start from a results file (.h5) on the same mesh", dis) : ""}
 ${source && !multi ? `<p class="wbp-source" data-testid="wbp-source">Source: ${esc(source.state)}${source.entry ? ` · ${esc(source.library)} “${esc(source.entry)}”` : ""}${source.differing?.length ? ` · differs: ${esc(source.differing.join(", "))}` : ""}${source.reference ? `<br><small>${esc(source.reference)}</small>` : ""}</p>` : ""}
 ${kind === "material" && !multi ? `<div class="wbp-line">${source?.state === "edited" ? button(`data-do="restore" data-testid="wbp-restore"${dis ? " disabled" : ""}`, "Restore library values") : ""}${button(`data-do="savelib" data-testid="wbp-library-save"${dis ? " disabled" : ""}`, "Save to my library")}${button('data-do="materials" data-testid="wbp-open-materials"', "Open material library")}</div>` : ""}
-${!multi ? `<section class="wbp-consumers"><h4>Used by</h4>${props.consumers?.length ? props.consumers.map((c, i) => (c.address ? button(`data-goto="${esc(c.address)}" data-testid="wbp-consumer-${i}"`, esc(c.label)) : `<span>${esc(c.label)}</span>`)).join(" ") : '<span class="wbp-hint">nothing</span>'}</section>` : ""}`;
+${!multi ? `<section class="wbp-consumers"><h4>Used by</h4>${props.consumers?.length ? props.consumers.map((c, i) => (c.address ? button(`data-goto="${esc(c.address)}" data-testid="wbp-consumer-${i}" title="${esc(c.label)}"`, consumerText(c)) : `<span>${esc(c.label)}</span>`)).join(" ") : '<span class="wbp-hint">nothing</span>'}</section>${technicalHtml(props)}` : ""}`;
+  }
+
+  /** A user of this object as the Explorer shows it: icon, name and value. */
+  function consumerText(c) {
+    const node = findNode(model(), c.address);
+    if (!node) return esc(c.label);
+    return `${icon(typeInfo(node.type || c.address.split(":")[0]).icon)}<span>${esc(node.alias || node.label)}${node.value ? ` · ${esc(node.value)}` : ""}</span>`;
+  }
+
+  /** Everything the panel puts into words, exactly as stored (SI) and as an edit names it. */
+  function technicalHtml(props) {
+    const address = props.address || shown.addresses[0], stored = Object.fromEntries(props.fields.map((x) => [x.name, x.si !== null && x.si !== undefined ? x.si : x.value ?? null]));
+    const sample = props.fields.find((x) => !x.read_only && x.name !== "name" && x.name !== "id") || props.fields[0];
+    let op = "";
+    try { op = editOps(address, sample.name, null, props).map((o) => o.op).join(", "); } catch { op = ""; }
+    if (address.startsWith("selection:")) op = "edit_selection, rename_object";
+    return `<details class="wbp-technical" data-testid="wbp-technical"${technicalOpen ? " open" : ""}><summary>Technical details</summary>
+<dl class="wbp-terms"><dt>Address</dt><dd><code>${esc(address)}</code></dd><dt>Stored type</dt><dd><code>${esc(props.type || address.split(":")[0])}</code></dd>${op ? `<dt>Edits are recorded as</dt><dd><code>${esc(op)}</code></dd>` : ""}</dl>
+<p class="wbp-hint">Stored values, in SI units with temperatures in kelvin:</p><pre data-testid="wbp-stored">${esc(JSON.stringify(stored, null, 1))}</pre></details>`;
   }
 
   function fromLibraryHtml(dis) {
@@ -989,7 +1066,7 @@ ${info.inputs.some((i) => i.name === "length") && !si("char_length") ? box("leng
 ${info.id === "plate_forced_local" ? box("x", "Position x [m]") : ""}
 <div class="wbp-line">${button('data-do="film" data-testid="wbp-film-run"', "Preview h")}</div>
 ${t.error ? `<p class="wbp-error" role="alert" data-testid="wbp-film-error">${esc(t.error)}</p>` : ""}
-${r ? `<p data-testid="wbp-film-result">h = <b>${n(r.h.value)} ${esc(r.h.unit_label)}</b> · Nu ${n(r.Nu)} · Re ${n(r.Re)} · Ra ${n(r.Ra)} · ${esc(r.regime || "")}</p>${r.warnings.length ? `<ul class="wbp-objissues" data-testid="wbp-film-warnings">${r.warnings.map((w) => `<li class="wbp-issue-warning">⚠ ${esc(w)}</li>`).join("")}</ul>` : ""}<p class="wbp-hint">A preview only: nothing is stored. The solve evaluates h at the solved wall temperature.</p>` : ""}</section>`;
+${r ? `<p data-testid="wbp-film-result">h = <b>${n(r.h.value)} ${esc(r.h.unit_label)}</b> · Nu ${n(r.Nu)} · Re ${n(r.Re)} · Ra ${n(r.Ra)} · ${esc(r.regime || "")}</p>${r.warnings.length ? `<ul class="wbp-objissues" data-testid="wbp-film-warnings">${r.warnings.map((w) => `<li class="wbp-issue-warning">${issueMark("warning")}${esc(w)}</li>`).join("")}</ul>` : ""}<p class="wbp-hint">A preview only: nothing is stored. The solve evaluates h at the solved wall temperature.</p>` : ""}</section>`;
   }
 
   async function preview() {
@@ -1012,7 +1089,7 @@ ${r ? `<p data-testid="wbp-film-result">h = <b>${n(r.h.value)} ${esc(r.h.unit_la
       if (value) {
         const r = await ctx.api("tools/function", { function: value, quantity: field.quantity || null, variables: field.variables || [] });
         if (r.ok) html = `${r.data.variable ? tableSvg(r.data.x.map((x, i) => [x, r.data.y[i]]), r.data.x_label || r.data.variable, r.data.y_label || field.label) : `<small class="wbp-hint">Valid: the constant ${esc(fmt(r.data.value))}.</small>`}${r.data.note ? `<small class="wbp-hint">${esc(r.data.note)}</small>` : ""}`;
-        else if (r.status === 422) html = `<small class="wbp-error" role="alert">✖ ${esc(r.data?.error || "not valid")}</small>`;
+        else if (r.status === 422) html = `<small class="wbp-error" role="alert">${mark("error", "Error")}${esc(r.data?.error || "not valid")}</small>`;
       }
       checks.set(key, html);
       const box = host.querySelector(`[data-check="${tid(field.name)}"]`);
@@ -1024,9 +1101,17 @@ ${r ? `<p data-testid="wbp-film-result">h = <b>${n(r.h.value)} ${esc(r.h.unit_la
     const name = shown.addresses[0].slice("selection:".length);
     const entity = model().drawing?.entities?.[shown.addresses[0]];
     if (name === "all") return '<p class="wbp-hint">“all” is rebuilt from every surface and cannot be edited.</p>';
-    const off = dis ? " disabled" : "";
-    return `<section><h4>Members</h4><p data-testid="wbp-member-count">${entity ? `${entity.tags.length} entities (dimension ${entity.dim})` : "no resolved entities"}</p>
-<div class="wbp-line">${[["replace", "Re-pick"], ["add", "Add"], ["remove", "Remove"]].map(([mode, text]) => button(`data-do="members" data-mode="${mode}" data-testid="wbp-members-${mode}"${off}`, text)).join("")}${button(`data-highlight="${esc(shown.addresses[0])}" data-testid="wbp-members-highlight"`, "Highlight")}</div></section>`;
+    const props = shown.propsList[0], how = props.selection || {}, now = model().drawing?.selections?.[name];
+    const count = now?.text || (entity ? `${entity.tags.length} matched` : model().drawing ? "Not evaluated: the geometry could not be built" : "Not evaluated yet");
+    const empty = !entity?.tags.length;
+    const stored = props.fields.find((x) => x.name === "recipe")?.value;
+    const row = (term, html) => (html ? `<dt>${term}</dt><dd>${html}</dd>` : "");
+    return `<section class="wbp-set" data-testid="wbp-definition"><h4>What it selects</h4><dl class="wbp-terms">${row("Selection type", esc(how.type || ""))}${row("Defined by", esc(how.defined_by || ""))}${row("Rule", how.rule ? esc(how.rule) : "")}${row("Matching tolerance", how.tolerance ? esc(how.tolerance.text) : "")}${row("Must contain", esc((how.expects || []).join(", ")))}
+<dt>Current matches</dt><dd${empty ? ' class="wbp-missing"' : ""}><span data-testid="wbp-member-count">${esc(count)}</span>${empty ? "" : ` ${button(`class="wbp-link" data-highlight="${esc(shown.addresses[0])}" data-testid="wbp-members-highlight"`, "Highlight")}`}${now?.detail && now.state !== "none" ? `<br><small>${esc(plainIssue(now.detail))}</small>` : ""}</dd></dl>
+${how.complete === false ? `<p class="wbp-hint" data-testid="wbp-rule-incomplete">The sentence does not say everything about this rule. The complete stored rule:</p><pre>${esc(JSON.stringify(stored, null, 1))}</pre>` : ""}</section>
+<section class="wbp-set"><h4>Change the members</h4>
+<div class="wbp-line">${[["replace", "Replace selection"], ["add", "Add members"], ["remove", "Remove selected members"]].map(([mode, text]) => button(`data-do="members" data-mode="${mode}" data-testid="wbp-members-${mode}"${dis || (mode === "remove" && empty) ? " disabled" : ""}`, text)).join("")}</div>
+<small class="wbp-hint">${how.mode === "rule" ? "Each of these replaces the rule by a fixed set, which no longer follows the geometry. " : ""}${empty ? "There are no members to remove. " : ""}The selection itself stays; Delete selection is a separate action above.</small></section>`;
   }
 
   const fileHtml = (role, label, dis) => `<div class="wbp-field"><label class="wbp-label">${esc(label)}<input type="file" data-file="${role}" data-testid="wbp-file-${role}"${dis ? " disabled" : ""}></label></div>`;
@@ -1036,7 +1121,7 @@ ${r ? `<p data-testid="wbp-film-result">h = <b>${n(r.h.value)} ${esc(r.h.unit_la
     if (!node) return '<p class="wbp-hint">Nothing here.</p>';
     const adds = (node.actions || []).some((a) => a.action === "add");
     return `<h3>${esc(node.label)}</h3>${adds ? button(`data-goto="add:${node.key}" data-testid="wbp-add-${node.key}"${dis ? " disabled" : ""}`, `Add ${NOUN[node.key] || ""}`) : ""}
-<ul class="wbp-collection">${(node.children || []).map((c) => `<li>${button(`data-goto="${esc(c.address || `group:${c.key}`)}" data-testid="wbp-open-${tid(c.address || c.key)}"`, `<b>${esc(c.label)}</b> <small>${esc(c.summary)}</small>`)}</li>`).join("") || '<li class="wbp-hint">Empty.</li>'}</ul>${node.key === "loads" ? loadGroupsHtml(model(), groupForm, dis) : ""}`;
+<ul class="wbp-collection">${(node.children || []).map((c) => `<li>${button(`data-goto="${esc(c.address || `group:${c.key}`)}" data-testid="wbp-open-${tid(c.address || c.key)}"`, `${c.type ? icon(typeInfo(c.type).icon) : ""}<span><b>${esc(c.alias || c.label)}</b> <small>${esc(c.value ?? c.summary)}</small></span>`)}</li>`).join("") || '<li class="wbp-hint">Empty.</li>'}</ul>${node.key === "loads" ? loadGroupsHtml(model(), groupForm, dis, shown.named) : ""}`;
   }
 
   /* ---- add forms */
@@ -1187,6 +1272,7 @@ ${group === "loads" && kind === "correlation_convection" ? button(`data-do="htc"
         if (group === "streams") await copyFirstStream(seq);
         return undefined;
       }
+      if (target.startsWith("loadgroup:")) return set({ type: "group", group: "loads", named: target.slice(10) });
       if (target.startsWith("group:") && target !== "group:mesh" && target !== "group:meshrules") return set({ type: "group", group: target.slice(6) });
     }
     let addresses = [].concat(target);
@@ -1545,6 +1631,7 @@ ${group === "loads" && kind === "correlation_convection" ? button(`data-do="htc"
   });
 
   host.addEventListener("toggle", (e) => {
+    if (e.target.classList?.contains("wbp-technical")) { technicalOpen = e.target.open; return; }
     if (!e.target.classList?.contains("wbp-advanced")) return;
     try { store?.setItem(openKey(), e.target.open ? "1" : "0"); } catch { /* not remembered */ }
   }, true);
@@ -1605,8 +1692,9 @@ ${group === "loads" && kind === "correlation_convection" ? button(`data-do="htc"
         const address = shown.addresses[0], entity = model().drawing?.entities?.[address];
         const dim = entity?.dim ?? shown.propsList[0].fields.find((x) => x.name === "dim")?.value ?? 1;
         const mode = d.mode, name = address.slice("selection:".length);
+        const doing = { replace: `Click the new members of ${name}${entity?.tags.length ? "; the present ones are marked, click one to take it out" : ""}`, add: `Click what to add to ${name}`, remove: `Click the members to take out of ${name}` }[mode];
         startPick(null, {
-          dim, initial: mode === "replace" ? entity?.tags || [] : [], text: `${mode} members of ${name}.`,
+          dim, initial: mode === "replace" ? entity?.tags || [] : [], text: `${doing}.`,
           apply: async (tags) => {
             if (!tags?.length) return;
             const res = await ctx.edit([{ op: "edit_selection", selection: name, mode, target: { entities: tags } }], `Change selection ${name}`);

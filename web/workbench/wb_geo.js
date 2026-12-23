@@ -7,6 +7,7 @@
  */
 
 import { LENGTH_UNITS, formatLength, insideLoops } from "./wb_canvas.js";
+import { icon } from "./wb_symbols.js";
 import { esc, issueList } from "./wb_tree.js";
 
 /* ------------------------------------------------------------------ pure helpers */
@@ -42,11 +43,13 @@ export function stepsFor(model, view = null) {
     solution: [solved, "Solve the saved revision", "Solved: the results match the model"],
   };
   const out = {};
+  const lost = (key) => childrenOf(model, key).filter((n) => n.target?.ok === false && n.state !== "suppressed");
   for (const [key, [done, todo, ok]] of Object.entries(rows)) {
     const mistakes = issues.filter((i) => i.severity === "error" && i.stage === key && !STEP_CODES[i.code]);
     const todoText = done ? null : todo;
     out[key] = mistakes.length
       ? { state: "problem", text: `${mistakes.length} problem${mistakes.length > 1 ? "s" : ""}: ${mistakes[0].message}`, todo: todoText }
+      : lost(key).length ? { state: "problem", text: `Not applied, missing target: ${lost(key).map((n) => n.label).join(", ")}`, todo: todoText }
       : { state: done ? "done" : "todo", text: done ? `Done: ${ok}` : `To do: ${todo}`, todo: todoText };
   }
   return out;
@@ -125,7 +128,7 @@ export function messageRows(records, runs, replies) {
 /* ------------------------------------------------------------------ DOM */
 
 const VIEW_KEY = "thermalfea-study-view";
-const VIEW_DEFAULT = { issues: false, messages: false, summary: true, colorBy: "part", partNames: false, labels: true, symbols: true, dpi: 150 };
+const VIEW_DEFAULT = { issues: false, messages: false, summary: true, colorBy: "part", partNames: false, labels: true, symbols: true, suppressed: false, dpi: 150 };
 const readPrefs = (win) => {
   try { return { ...VIEW_DEFAULT, ...JSON.parse(win.localStorage.getItem(VIEW_KEY) || "{}") }; } catch { return { ...VIEW_DEFAULT }; }
 };
@@ -158,7 +161,7 @@ export function createExtras(els, ctx, ws) {
   mode.setAttribute("data-testid", "wbg-mode");
   mode.setAttribute("aria-label", "Selection mode");
   const tools = el("span", "wbg-bar", '<button type="button" data-testid="wbg-validate">Validate</button>');
-  const menu = el("details", "wbg-menu", '<summary data-testid="wbg-view">View ▾</summary><div class="wbg-menu-list" data-testid="wbg-view-list"></div>');
+  const menu = el("details", "wbg-menu", `<summary data-testid="wbg-view">View ${icon("down", "wb-caret")}</summary><div class="wbg-menu-list" data-testid="wbg-view-list"></div>`);
   bar.insertBefore(mode, els.tools);
   bar.append(tools, menu);
   made.push(mode, tools, menu);
@@ -180,7 +183,7 @@ export function createExtras(els, ctx, ws) {
     const [h, v] = drawing()?.axisymmetric ? ["r", "z"] : ["x", "y"];
     const axis = t.sx > 1 ? "x" : t.sy > 1 ? "y" : "none";
     menu.lastElementChild.innerHTML = `<h5>Panes</h5>${box("model", "Model", sidebarOpen("left"))}${box("properties", "Properties", sidebarOpen("right"))}${box("messages", "Messages", prefs.messages)}${box("issues", "Issues", prefs.issues)}${box("summary", "Summary column", prefs.summary)}
-<h5>Drawing</h5>${pick("colorBy", "Color by", [["part", "Part"], ["material", "Material"], ["none", "None"]], prefs.colorBy)}${box("partNames", "Part names", prefs.partNames)}${box("labels", "Load values", prefs.labels)}${box("symbols", "Load symbols", prefs.symbols)}
+<h5>Drawing</h5>${pick("colorBy", "Color by", [["part", "Part"], ["material", "Material"], ["none", "None"]], prefs.colorBy)}${box("partNames", "Part names", prefs.partNames)}${box("labels", "Condition values", prefs.labels)}${box("symbols", "Condition symbols", prefs.symbols)}${box("suppressed", "Suppressed conditions", prefs.suppressed)}
 ${pick("stretch", "Stretch", [["none", "True scale"], ["x", h], ["y", v]], axis)}${pick("factor", "Factor", [2, 5, 10, 20, 50, 100].map((n) => [n, `×${n}`]), axis === "none" ? 10 : Math.max(t.sx, t.sy))}
 <h5>Picture</h5>${pick("dpi", "Resolution", [[96, "96 dpi"], [150, "150 dpi"], [300, "300 dpi"]], prefs.dpi)}<button type="button" data-testid="wbg-save-picture">Save picture…</button>
 <h5>Geometry and layout</h5><button type="button" data-testid="wbg-rebuild">Rebuild geometry</button><button type="button" data-testid="wbg-reset">Reset layout and view</button>`;
@@ -188,7 +191,7 @@ ${pick("stretch", "Stretch", [["none", "True scale"], ["x", h], ["y", v]], axis)
 
   /** Apply the view preferences to the drawing, the tree and the panes. */
   function applyView() {
-    ws.canvas.setVisibility({ labels: prefs.labels, symbols: prefs.symbols, partNames: prefs.partNames, colors: prefs.colorBy !== "none" });
+    ws.canvas.setVisibility({ labels: prefs.labels, ...(ws.evaluating?.() ? {} : { symbols: prefs.symbols }), suppressed: prefs.suppressed, partNames: prefs.partNames, colors: prefs.colorBy !== "none" });
     ws.canvas.setColoring(colorGroups(model(), prefs.colorBy));
     ws.tree.decorate({ summaries: prefs.summary, steps: stepsFor(model(), ctx.view?.()) });
     dock.hidden = !prefs.issues && !prefs.messages;
@@ -264,7 +267,7 @@ ${pick("stretch", "Stretch", [["none", "True scale"], ["x", h], ["y", v]], axis)
     if (!prefs.issues || !model()) return;
     const { rows, text } = checkRows(model(), ctx.view?.());
     dock.querySelector('[data-testid="wbg-counts"]').textContent = text;
-    const word = { todo: "To do", error: "✖ Error", warning: "⚠ Warning" };
+    const word = { todo: "To do", error: `${icon("error", "wb-mark")} Error`, warning: `${icon("warning", "wb-mark")} Warning` };
     const html = rows.map((r, i) => `<li class="wbg-${r.kind}" data-row="${i}" data-testid="wbg-row-${i}"><b>${word[r.kind]}</b><span>${esc(r.text)}${r.remedy ? ` <small>${esc(r.remedy)}</small>` : ""}</span><button type="button" data-open="${i}" data-testid="wbg-open-${i}">Open</button></li>`).join("")
       || '<li class="wbg-info"><span>Nothing to do, no errors or warnings.</span></li>';
     const list = dock.children[0].querySelector("ul");
@@ -542,7 +545,7 @@ ${pick("stretch", "Stretch", [["none", "True scale"], ["x", h], ["y", v]], axis)
     for (const b of host.querySelectorAll('[data-testid^="wbp-delitem-walls-"]')) {
       const name = b.parentElement.firstChild.textContent.trim();
       if (!drawing()?.entities?.[`selection:${name}`]) continue;
-      const edit = el("button", "wbp-mini wbg-extra", "✎");
+      const edit = el("button", "wbp-mini wbg-extra", icon("edit"));
       edit.type = "button";
       edit.title = `Edit ${name}`;
       edit.setAttribute("aria-label", `Edit ${name}`);

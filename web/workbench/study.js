@@ -11,7 +11,7 @@ import {
   draftStatus, hasUnsaved, isLeaseConflict, keepNewerReading, pairKey, revisionStatus, shortRun, solutionStatus,
   sourceLabel, stageInfo, unconfirmedCurrent, withSolutionFacts,
 } from "./study_model.js";
-import { LIMITS, btn, esc, mono, outdatedHtml, solveHtml, stageNav, studiesHtml } from "./study_views.js";
+import { LIMITS, btn, esc, evidenceHtml, mono, outdatedHtml, solveHtml, stageNav, studiesHtml } from "./study_views.js";
 import { createAssistant, noWant } from "./wb_chat.js";
 import { createEvaluate, viewRequest } from "./wb_eval.js";
 import { openExport, openImportGeometry, missingFile, openNew, openRelink, openSummary } from "./wb_files.js";
@@ -779,6 +779,7 @@ async function loadResults() {
   if (put?.problem === "older") return again();
   E.busy = false;
   if (put && !put.problem) {
+    if (res.data.runs?.some((r) => r.run_id === refused.id && !r.eligible)) refused = { id: null, at: 0 }; // settled
     S.view = put.view; // R1: header, stages, History and Solve take the same verdict as the reading
     E.results = res.data;
     if (!explicit) setPair({ baseline: res.data.baseline?.run_id, comparison: res.data.comparison?.run_id });
@@ -826,6 +827,8 @@ async function readStored(run_id, step = null) {
 
 const evalRuns = () => (S.view?.runs || []).map((r) => ({ run_id: r.run_id, label: shortRun(r.run_id), finished: S.evaluate.results?.runs?.find((x) => x.run_id === r.run_id)?.finished, revision: r.revision, solution_available: r.solution_available, current: r.binding === "current", evidence: r.evidence, evidence_problems: r.evidence_problems }));
 
+let resultTitle = "";
+let refused = { id: null, at: 0 };
 function ensureEvaluate() {
   if (evaluate || !workspace) return;
   evaluate = createEvaluate($("sx-eval"), $("sx-lower"), {
@@ -836,6 +839,17 @@ function ensureEvaluate() {
     download,
     notify: (text) => banner(esc(text)),
     onViews: showPlots,
+    onTitle: (text) => {
+      if (text === resultTitle) return;
+      resultTitle = text;
+      if (S.stage === "evaluate" && S.view) setHtml($("sx-view-label"), viewLabel());
+    },
+    // a shown run whose stored results are refused now: its plots are gone; every verdict is read again
+    onRefused: (id) => {
+      if (S.stage !== "evaluate" || S.evaluate.busy || (refused.id === id && Date.now() - refused.at < 10000)) return;
+      refused = { id, at: Date.now() };
+      loadResults();
+    },
     assistantAllowed: () => !!S.chat.grants?.results?.length && !S.chat.expired,
     onRuns: (ids) => {
       shownRunIds = ids;
@@ -1350,6 +1364,11 @@ function renderLeft() {
   $("sx-tree").hidden = !v;
   $("sx-none").hidden = !!v;
   if (v) workspace?.status();
+  // the Explorer always describes the model being edited, also while a stored run is on the canvas
+  const rev = v?.study?.saved_revision, now = $("sx-now");
+  now.hidden = !v;
+  now.textContent = !v ? "" : v.native?.dirty || v.preview ? (rev ? `Draft on r${rev}` : "Draft") : rev ? `Current model · r${rev}` : "Blank";
+  now.title = v ? "The Explorer and Properties describe this model" : "";
   setHtml($("sx-history"), v ? historyHtml({ view: v, selected: workspace?.selected, shut: !!S.collapsed.history, variants: { ...S.variants, readOnly: !!readOnly() } }) : "");
   setHtml($("sx-selection-body"), v ? selectionHtml({ view: v, model: S.model, selected: workspace?.selected, entity: workspace?.entity }) : "");
 }
@@ -1386,7 +1405,7 @@ function renderPanels() {
     setHtml($("sx-eval-note"), !v ? '<div class="sx-card"><h3>No study open</h3></div>'
       : E.busy ? '<div class="sx-card" role="status">Reading stored results…</div>'
         : E.error ? `<div class="sx-card" data-testid="sx-eval-error"><h3>Stored results could not be read</h3><p>${esc(E.error)}</p><p>The solution status of this study is not confirmed until a read succeeds. Nothing was changed.</p>${btn("refresh-results", "Read again")}</div>`
-          : `${outdatedHtml(S.changes)}${E.results && !E.results.runs.some((r) => r.eligible) ? '<div class="sx-card" data-testid="sx-eval-none">There is no verified result yet. Solve a saved revision first.</div>' : ""}${out.length ? `<details class="sx-card" data-testid="sx-excluded"><summary>${out.length} run(s) not available</summary><ul class="sx-plain">${out.map((r) => `<li><b>${r.revision != null ? `r${esc(r.revision)}` : "No revision"}</b> ${mono(r.run_id)} · ${esc(r.binding)} · recorded ${esc(r.lifecycle)}<small class="sx-issue">${esc(r.reasons.join("; "))}</small></li>`).join("")}</ul></details>` : ""}`);
+          : `${outdatedHtml(S.changes)}${E.results && !E.results.runs.some((r) => r.eligible) ? '<div class="sx-card" data-testid="sx-eval-none">${out.length ? "No run of this study has usable results now." : "There is no verified result yet. Solve a saved revision first."}</div>' : ""}${out.length ? `<details class="sx-card" data-testid="sx-excluded"${out.length === E.results.runs.length ? " open" : ""}><summary>${out.length} run${out.length === 1 ? "" : "s"} not available</summary><ul class="sx-plain">${out.map((r) => `<li><b>${r.revision != null ? `r${esc(r.revision)}` : "No revision"}</b> ${mono(r.run_id)} · ${esc(r.binding)} · recorded ${esc(r.lifecycle)}${evidenceHtml(r.reasons)}</li>`).join("")}</ul></details>` : ""}`);
     $("sx-eval").hidden = !E.results;
   }
   $("sx-lower").hidden = !results || !S.evaluate.results;
@@ -1405,6 +1424,7 @@ function keepOpen(id, fn) {
 function syncCanvas() {
   if (!workspace || !S.view) return;
   const v = S.view, rev = v.study.saved_revision, dirty = !!v.native?.dirty;
+  workspace.setStage(S.stage, v.preview?.touched || [], v.preview?.before || null);
   let drawing = S.model?.drawing || null;
   if (S.stage === "solve" && dirty) drawing = S.saved?.drawing || null;
   if (S.stage === "evaluate") {
@@ -1438,7 +1458,7 @@ function viewLabel() {
     const shown = evalRuns().filter((r) => shownRunIds.includes(r.run_id));
     if (!shown.length) return '<span class="sub" data-testid="sx-view-source">No stored result is shown.</span>';
     const other = shown.every((r) => r.revision !== rev);
-    return `<b class="sx-tag ${other ? "hist" : "saved"}" data-testid="sx-view-mesh">Stored results of ${shown.map((r) => `r${esc(r.revision)}`).join(" and ")}</b>${other ? ` <span class="sub" data-testid="sx-view-current">Current: r${esc(rev)}, ${v.study.model_state === "solved" ? "solved" : "unsolved"}</span>` : ""}`;
+    return `<b class="sx-tag wide ${other ? "hist" : "saved"}" data-testid="sx-view-mesh" title="Stored results of ${shown.map((r) => `r${esc(r.revision)}`).join(" and ")}; the values and the shape are those of that run">${esc(resultTitle || `Stored results of ${shown.map((r) => `r${r.revision}`).join(" and ")}`)}</b>${other ? ` <span class="sub" data-testid="sx-view-current">Current model: r${esc(rev)}, ${v.study.model_state === "solved" ? "solved" : "unsolved"}</span>` : ""}`;
   }
   if (S.stage === "inspect" && inspectMesh()) {
     return dirty || v.preview ? '<b class="sx-tag prop" data-testid="sx-view-mesh">Draft preview mesh · not used by a run</b>'

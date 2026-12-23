@@ -221,6 +221,44 @@ export function jobText(job) {
   const step = job?.phase === "active" && job.stage ? STEP[job.stage] || String(job.stage) : "";
   return { text: step ? `${text}: ${step}` : text, tone };
 }
+/** A stored dataset in the words of the page; its path stays available beside them. */
+const HISTORY = { "steps/time": "Time", "steps/dt": "Time step", "steps/iterations": "Iteration", "steps/converged": "Convergence", "steps/energy": "Energy", "steps/fields/T": "Temperature" };
+const GROUP = { reactions: "Heat rate", terms: "Heat rate", fluid: "Stream" };
+/** "Energy history unavailable. Expected 6 saved steps, found 5." for one reported problem of a run. */
+export function plainEvidence(raw) {
+  const text = String(raw ?? "");
+  const failed = /^(?:recorded complete, but )?the stored results failed verification: (.+)$/i.exec(text);
+  if (failed) {
+    const parts = failed[1].split("; "), plain = parts.map(plainEvidence);
+    if (plain.every((t, i) => t !== parts[i])) return [...new Set(plain)].join(" ");
+  }
+  const m = text.match(/^((?:steps|reactions|terms|fluid)\/\S+)(?: \((.*)\))? (?:holds (\d+) step\(s\), (\d+) expected|is missing)$/);
+  if (!m) return text;
+  const [, path, name, found, expected] = m;
+  const word = HISTORY[path] || GROUP[path.split("/")[0]] || "Stored field";
+  const what = name ? `${word} history of ${name}` : `${word} history`;
+  return found === undefined ? `${what} unavailable. The results file does not contain it.` : `${what} unavailable. Expected ${expected} saved step${expected === "1" ? "" : "s"}, found ${found}.`;
+}
+
+const UNITS = [["day", 86400], ["h", 3600], ["min", 60]];
+/** "30 min", "1 day 6 h", "1.5 s": time as people say it. The exact seconds are shown beside it. */
+export function duration(s) {
+  if (typeof s !== "number" || !Number.isFinite(s)) return "—";
+  if (s < 60) return s < 10 ? `${+s.toFixed(1)} s` : `${Math.round(s)} s`;
+  let rest = Math.round(s);
+  const out = [];
+  for (const [unit, size] of UNITS) {
+    const n = Math.floor(rest / size);
+    if (n) out.push(`${n} ${unit}${unit === "day" && n > 1 ? "s" : ""}`);
+    rest -= n * size;
+  }
+  if (rest) out.push(`${rest} s`);
+  return out.join(" ");
+}
+/** The exact seconds behind a duration of a minute or more; empty below. */
+export const exactSeconds = (s) => (s >= 60 ? `${(+Number(s).toFixed(1)).toLocaleString("en-US")} s` : "");
+export const longTime = (s) => { const e = exactSeconds(s); return e ? `${duration(s)} (${e})` : duration(s); };
+
 export const seconds = (s) => (typeof s === "number" && Number.isFinite(s) ? (s < 1 ? `${s.toFixed(2)} s` : s < 10 ? `${s.toFixed(1)} s` : `${Math.round(s)} s`) : "—");
 
 /** "Inspection mesh · r1 · unsolved" or "Run mesh · r1 · historical · 1a2b3c4d". */

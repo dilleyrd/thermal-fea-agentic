@@ -1,5 +1,5 @@
 /* Local-study Workbench (study.html). Scoped under body.sx; reuses the Workbench variables. */
-body.sx { --sx-l: 252px; --sx-r: 404px; }
+body.sx { --sx-l: 300px; --sx-r: 392px; }
 .sx main#sx-ws {
   display: grid;
   grid-template-columns: var(--sx-l) minmax(0, 1fr) var(--sx-r);
@@ -30,7 +30,7 @@ body.sx { --sx-l: 252px; --sx-r: 404px; }
 .sx .sx-mono { font-family: ui-monospace, Consolas, monospace; font-size: 12px; overflow-wrap: anywhere; }
 
 /* Explorer */
-.sx #sx-tree { flex: 1 1 auto; overflow: auto; padding: 6px 8px; min-height: 120px; }
+.sx #sx-tree { flex: 1 1 auto; overflow: auto; padding: 2px 0; min-height: 120px; }
 .sx .sx-group { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 10px 4px 4px; }
 .sx .sx-node {
   display: flex; flex-direction: column; align-items: flex-start; width: 100%; text-align: left;
@@ -123,12 +123,13 @@ body.sx { --sx-l: 252px; --sx-r: 404px; }
 .sx .sx-mode { color: #cfe0ea; font-size: 12px; white-space: nowrap; }
 .sx .header-actions { display: flex; align-items: center; gap: 8px; }
 .sx .sx-stages { display: flex; background: var(--card); border-bottom: 1px solid var(--line); flex: none; }
+.sx .sx-stage:not(.sel):hover { background: #f1f4f6; }
 .sx .sx-stage { flex: 1; display: flex; flex-direction: column; align-items: flex-start; gap: 1px; border: 0; border-right: 1px solid var(--line); border-radius: 0; background: none; padding: 6px 14px; text-align: left; border-bottom: 3px solid transparent; min-width: 0; }
 .sx .sx-stage b { font-size: 14px; }
 .sx .sx-stage small { color: var(--muted); font-size: 12px; }
 .sx .sx-stage.idle b { color: var(--muted); font-weight: 550; }
 .sx .sx-stage.attention small { color: #7a5200; font-weight: 600; }
-.sx .sx-stage.sel { border-bottom-color: var(--accent); background: var(--accent-tint); }
+.sx .sx-stage.sel, .sx .sx-stage.sel:hover { border-bottom-color: var(--accent); background: var(--accent-tint); }
 .sx .sx-stage.sel b { color: var(--accent-dark); }
 .sx :is(button, a, input, select, textarea, summary, [tabindex]):focus-visible { outline: 3px solid #1b7fb8; outline-offset: 1px; }
 .sx .sx-elide { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; display: inline-block; vertical-align: bottom; }
@@ -168,8 +169,8 @@ body.sx { --sx-l: 252px; --sx-r: 404px; }
 .sx .sx-steps li { margin: 4px 0; }
 
 /* Evaluate: the comparison is the main content, the drawing its reference */
-.sx #sx-center.evaluate .sx-drawing { flex: 0 1 56%; }
-.sx .sx-lower { flex: 1 1 44%; min-height: 0; overflow: auto; border-top: 1px solid var(--line); padding: 0 10px 8px; }
+.sx #sx-center.evaluate .sx-drawing { flex: 1 1 56%; }
+.sx .sx-lower { flex: 0 1 auto; max-height: 44%; min-height: 0; overflow: auto; border-top: 1px solid var(--line); padding: 0 10px 8px; }
 .sx .sx-table td small, .sx .sx-table th small { display: block; color: var(--muted); font-weight: 400; }
 .sx .sx-table [data-sx-sel] { cursor: pointer; }
 .sx .sx-table tr.sel td { background: #fff6dd; }
@@ -194,7 +195,15 @@ body.sx { --sx-l: 252px; --sx-r: 404px; }
 .sx :is(.sx-explorer, #sx-selection, .sx-right-scroll, .sx-lower, .sx-insp-scroll) { position: relative; }
 .sx .sx-explorer { flex: 1 1 auto; overflow: auto; min-height: 120px; padding: 4px 8px; }
 .sx #sx-selection { flex: 0 0 auto; max-height: 34%; overflow: auto; padding: 4px 12px 10px; }
-.sx #sx-selection h4 { margin: 4px 0; font-size: 13px; overflow-wrap: anywhere; }
+.sx #sx-selection h4 { display: flex; align-items: center; gap: 6px; margin: 4px 0; font-size: 13.5px; overflow-wrap: anywhere; }
+.sx .sx-ico { flex: none; width: 17px; height: 17px; color: #46606f; }
+.sx #sx-selection .sx-sel-type { margin: 0 0 4px; color: #4a5d6b; }
+.sx .sx-here li { display: flex; align-items: center; gap: 6px; }
+.sx .sx-here button { text-align: left; }
+.sx .sx-now { margin-left: auto; padding: 1px 6px; border-radius: 4px; background: #e6eef5; color: #213f57; font-size: 11.5px; font-weight: 600; white-space: nowrap; }
+.sx .sx-issues li > small.sub { display: block; }
+.sx #sx-left .top h3 { white-space: nowrap; }
+.sx .sx-issues li.sx-minor { color: #4a5d6b; }
 .sx .sx-goto { display: flex; flex-wrap: wrap; gap: 4px 10px; margin-top: 6px; }
 .sx #sx-selection p { font-size: 12.5px; }
 .sx .canvas-bar { flex-wrap: wrap; row-gap: 4px; }
@@ -239,6 +248,11 @@ body.sx { --sx-l: 252px; --sx-r: 404px; }
 .sx .sx-limittable :is(th, td) { padding: 3px 6px 3px 0; border-bottom: 1px dashed #edf1f4; text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .sx .sx-limittable th { font-weight: 400; color: var(--muted); }
 .sx .sx-limittable tr > :first-child { text-align: left; }
+.sx .sx-limittable td { vertical-align: top; }
+.sx .sx-limittable td > small { display: block; color: var(--muted); font-size: 11px; }
+.sx .sx-plain li > .sx-issue { display: block; }
+.sx .sx-raw > summary { font-size: 12px; }
+.sx .sx-raw > small { overflow-wrap: anywhere; }
 .sx .sx-limitform { display: grid; gap: 8px; margin-top: 8px; }
 .sx .sx-limitform label { display: grid; gap: 2px; font-size: 12.5px; }
 .sx .sx-limitform input { width: 100%; box-sizing: border-box; }
@@ -261,3 +275,4 @@ body.sx { --sx-l: 252px; --sx-r: 404px; }
 .sx .sx-progress { width: 100%; }
 .sx .sx-times { max-height: 220px; overflow: auto; }
 .sx .sx-residual svg { max-width: 100%; height: auto; }
+.sx .canvas-bar:has(.sx-view-label [data-testid="sx-view-mesh"].wide) .sx-view-label { flex: 1 1 100%; }

@@ -6,12 +6,18 @@
  * panel (wb_props.js) understands. Importing this module touches no DOM.
  */
 
+import { GROUPS, STATES, icon, typeInfo } from "./wb_symbols.js";
+
 export const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 export const tid = (s) => String(s).replace(/[^A-Za-z0-9_.:-]+/g, "-");
 
-const ICONS = { geometry: "box", selections: "target", parts: "layers", materials: "therm", loads: "heat", contacts: "ins", flow: "down", streams: "down", nodes: "target", branches: "right", mesh: "mesh", meshrules: "mesh", analysis: "evaluate", solution: "hist", results: "hist" };
-const STATES = { ok: ["", ""], warning: ["⚠", "Warning"], error: ["✖", "Error"], unresolved: ["?", "Incomplete"], suppressed: ["⏸", "Suppressed"] };
 const ADDABLE = { geometry: "geometry feature", selections: "selection", parts: "part", materials: "material", loads: "load", contacts: "contact", streams: "stream", nodes: "node", branches: "branch", meshrules: "mesh rule" };
+
+/** The checker's text with the program's own words for selections put plainly. */
+export const plainIssue = (text) => String(text ?? "")
+  .replace(/^selection:([^:]+): /, "")
+  .replace(/selection recipe '([^']*)' resolved to no entities/, "The selection “$1” matches nothing in the current geometry")
+  .replace(/selection recipe '([^']*)'/, "The rule of the selection “$1”");
 
 export function issueList(model) {
   const i = model?.issues;
@@ -72,9 +78,17 @@ export function actionOp(address, action, { name, state } = {}) {
 
 /** The menu entries of a node (edit is selecting it). */
 export function menuActions(node) {
+  const selection = String(node.address || "").startsWith("selection:");
   return (node.actions || []).filter((a) => a.action !== "edit" && a.action !== "add").map((a) => ({
-    ...a, label: a.action === "suppress" ? (node.state === "suppressed" ? "Activate" : "Suppress") : a.action[0].toUpperCase() + a.action.slice(1),
+    ...a, label: selection && a.action === "remove" ? "Delete selection" : a.action === "suppress" ? (node.state === "suppressed" ? "Activate" : "Suppress") : a.action[0].toUpperCase() + a.action.slice(1),
   }));
+}
+
+/** What a row shows of an object: a readable name and one value; the rest is its tooltip. */
+export function rowText(node) {
+  const name = node.alias || node.label, value = node.value ?? node.summary ?? "";
+  const more = [node.alias ? node.label : "", node.type ? typeInfo(node.type).word : "", node.summary, node.target && node.target.label !== node.label ? `on ${node.target.label}` : "", node.target?.ok === false ? node.target.why : ""];
+  return { name, value, title: [name, ...more].filter(Boolean).join(" · ") };
 }
 
 export function treeHtml(model, { expanded = new Map(), selected = null, focused = null, menu = null, rename = null, readOnly = null, steps = null, related = null, summaries = true } = {}) {
@@ -84,24 +98,25 @@ export function treeHtml(model, { expanded = new Map(), selected = null, focused
   const tabId = rows.some((r) => r.id === focused) ? focused : rows.some((r) => r.id === selected) ? selected : rows[0]?.id;
   const item = (node, level) => {
     const id = idOf(node), kids = node.children || [], open = kids.length ? isOpen(node, level, expanded) : null;
-    const [glyph, word] = STATES[node.state] || [node.state, node.state];
-    const badge = total(node);
-    const icon = !node.address ? ICONS[node.key] : null;
+    const [glyph, word] = STATES[node.state] || [null, ""];
+    const badge = total(node), text = rowText(node);
+    const symbol = node.address ? typeInfo(node.type).icon : GROUPS[node.key];
+    const status = glyph ? `<span class="wbp-state wbp-state-${esc(node.state)}" title="${esc(word)}">${icon(glyph, "wbp-mark")}<span class="wbp-sr">${esc(word)}</span></span>` : "";
     const actions = node.address ? menuActions(node) : [];
     const add = !node.address && ADDABLE[node.key] && (node.actions || []).find((a) => a.action === "add");
     const label = rename?.address && rename.address === node.address
       ? `<input class="wbp-rename" data-testid="wbp-rename-input" aria-label="New name of ${esc(node.label)}" value="${esc(rename.text ?? node.label)}">`
-      : `<span class="wbp-tlabel">${icon ? `<svg class="wbp-ico" viewBox="0 0 24 24" aria-hidden="true"><use href="#tfea-${icon}"/></svg>` : ""}<span class="wbp-name" title="${esc(node.label)}">${esc(node.label)}</span></span>`;
+      : `<span class="wbp-tlabel">${symbol ? icon(symbol) : ""}<span class="wbp-name" title="${esc(text.title)}">${esc(text.name)}</span></span>`;
     const why = add && (readOnly || (add.enabled ? "" : add.reason));
     const step = !node.address ? steps?.[node.key] : null;
     let html = `<li role="treeitem" class="wbp-ti${id === selected ? " wbp-sel" : ""}${node.address && related?.has(node.address) ? " wbp-related" : ""}" data-id="${esc(id)}" data-testid="wbp-node-${esc(tid(node.address || node.key))}" aria-level="${level}" aria-selected="${id === selected}"${open === null ? "" : ` aria-expanded="${open}"`} tabindex="${id === tabId ? 0 : -1}">
-<div class="wbp-row" data-id="${esc(id)}">${kids.length ? `<button type="button" class="wbp-twist" tabindex="-1" data-twist="${esc(node.key)}" data-testid="wbp-twist-${esc(tid(node.key))}" aria-label="${open ? "Collapse" : "Expand"} ${esc(node.label)}">${open ? "▾" : "▸"}</button>` : '<span class="wbp-twist"></span>'}
+<div class="wbp-row" data-id="${esc(id)}">${kids.length ? `<button type="button" class="wbp-twist" tabindex="-1" data-twist="${esc(node.key)}" data-testid="wbp-twist-${esc(tid(node.key))}" aria-label="${open ? "Collapse" : "Expand"} ${esc(node.label)}">${open ? "▾" : "▸"}</button>` : `<span class="wbp-twist">${status}</span>`}
 ${step ? `<span class="wbp-dot wbp-dot-${step.state}" data-testid="wbp-dot-${esc(tid(node.key))}" data-state="${step.state}" title="${esc(step.text)}"><span class="wbp-sr">${esc(step.text)}</span></span>` : ""}
-<span class="wbp-tbody${node.address ? "" : " wbp-group"}">${label}<small class="wbp-summary" title="${esc(node.summary)}">${esc(node.summary)}</small></span>
-${word ? `<span class="wbp-state wbp-state-${esc(node.state)}" title="${esc(word)}"><span aria-hidden="true">${glyph}</span><span class="wbp-sr">${esc(word)}</span></span>` : ""}
-${badge ? `<span class="wbp-badge" aria-label="${badge} issue${badge === 1 ? "" : "s"}">${badge}</span>` : ""}
+<span class="wbp-tbody${node.address ? "" : " wbp-group"}">${label}<small class="wbp-summary${node.target?.ok === false || node.state === "unresolved" ? " wbp-missing" : ""}" title="${esc(text.title)}">${esc(text.value)}</small></span>
+${kids.length ? status : ""}
+${badge > (node.address ? 1 : 0) ? `<span class="wbp-badge" aria-label="${badge} issue${badge === 1 ? "" : "s"}">${badge}</span>` : ""}
 ${add ? `<button type="button" class="wbp-mini" data-add="${esc(node.key)}" data-testid="wbp-tree-add-${esc(node.key)}" aria-label="Add ${esc(ADDABLE[node.key])}" title="${esc(why || `Add ${ADDABLE[node.key]}`)}"${why ? " disabled" : ""}>+</button>` : ""}
-${actions.length ? `<button type="button" class="wbp-mini" data-menu="${esc(id)}" data-testid="wbp-menu-${esc(tid(id))}" aria-haspopup="true" aria-expanded="${menu === id}" aria-label="Actions for ${esc(node.label)}">⋯</button>` : ""}
+${actions.length ? `<button type="button" class="wbp-mini" data-menu="${esc(id)}" data-testid="wbp-menu-${esc(tid(id))}" aria-haspopup="true" aria-expanded="${menu === id}" aria-label="Actions for ${esc(node.label)}" title="Actions">⋯</button>` : ""}
 </div>`;
     if (menu === id) {
       html += `<div class="wbp-menu" role="group" aria-label="Actions for ${esc(node.label)}">${actions.map((a) => {
@@ -119,9 +134,24 @@ ${actions.length ? `<button type="button" class="wbp-mini" data-menu="${esc(id)}
 export function withResults(model, plots) {
   if (!plots?.length || !model?.tree) return model;
   const actions = ["show", "rename", "duplicate", "delete"].map((action) => ({ action, enabled: true }));
-  const children = plots.map((p) => ({ key: `plot:${p.name}`, address: `plot:${p.name}`, label: p.name, summary: p.kind, actions, children: [] }));
+  const children = plots.map((p) => ({ key: `plot:${p.name}`, address: `plot:${p.name}`, type: "plot", label: p.name, summary: p.kind, value: p.kind, actions, children: [] }));
   const group = { key: "results", label: "Results", summary: `${plots.length} named plot${plots.length === 1 ? "" : "s"}`, actions: [], children };
   return { ...model, tree: { ...model.tree, groups: [...model.tree.groups, group] } };
+}
+
+/** One short state of a load group: "2 active", "1 of 2 active", "All suppressed", "No loads". */
+export function groupState(group) {
+  const n = group.loads.length, on = group.loads.filter((x) => x.active).length;
+  return !n ? "No loads" : on === n ? `${n} active` : on ? `${on} of ${n} active` : "All suppressed";
+}
+
+/** The named load groups as rows of the Loads section, before the loads they name. */
+export function withLoadGroups(model) {
+  const named = model?.load_groups || [];
+  if (!named.length || !model?.tree) return model;
+  const rows = named.map((g) => ({ key: `loadgroup:${g.name}`, address: `loadgroup:${g.name}`, type: "loadgroup", label: g.name, state: g.loads.length && !g.loads.some((x) => x.active) ? "suppressed" : "ok",
+    summary: g.loads.map((x) => x.label).join(", ") || "no load of this model", value: groupState(g), actions: [], children: [] }));
+  return { ...model, tree: { ...model.tree, groups: model.tree.groups.map((g) => (g.key === "loads" ? { ...g, children: [...rows, ...g.children] } : g)) } };
 }
 
 export function createTree(host, ctx) {
@@ -240,7 +270,7 @@ export function createTree(host, ctx) {
       const state = () => JSON.stringify([view.steps, [...view.related], view.summaries, view.results]);
       const before = state();
       Object.assign(view, next);
-      model = withResults(base, view.results);
+      model = withResults(withLoadGroups(base), view.results);
       if (before !== state() && !rename) draw();
     },
     /** Bold rows without redrawing (used while the pointer moves over the drawing). */
@@ -251,7 +281,7 @@ export function createTree(host, ctx) {
     render(next, selectedAddress = selected) {
       const changed = selectedAddress !== selected;
       base = next;
-      model = withResults(base, view.results);
+      model = withResults(withLoadGroups(base), view.results);
       selected = selectedAddress;
       if (changed && selected) { reveal(selected); focused = selected; }
       draw();

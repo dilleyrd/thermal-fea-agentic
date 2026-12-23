@@ -7,6 +7,8 @@
  * inside each drawn triangle. Importing this module touches no DOM; the exported helpers are pure.
  */
 
+import { LANE, areaMarks, edgeMarks, levelTones, stations, typeInfo } from "./wb_symbols.js";
+
 /* ------------------------------------------------------------------ transform */
 
 /** View transform: ``scale`` px per metre about world center (cx, cy), display stretch sx, sy. */
@@ -25,11 +27,25 @@ export function screenToWorld(T, X, Y) {
   return [T.cx + (X - T.width / 2) / (T.scale * T.sx), T.cy - (Y - T.height / 2) / (T.scale * T.sy)];
 }
 
-/** Transform that shows the whole box with a pixel margin. */
+/** Transform that shows the whole box with a pixel margin: one number, or {l, r, t, b}. */
 export function fitTransform([x0, y0, x1, y1], width, height, sx = 1, sy = 1, pad = 40) {
+  const { l, r, t, b } = typeof pad === "number" ? { l: pad, r: pad, t: pad, b: pad } : pad;
   const w = (x1 - x0) * sx, h = (y1 - y0) * sy, span = Math.max(w, h) || 1;
-  const scale = Math.min(Math.max(1, width - 2 * pad) / (w || span), Math.max(1, height - 2 * pad) / (h || span));
-  return makeTransform({ scale, cx: (x0 + x1) / 2, cy: (y0 + y1) / 2, width, height, sx, sy });
+  const scale = Math.min(Math.max(1, width - l - r) / (w || span), Math.max(1, height - t - b) / (h || span));
+  return makeTransform({ scale, cx: (x0 + x1) / 2 + (r - l) / (2 * scale * sx), cy: (y0 + y1) / 2 + (t - b) / (2 * scale * sy), width, height, sx, sy });
+}
+
+/**
+ * The side of a boundary that faces away from its part: 1 for the left of its direction, −1 for
+ * the right. A boundary between two surfaces has no outside; it answers 1.
+ */
+export function outwardSide(drawing, curve) {
+  const loops = (drawing?.surfaces || []).filter((s) => curve.surfaces?.includes(s.tag)).map((s) => s.loops);
+  if (loops.length !== 1) return 1;
+  const [x0, y0, x1, y1] = drawing.bbox_m || [0, 0, 1, 1], i = (curve.points.length - 1) >> 1;
+  const [ax, ay] = curve.points[i], [bx, by] = curve.points[i + 1], d = Math.hypot(bx - ax, by - ay) || 1;
+  const step = Math.min(1e-3 * Math.hypot(x1 - x0, y1 - y0), 0.2 * d);
+  return insideLoops(loops[0], (ax + bx) / 2 - (step * (by - ay)) / d, (ay + by) / 2 + (step * (bx - ax)) / d) ? -1 : 1;
 }
 
 /** Zoom by ``factor`` keeping the world point under screen point (X, Y) in place. */
@@ -276,6 +292,9 @@ export function contourBands(min, max, levels = 10) {
   };
 }
 
+/** A unit as an engineer writes it: W/m^2 becomes W/m². For display only, never for a request. */
+export const raised = (text) => String(text ?? "").replace(/\^2/g, "²").replace(/\^3/g, "³");
+
 export function formatValue(v, span = 0) {
   if (!Number.isFinite(v)) return "—";
   const a = Math.abs(v);
@@ -291,6 +310,7 @@ export function formatValue(v, span = 0) {
  * Greedy non-overlapping placement. Items are {x, y, w, h, priority?} anchored at (x, y) [px];
  * returns, in input order, {left, top, w, h, visible, leader}. ``blocked`` rectangles
  * ({left, top, w, h}) are kept clear. A label with no free place is hidden rather than overlapped.
+ * ``prefer`` [nx, ny] tries the places on that side of the anchor first.
  */
 export function labelLayout(items, { width, height, blocked = [] }) {
   const out = items.map((it) => ({ ...it, left: 0, top: 0, visible: false, leader: false }));
@@ -300,9 +320,16 @@ export function labelLayout(items, { width, height, blocked = [] }) {
   const order = out.map((_, i) => i).sort((a, b) => (out[b].priority || 0) - (out[a].priority || 0) || a - b);
   for (const i of order) {
     const it = out[i], { x, y, w, h } = it;
-    for (const d of [0, 1, 2, 3]) {
+    // a text that belongs inside its part has its own places, or is left out
+    for (const d of it.spots ? [0] : it.prefer ? [0, 1, 2, 3, 4, 5] : [0, 1, 2, 3]) {
       const g = 6 + d * (h + 2);
-      const spots = [[x - w / 2, y - h - g], [x - w / 2, y + g], [x + g, y - h / 2], [x - w - g, y - h / 2], [x + g, y - h - g], [x - w - g, y + g]];
+      let spots = it.spots || [[x - w / 2, y - h - g], [x - w / 2, y + g], [x + g, y - h / 2], [x - w - g, y - h / 2], [x + g, y - h - g], [x - w - g, y + g]];
+      if (it.prefer) {
+        const [nx, ny] = it.prefer, side = ([l, t]) => ((l + w / 2 - x) * nx) / (w / 2 + g) + ((t + h / 2 - y) * ny) / (h / 2 + g);
+        // along the boundary as well, so that neighbours on one edge do not push each other away
+        spots.push([x - w / 2 - 0.6 * w, y - h - g], [x - w / 2 + 0.6 * w, y - h - g], [x - w / 2 - 0.6 * w, y + g], [x - w / 2 + 0.6 * w, y + g], [x - w - g, y - h - g], [x + g, y + g]);
+        spots = spots.map((s) => [s, side(s)]).sort((a, b) => b[1] - a[1]).filter(([, k]) => d > 1 || k > 0).map(([s]) => s);
+      }
       const spot = spots.find(([l, t]) => free(l, t, w, h));
       if (spot) {
         Object.assign(it, { left: spot[0], top: spot[1], visible: true, leader: d > 0 });
@@ -319,12 +346,9 @@ export function labelLayout(items, { width, height, blocked = [] }) {
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 const n1 = (v) => (Math.round(v * 10) / 10).toString();
 
-const KINDS = [
-  [/temp/i, "T", "#bc4228"], [/flux|power|heat_?rate|watt/i, "q", "#a35a00"], [/conv|htc|film|stream/i, "h", "#1762a0"],
-  [/radiat/i, "ε", "#8b5ca8"], [/source|gener/i, "Q", "#8a2414"], [/contact/i, "c", "#006f70"],
-  [/insul|adiab|symm/i, "0", "#526a7d"],
-];
-const symbolStyle = (kind) => KINDS.find(([re]) => re.test(kind || "")) || [null, "•", "#193044"];
+const elide = (text, most) => (String(text).length > most ? `${String(text).slice(0, most - 1).trimEnd()}…` : String(text));
+/** The text of a condition in the drawing: its name and its value. */
+export const symbolText = (s, most = 26) => [elide(s.name || s.label || "", most), s.value].filter(Boolean).join(" · ");
 
 let instance = 0;
 
@@ -351,21 +375,33 @@ export function createCanvas(host, callbacks = {}) {
 <span class="wb-pick-name" hidden><input type="text" data-testid="wb-set-name" aria-label="Name of the new set" placeholder="set name" size="10"><button type="button" data-testid="wb-set-create">Create set</button></span>
 <button type="button" data-testid="wb-pick-finish">Finish (Enter)</button><button type="button" data-testid="wb-pick-cancel">Cancel (Esc)</button></div>
 <div class="wb-readout" data-testid="wb-readout" hidden></div>
+<div class="wb-candidates" data-testid="wb-candidates" role="group" aria-label="Conditions at this place" hidden></div>
 <div class="wb-sr" aria-live="polite" data-testid="wb-live"></div>
 </div><div class="wb-legend" data-testid="wb-legend" hidden></div>`;
   host.appendChild(root);
   const q = (s) => root.querySelector(s);
   const stage = q(".wb-stage"), canvas = q(".wb-raster"), svg = q(".wb-svg"), legend = q(".wb-legend"),
-    badge = q(".wb-badge"), pickbar = q(".wb-pickbar"), readout = q(".wb-readout"), live = q(".wb-sr");
+    badge = q(".wb-badge"), chooser = q(".wb-candidates"), pickbar = q(".wb-pickbar"), readout = q(".wb-readout"), live = q(".wb-sr");
 
   let drawing = null, field = null, fieldOpts = {}, mesh = null, vectors = null, vectorScale = 1,
     overlays = {}, autoFit = true, selected = null, selectedSet = new Set(), pick = null, focus = -1, fitted = false,
     T = makeTransform(), frame = 0, dirtyRaster = true, box = null, drag = null, hover = null,
     spaceHeld = false, spaceUsed = false, pointerOver = false, leaving = false, vectorNote = "",
     unit = null, coloring = null, pictureRatio = 0;
-  let visibility = { labels: true, symbols: true, colors: true, points: true, hiddenParts: [] };
+  let visibility = { labels: true, symbols: true, colors: true, points: true, hiddenParts: [], dimensions: false, materials: false, quiet: false, suppressed: false, changed: [], before: null, notes: [] };
+  let codes = false, omitted = 0, sides = new WeakMap();
+  /** Path of a sprite icon: the drawing uses the same line icons as the Explorer, and pictures need the path itself. */
+  const iconPath = (name) => doc.getElementById(`tfea-${name}`)?.querySelector("path")?.getAttribute("d") || "";
+  const outward = (curve) => {
+    if (!sides.has(curve)) sides.set(curve, outwardSide(drawing, curve));
+    return sides.get(curve);
+  };
+  const isQuiet = (s) => visibility.quiet && s.kind !== "contact" && selected !== s.object && !visibility.changed.includes(s.object);
+  const shownSymbols = () => (visibility.symbols ? (drawing?.symbols || []).filter((s) => s.active !== false || visibility.suppressed || selected === s.object || visibility.changed.includes(s.object)) : []);
 
   const hidden = () => new Set(visibility.hiddenParts);
+  /** Which condition acts where: an open list of conditions stays while this stays the same. */
+  const targetsOf = (d) => JSON.stringify((d?.symbols || []).map((s) => [s.object, s.tags]));
   const request = (raster = true) => {
     dirtyRaster = dirtyRaster || raster;
     if (!frame) frame = win.requestAnimationFrame(render);
@@ -388,13 +424,49 @@ export function createCanvas(host, callbacks = {}) {
   function bounds() {
     // an empty model opens on a 100 mm sheet, so that clicked coordinates are sensible
     if (drawing && !drawing.points?.length && !drawing.curves?.length && !drawing.surfaces?.length && !drawing.construction?.length) return [0, 0, 0.1, 0.07];
-    if (drawing?.bbox_m) return drawing.bbox_m;
+    const was = !field && visibility.before?.bbox_m, now = drawing?.bbox_m;
+    if (now && was) return [Math.min(now[0], was[0]), Math.min(now[1], was[1]), Math.max(now[2], was[2]), Math.max(now[3], was[3])];
+    if (now) return now;
     const nodes = field?.nodes || mesh?.nodes || mesh?.nodes_m;
     if (!nodes?.length) return null;
     let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
     for (const [x, y] of nodes) { x0 = Math.min(x0, x); y0 = Math.min(y0, y); x1 = Math.max(x1, x); y1 = Math.max(y1, y); }
     return [x0, y0, x1, y1];
   }
+
+  /** Pixels to keep free around the model for the condition labels and the dimensions. */
+  function margins() {
+    if (field || !drawing?.curves) return 40;
+    const need = { l: 40, r: 40, t: 40, b: 40 };
+    if (visibility.symbols && visibility.labels) {
+      for (const s of shownSymbols()) {
+        if (s.dim !== 1 || isQuiet(s)) continue;
+        for (const tag of s.tags || []) {
+          const c = drawing.curves.find((v) => v.tag === tag);
+          if (!c?.exterior || c.points.length < 2) continue;
+          const a = c.points[0], e = c.points[c.points.length - 1], d = Math.hypot(e[0] - a[0], e[1] - a[1]);
+          if (!d) continue;
+          const nx = (-(e[1] - a[1]) / d) * outward(c), ny = ((e[0] - a[0]) / d) * outward(c), lane = LANE[typeInfo(s.kind).mark] || 5;
+          if (Math.abs(nx) > 0.7) { const k = nx > 0 ? "r" : "l"; need[k] = Math.max(need[k], labelWidth(sideLines(s, 26, nx)) + lane + 16); }
+          else if (Math.abs(ny) > 0.7) { const k = ny > 0 ? "t" : "b"; need[k] = Math.max(need[k], lane + 48); }
+        }
+      }
+    }
+    if (visibility.dimensions) { need.l += 30; need.t += 26; }
+    const kx = Math.min(1, (0.6 * T.width) / (need.l + need.r)), ky = Math.min(1, (0.5 * T.height) / (need.t + need.b));
+    return { l: need.l * kx, r: need.r * kx, t: need.t * ky, b: need.b * ky };
+  }
+  const labelWidth = (lines) => Math.max(...[lines].flat().map((t) => t.length)) * 6.7 + 28;
+  /** A label beside a vertical boundary is stacked when one line would take the plate's room. */
+  const sideLines = (s, most, nx) => {
+    const one = symbolText(s, most) + tailOf(s);
+    return Math.abs(nx) > 0.7 && labelWidth(one) > 112 && s.value ? [elide(s.name || s.label || "", most), s.value + tailOf(s)] : [one];
+  };
+  const tailOf = (s) => {
+    const was = visibility.changed.includes(s.object) ? visibility.before?.values?.[s.object] : null;
+    return `${was !== null && was !== undefined && was !== s.value ? ` (was ${was})` : ""}${s.active === false ? " (off)" : ""}`;
+  };
+  const fitted_ = (b) => fitTransform(b, T.width, T.height, T.sx, T.sy, margins());
 
   function setView(next) {
     T = next;
@@ -406,12 +478,12 @@ export function createCanvas(host, callbacks = {}) {
     if (!b || T.width < 2 || T.height < 2) { fitted = false; return; }
     fitted = true;
     autoFit = true;
-    setView(fitTransform(b, T.width, T.height, T.sx, T.sy));
+    setView(fitted_(b));
   }
   const ensureFit = () => { if (!fitted) fit(); };
   function zoom(f, X = T.width / 2, Y = T.height / 2) {
     const b = bounds();
-    const base = b ? fitTransform(b, T.width, T.height, T.sx, T.sy).scale : T.scale;
+    const base = b ? fitted_(b).scale : T.scale;
     autoFit = false;
     setView(zoomAbout(T, f, X, Y, base / 20, base * 2000));
   }
@@ -582,14 +654,15 @@ export function createCanvas(host, callbacks = {}) {
     if (mesh) {
       const nodes = mesh.nodes || mesh.nodes_m, outlines = mesh.outlines || mesh.edges || mesh.triangles || [];
       const xy = screenNodes(nodes, dpr);
-      paintOutlines(ctx, xy, outlines, field ? "rgba(20,34,46,.45)" : "#3d6376", (field ? 0.6 : 0.9) * dpr);
+      paintOutlines(ctx, xy, outlines, field ? "rgba(20,34,46,.45)" : visibility.quiet ? "#3d6376" : "#b4c4ce", (field ? 0.6 : 0.9) * dpr);
       for (const w of worstOf(mesh)) {
         if (!outlines[w]) continue;
         ctx.beginPath();
         outlines[w].forEach((n, k) => (k ? ctx.lineTo(xy[2 * n], xy[2 * n + 1]) : ctx.moveTo(xy[2 * n], xy[2 * n + 1])));
         ctx.closePath();
-        ctx.fillStyle = "rgba(242,177,59,.6)"; ctx.fill();
-        ctx.lineWidth = 2.5 * dpr; ctx.strokeStyle = "#0b263c"; ctx.stroke();
+        // magenta belongs to the worst element alone: amber is a selection or a warning
+        ctx.fillStyle = "rgba(196,0,122,.38)"; ctx.fill();
+        ctx.lineWidth = 3 * dpr; ctx.strokeStyle = "#a10064"; ctx.stroke();
       }
     }
     if (pick?.mesh) {
@@ -641,9 +714,15 @@ export function createCanvas(host, callbacks = {}) {
     const cls = (dim, tag, base) => `${base}${chosen(dim, tag) ? " sel" : ""}${current?.dim === dim && current.tag === tag ? " focus" : ""}${hover?.dim === dim && hover.tag === tag ? " hover" : ""}`;
     const blocked = []; // glyphs and marks that no label may cover
     const block = (x, y) => blocked.push({ left: x - 9, top: y - 9, w: 18, h: 18 });
-    const label = (x, y, text, className, priority) => {
-      if (x >= 0 && y >= 0 && x <= T.width && y <= T.height) labels.push({ x, y, w: text.length * 6.9 + 8, h: 17, text, className, priority });
+    const label = (x, y, text, className, priority, more = {}) => {
+      if (x >= 0 && y >= 0 && x <= T.width && y <= T.height) labels.push({ x, y, w: text.length * 6.6 + 8, h: 17, text, className, priority, ...more });
     };
+    /** One or several lines of text about the middle of a placed label. */
+    const words = (l, x) => {
+      const lines = l.lines || [l.text], y = l.top + l.h / 2 + 4.5 - 8 * (lines.length - 1);
+      return `<text class="${l.className}" x="${n1(x)}" y="${n1(y)}">${lines.length === 1 ? esc(lines[0]) : lines.map((t, i) => `<tspan x="${n1(x)}" y="${n1(y + 16 * i)}">${esc(t)}</tspan>`).join("")}</text>`;
+    };
+    const inView = (s) => s.x >= 4 && s.y >= 4 && s.x <= T.width - 4 && s.y <= T.height - 4;
 
     if (d) {
       if (d.axisymmetric) {
@@ -651,6 +730,7 @@ export function createCanvas(host, callbacks = {}) {
         out.push(`<line class="wb-axis" x1="${n1(x)}" y1="0" x2="${n1(x)}" y2="${n1(T.height)}"/><text class="wb-axis-text" x="${n1(x + 4)}" y="${n1(T.height - 6)}">axis r = 0</text>`);
       }
       const partNames = [...new Set((drawing.surfaces || []).map((s) => s.part).filter(Boolean))];
+      if (!field && visibility.before?.curves?.length) out.push(`<path class="wb-before" data-testid="wb-before" d="${visibility.before.curves.map((c) => path(c)).join("")}"><title>Saved revision, before this change</title></path>`);
       for (const s of d.surfaces) {
         const group = coloring ? coloring.groups.findIndex((g) => g.tags.includes(s.tag)) : partNames.indexOf(s.part);
         const tone = visibility.colors && group >= 0 ? ` wb-part-${group % 6}` : "";
@@ -673,25 +753,11 @@ export function createCanvas(host, callbacks = {}) {
           if (name && s.center_m) label(...worldToScreen(T, ...s.center_m), name, "wb-label wb-part-name", 0);
         }
       }
-      if (visibility.symbols) {
-        for (const s of drawing.symbols || []) {
-          const [, glyph, color] = symbolStyle(s.kind);
-          const state = s.active === false ? " inactive" : "";
-          let first = null;
-          for (const tag of s.tags || []) {
-            const at = anchorOf(d, s.dim, tag);
-            if (!at) continue;
-            first = first || at;
-            block(...at);
-            if (s.dim === 1) out.push(`<path class="wb-load-line${state}" stroke="${color}" d="${path(d.curves.find((c) => c.tag === tag).points)}"/>`);
-            const offset = selected === s.object ? " sel" : "";
-            out.push(`<g class="wb-symbol${state}${offset}" data-object="${esc(s.object)}" data-testid="wb-symbol-${esc(s.object)}" transform="translate(${n1(at[0])} ${n1(at[1])})"><title>${esc(s.label || s.kind)}${s.active === false ? " (inactive)" : ""}</title><circle r="8" stroke="${color}"/><text fill="${color}" y="4">${glyph}</text></g>`);
-          }
-          if (first && s.label && visibility.labels) label(first[0], first[1], `${s.label}${s.active === false ? " (off)" : ""}`, "wb-label", selected === s.object ? 3 : 1);
-        }
-      }
+      paintSymbols(d, out, label, blocked, inView);
+      if (visibility.materials && !field) paintMaterials(d, label);
       if (visibility.labels) {
-        const marked = list.filter((e, i) => i === focus || chosen(e.dim, e.tag)).slice(0, 60);
+        // entity codes are for walking and picking; an object selected by name needs none
+        const marked = list.filter((e, i) => i === focus || (codes && chosen(e.dim, e.tag))).slice(0, 60);
         for (const e of marked) {
           const at = anchorOf(d, e.dim, e.tag);
           if (at) label(at[0], at[1], `${NOUN[e.dim][0]}${e.tag}`, "wb-label", 2);
@@ -730,27 +796,29 @@ export function createCanvas(host, callbacks = {}) {
       out.push(`<circle class="wb-path-start" cx="${n1(x)}" cy="${n1(y)}" r="3.5"/>`);
       if (p.label) label(x, y, p.label, "wb-label", 2);
     }
-    const mark = (m, shape, text) => {
+    const mark = (m, shape, text, className = "wb-label") => {
       const [wx, wy] = m.at || [m.x ?? m.x_m, m.y ?? m.y_m];
       if (!Number.isFinite(wx) || !Number.isFinite(wy)) return;
       const [x, y] = worldToScreen(T, wx, wy);
       out.push(`<path class="wb-mark" transform="translate(${n1(x)} ${n1(y)})" d="${shape}"><title>${esc(text)}</title></path>`);
       block(x, y);
-      if (text) label(x, y, text, "wb-label", 4);
+      // the text of a mark stays outside a stored field where it can
+      const dx = x - T.width / 2, dy = y - T.height / 2, d_ = Math.hypot(dx, dy * 1.6) || 1;
+      if (text) label(x, y, text, className, 4, m.outside ? { prefer: [dx / d_, (dy * 1.6) / d_] } : {});
     };
     const cross = "M-8 0H8M0-8V8M-4 0A4 4 0 1 0 4 0A4 4 0 1 0-4 0";
     for (const m of overlays.probes || []) mark(m, cross, [m.label, Number.isFinite(m.value) ? `${formatValue(m.value)} ${m.unit || field?.unit || ""}` : null].filter(Boolean).join(": "));
     for (const m of overlays.markers || []) mark(m, "M0-7L7 0L0 7L-7 0Z", m.label || "");
     if (field && fieldOpts.extrema) {
       for (const [at, name, v, shape] of [[field.max_at, "Max", field.max, "M0-7L6 5H-6Z"], [field.min_at, "Min", field.min, "M0 7L6-5H-6Z"]]) {
-        if (at) mark({ at }, shape, `${name} ${formatValue(v, field.max - field.min)} ${field.unit || ""}`);
+        if (at) mark({ at, outside: true }, shape, `${name} ${formatValue(v, field.max - field.min)} ${raised(field.unit)}`);
       }
     }
     if (mesh) {
       const nodes = mesh.nodes || mesh.nodes_m, outlines = mesh.outlines || mesh.edges || mesh.triangles || [];
       for (const w of worstOf(mesh)) {
         const e = outlines[w];
-        if (e) mark({ at: [0, 1].map((k) => e.reduce((s, n) => s + nodes[n][k], 0) / e.length) }, "M0 0", "Worst element");
+        if (e) mark({ at: [0, 1].map((k) => e.reduce((s, n) => s + nodes[n][k], 0) / e.length) }, "M0 0", "Worst element", "wb-label wb-worst");
       }
     }
     if (pick?.mode === "coordinate") {
@@ -758,9 +826,23 @@ export function createCanvas(host, callbacks = {}) {
       for (const p of pick.points) mark({ at: [p.x_m, p.y_m] }, cross, `${formatLength(p.x_m, unit)}, ${formatLength(p.y_m, unit)}`);
       if (pick.cursor) mark({ at: pick.cursor }, "M-12 0H12M0-12V12", "");
     }
-    const shown = labelLayout(labels, { width: T.width, height: T.height, blocked }).filter((l) => l.visible);
-    for (const l of shown) if (l.leader) out.push(`<line class="wb-leader" x1="${n1(l.x)}" y1="${n1(l.y)}" x2="${n1(l.left + l.w / 2)}" y2="${n1(l.top + l.h / 2)}"/>`);
-    for (const l of shown) out.push(`<text class="${l.className}" x="${n1(l.left + l.w / 2)}" y="${n1(l.top + l.h / 2 + 4.5)}">${esc(l.text)}</text>`);
+    const placed = labelLayout(labels, { width: T.width, height: T.height, blocked }), shown = placed.filter((l) => l.visible);
+    omitted = placed.filter((l) => l.object && !l.visible).length;
+    for (const l of shown) {
+      if (!l.leader) continue;
+      // the leader ends at the near side of its label, not under the text
+      const near = ([px, py]) => [Math.min(Math.max(px, l.left), l.left + l.w), Math.min(Math.max(py, l.top), l.top + l.h)];
+      const far = (p) => { const q = near(p); return Math.hypot(p[0] - q[0], p[1] - q[1]); };
+      // it starts at the nearest place of its boundary, so that it crosses as little as possible
+      const from = (l.ends || []).reduce((a, b) => (far(b) < far(a) - 1 ? b : a), [l.x, l.y]), [x, y] = near(from);
+      out.push(`<line class="wb-leader" x1="${n1(from[0])}" y1="${n1(from[1])}" x2="${n1(x)}" y2="${n1(y)}"/>`);
+    }
+    for (const l of shown) {
+      if (!l.object) { out.push(words(l, l.left + l.w / 2)); continue; }
+      const d_ = iconPath(l.icon);
+      out.push(`<g class="wb-tag${selected === l.object ? " sel" : ""}${l.state}" data-object="${esc(l.object)}" data-testid="wb-label-${esc(l.object)}"><title>${esc(l.title)}</title><rect class="wb-tag-box" x="${n1(l.left)}" y="${n1(l.top)}" width="${n1(l.w)}" height="${n1(l.h)}" rx="4"/>${d_ ? `<g transform="translate(${n1(l.left + 3)} ${n1(l.top + 2)}) scale(0.54)"><path class="wb-mk" d="${d_}" stroke="${l.tone}" style="stroke-width:2.4"/></g>` : ""}${words(l, l.left + (l.w + 14) / 2)}</g>`);
+    }
+    if (d && visibility.dimensions && !field) out.push(paintDimensions(d, shown));
     if (box) out.push(`<rect class="wb-box${box.x1 < box.x0 ? " touching" : ""}" x="${n1(Math.min(box.x0, box.x1))}" y="${n1(Math.min(box.y0, box.y1))}" width="${n1(Math.abs(box.x1 - box.x0))}" height="${n1(Math.abs(box.y1 - box.y0))}"/>`);
     if (!d && !field && !mesh) out.push(`<text class="wb-empty" x="${n1(T.width / 2)}" y="${n1(T.height / 2)}">Nothing to draw yet</text>`);
     svg.setAttribute("viewBox", `0 0 ${T.width} ${T.height}`);
@@ -769,11 +851,113 @@ export function createCanvas(host, callbacks = {}) {
     else svg.removeAttribute("aria-activedescendant");
   }
 
+  /** The conditions on their targets. Coincident ones are stacked outward, each with its own marks. */
+  function paintSymbols(d, out, label, blocked, inView) {
+    const list = shownSymbols(), tones = levelTones(drawing?.symbols), lanes = new Map();
+    for (const c of d.curves) for (const s of stations(c.points.map((p) => worldToScreen(T, ...p)), 14, 60)) if (inView(s)) blocked.push({ left: s.x - 3, top: s.y - 3, w: 6, h: 6 });
+    for (const s of list) {
+      const info = typeInfo(s.kind), tone = s.active === false ? "#7b8b97" : tones[s.object] || info.tone || "#193044";
+      const quiet = isQuiet(s), state = `${s.active === false ? " inactive" : ""}${quiet ? " quiet" : ""}${visibility.changed.includes(s.object) ? " changed" : ""}`;
+      let anchor = null, best = -1;
+      for (const tag of s.tags || []) {
+        const e = d[KEY[s.dim]]?.find((v) => v.tag === tag);
+        if (!e) continue;
+        let marks = "", hit = "";
+        if (s.dim === 1) {
+          const points = e.points.map((p) => worldToScreen(T, ...p)), side = outward(e), base = lanes.get(tag) || 0;
+          lanes.set(tag, base + (LANE[info.mark] || 8) + 3);
+          marks = edgeMarks(info.mark, points, { out: side, sign: s.sign ?? null, base, tone });
+          hit = `<path class="wb-hit" d="${path(e.points)}" style="stroke-width:${2 * (base + 9)}"/>`;
+          const seen = stations(points, 10, 200).filter(inView), top = base + (LANE[info.mark] || 8);
+          for (const p of stations(points, 16, 60)) if (inView(p)) { const h = base + top; blocked.push({ left: p.x + (side * p.ty * h) / 2 - 8, top: p.y - (side * p.tx * h) / 2 - 8, w: 16, h: 16 }); }
+          if (seen.length > best) {
+            best = seen.length;
+            const p = seen[seen.length >> 1] || { x: points[0][0], y: points[0][1], tx: 1, ty: 0 };
+            const off = (q) => [q.x + side * q.ty * top, q.y - side * q.tx * top], [x, y] = off(p);
+            anchor = { x, y, prefer: [side * p.ty, -side * p.tx], ends: seen.map(off) };
+          }
+        } else if (s.dim === 2) {
+          const ring = e.loops.flat().map((p) => worldToScreen(T, ...p)), xs = ring.map((p) => p[0]), ys = ring.map((p) => p[1]);
+          const box_ = [Math.max(0, Math.min(...xs)), Math.max(0, Math.min(...ys)), Math.min(T.width, Math.max(...xs)), Math.min(T.height, Math.max(...ys))];
+          if (box_[2] > box_[0] && box_[3] > box_[1]) marks = areaMarks(box_, (x, y) => insideLoops(e.loops, ...screenToWorld(T, x, y)), tone);
+          const at = worldToScreen(T, ...e.center_m);
+          if (!anchor) anchor = { x: at[0], y: at[1] + Math.min(26, (box_[3] - box_[1]) / 2), prefer: [0, 1] };
+        } else {
+          const [x, y] = worldToScreen(T, e.x, e.y);
+          marks = `<circle class="wb-mk" cx="${n1(x)}" cy="${n1(y)}" r="7" stroke="${tone}" style="stroke-width:3"/>`;
+          if (!anchor) anchor = { x, y: y - 8, prefer: [0, -1] };
+        }
+        out.push(`<g class="wb-symbol${state}${selected === s.object ? " sel" : ""}" data-object="${esc(s.object)}" data-kind="${esc(s.kind)}" data-testid="wb-symbol-${esc(s.object)}"><title>${esc(s.label || s.kind)}${s.active === false ? " (inactive)" : ""}</title>${hit}${marks}</g>`);
+      }
+      if (!anchor || !visibility.labels || quiet) continue;
+      const lines = sideLines(s, selected === s.object ? 48 : 26, anchor.prefer[0]), text = lines.join(" · ");
+      label(anchor.x, anchor.y, text, "wb-label", selected === s.object ? 3.5 : visibility.changed.includes(s.object) ? 3 : s.dim === 2 ? 0.9 : 1,
+        { lines, w: labelWidth(lines), h: 2 + 16 * lines.length, object: s.object, icon: info.icon, tone, prefer: anchor.prefer, ends: anchor.ends, state, title: s.label || s.kind });
+    }
+  }
+
+  /** Material and depth inside each part, only where the text fits in the part itself. */
+  function paintMaterials(d, label) {
+    for (const p of drawing.parts || []) {
+      const tags = drawing.entities?.[p.object]?.tags || [];
+      const s = d.surfaces.filter((v) => tags.includes(v.tag)).sort((a, b) => (b.area_m2 || 0) - (a.area_m2 || 0))[0];
+      if (!s || !p.material) continue;
+      const lines = [[p.material, p.value].filter(Boolean).join(" · "), ...(p.depth ? [`${p.depth} deep`] : [])];
+      const [x, y] = worldToScreen(T, ...s.center_m), w = Math.max(...lines.map((t) => t.length)) * 6.9 + 10, h = 18 * lines.length + 10;
+      const inside = (dy) => [[-1, -1], [1, -1], [-1, 1], [1, 1], [0, 0], [-0.5, 0], [0.5, 0]].every(([i, j]) => insideLoops(s.loops, ...screenToWorld(T, x + (i * w) / 2, y + dy + (j * h) / 2)));
+      const quarter = 0.28 * ((d.bbox_m || [0, 0, 0, 0])[3] - (d.bbox_m || [0, 0, 0, 0])[1]) * T.scale * T.sy;
+      const spots = [0, -quarter, quarter].filter(inside).map((dy) => [x - w / 2, y + dy - 8.5 * lines.length]);
+      if (spots.length) label(x, y, lines.join(" · "), "wb-label wb-material", 0.5, { lines, w, h: 17 * lines.length, spots });
+    }
+  }
+
+  /** Overall width and height with their end marks, clear of the labels already placed. */
+  function paintDimensions(d, shown) {
+    const b = d.bbox_m;
+    if (!b || !(b[2] > b[0]) || !(b[3] > b[1])) return "";
+    const [x0, y1] = worldToScreen(T, b[0], b[1]), [x1, y0] = worldToScreen(T, b[2], b[3]);
+    const text = (x, y, value, turn = "") => `<text class="wb-label wb-dim-text" x="${n1(x)}" y="${n1(y)}"${turn}>${esc(value)}</text>`;
+    const was = visibility.before?.bbox_m;
+    const size = (k) => { const now = formatLength(b[k + 2] - b[k], unit), then = was ? formatLength(was[k + 2] - was[k], unit) : now; return then === now ? now : `${now} (was ${then})`; };
+    const over = (l) => l.left < x1 && l.left + l.w > x0, low = y1 - y0 < 44, room = low ? 12 : 0, beside = (l) => l.top < y1 + room && l.top + l.h > y0 - room;
+    const y = Math.min(y0 - 26, ...shown.filter((l) => over(l) && l.top + l.h <= y0 + 2).map((l) => l.top - 9));
+    let x = Math.min(x0 - 26, ...shown.filter((l) => beside(l) && l.left + l.w <= x0 + 2).map((l) => l.left - 9));
+    let html = "";
+    if (y > 18 && x0 >= 0 && x1 <= T.width) html += `<path class="wb-dim" d="M${n1(x0)} ${n1(y - 5)}V${n1(y + 5)}M${n1(x1)} ${n1(y - 5)}V${n1(y + 5)}M${n1(x0)} ${n1(y)}H${n1(x1)}"/>${text((x0 + x1) / 2, y - 5, size(0))}`;
+    // at the left; at the right when a label leaves no room there
+    const right = Math.max(x1 + 34, ...shown.filter((l) => beside(l) && l.left >= x1 - 2).map((l) => l.left + l.w + 22));
+    if (x <= (low ? 70 : 18) && right < T.width - 6) x = right;
+    if (x > (low ? 70 : 18) && y0 >= 0 && y1 <= T.height) {
+      const m = (y0 + y1) / 2;
+      html += `<path class="wb-dim" d="M${n1(x - 5)} ${n1(y0)}H${n1(x + 5)}M${n1(x - 5)} ${n1(y1)}H${n1(x + 5)}M${n1(x)} ${n1(y0)}V${n1(y1)}"/>${low ? text(x - 12 - 3.4 * size(1).length, m + 4, size(1)) : text(x - 5, m, size(1), ` transform="rotate(-90 ${n1(x - 5)} ${n1(m)})"`)}`;
+    }
+    return html ? `<g class="wb-dims" data-testid="wb-dimensions">${html}</g>` : "";
+  }
+
   /* ---------------- chrome */
+
+  /** One line per kind of condition that is drawn now, with the icon of the Explorer. */
+  function symbolKey() {
+    const seen = new Map();
+    const off = hidden();
+    for (const s of shownSymbols()) {
+      if (off.size && !visibleDrawing()?.[KEY[s.dim]]?.some((e) => s.tags.includes(e.tag))) continue;
+      const info = typeInfo(s.kind), key = s.active === false ? "off" : info.word;
+      if (!seen.has(key)) seen.set(key, s.active === false ? ["suppressed", "Suppressed: not applied", "#7b8b97"] : [info.icon, info.word, info.tone]);
+    }
+    const kinds = new Set(shownSymbols().map((s) => s.kind));
+    const notes = [visibility.before?.curves?.length ? "Dashed gray outline: the saved revision." : "", ["heat_flux", "heat_flow"].some((k) => kinds.has(k)) ? "Arrows point into the part for heat put in." : "", new Set(Object.values(levelTones(drawing?.symbols))).size > 1 ? "Red and blue edges: higher and lower set temperature." : "",
+      omitted ? `${omitted} label${omitted === 1 ? "" : "s"} left out: zoom in or select the condition.` : ""].filter(Boolean);
+    if (!seen.size) return "";
+    return `<strong>Conditions</strong><ul class="wb-key" data-testid="wb-symbol-legend">${[...seen.values()].map(([name, word, tone]) => `<li data-icon="${name}" data-tone="${tone}"><svg class="wb-key-ico" viewBox="0 0 24 24" aria-hidden="true" style="color:${tone}"><use href="#tfea-${name}"/></svg>${esc(word)}</li>`).join("")}</ul>${notes.map((t) => `<small>${t}</small>`).join("")}`;
+  }
 
   function paintLegend() {
     const groups = !field && !vectors && coloring?.legend && drawing?.surfaces?.length ? coloring.groups : null;
-    legend.hidden = !field && !vectors && !groups?.length;
+    const conditions = drawing ? symbolKey() : "";
+    legend.hidden = !field && !vectors && !groups?.length && !conditions;
+    // without a color scale the key is a short strip below, and the drawing takes the full width
+    root.classList.toggle("wb-key-below", !field && !vectors);
     if (legend.hidden) return;
     let html = groups ? `<strong>${esc(coloring.title)}</strong><ul class="wb-key" data-testid="wb-color-legend">${groups.map((g, i) => `<li><i class="wb-swatch wb-part-${i % 6}"></i>${esc(g.label)}</li>`).join("")}</ul>` : "";
     if (field) {
@@ -786,14 +970,15 @@ export function createCanvas(host, callbacks = {}) {
       const every = Math.max(1, Math.ceil(bands.count / 10));
       const ticks = bands.flat ? [max] : bands.edges.filter((_, i) => i % every === 0 || i === bands.count);
       const clipped = [field.min < min - 1e-12 * Math.abs(min) ? "values below the scale take its lowest color" : "", field.max > max + 1e-12 * Math.abs(max) ? "values above the scale take its highest color" : ""].filter(Boolean);
-      html = `<strong>${esc(field.label || field.quantity)}</strong><span>${esc(field.unit)}</span>
+      html = `<strong>${esc(raised(field.label || field.quantity))}</strong>${String(field.label || "").includes(`[${field.unit}]`) ? "" : `<span>${esc(raised(field.unit))}</span>`}
 <div class="wb-bar-row"><i style="background:linear-gradient(to top, ${stops.join(", ")})" aria-hidden="true"></i>
 <ol aria-label="${fieldOpts.banded ? "Band levels" : "Scale levels"}, ${esc(field.unit)}">${ticks.slice().reverse().map((v) => `<li>${esc(formatValue(v, max - min))}</li>`).join("")}</ol></div>
-<small data-testid="wb-extrema">min ${esc(formatValue(field.min, field.max - field.min))} · max ${esc(formatValue(field.max, field.max - field.min))} ${esc(field.unit)}</small>
-${bands.flat ? "<small>uniform field</small>" : fieldOpts.banded ? `<small>${bands.count} bands, lines at the levels</small>` : ""}
+<small data-testid="wb-extrema">min ${esc(formatValue(field.min, field.max - field.min))} · max ${esc(formatValue(field.max, field.max - field.min))} ${esc(raised(field.unit))}</small>
+${bands.flat ? "<small>uniform field</small>" : fieldOpts.banded ? `<small data-testid="wb-bands">${bands.count} bands${fieldOpts.smooth !== false ? ", lines at the levels" : ", one color per triangle"}</small>` : `<small data-testid="wb-bands">Continuous colors${fieldOpts.smooth !== false ? "" : ", one per triangle"}</small>`}
 ${clipped.map((c) => `<small>${c}</small>`).join("")}
 ${field.simplified ? `<small>simplified for display${field.reason ? `: ${esc(field.reason)}` : ""}</small>` : ""}`;
     }
+    html += conditions;
     if (vectorNote) html += `<small data-testid="wb-vector-note">${esc(vectorNote)}</small>`;
     if (legend.innerHTML !== html) legend.innerHTML = html;
   }
@@ -801,7 +986,7 @@ ${field.simplified ? `<small>simplified for display${field.reason ? `: ${esc(fie
   function paintChrome() {
     const stretched = T.sx !== 1 || T.sy !== 1;
     const [h, v] = drawing?.axisymmetric ? ["r", "z"] : ["x", "y"];
-    const notes = [drawing?.stale && drawing.surfaces?.length ? "Out of date: the last geometry that could be built" : "", stretched ? `Display stretched ${h} x${trim(T.sx)}, ${v} x${trim(T.sy)} – not to scale` : ""].filter(Boolean);
+    const notes = [drawing?.stale && drawing.surfaces?.length ? "Out of date: the last geometry that could be built" : "", stretched ? `Display stretched ${h} x${trim(T.sx)}, ${v} x${trim(T.sy)} – not to scale` : "", ...(visibility.notes || [])].filter(Boolean);
     badge.hidden = !notes.length;
     badge.textContent = notes.join(" · ");
     pickbar.hidden = !pick;
@@ -858,15 +1043,38 @@ ${field.simplified ? `<small>simplified for display${field.reason ? `: ${esc(fie
       ctx.fillText(value, tx, ty);
     };
     let y = 22;
-    for (const title of legend.querySelectorAll(":scope > strong, :scope > span")) { text(title.textContent, x, y, title.tagName === "STRONG"); y += 18; }
-    for (const item of legend.querySelectorAll(".wb-key li")) {
-      ctx.fillStyle = win.getComputedStyle(item.querySelector("i")).backgroundColor;
-      ctx.fillRect(x, y - 10, 12, 12);
-      ctx.strokeStyle = "#4a5d6b";
-      ctx.strokeRect(x + 0.5, y - 9.5, 11, 11);
-      text(item.textContent, x + 18, y);
+    const wide = Math.max(150, Math.ceil(legend.getBoundingClientRect().width)) - 32;
+    const heads = [...legend.querySelectorAll(":scope > strong, :scope > span, .wb-key li")];
+    // with a field its scale comes first and the conditions follow it
+    const later = field ? heads.filter((e) => e.dataset.icon || e.textContent === "Conditions") : [];
+    const item = (e) => {
+      const swatch = e.querySelector("i");
+      if (e.tagName !== "LI") text(e.textContent, x, y, e.tagName === "STRONG");
+      else if (swatch) {
+        ctx.fillStyle = win.getComputedStyle(swatch).backgroundColor;
+        ctx.fillRect(x, y - 10, 12, 12);
+        ctx.strokeStyle = "#4a5d6b";
+        ctx.strokeRect(x + 0.5, y - 9.5, 11, 11);
+        text(e.textContent, x + 18, y);
+      } else {
+        ctx.save();
+        ctx.translate(x - 1, y - 12);
+        ctx.scale(0.62, 0.62);
+        ctx.strokeStyle = e.dataset.tone;
+        ctx.lineWidth = 2;
+        ctx.stroke(new win.Path2D(iconPath(e.dataset.icon)));
+        ctx.restore();
+        const words = e.textContent.split(" ");
+        let row = "";
+        for (const [i, w] of words.entries()) {
+          const next = row ? `${row} ${w}` : w;
+          if (row && ctx.measureText(next).width > wide) { text(row, x + 18, y); y += 15; row = w; } else row = next;
+          if (i === words.length - 1) text(row, x + 18, y);
+        }
+      }
       y += 18;
-    }
+    };
+    heads.filter((e) => !later.includes(e)).forEach(item);
     if (!field) return;
     const { min, max } = range(), bands = contourBands(min, max, fieldOpts.levels), tall = Math.max(40, Math.min(240, T.height - y - 40));
     const n = bands.flat ? 1 : fieldOpts.banded ? bands.count : 64;
@@ -878,6 +1086,8 @@ ${field.simplified ? `<small>simplified for display${field.reason ? `: ${esc(fie
     }
     const ticks = [...legend.querySelectorAll("ol li")].map((li) => li.textContent);
     ticks.forEach((value, i) => text(value, x + 22, y + 4 + (ticks.length > 1 ? (tall * i) / (ticks.length - 1) : tall / 2)));
+    y += tall + 28;
+    later.forEach(item);
   }
 
   /**
@@ -885,7 +1095,7 @@ ${field.simplified ? `<small>simplified for display${field.reason ? `: ${esc(fie
    * where 96 dpi is one picture pixel per page pixel.
    */
   async function picture(dpi = 150) {
-    const ratio = dpi / 96, side = legend.hidden ? 0 : Math.max(150, Math.ceil(legend.getBoundingClientRect().width));
+    const ratio = dpi / 96, side = legend.hidden ? 0 : root.classList.contains("wb-key-below") ? 190 : Math.max(150, Math.ceil(legend.getBoundingClientRect().width));
     const out = doc.createElement("canvas");
     out.width = Math.round((T.width + side) * ratio);
     out.height = Math.round(T.height * ratio);
@@ -974,10 +1184,21 @@ ${field.simplified ? `<small>simplified for display${field.reason ? `: ${esc(fie
     if (!p.multi && pick === p) finishPick();
   }
 
+  /** Several conditions share the clicked place: name them all, so that any one can be chosen. */
+  function offer(all, x, y) {
+    const list = all.filter((a) => /^(load|contact|stream):/.test(a)).map((a) => (drawing?.symbols || []).find((s) => s.object === a)).filter(Boolean);
+    chooser.hidden = list.length < 2;
+    if (chooser.hidden) return;
+    chooser.innerHTML = `<b>${list.length} conditions here</b>${list.map((s) => `<button type="button" data-choose="${esc(s.object)}" data-testid="wb-choose-${esc(s.object)}"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#tfea-${typeInfo(s.kind).icon}"/></svg>${esc(symbolText(s, 40))}${s.active === false ? " (off)" : ""}</button>`).join("")}`;
+    const w = Math.min(280, T.width - 16), h = 30 + 30 * list.length;
+    Object.assign(chooser.style, { width: `${w}px`, left: `${n1(Math.min(Math.max(8, x + 14), T.width - w - 8))}px`, top: `${n1(Math.min(Math.max(8, y + 14), Math.max(8, T.height - h - 8)))}px` });
+  }
+
   function choose(hit, event) {
     const how = event.ctrlKey || event.metaKey ? "remove" : event.shiftKey ? "add" : "toggle";
     if (pick) { if (hit) change([hit.tag], how); return; }
     const all = hit ? addresses(hit.dim, hit.tag) : [];
+    if (hit?.dim === 1) offer(all, ...(Number.isFinite(event.clientX) ? local(event) : anchorOf(drawing, 1, hit.tag) || [8, 8]));
     callbacks.onSelect?.(all[0] || null, { dim: hit?.dim ?? null, tag: hit?.tag ?? null, addresses: all, additive: event.shiftKey, subtract: !!(event.ctrlKey || event.metaKey) });
   }
 
@@ -1026,14 +1247,23 @@ ${field.simplified ? `<small>simplified for display${field.reason ? `: ${esc(fie
   const listeners = [];
   const on = (target, type, fn, options) => { target.addEventListener(type, fn, options); listeners.push([target, type, fn, options]); };
 
+  on(chooser, "click", (e) => {
+    const address = e.target.closest("[data-choose]")?.dataset.choose;
+    if (!address) return;
+    chooser.hidden = true;
+    svg.focus({ preventScroll: true });
+    callbacks.onSelect?.(address, { dim: null, tag: null, addresses: [address], additive: false, subtract: false });
+  });
+  on(chooser, "keydown", (e) => { if (e.key === "Escape") { e.stopPropagation(); chooser.hidden = true; svg.focus({ preventScroll: true }); } });
   on(svg, "pointerdown", (e) => {
+    chooser.hidden = true;
     svg.focus({ preventScroll: true });
     const [x, y] = local(e);
     const panning = e.button === 1 || (e.button === 0 && spaceHeld);
     if (!panning && e.button !== 0) return;
     e.preventDefault();
     if (spaceHeld) spaceUsed = true;
-    drag = { x, y, lastX: x, lastY: y, panning, moved: false, id: e.pointerId, symbol: e.target.closest?.("[data-object]")?.getAttribute("data-object") };
+    drag = { x, y, lastX: x, lastY: y, panning, moved: false, id: e.pointerId, symbol: e.target.closest?.("[data-object]")?.getAttribute("data-object"), tag: !!e.target.closest?.(".wb-tag") };
     svg.setPointerCapture?.(e.pointerId);
   });
   on(svg, "pointermove", (e) => {
@@ -1059,7 +1289,11 @@ ${field.simplified ? `<small>simplified for display${field.reason ? `: ${esc(fie
       change(tags, e.ctrlKey || e.metaKey ? "remove" : "add");
     } else if (!d.moved) {
       if (pick?.mode === "coordinate") place(screenToWorld(T, x, y));
-      else if (!pick && d.symbol) callbacks.onSelect?.(d.symbol, { dim: null, tag: null, addresses: [d.symbol], additive: e.shiftKey, subtract: e.ctrlKey || e.metaKey });
+      else if (!pick && d.symbol) {
+        const hit = hitAt(x, y);
+        if (hit?.dim === 1 && !d.tag) { choose(hit, e); return; } // on the boundary itself: every condition there
+        callbacks.onSelect?.(d.symbol, { dim: null, tag: null, addresses: [d.symbol], additive: e.shiftKey, subtract: e.ctrlKey || e.metaKey });
+      }
       else if (pick?.mode !== "box") choose(hitAt(x, y), e);
       else { const hit = hitAt(x, y); if (hit) choose(hit, e); }
     }
@@ -1173,18 +1407,33 @@ ${field.simplified ? `<small>simplified for display${field.reason ? `: ${esc(fie
   resize();
 
   return {
-    setDrawing(d) { drawing = d; focus = -1; hover = null; ensureFit(); request(); },
-    setField(f, opts = {}) { field = f || null; fieldOpts = opts; ensureFit(); request(); },
+    setDrawing(d) { if (targetsOf(d) !== targetsOf(drawing)) chooser.hidden = true; drawing = d; sides = new WeakMap(); focus = -1; hover = null; ensureFit(); request(); },
+    setField(f, opts = {}) {
+      const was = !!field;
+      field = f || null;
+      fieldOpts = opts;
+      if (was !== !!field && autoFit && fitted) fit();
+      ensureFit();
+      request();
+    },
     setMesh(m) { mesh = m || null; ensureFit(); request(); },
     setVectors(v, { scale = 1 } = {}) { vectors = v || null; vectorScale = scale; request(); },
     setOverlays(o) { overlays = o || {}; request(false); },
     select(address, entities = []) {
       selected = address || null;
+      codes = entities.length > 0;
       const list = entities.length ? entities : drawing?.entities?.[address] ? [drawing.entities[address]] : [];
       selectedSet = new Set(list.flatMap((e) => (e.tags || [e.tag]).map((t) => `${e.dim}:${t}`)));
       request(false);
     },
-    setVisibility(v) { visibility = { ...visibility, ...v }; focus = -1; request(); },
+    setVisibility(v) {
+      const before = JSON.stringify(visibility);
+      visibility = { ...visibility, ...v };
+      if (before === JSON.stringify(visibility)) return;
+      focus = -1;
+      if (autoFit && fitted) fit(); // the margins follow what is drawn
+      request();
+    },
     /** Display length unit of the readout and the pick marks ("m", "mm", "in"). */
     setUnits(length) { unit = LENGTH_UNITS[length] ? length : null; request(false); },
     /** {title, legend, groups: [{label, tags}], names: {tag: part name}} or null. */

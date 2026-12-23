@@ -28,13 +28,30 @@
 .wb-point.hover { stroke: #1b7fb8; stroke-width: 3; }
 .wb-point.sel { fill: #f2b13b; stroke-width: 2; }
 .wb-point.focus { stroke: #1b7fb8; stroke-width: 4; }
-.wb-load-line { fill: none; stroke-width: 4; stroke-dasharray: 10 5; pointer-events: none; }
-.wb-load-line.inactive, .wb-symbol.inactive { opacity: 0.45; }
-.wb-load-line.inactive { stroke-dasharray: 2 6; }
+/* conditions: marks from wb_symbols.js, labels with the icon of the Explorer */
 .wb-symbol { cursor: pointer; }
-.wb-symbol circle { fill: #fff; stroke-width: 2; }
-.wb-symbol.sel circle { fill: #ffe7b3; stroke-width: 3; }
-.wb-symbol text { font-size: 12px; font-weight: 700; text-anchor: middle; }
+.wb-mk { fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.wb-symbol .wb-hit { fill: none; stroke: transparent; }
+.wb-symbol.sel .wb-mk { stroke-width: 2.6; }
+.wb-symbol.quiet { opacity: 0.4; }
+.wb-symbol.inactive .wb-mk { stroke-dasharray: 2 5; }
+.wb-tag { cursor: pointer; }
+.wb-tag-box { fill: #ffffffe0; stroke: transparent; stroke-width: 1; }
+.wb-tag.inactive .wb-tag-box { stroke: #7b8b97; stroke-dasharray: 2 3; }
+.wb-tag:hover .wb-tag-box { stroke: #1b7fb8; stroke-dasharray: none; }
+.wb-tag.sel .wb-tag-box { fill: #fff1cf; stroke: #9a5b00; stroke-width: 1.5; }
+.wb-tag.changed .wb-tag-box { stroke: #006f70; stroke-width: 1.5; stroke-dasharray: 4 2; }
+.wb-tag.inactive .wb-label { fill: var(--muted); font-style: italic; }
+.wb-before { fill: none; stroke: #7b8b97; stroke-width: 1.5; stroke-dasharray: 5 4; pointer-events: none; }
+.wb-svg .wb-material { font-weight: 500; fill: #35505f; }
+.wb-svg .wb-worst { fill: #8a0056; }
+.wb-dim { fill: none; stroke: #4a6473; stroke-width: 1.2; pointer-events: none; }
+.wb-svg .wb-dim-text { font-weight: 500; fill: #35505f; }
+.wb-key-ico { flex: none; width: 17px; height: 17px; }
+.wb-candidates { position: absolute; z-index: 6; box-sizing: border-box; display: grid; gap: 3px; padding: 6px; background: var(--card); border: 1px solid var(--accent); border-radius: 8px; box-shadow: 0 6px 18px #0b263c33; font-size: 12.5px; }
+.wb-candidates[hidden] { display: none; }
+.wb-candidates button { display: flex; align-items: center; gap: 6px; padding: 3px 7px; font-size: 12.5px; text-align: left; overflow-wrap: anywhere; }
+.wb-candidates svg { flex: none; width: 16px; height: 16px; }
 .wb-svg :is(.wb-label, .wb-axis-text) { font-size: 12.5px; font-weight: 650; fill: var(--ink); stroke: #fff; stroke-width: 3.5; paint-order: stroke; pointer-events: none; }
 .wb-svg .wb-label { text-anchor: middle; }
 .wb-leader { stroke: #526a7d; stroke-width: 1; pointer-events: none; }
@@ -50,14 +67,14 @@
 .wb-pickbar button { padding: 3px 9px; font-size: 12.5px; }
 .wb-readout { position: absolute; left: 8px; bottom: 8px; max-width: calc(100% - 16px); background: #ffffffea; border: 1px solid var(--line); border-radius: 6px; padding: 2px 8px; font-size: 12.5px; font-variant-numeric: tabular-nums; pointer-events: none; }
 .wb-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
-.wb-legend { flex: 0 0 122px; display: flex; flex-direction: column; gap: 5px; padding: 8px 4px 4px 10px; font-size: 12.5px; min-height: 0; overflow: auto; }
+.wb-legend { flex: 0 0 132px; display: flex; flex-direction: column; gap: 5px; padding: 8px 4px 4px 10px; font-size: 12.5px; min-height: 0; overflow: auto; }
 .wb-bar-row { display: flex; gap: 8px; flex: 1 1 auto; min-height: 130px; max-height: 300px; }
 .wb-bar-row i { width: 16px; flex: none; border: 1px solid #6c7a86; border-radius: 2px; }
 .wb-bar-row ol { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; justify-content: space-between; font-variant-numeric: tabular-nums; }
 .wb-legend small { color: var(--muted); font-size: 12px; }
 
 /* ---------------------------------------------------------------- resizable layout */
-.wb-layout { display: grid; position: relative; grid-template-columns: var(--wb-left, 252px) minmax(0, 1fr) var(--wb-right, 404px); }
+.wb-layout { display: grid; position: relative; grid-template-columns: var(--wb-left, var(--sx-l, 252px)) minmax(0, 1fr) var(--wb-right, var(--sx-r, 404px)); }
 .wb-layout .wb-selection.wb-selection.wb-sized { flex: 0 0 var(--wb-split); height: var(--wb-split); max-height: none; min-height: 0; overflow: auto; }
 .wb-layout .wb-collapsed.wb-collapsed { visibility: hidden; }
 .wb-layout .wb-selection.wb-selection.wb-collapsed { flex: 0 0 0px; height: 0; max-height: 0; min-height: 0; padding-top: 0; padding-bottom: 0; }
@@ -101,7 +118,7 @@
 .wb-swatch.wb-part-4 { background: #f8e6e2; }
 .wb-swatch.wb-part-5 { background: #e6eaf6; }
 
-.wbg-menu { position: relative; margin: 0; flex: none; }
+.sx .wbg-menu { position: relative; margin: 0; flex: none; }
 .sx .wbg-menu > summary { list-style: none; border: 1px solid #c4d1db; border-radius: 6px; padding: 3px 9px; font-size: 12.5px; color: var(--ink); background: #fff; }
 .wbg-menu-list { position: absolute; right: 0; top: calc(100% + 4px); z-index: 25; width: 250px; max-height: 62vh; overflow: auto; background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; box-shadow: 0 8px 24px #0b263c33; display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
 .wbg-menu-list h5 { margin: 4px 0 0; font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
@@ -146,3 +163,9 @@ li.wbp-related > .wbp-row { background: #fff1cf; }
 .wb-construction.sel .wb-mark, .wb-construction:hover .wb-mark { fill: #f2b13b; stroke: #1b7fb8; }
 /* the stretch or out-of-date note moves down while the pick bar holds the top of the drawing */
 .wb-stage:has(.wb-pickbar:not([hidden])) .wb-badge { top: auto; bottom: 38px; }
+.wb-canvas.wb-key-below { flex-direction: column; }
+.wb-key-below > .wb-stage { flex: 1 1 auto; min-height: 0; }
+.wb-key-below > .wb-legend { flex: 0 0 auto; flex-direction: row; flex-wrap: wrap; align-items: center; gap: 4px 14px; max-height: 74px; padding: 6px 10px 2px; }
+.wb-key-below > .wb-legend .wb-key { display: flex; flex-direction: row; flex-wrap: wrap; gap: 2px 12px; margin: 0; }
+.wb-caret, .wb-mark { width: 13px; height: 13px; fill: none; stroke: currentColor; stroke-width: 2; vertical-align: -2px; }
+.wb-chevron { display: block; width: 14px; height: 14px; margin: auto; fill: none; stroke: currentColor; stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; }

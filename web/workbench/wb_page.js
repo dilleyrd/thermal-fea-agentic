@@ -26,13 +26,34 @@ export function shortLabel(label) {
   return values ? `${label.slice(0, cut)} · ${values}` : label.slice(0, cut);
 }
 
+/** The tree node of an address, or null. */
+export function nodeOf(model, address) {
+  const walk = (n) => (n.address === address ? n : (n.children || []).reduce((hit, c) => hit || walk(c), null));
+  return (model?.tree?.groups || []).reduce((hit, g) => hit || walk(g), null);
+}
+
+/** Conditions that act on nothing now, in words for the drawing: it never shows them as applied. */
+export function notApplied(model) {
+  const nodes = ["loads", "contacts"].flatMap((key) => (model?.tree?.groups || []).find((g) => g.key === key)?.children || []);
+  return nodes.filter((n) => n.target?.ok === false && n.state !== "suppressed").map((n) => `Not applied: ${n.label} · Missing target`);
+}
+
+/** What each stage draws besides the geometry (3D, UI-01). Mesh and fields come from their own calls. */
+export const STAGE_LOOK = {
+  define: { dimensions: true, materials: true, quiet: false },
+  inspect: { dimensions: false, materials: false, quiet: true },
+  review: { dimensions: true, materials: false, quiet: false },
+  solve: { dimensions: true, materials: true, quiet: false },
+  evaluate: { dimensions: false, materials: false, quiet: false },
+};
+
 /**
  * ``els``: tree, props, canvas, undo, tools, issues (button).
  * ``ctx``: api, edit, undo, redo, readOnly, notify, openTool, selected(), navigate(address).
  */
 export function createWorkspace(els, ctx) {
   let model = null, drawing = null, drawn = "", selected = null, entity = null, mesh = null, entityRead = 0, located = false;
-  let extras = null, showMesh = true;
+  let extras = null, showMesh = true, stage = "define", changed = [], before = null;
   const host = fresh(els.canvas);
   const canvas = createCanvas(host, {
     onSelect: picked,
@@ -79,7 +100,9 @@ export function createWorkspace(els, ctx) {
   }
 
   function highlight() {
-    if (entity) canvas.select(typeof selected === "string" ? selected : null, [{ dim: entity.dim, tag: entity.tag }]);
+    const group = typeof selected === "string" && selected.startsWith("loadgroup:") ? (model?.load_groups || []).find((g) => g.name === selected.slice(10)) : null;
+    if (group) canvas.select(null, group.loads.flatMap((x) => (drawing?.entities?.[x.address] ? [drawing.entities[x.address]] : [])));
+    else if (entity) canvas.select(typeof selected === "string" ? selected : null, [{ dim: entity.dim, tag: entity.tag }]);
     else if (Array.isArray(selected)) canvas.select(selected[0], selected.flatMap((a) => (drawing?.entities?.[a] ? [drawing.entities[a]] : [])));
     else canvas.select(selected);
   }
@@ -115,7 +138,7 @@ export function createWorkspace(els, ctx) {
   function paintTools() {
     const look = { labels: extras?.prefs.labels !== false, symbols: extras?.prefs.symbols !== false, mesh: showMesh };
     const toggle = (id, text, on) => `<button type="button" data-wsx="${id}" data-testid="sx-look-${id}" aria-pressed="${on}" class="${on ? "sel" : ""}">${text}</button>`;
-    const html = `${mesh ? toggle("mesh", "Mesh", look.mesh) : ""}${toggle("labels", "Labels", look.labels)}${toggle("symbols", "Loads", look.symbols)}<button type="button" data-wsx="zoom-out" data-testid="sx-zoom-out" aria-label="Zoom out">−</button><button type="button" data-wsx="zoom-in" data-testid="sx-zoom-in" aria-label="Zoom in">+</button><button type="button" data-wsx="fit" data-testid="sx-fit" title="Show the whole model">Fit</button>`;
+    const html = `${mesh ? toggle("mesh", "Mesh", look.mesh) : ""}${stage === "evaluate" ? "" : toggle("labels", "Values", look.labels) + toggle("symbols", "Conditions", look.symbols)}<button type="button" data-wsx="zoom-out" data-testid="sx-zoom-out" aria-label="Zoom out">−</button><button type="button" data-wsx="zoom-in" data-testid="sx-zoom-in" aria-label="Zoom in">+</button><button type="button" data-wsx="fit" data-testid="sx-fit" title="Show the whole model">Fit</button>`;
     if (els.tools.innerHTML !== html) els.tools.innerHTML = html;
   }
 
@@ -147,6 +170,7 @@ export function createWorkspace(els, ctx) {
     setEntity: (next) => { entity = next; entityRead += 1; ctx.navigate(selected, "facts"); },
     render: (next) => api.render(next),
     apply: () => paintTools(),
+    evaluating: () => stage === "evaluate",
   });
   paintTools();
 
@@ -160,9 +184,17 @@ export function createWorkspace(els, ctx) {
     ctx.navigate(selected, "facts");
   }
 
+  /** Stage emphasis, changed objects and what is not applied; all of it display only. */
+  function paintLook() {
+    canvas.setVisibility({ ...STAGE_LOOK[stage], changed: stage === "review" ? changed : [], before: stage === "review" ? before : null, notes: drawing && stage !== "evaluate" && model?.drawing?.symbols && drawing.symbols.length >= 0 ? notApplied(model).slice(0, 2) : [] });
+  }
+
   /** Draw one model drawing (the draft's, the saved one, or none). */
   function setDrawing(next) {
-    drawing = next ? { ...next, symbols: (next.symbols || []).map((x) => ({ ...x, label: shortLabel(x.label) })) } : null;
+    // an open entry or a lost target of the draft replaces the placeholder value of the drawing
+    const word = (x) => (next === model?.drawing ? nodeOf(model, x.object)?.value : null) ?? x.value;
+    drawing = next ? { ...next, symbols: (next.symbols || []).map((x) => ({ ...x, label: shortLabel(x.label), value: word(x) })) } : null;
+    paintLook();
     const box = JSON.stringify(drawing?.bbox_m || null);
     canvas.setDrawing(drawing);
     if (box !== drawn) { drawn = box; if (drawing) canvas.fit(); }
@@ -182,7 +214,7 @@ export function createWorkspace(els, ctx) {
     render(next, { refresh = true } = {}) {
       model = next;
       if (!model) return;
-      if (typeof selected === "string" && /^[a-z]+:/.test(selected) && !/^(add|group|rev):/.test(selected) && !hasNode(model, selected)) { selected = null; entity = null; }
+      if (typeof selected === "string" && /^[a-z]+:/.test(selected) && !/^(add|group|rev|loadgroup):/.test(selected) && !hasNode(model, selected)) { selected = null; entity = null; }
       tree.render(model, typeof selected === "string" && !selected.startsWith("rev:") ? selected : null);
       undoBar(undoHost, model, { undo: ctx.undo, redo: ctx.redo });
       const count = (model.issues || []).length;
@@ -192,6 +224,18 @@ export function createWorkspace(els, ctx) {
       els.issues.className = model.errors ? "bad" : "warn";
       extras.render();
       if (refresh) showProps();
+    },
+    /** The stage and, for Review, the addresses that differ from the saved revision and its drawing. */
+    setStage(next, addresses = [], saved = null) {
+      const tools = (stage === "evaluate") !== (next === "evaluate");
+      stage = next;
+      changed = addresses;
+      before = saved;
+      paintLook();
+      if (!tools) return;
+      // results are drawn without the inputs unless Evaluate's own overlay asks for them
+      canvas.setVisibility({ symbols: stage !== "evaluate" && extras.prefs.symbols !== false });
+      paintTools();
     },
     refreshProps: () => showProps(),
     showIssues() { selected = "issues"; entity = null; return props.show("issues"); },

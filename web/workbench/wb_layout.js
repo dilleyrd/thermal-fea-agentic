@@ -5,6 +5,7 @@
  */
 
 export const LIMITS = { leftMin: 180, rightMin: 280, centerMin: 360, explorerMin: 120, splitMin: 80, gaps: 14 };
+const CHEVRON = { up: "M7 14l5-5 5 5", down: "M7 10l5 5 5-5", left: "M14 7l-5 5 5 5", right: "M10 7l5 5-5 5" };
 const NAMES = ["left", "right", "split"];
 
 const clamp = (v, lo, hi) => Math.min(Math.max(v, lo), Math.max(lo, hi));
@@ -131,7 +132,11 @@ export function initLayout({ root, panes, storageKey = "wb-layout", onResize }) 
       sep.setAttribute("aria-valuenow", String(Math.round(now)));
       sep.setAttribute("aria-valuetext", shown.collapsed[name] ? "collapsed" : `${Math.round(now)} pixels`);
       const off = shown.collapsed[name], button = toggles[name];
-      button.textContent = name === "split" ? (off ? "▴" : "▾") : (name === "left") === off ? "›" : "‹";
+      const points = name === "split" ? (off ? "up" : "down") : (name === "left") === off ? "right" : "left";
+      if (button.dataset.points !== points) {
+        button.dataset.points = points;
+        button.innerHTML = `<svg class="wb-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="${CHEVRON[points]}"/></svg>`;
+      }
       const label = `${off ? "Restore" : "Collapse"} ${TITLE[name]}`;
       button.setAttribute("aria-label", label);
       button.setAttribute("title", label);

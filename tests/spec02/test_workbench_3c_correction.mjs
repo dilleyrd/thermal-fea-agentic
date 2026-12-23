@@ -17,7 +17,8 @@ const tag = (html, id) => html.match(new RegExp(`<[^>]*data-testid="${id}"[^>]*>
 test("the limits card states limit, use and rest, and marks what is used up", () => {
   const html = limitsHtml({ allowance: allowance() });
   assert.match(html, /sx-limit-solve_attempts.*?<td>2<\/td><td>2<\/td><td class="sx-bad">none<\/td>/);
-  assert.match(html, /1,800 s \(30 min\)/);
+  assert.match(html, /30 min<small>1,800 s<\/small>/);
+  assert.match(html, /sx-limit-next">No attempt is left: all 2 are used/);
   assert.ok(html.includes("Change limits") && !html.includes("sx-limit-form"));
   assert.equal(limitsHtml({ allowance: null }), "");
 });

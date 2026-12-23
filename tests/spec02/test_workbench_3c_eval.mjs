@@ -150,6 +150,37 @@ test("an ineligible run shows the server's reason", async () => {
   assert.equal(p.drawn.setField[0], null);
 });
 
+test("3D R1: evidence that becomes invalid removes the plots and values read before", async () => {
+  const refuse = {}, p = panel({ refuse });
+  await p.ev.show(["r1"], {});
+  await p.click("section", "probes");
+  await p.change("probe.x", "100");
+  await p.change("probe.y", "50");
+  await p.click("probe-add");
+  assert.match(p.out(), /32 °C/);
+  refuse["result/field"] = "steps/energy holds 5 step(s), 6 expected";
+  await p.click("prev");
+  assert.match(p.html(), /Energy history unavailable\. Expected 6 saved steps, found 5\. The plots and values read before were removed/);
+  assert.equal(p.drawn.setField[0], null);
+  assert.doesNotMatch(p.out(), /3[12] °C/);
+  delete refuse["result/field"]; // the original file is back
+  await p.ev.show(["r1"], {});
+  assert.ok(p.drawn.setField[0]);
+  assert.doesNotMatch(p.html(), /Not usable/);
+});
+
+test("3D: banded and continuous differ on the drawing only; no request is sent", async () => {
+  const p = panel();
+  await p.ev.show(["r1"], {});
+  const n = p.sent.length, field = p.drawn.setField[0], before = p.drawn.setField[1];
+  assert.equal(before.banded, true);
+  await p.change("contour.look", "continuous");
+  assert.equal(p.drawn.setField[1].banded, false);
+  assert.equal(p.sent.length, n);
+  assert.equal(p.drawn.setField[0], field);
+  assert.deepEqual({ ...p.drawn.setField[1], banded: true }, before);
+});
+
 test("two runs: common scale, comparison request and the reason for no difference", async () => {
   const p = panel();
   await p.ev.show(["r1", "r2"], {});

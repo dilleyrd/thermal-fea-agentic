@@ -24,7 +24,7 @@ test("the model review names actors, open items and lost targets, escaped", () =
   assert.doesNotMatch(html, /<b> 50|<i>|<x>|edge<1>/);
   assert.match(html, /by assistant/);
   assert.match(html, /save an incomplete revision/);
-  assert.match(html, /edge&lt;1&gt;<\/b> lost/);
+  assert.match(html, /edge&lt;1&gt;<\/b> no longer found/);
   assert.match(html, /40 mm/);
   assert.match(html, /Saving makes r1 historical/);
 });

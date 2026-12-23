@@ -5,19 +5,32 @@
  */
 
 import { activeJob, revisionStatus, seconds, sourceLabel } from "./study_model.js";
-import { btn, esc, kv, mono, reviewHtml, whenText } from "./study_views.js";
+import { btn, esc, icon, kv, mono, reviewHtml, whenText } from "./study_views.js";
+import { typeInfo } from "./wb_symbols.js";
+import { groupState, plainIssue } from "./wb_tree.js";
 
 const goto = (address, text = "Open") => btn("goto", esc(text), { cls: "link", attrs: `data-address="${esc(address)}"` });
 const num = (v, digits = 6) => (typeof v === "number" && Number.isFinite(v) ? String(+v.toPrecision(digits)) : "—");
 export const lengthText = (m) => (typeof m === "number" && Number.isFinite(m) ? `${num(m * 1000, 5)} mm` : "—");
 const actorText = (a) => (a === "assistant" ? "assistant" : "you");
 
-const issueItems = (list) => (list || []).map((i) => `<li class="${esc(i.severity)}">${esc(i.message)}${i.remedy ? ` <small class="sub">${esc(i.remedy)}</small>` : ""} ${i.address ? goto(i.address) : ""}</li>`).join("");
+const issueItems = (list) => (list || []).map((i) => `<li class="${esc(i.severity)}" title="${esc(i.message)}">${esc(plainIssue(i.message))}${i.remedy ? ` <small class="sub">${esc(i.remedy)}</small>` : ""} ${i.address ? goto(i.address) : ""}</li>`).join("");
+
+const MEMBER = { 0: ["point", "points"], 1: ["boundary", "boundaries"], 2: ["surface", "surfaces"] };
+const CHANGE = { lost: "no longer found", removed: "removed", resized: "resized" };
 
 function referenceRow(r) {
-  const size = (x) => (x ? `${x.count} ${x.dim === 2 ? "surface(s)" : x.dim === 1 ? "boundary part(s)" : "point(s)"}${x.measure == null ? "" : x.dim === 2 ? `, ${num(x.measure * 1e6)} mm²` : `, ${lengthText(x.measure)}`}` : "none");
+  const size = (x) => (x?.count ? `${x.count} ${MEMBER[x.dim][x.count === 1 ? 0 : 1]}${x.measure == null ? "" : x.dim === 2 ? `, ${num(x.measure * 1e6)} mm²` : `, ${lengthText(x.measure)}`}` : "none");
   const users = (r.used_by || []).map((u) => (typeof u === "string" ? u : u.label || u.address)).filter(Boolean);
-  return `<li class="${["lost", "removed"].includes(r.change) ? "error" : "warning"}"><b>${esc(r.selection)}</b> ${esc(r.change)}: ${esc(size(r.before))} → ${esc(size(r.after))}${users.length ? `<small class="sub">Used by ${esc(users.join(", "))}</small>` : ""} ${goto(`selection:${r.selection}`, "Check")}</li>`;
+  const bad = ["lost", "removed"].includes(r.change);
+  const name = r.selection === "all" ? "All surfaces" : r.selection;
+  return `<li class="${bad ? "error" : "sx-minor"}"><b>${esc(name)}</b> ${CHANGE[r.change] || esc(r.change)}: ${esc(size(r.before))} → ${esc(size(r.after))}${users.length ? `<small class="sub">${r.change === "lost" ? "Not applied until repaired" : "Used by"}: ${esc(users.join(", "))}</small>` : ""} ${goto(`selection:${r.selection}`, r.change === "lost" ? "Repair the selection" : "Check")}</li>`;
+}
+
+/** Targets that need a decision stay open; those that only follow the geometry are counted. */
+function referencesHtml(refs) {
+  const bad = refs.filter((r) => r.change !== "resized"), moved = refs.filter((r) => r.change === "resized");
+  return `<div data-testid="sx-review-references">${bad.length ? `<ul class="sx-issues">${bad.map(referenceRow).join("")}</ul>` : ""}${moved.length ? `<details${bad.length ? "" : " open"}><summary>${moved.length} target${moved.length === 1 ? "" : "s"} resized with the geometry, still found</summary><ul class="sx-issues">${moved.map(referenceRow).join("")}</ul></details>` : ""}</div>`;
 }
 
 /** The review of a native draft against the saved revision. */
@@ -38,7 +51,7 @@ export function modelReviewHtml({ view, updating, blockers }) {
     <div class="sx-caps">Changes${rev ? ` from r${esc(rev)}` : ""}</div>
     ${changes.length ? `<ul class="sx-changes" data-testid="sx-changes">${changes.map((c) => `<li>${esc(c)}</li>`).join("")}</ul>` : '<p class="sub" data-testid="sx-changes">No change of the physical model.</p>'}
     ${open.length ? `<div class="sx-caps">Still to enter</div><ul class="sx-issues" data-testid="sx-review-open">${open.map((u) => `<li class="error">${esc(u.label)}: ${esc(u.message)} ${u.address ? goto(u.address) : ""}</li>`).join("")}</ul>` : ""}
-    ${refs.length ? `<div class="sx-caps">Targets that changed</div><ul class="sx-issues" data-testid="sx-review-references">${refs.map(referenceRow).join("")}</ul>` : ""}
+    ${refs.length ? `<div class="sx-caps">Targets that changed</div>${referencesHtml(refs)}` : ""}
     <div class="sx-caps">Checks</div>${(pv.issues || []).length ? `<ul class="sx-issues" data-testid="sx-review-issues">${issueItems(pv.issues)}</ul>` : '<p class="sub" data-testid="sx-validated">No errors or warnings.</p>'}
     ${steps.length ? `<details data-testid="sx-review-steps"><summary>${steps.length} step(s)${steps.some((s) => s.actor === "assistant") ? ", including the assistant's" : ", all yours"}</summary><ol class="sx-steps">${steps.map((s) => `<li>${esc(s.label)} <small class="sub">by ${actorText(s.actor)}</small></li>`).join("")}</ol></details>` : ""}
     ${fixes.length ? `<p class="sub" data-testid="sx-corrections">Your corrections after the assistant: ${esc(fixes.join("; "))}.</p>` : ""}
@@ -164,20 +177,33 @@ export function findNode(model, address) {
   return (model?.tree?.groups || []).reduce((hit, g) => hit || walk(g), null);
 }
 
+/** The geometry kernel widens each box by 0.1 µm; an end that close to a whole micrometer shows it. */
+export function extentText(lo, hi) {
+  const tidy = (v) => { const near = Math.round(v * 1e6) / 1e6; return Math.abs(v - near) < 1.5e-7 ? near : v; };
+  const [a, b] = [tidy(lo), tidy(hi)];
+  return a === b ? `at ${lengthText(a)}` : `${lengthText(a)} to ${lengthText(b)}`;
+}
+
 function entityHtml(e, addresses) {
-  const where = e.bbox_m ? kv("Extent x", `${lengthText(e.bbox_m[0])} to ${lengthText(e.bbox_m[2])}`) + kv("Extent y", `${lengthText(e.bbox_m[1])} to ${lengthText(e.bbox_m[3])}`) : "";
-  const list = (xs) => (xs?.length ? esc(xs.map((x) => (typeof x === "string" ? x : x.label || x.name)).join(", ")) : "none");
+  const where = e.bbox_m ? kv("Extent x", extentText(e.bbox_m[0], e.bbox_m[2])) + kv("Extent y", extentText(e.bbox_m[1], e.bbox_m[3])) : "";
+  const list = (xs) => (xs?.length ? esc(xs.map((x) => (typeof x === "string" ? x.replace(/^selection:/, "") : x.label || x.name)).join(", ")) : "none");
   return `<div data-testid="sx-entity"><h4>${esc(e.title)}</h4>${e.length_m != null ? kv("Length", lengthText(e.length_m)) : ""}${e.area_m2 != null ? kv("Area", `${num(e.area_m2 * 1e6)} mm²`) : ""}${e.exterior == null ? "" : kv("Position", e.exterior ? "outer boundary" : "interior or interface")}${where}${kv("Parts", list(e.parts))}${kv("Selections", list(e.selections))}${kv("Loads and contacts", list(e.loads))}
     ${addresses?.length ? `<div class="sx-goto">${addresses.map((a) => goto(a, a.replace(/^[a-z]+:/, "").replace(/^/, `${a.split(":")[0]} `))).join(" ")}</div>` : ""}</div>`;
+}
+
+/** The objects of the Explorer that act on one selection. */
+export function usersOf(model, address) {
+  const out = [], walk = (n) => { if (n.target?.address === address && n.address !== address) out.push(n); (n.children || []).forEach(walk); };
+  (model?.tree?.groups || []).forEach(walk);
+  return out;
 }
 
 /** Selection details below the Explorer. */
 export function selectionHtml({ view, model, selected, entity }) {
   if (!view) return "";
   if (entity?.facts) {
-    const names = (entity.addresses || []).map((a) => [a, findNode(model, a)?.label || a.split(":")[1]]);
-    const links = names.map(([a, label]) => goto(a, `${a.split(":")[0]}: ${label}`)).join(" ");
-    return `${entityHtml(entity.facts, [])}${links ? `<div class="sx-goto">${links}</div>` : ""}`;
+    const links = (entity.addresses || []).map((a) => [a, findNode(model, a)]).map(([a, n]) => `<li>${icon(typeInfo(n?.type).icon)}${btn("goto", `${esc(n?.alias || n?.label || a.split(":")[1])}${n?.value ? ` · ${esc(n.value)}` : ""}`, { cls: "link", attrs: `data-address="${esc(a)}" title="${esc(typeInfo(n?.type).word)}"` })}</li>`).join("");
+    return `${entityHtml(entity.facts, [])}${links ? `<ul class="sx-plain sx-here" data-testid="sx-here">${links}</ul>` : ""}`;
   }
   if (typeof selected === "string" && selected.startsWith("rev:")) {
     const r = view.revisions.find((x) => `rev:${x.revision}` === selected);
@@ -187,22 +213,34 @@ export function selectionHtml({ view, model, selected, entity }) {
       <div class="row sx-meshacts">${btn("restore", "Restore as new draft", { id: "sx-restore", attrs: `data-revision="${esc(r.revision)}"` })}</div><small class="sub">Nothing is saved until you review and approve the restored draft.</small>`;
   }
   if (Array.isArray(selected)) return `<h4>${selected.length} objects selected</h4><p class="sub">Common values are edited in Properties.</p>`;
+  const group = typeof selected === "string" && selected.startsWith("loadgroup:") && (model?.load_groups || []).find((g) => g.name === selected.slice(10));
+  if (group) {
+    return `<h4>${icon("folder")}${esc(group.name)}</h4><p class="sx-sel-type">Load group: a name for existing loads. It holds no boundary and changes no physics.</p>${kv("Members", esc(group.loads.map((x) => `${x.label}${x.active ? "" : " (suppressed)"}`).join(", ") || "none"))}${kv("State", esc(groupState(group)))}${details(selected)}`;
+  }
   const node = selected && findNode(model, selected);
   if (!node) return '<p class="sub">Select an item in the Explorer or in the drawing.</p>';
   const issues = (model.issues || []).filter((i) => i.address === selected);
-  return `<h4>${esc(node.label)}</h4>${node.summary ? kv("Now", esc(node.summary)) : ""}${STATE[node.state] ? kv("State", esc(STATE[node.state])) : ""}${issues.map((i) => `<p class="sx-issue">${esc(i.message)}</p>`).join("")}`;
+  if (!node.address) return `<h4>${esc(node.label)}</h4>${kv("Contains", esc(node.summary || "nothing yet"))}`;
+  const info = typeInfo(node.type), lost = node.target?.ok === false, on = node.target?.label;
+  const users = node.address.startsWith("selection:") ? usersOf(model, node.address).map((n) => goto(n.address, `${n.alias || n.label}${n.value ? ` · ${n.value}` : ""}`)).join("<br>") : "";
+  return `<h4>${icon(info.icon)}${esc(node.alias || node.label)}</h4>
+    <p class="sx-sel-type">${esc(info.word)}${on ? ` on ${node.target.address && !lost ? goto(node.target.address, on) : `“${esc(on)}”`}` : ""}</p>
+    ${lost ? `<p class="sx-note" data-testid="sx-missing-target"><b>Missing target.</b> ${esc(node.target.why || "The boundary is not found")}. ${node.stored ? `The entered ${esc(node.stored)} is kept, but not applied.` : "It is not applied."} ${goto(node.address, "Repair in Properties")}</p>`
+    : node.value ? kv(node.address.startsWith("selection:") ? "Current matches" : "Value", esc(node.value)) : ""}
+    ${users ? kv("Used by", users) : ""}${node.alias ? kv("Identifier", mono(node.label)) : ""}${STATE[node.state] && !lost ? kv("State", esc(STATE[node.state])) : ""}${lost ? "" : issues.map((i) => `<p class="sx-issue">${esc(plainIssue(i.message))}</p>`).join("")}${lost ? "" : details(node.address)}`;
 }
+const details = (address) => `<div class="sx-goto">${btn("goto", "All settings in Properties", { cls: "link", id: "sx-selection-details", attrs: `data-address="${esc(address)}"` })}</div>`;
 
 /** Saved revisions, newest first, below the model tree. */
 export function historyHtml({ view, selected, shut, variants = null }) {
   if (!view?.revisions?.length) return "";
-  const items = [...view.revisions].reverse().map((r) => `<button type="button" class="sx-node${selected === `rev:${r.revision}` ? " sel" : ""}" data-sx-sel="rev:${esc(r.revision)}" data-testid="sx-node-rev-${esc(r.revision)}"><span class="sx-node-label">r${esc(r.revision)}</span><small>${esc(revisionStatus(view, r))}</small></button>`).join("");
-  return `<div class="sx-group"><button type="button" data-sx-group="history" aria-expanded="${!shut}" data-testid="sx-group-history">${shut ? "▸" : "▾"} History</button>${shut ? "" : items}</div>${variants ? variantsHtml(view, variants) : ""}`;
+  const items = [...view.revisions].reverse().map((r) => `<button type="button" class="sx-node${selected === `rev:${r.revision}` ? " sel" : ""}" data-sx-sel="rev:${esc(r.revision)}" data-testid="sx-node-rev-${esc(r.revision)}">${icon("hist")}<span class="sx-node-label">r${esc(r.revision)}</span><small>${esc(revisionStatus(view, r))}</small></button>`).join("");
+  return `<div class="sx-group"><button type="button" data-sx-group="history" aria-expanded="${!shut}" data-testid="sx-group-history">${icon(shut ? "right" : "down")} History</button>${shut ? "" : items}</div>${variants ? variantsHtml(view, variants) : ""}`;
 }
 
 /** Named alternatives: keep the saved revision or the draft under a name, open one again. */
 export function variantsHtml(view, { list = [], name = "", error = null, busy = false, shut = false, readOnly = false }) {
-  const head = `<button type="button" data-sx-group="variants" aria-expanded="${!shut}" data-testid="sx-group-variants">${shut ? "▸" : "▾"} Variants${list.length ? ` (${list.length})` : ""}</button>`;
+  const head = `<button type="button" data-sx-group="variants" aria-expanded="${!shut}" data-testid="sx-group-variants">${icon(shut ? "right" : "down")} Variants${list.length ? ` (${list.length})` : ""}</button>`;
   if (shut) return `<div class="sx-group">${head}</div>`;
   const off = busy || readOnly;
   const rows = list.map((v, i) => `<li data-testid="sx-variant-${i}"><b>${esc(v.name)}</b><small>${v.source_revision ? `from r${esc(v.source_revision)}` : "from the draft"} · ${v.changes?.length ? esc(v.changes.join("; ")) : "same as the saved revision"}</small>${btn("variant-open", "Open in draft", { id: `sx-variant-open-${i}`, attrs: `data-name="${esc(v.name)}"${off ? " disabled" : ""}` })}</li>`).join("");

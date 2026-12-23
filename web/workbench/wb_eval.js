@@ -9,8 +9,9 @@
  * a function of its state. A sequence number per section drops late replies.
  */
 
-import { colorAt, contourBands } from "./wb_canvas.js";
+import { colorAt, contourBands, raised } from "./wb_canvas.js";
 import { chartSvg, copyCells, drawChart, fmt, selectCell, svgPng } from "./wb_chart.js";
+import { plainEvidence } from "./study_model.js";
 
 const ESC = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
 export const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ESC[c]);
@@ -91,6 +92,29 @@ export function worstElements(mesh, measure, count = 1) {
     .sort((a, b) => (low ? a[0] - b[0] : b[0] - a[0])).slice(0, Math.max(1, count)).map(([, i]) => i);
 }
 
+/**
+ * What the drawing shows, in one line: "Temperature · r3 · Historical · Baseline · 100 × 40 mm".
+ * ``bounds_m`` are those of the stored mesh, never of the current model.
+ */
+export function resultTitle({ quantity, run, role = "", bounds_m = null, length = "mm", time = "" }) {
+  const size = bounds_m ? `${fmt((bounds_m[2] - bounds_m[0]) / LENGTH[length])} × ${fmt((bounds_m[3] - bounds_m[1]) / LENGTH[length])} ${length}` : "";
+  return [quantity, run ? `r${run.revision}` : "", run ? (run.current ? "Current" : "Historical") : "", role, size, time].filter(Boolean).join(" · ");
+}
+
+/** How the colors are drawn, for the control's note, the export note and the export record. */
+export const colorWords = (c) => (c.banded ? `Banded, ${Math.round(+c.levels) || 12} levels` : "Continuous");
+
+/** What an exported contour image does differently from the drawing on screen. */
+export function exportDiffers(c) {
+  return [
+    c.colormap === "viridis" ? "" : `The screen uses ${c.colormap}; exported images always use viridis.`,
+    c.quantity !== "temperature" && c.averaging === "element" ? "The screen shows per-element values; exported images show smooth nodal values." : "",
+    c.smooth ? "" : "The screen shows one color per triangle; exported images are interpolated.",
+    c.hidden.length ? "Parts hidden on the screen are included in exported images." : "",
+    c.symbols ? "Condition symbols are not part of exported images." : "",
+  ].filter(Boolean);
+}
+
 export const runUsable = (r) => !!r && r.solution_available !== false && !problems(r).length;
 const problems = (r) => [r?.evidence_problems ?? []].flat().filter(Boolean);
 
@@ -147,7 +171,7 @@ export function viewRequest(views, action, name, newName = "") {
 export function runWording(r) {
   if (!r) return "Unknown run";
   const when = r.current ? "current: solved from the saved revision" : "historical: solved from an earlier revision";
-  const evidence = runUsable(r) ? String(r.evidence ?? "") : `not usable: ${problems(r).join("; ") || "no stored solution"}`;
+  const evidence = runUsable(r) ? String(r.evidence ?? "") : `not usable: ${problems(r).map(plainEvidence).join(" ") || "no stored solution"}`;
   const solved = Number.isFinite(r.finished) ? `finished ${clock(new Date(r.finished * 1000), false)}` : null;
   return [`revision r${r.revision}`, solved, when, evidence].filter(Boolean).join(" · ");
 }
@@ -169,7 +193,7 @@ export function defaultState(units = {}) {
     runIds: [], view: 0, section: "contour", step: null, time_s: null, stepB: "",
     lenUnit: LENGTH[units.length] ? units.length : "mm", timeUnit: TIME[units.time] ? units.time : "s",
     rate: 200, loop: false,
-    contour: { quantity: "temperature", averaging: "nodal", range: "step", min: "", max: "", minSI: null, maxSI: null, rangeUnit: "", density: 30, levels: 12, banded: true, smooth: true, extrema: true, mesh: false, colormap: "viridis", hidden: [], vectors: false, fill: true, scale: 1, symbols: true, common: true },
+    contour: { quantity: "temperature", averaging: "nodal", range: "step", min: "", max: "", minSI: null, maxSI: null, rangeUnit: "", density: 30, levels: 12, banded: true, smooth: true, extrema: true, mesh: false, colormap: "viridis", hidden: [], vectors: false, fill: true, scale: 1, symbols: false, common: true },
     probe: { x: "", y: "", node: "", name: "", kept: [] },
     path: { kind: "two_points", points: "", selection: "", side: "", samples: 100, snap: false, reverse: false, axis: "distance", quantity: "temperature", times: "", drawn: false },
     history: { type: "node", nodes: "", points: [], markers: true, csvFlows: [], x: "", y: "", quantity: "temperature", selection: "", stat: "mean", names: [], columns: [], stream: "", drawn: false },
@@ -189,8 +213,9 @@ const field = (label, control) => `<label class="wbe-field"><span>${esc(label)}<
 const select = (k, list, value, id = tid(k)) => `<select data-k="${k}" data-testid="${id}">${opts(list, value)}</select>`;
 const input = (k, value, { type = "text", id = tid(k), extra = "" } = {}) => `<input type="${type}" data-k="${k}" data-testid="${id}" value="${esc(value)}" ${extra}>`;
 const check = (k, label, on, { list = null, id = tid(k) } = {}) => `<label class="wbe-check"><input type="checkbox" data-k="${k}" data-testid="${id}"${list === null ? "" : ` data-item="${esc(list)}"`}${on ? " checked" : ""}> ${esc(label)}</label>`;
+const radio = (k, value, label, on, id) => `<label class="wbe-choice"><input type="radio" name="wbe-${tid(k)}" data-k="${k}" data-testid="${id}" value="${value}"${on ? " checked" : ""}><span>${esc(label)}</span></label>`;
 const button = (act, label, { id = `wbe-${act}`, arg = null, cls = "", off = false } = {}) => `<button type="button" class="${cls}" data-act="${act}" data-testid="${esc(id)}"${arg === null ? "" : ` data-arg="${esc(arg)}"`}${off ? " disabled" : ""}>${esc(label)}</button>`;
-const shown = (v) => (v?.value === null || v?.value === undefined ? "—" : `${fmt(v.value)}${v.unit && v.unit !== "-" ? ` ${v.unit}` : ""}`);
+const shown = (v) => (v?.value === null || v?.value === undefined ? "—" : `${fmt(v.value)}${v.unit && v.unit !== "-" ? ` ${raised(v.unit)}` : ""}`);
 const table = (id, head, rows) => `<div class="wbe-block"><button type="button" class="wbe-copy" data-copy data-testid="wbe-copy-${id}" title="Click a cell and shift-click another to copy only that block">Copy cells</button><div class="wbe-scroll"><table class="wbe-table" data-testid="wbe-table-${id}"><thead><tr>${head.map((h) => `<th>${esc(h)}</th>`).join("")}</tr></thead><tbody>${rows.map((r) => `<tr>${r.map((c) => `<td>${esc(c)}</td>`).join("")}</tr>`).join("")}</tbody></table></div></div>`;
 const note = (text) => `<p class="wbe-note">${esc(text)}</p>`;
 const multi = (k, items, chosen) => `<div class="wbe-list">${items.map((n) => check(k, n, chosen.includes(n), { list: n, id: `${tid(k)}-${n}` })).join("")}</div>`;
@@ -225,6 +250,24 @@ export function createEvaluate(host, lowerHost, ctx) {
   };
 
   /** One request of a section; STALE when a newer one has started, null when refused. */
+  /** The stored results of a shown run are refused now: nothing read before may stay on screen. */
+  function refuse(id, reasons) {
+    stop();
+    seq.all();
+    infos.clear();
+    fields.clear();
+    cache.meshRun = null;
+    chartStore.clear();
+    D = { views: D.views, ffmpeg: D.ffmpeg };
+    errors = { run: `Not usable: ${reasons.map(plainEvidence).join("; ").replace(/\.$/, "")}. The plots and values read before were removed${runOf(id) ? ` (r${runOf(id).revision})` : ""}.` };
+    canvas?.setVectors(null, {});
+    canvas?.setOverlays({});
+    paintCanvas();
+    render();
+    ctx.onRefused?.(id);
+    return STALE;
+  }
+
   async function req(section, token, path, body) {
     let r;
     try {
@@ -235,7 +278,7 @@ export function createEvaluate(host, lowerHost, ctx) {
     if (!seq.fresh(section, token)) return STALE;
     const data = r?.data || {};
     if (!r?.ok) errors[section] = data.error || `The request failed (${r?.status ?? "no reply"}).`;
-    else if (data.eligible === false) errors[section] = `Not usable: ${[data.reasons || data.facts?.reasons || "the run cannot be read"].flat().join("; ")}`;
+    else if (data.eligible === false) return refuse(data.run_id ?? body.run_id ?? null, [data.reasons || data.facts?.reasons || "the run cannot be read"].flat());
     else return data.result ?? data;
     return null;
   }
@@ -404,7 +447,7 @@ export function createEvaluate(host, lowerHost, ctx) {
       out.push({ probe: p, result: got, error: got ? null : errors.probes });
     }
     D.probes = out;
-    errors.probes = out.find((o) => o.error)?.error;
+    errors.probes = outsideWords(out.find((o) => o.error)?.error);
     paintCanvas();
     render();
   }
@@ -417,7 +460,10 @@ export function createEvaluate(host, lowerHost, ctx) {
       ? await req("probes", token, "result/probe", { run_id: id, step: stepIndex(), x_m: p.x_m, y_m: p.y_m, quantities: info().quantities.map((q) => q.id) })
       : await req("probes", token, "result/nodal_probe", { run_id: id, step: stepIndex(), node: p.node });
     if (got === STALE) return;
-    if (!got) return render();
+    if (!got) {
+      errors.probes = outsideWords(errors.probes);
+      return render();
+    }
     const used = new Set(S.probe.kept.map((k) => k.name));
     let name = p.name || S.probe.name.trim(), n = S.probe.kept.length + 1;
     while (!name || used.has(name)) name = `${name && !p.name ? `${name} ` : "P"}${n++}`;
@@ -704,12 +750,25 @@ export function createEvaluate(host, lowerHost, ctx) {
 
   /* ---------------- canvas */
 
+  /** The model's conditions belong on a result only when the run was solved from this model. */
+  const conditionsReason = () => (runOf(runId())?.current === false ? "Conditions of the current model are not drawn over a historical run. Its own inputs are in that revision." : "");
+
+  /** The line above the drawing; it always names the run whose values are drawn. */
+  function title() {
+    const run = runOf(runId()), i = info(), list = steps();
+    if (!run || !i || S.hiddenView) return "";
+    const quantity = S.section === "mesh" ? "Stored mesh" : (i.quantities.find((q) => q.id === S.contour.quantity) || QUANTITIES.find((q) => q.id === S.contour.quantity) || { label: "Result" }).label.replace(/ \[.*\]$/, "");
+    return resultTitle({ quantity, run, role: S.runIds.length === 2 ? (S.view ? "Comparison" : "Baseline") : "", bounds_m: i.bounds_m, length: S.lenUnit,
+      time: list.length > 1 && S.section !== "mesh" ? `t = ${fmt(list[stepIndex()].time_s / TIME[S.timeUnit])} ${S.timeUnit}` : "" });
+  }
+
   function paintCanvas() {
     if (!canvas) return;
+    ctx.onTitle?.(title());
     const c = S.contour, f = S.section === "mesh" || S.hiddenView ? null : D.field || null;
     const manual = c.range === "manual" && !D.range?.why?.startsWith("common");
     const bound = (v) => (v !== "" && Number.isFinite(+v) ? +v : undefined);
-    canvas.setVisibility?.({ symbols: c.symbols, hiddenParts: [...c.hidden] });
+    canvas.setVisibility?.({ symbols: !!c.symbols && !conditionsReason(), hiddenParts: [...c.hidden] });
     canvas.setField(c.vectors && c.fill === false && S.section !== "mesh" ? null : f, {
       min: manual ? bound(c.min) : D.range?.min, max: manual ? bound(c.max) : D.range?.max,
       levels: Math.round(+c.levels) || 12, banded: c.banded, smooth: c.smooth, colormap: c.colormap, showMesh: c.mesh, extrema: c.extrema,
@@ -737,8 +796,14 @@ export function createEvaluate(host, lowerHost, ctx) {
 
   /* ---------------- markup by section */
 
-  const quantityList = () => (info()?.quantities || QUANTITIES).map((q) => [q.id, q.unit ? `${q.label} [${q.unit}]` : q.label]);
+  const quantityList = () => (info()?.quantities || QUANTITIES).map((q) => [q.id, q.unit ? `${q.label} [${raised(q.unit)}]` : q.label]);
   const lengthSelect = () => field("Length unit", select("lenUnit", Object.keys(LENGTH).map((u) => [u, u]), S.lenUnit, "wbe-length-unit"));
+  /** A point outside the stored geometry has no value there; say whose geometry that is. */
+  const outsideWords = (error) => {
+    if (!/is outside the model/.test(error || "")) return error;
+    const b = info()?.bounds_m, k = LENGTH[S.lenUnit];
+    return `Outside the stored geometry of r${runOf(runId())?.revision}${b ? ` (${fmt(b[0] / k)} to ${fmt(b[2] / k)} × ${fmt(b[1] / k)} to ${fmt(b[3] / k)} ${S.lenUnit})` : ""}: no value, and the point is not moved.`;
+  };
   const at = (x_m, y_m) => `(${fmt(x_m / LENGTH[S.lenUnit])}, ${fmt(y_m / LENGTH[S.lenUnit])}) ${S.lenUnit}`;
 
   function runsHtml() {
@@ -773,14 +838,20 @@ ${field(`Go to time [${S.timeUnit}] (nearest stored step)`, input("gotoTime", fm
 
   const bodies = {
     contour() {
-      const c = S.contour, parts = info()?.parts || [], common = S.runIds.length === 2 && c.common;
-      return `${field("Quantity", select("contour.quantity", quantityList(), c.quantity, "wbe-quantity"))}
+      const c = S.contour, parts = info()?.parts || [], common = S.runIds.length === 2 && c.common, why = conditionsReason();
+      return `<fieldset class="wbe-look" role="radiogroup" aria-label="Color display"><legend>Color display</legend><div class="wbe-choices">${radio("contour.look", "banded", "Banded", c.banded, "wbe-contour-banded")}${radio("contour.look", "continuous", "Continuous", !c.banded, "wbe-contour-continuous")}</div>
+${note(c.banded ? "One color per level. The values are the same in both displays." : "A gradual scale; Levels sets only the marks beside it. The values are the same in both displays.")}</fieldset>
+${field("Quantity", select("contour.quantity", quantityList(), c.quantity, "wbe-quantity"))}
 ${c.quantity === "temperature" ? "" : field("Values", select("contour.averaging", [["nodal", "smooth nodal"], ["element", "per element"]], c.averaging, "wbe-averaging"))}
+${c.quantity !== "temperature" && c.averaging === "element" ? note("Each element shows its own values, so colors can jump at element edges.") : ""}
+${c.smooth ? "" : note("Smooth interpolation is off: each triangle has the one color of its mean value, and no level lines are drawn.")}
 ${S.runIds.length === 2 ? check("contour.common", "Common color scale for both runs", c.common) : ""}
 ${common ? "" : field("Color range", select("contour.range", [["step", "auto, this step"], ["all", "auto, all steps"], ["manual", "manual"]], c.range, "wbe-range"))}
 ${!common && c.range === "manual" ? `<div class="wbe-row">${field(`Minimum [${D.field?.unit || ""}]`, input("contour.min", c.min))}${field(`Maximum [${D.field?.unit || ""}]`, input("contour.max", c.max))}</div>` : ""}
 <div class="wbe-row">${field("Levels (1 to 256)", input("contour.levels", c.levels, { type: "number", extra: 'min="1" max="256"' }))}${field("Colormap", select("contour.colormap", ["viridis", "cividis", "inferno", "heat", "gray"].map((m) => [m, m]), c.colormap, "wbe-colormap"))}</div>
-<div class="wbe-checks">${check("contour.banded", "Banded", c.banded)}${check("contour.smooth", "Smooth interpolation", c.smooth)}${check("contour.extrema", "Min and max markers", c.extrema)}${check("contour.mesh", "Mesh overlay", c.mesh)}${check("contour.symbols", "Load symbols", c.symbols)}${check("contour.vectors", "Heat-flux vectors", c.vectors)}</div>
+<div class="wbe-checks">${check("contour.smooth", "Smooth interpolation", c.smooth)}${check("contour.extrema", "Min and max markers", c.extrema)}${check("contour.mesh", "Mesh overlay", c.mesh)}${check("contour.vectors", "Heat-flux vectors", c.vectors)}
+<label class="wbe-check"><input type="checkbox" data-k="contour.symbols" data-testid="wbe-contour-symbols"${c.symbols && !why ? " checked" : ""}${why ? ' disabled aria-describedby="wbe-symbols-why"' : ""}> Condition symbols</label></div>
+${why ? `<p class="wbe-note" id="wbe-symbols-why" data-testid="wbe-symbols-why">${esc(why)}</p>` : ""}
 ${c.vectors ? `${check("contour.fill", "Color field under the arrows", c.fill !== false)}<div class="wbe-row">${field("Arrow scale", input("contour.scale", c.scale, { type: "number", extra: 'min="0.1" max="10" step="0.1"' }))}${field("Arrows across (about)", input("contour.density", c.density, { type: "number", extra: 'min="1" max="200"' }))}</div>` : ""}
 ${c.vectors && D.vectors?.simplified ? note(D.vectors.reason) : ""}
 ${parts.length > 1 ? `<fieldset><legend>Parts shown</legend>${parts.map((p) => check("contour.hidden", p.name, !c.hidden.includes(p.address), { list: p.address, id: `wbe-part-${p.address}` })).join("")}</fieldset>` : ""}`;
@@ -790,7 +861,7 @@ ${parts.length > 1 ? `<fieldset><legend>Parts shown</legend>${parts.map((p) => c
       return `${lengthSelect()}<div class="wbe-row">${field(`x [${S.lenUnit}]`, input("probe.x", p.x))}${field(`y [${S.lenUnit}]`, input("probe.y", p.y))}</div>
 ${field("Name (optional)", input("probe.name", p.name))}
 <div class="wbe-row">${button("probe-add", "Probe point", { cls: "p" })}${button("probe-pick", "Click points on canvas")}</div>
-${note("Each click adds a probe. Esc stops.")}
+<p class="wbe-note" data-testid="wbe-probe-target">${runOf(runId()) ? `A probe reads the stored results of <b>r${esc(runOf(runId()).revision)} · ${runOf(runId()).current ? "Current" : "Historical"}</b>, the run on the canvas.` : "Choose a run first."} Each click adds one. Esc stops.</p>
 <div class="wbe-row">${field("Node number", input("probe.node", p.node, { type: "number", extra: 'min="0"' }))}${button("probe-node", "Probe node")}</div>
 ${p.kept.map((k) => `<div class="wbe-row wbe-item"><span>${esc(k.name)} ${esc(at(k.x_m, k.y_m))}${k.node === undefined ? "" : esc(` node ${k.node}`)}</span>${button("probe-remove", "Remove", { id: `wbe-probe-remove-${k.name}`, arg: k.name })}</div>`).join("")}
 ${note("Named probes follow the step. Outside the model nothing is extrapolated.")}`;
@@ -853,7 +924,7 @@ ${options("image", `<div class="wbe-row">${field("Image format", select("export.
 <div class="wbe-row">${field("Width [in]", input("export.width", e.width))}${field("Height [in]", input("export.height", e.height))}</div>
 <div class="wbe-row">${field("Arrows across", input("contour.density", S.contour.density, { id: "wbe-export-density", type: "number", extra: 'min="1" max="200"' }))}${field("Arrow scale (empty = automatic)", input("export.vectorScale", e.vectorScale))}</div>`)}
 ${note("Quantity, levels, limits, banding, markers and mesh follow the Contour tab. The picture of this view is always a PNG.")}
-${S.contour.colormap === "viridis" ? "" : note("Exported images use viridis; other colormaps are for the screen.")}</fieldset>
+<p class="wbe-note" data-testid="wbe-export-style">Contour image and animation: ${esc(colorWords(S.contour))}, viridis colors.${exportDiffers(S.contour).map((t) => ` ${esc(t)}`).join("")}</p></fieldset>
 ${steps().length > 1 ? `<fieldset><legend>Animation</legend><div class="wbe-row">${field("Format", select("export.animation", [["gif", "GIF"], ["mp4", "MP4"]], e.animation, "wbe-export-animation-format"))}${field("Steps", select("export.animSteps", [["all", "all steps"], ["selected", "listed steps"]], e.animSteps, "wbe-export-animation-steps"))}</div>
 ${e.animSteps === "selected" ? field("Step numbers, e.g. 0, 3, 5-8", input("export.animList", e.animList)) : ""}
 ${D.ffmpeg && !D.ffmpeg.available ? `<p class="wbe-note" data-testid="wbe-export-ffmpeg">${esc(D.ffmpeg.message)}</p>` : ""}
@@ -920,14 +991,14 @@ ${errors.views ? `<p class="wbe-error" role="alert" data-testid="wbe-views-error
       const f = D.field;
       if (!f) return "";
       const r = D.range;
-      return `<p data-testid="wbe-field-facts">${esc(f.label)} · ${esc(stepLabel(steps(), f.step, S.timeUnit))} · min ${esc(shown({ value: f.min, unit: f.unit }))}${f.min_at ? ` at ${esc(at(...f.min_at))}` : ""} · max ${esc(shown({ value: f.max, unit: f.unit }))}${f.max_at ? ` at ${esc(at(...f.max_at))}` : ""}</p>
+      return `<p data-testid="wbe-field-facts">${esc(raised(f.label))} · ${esc(stepLabel(steps(), f.step, S.timeUnit))} · min ${esc(shown({ value: f.min, unit: f.unit }))}${f.min_at ? ` at ${esc(at(...f.min_at))}` : ""} · max ${esc(shown({ value: f.max, unit: f.unit }))}${f.max_at ? ` at ${esc(at(...f.max_at))}` : ""}</p>
 ${r ? note(`Color scale ${fmt(r.min)} to ${fmt(r.max)} ${f.unit}, ${r.why}.`) : ""}`;
     },
     probes() {
       const rows = [];
       for (const { probe, result, error } of D.probes || []) {
         if (!result) {
-          rows.push([probe.name, at(probe.x_m, probe.y_m), "—", "—", error || "no value"]);
+          rows.push([probe.name, at(probe.x_m, probe.y_m), "—", "—", outsideWords(error) || "no value"]);
           continue;
         }
         const where = at(result.x_m, result.y_m);
@@ -936,8 +1007,9 @@ ${r ? note(`Color scale ${fmt(r.min)} to ${fmt(r.max)} ${f.unit}, ${r.why}.`) : 
           for (const [q, v] of Object.entries(side.values)) rows.push([probe.name, where, side.part_name, q.replace(/_/g, " "), `${shown(v)}${v.element_range ? ` (elements ${fmt(v.element_range[0])} to ${fmt(v.element_range[1])})` : ""}`]);
         }
       }
+      const read = `Read from ${labelOf(runId())} · ${runOf(runId())?.current ? "Current" : "Historical"} · ${stepLabel(steps(), stepIndex(), S.timeUnit)}`;
       const interfaces = (D.probes || []).filter((o) => o.result?.interface).map((o) => o.probe.name);
-      return rows.length ? `${interfaces.length ? note(`${interfaces.join(", ")}: on an interface; each side is listed with its part.`) : ""}${table("probes", ["Probe", "Location", "Part", "Quantity", "Value"], rows)}` : note("No probes yet.");
+      return rows.length ? `<p class="wbe-note" data-testid="wbe-probe-source">${esc(read)}</p>${interfaces.length ? note(`${interfaces.join(", ")}: on an interface; each side is listed with its part.`) : ""}${table("probes", ["Probe", "Location", "Part", "Quantity", "Value"], rows)}` : note("No probes yet.");
     },
     paths() {
       const p = D.path;
@@ -1023,7 +1095,7 @@ ${table("compare", ["Item", "Baseline", "Comparison", "Comparison minus baseline
       const t = D.trace, text = D.summary;
       const summary = text ? `<h4>Summary of step ${esc(text.step)}</h4><pre class="wbe-summary" data-testid="wbe-summary">${esc(text.text)}</pre>` : "";
       if (!t) return `${summary}${note("Each export is listed here with its run, revision and step.")}`;
-      return `${summary}<h4>Last export</h4><div data-testid="wbe-trace">${table("trace", ["Item", "Value"], [["File", t.name], ["Bytes", t.bytes], ["Run", t.run_id ? labelOf(t.run_id) : "—"], ["Revision", t.revision ?? "—"], ["Step", t.step ?? "—"]])}<details class="wbe-ids"><summary data-testid="wbe-trace-ids">Identifiers</summary><p class="wbe-note">Run ${esc(t.run_id)} · SHA-256 ${esc(t.sha256)}</p></details></div>${[t.notes || []].flat().map(note).join("")}`;
+      return `${summary}<h4>Last export</h4><div data-testid="wbe-trace">${table("trace", ["Item", "Value"], [["File", t.name], ["Bytes", t.bytes], ["Run", t.run_id ? labelOf(t.run_id) : "—"], ["Revision", t.revision ?? "—"], ["Step", t.step ?? "—"], ...(t.style ? [["Style", t.style]] : [])])}<details class="wbe-ids"><summary data-testid="wbe-trace-ids">Identifiers</summary><p class="wbe-note">Run ${esc(t.run_id)} · SHA-256 ${esc(t.sha256)}</p></details></div>${[t.notes || []].flat().map(note).join("")}`;
     },
   };
 
@@ -1118,14 +1190,14 @@ ${table("compare", ["Item", "Baseline", "Comparison", "Comparison minus baseline
     }
     const got = await req("export", token, `export/${kind}`, body);
     if (got === STALE) return;
-    finishExport(got, id);
+    finishExport(got, id, body.cmap ? [`${colorWords(c)}, ${body.cmap} colors`, ...exportDiffers(c)].join(". ") : "");
   }
 
-  function finishExport(got, id) {
+  function finishExport(got, id, style = "") {
     if (got?.file) {
       ctx.download?.(got.file);
       const t = got.trace || {};
-      D.trace = { name: got.file.name, bytes: got.file.bytes, sha256: got.file.sha256, run_id: t.run_id ?? id, revision: t.revision ?? runOf(id)?.revision, step: t.steps ? t.steps.join(", ") : t.step, notes: got.notes };
+      D.trace = { name: got.file.name, bytes: got.file.bytes, sha256: got.file.sha256, run_id: t.run_id ?? id, revision: t.revision ?? runOf(id)?.revision, step: t.steps ? t.steps.join(", ") : t.step, style, notes: got.notes };
       ctx.notify?.(`Exported ${got.file.name}`);
     }
     render();
@@ -1178,7 +1250,7 @@ ${table("compare", ["Item", "Baseline", "Comparison", "Comparison minus baseline
     const over = (g) => {
       g.fillStyle = "#0b263c";
       g.font = "13px sans-serif";
-      g.fillText(`${f.label} · ${stepLabel(steps(), f.step, S.timeUnit)}`, 10, h + 16);
+      g.fillText(`${title()} · ${stepLabel(steps(), f.step, S.timeUnit)}`, 10, h + 16);
       const bar = Math.min(400, w - 20), n = 120;
       for (let i = 0; i < n; i += 1) {
         const v = lo + ((hi - lo) * (i + 0.5)) / n;
@@ -1454,6 +1526,11 @@ ${table("compare", ["Item", "Baseline", "Comparison", "Comparison minus baseline
       paintCanvas();
       return reload();
     }
+    if (k === "contour.look") {
+      S.contour.banded = value === "banded"; // display only: nothing is read or solved again
+      paintCanvas();
+      return render();
+    }
     const parts = k.split("."), target = parts.length > 1 ? S[parts[0]] : S, key = parts[parts.length - 1];
     if (k === "export.fields") S.export.fields ??= [S.contour.quantity];
     if (el.dataset.item !== undefined) {
@@ -1498,7 +1575,7 @@ ${table("compare", ["Item", "Baseline", "Comparison", "Comparison minus baseline
   // typing only stores the text; "change" and buttons act on it
   const onInput = (event) => {
     const el = event.target, k = el.dataset?.k;
-    if (!k || el.type === "checkbox" || el.type === "range" || k === "step" || k.startsWith("run.") || k === "view" || k === "gotoTime" || el.tagName === "SELECT") return;
+    if (!k || el.type === "checkbox" || el.type === "radio" || el.type === "range" || k === "step" || k.startsWith("run.") || k === "view" || k === "gotoTime" || el.tagName === "SELECT") return;
     const parts = k.split(".");
     (parts.length > 1 ? S[parts[0]] : S)[parts[parts.length - 1]] = el.value;
   };
@@ -1575,7 +1652,7 @@ ${table("compare", ["Item", "Baseline", "Comparison", "Comparison minus baseline
       stop();
       seq.all();
       canvas?.cancelPick?.();
-      canvas?.setVisibility?.({ symbols: true, hiddenParts: [] });
+      canvas?.setVisibility?.({ hiddenParts: [] });
       canvas?.setField(null, {});
       canvas?.setVectors(null, {});
       canvas?.setMesh(null);
