@@ -391,7 +391,7 @@ def test_library_units_and_names_in_a_new_study(tab: Tab, monkeypatch: pytest.Mo
     model = tab.call("model")["model"]
     open_ = [i["message"] for i in model["issues"] if i["code"] == "unresolved-input"]
     assert len(open_) == 2 and all("thickness is not entered" in m for m in open_)
-    assert not any("part:" in m for m in open_)
+    assert sorted(m.partition(":")[0] for m in open_) == ["Left part", "Right part"]
     assert all(row["label"].endswith("Thickness") for row in model["unresolved"])
     assert "t not entered" in json.dumps(model["tree"])
     tab.save()
