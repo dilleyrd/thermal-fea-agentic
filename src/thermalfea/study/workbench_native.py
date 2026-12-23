@@ -40,6 +40,7 @@ from . import plate_definition as pdef
 from . import workbench_results as wres
 from .jobs import results_path
 from .native_draft import NativeDraft
+from .native_plots import items_from_plots, plots_from_items
 from .record import SUFFIX, StudyRecord, _atomic_write_text, now, physical_digest
 from .workbench_messages import message_log, run_messages
 from .workbench_operations import StudyRouteError
@@ -163,7 +164,8 @@ class NativeModelRoutes:
         return api.build(model)
 
     def model_payload(self, model: Model, unresolved: dict[str, dict[str, Any]], *,
-                      last: dict[str, Any] | None = None) -> dict[str, Any]:
+                      last: dict[str, Any] | None = None,
+                      names: dict[str, str] | None = None) -> dict[str, Any]:
         """Everything the page draws and lists for one model. Takes the build locks."""
         keys = list(unresolved)
         built, build = None, {"ok": True, "error": None, "feature": None}
@@ -177,7 +179,7 @@ class NativeModelRoutes:
                     build = {"ok": False, "error": str(exc),
                              "feature": f"geometry:{hit.group(1)}" if hit else None}
                     drawing = {**(last or drawing), "stale": True}
-            found = nview.issues(model, built, keys)
+            found = nview.issues(model, built, unresolved)
             if built is not None:
                 drawing = nview.drawing(model, built)
                 cover = nview.coverage(model, built)
@@ -196,17 +198,20 @@ class NativeModelRoutes:
                         "message": f"Mesh rule on {r['label']} ({r['text']}): {r['reason']}",
                         "address": r["address"], "stage": "mesh",
                         "remedy": "Change the rule or the target that overrides it."})
+        issues = nf.named(issues, names or {})
         for i in issues:  # a file the upload could not bring along: say its name, not the marker
             lost = _MISSING_FILE.search(i["message"])
             if lost:
                 i["missing_file"] = lost.group(1)
                 i["message"] = i["message"].replace(nf.UNRESOLVED, "")
         if build["error"]:
-            build["error"] = build["error"].replace(nf.UNRESOLVED, "")
+            build["error"] = nf.named(build["error"], names or {}).replace(nf.UNRESOLVED, "")
         errors = sum(i["severity"] == "error" for i in issues)
         return {
             "name": model.name, "analysis": model.analysis, "units": vars(model.display_units),
-            "tree": nview.tree(model, keys, issues), "drawing": drawing, "issues": issues,
+            "tree": nf.named(nview.tree(model, keys, issues),
+                             {**(names or {}), nf.UNRESOLVED: ""}),
+            "drawing": drawing, "issues": issues,
             "errors": errors, "warnings": len(issues) - errors, "coverage": cover,
             "unresolved": _unresolved_rows(model, unresolved), "build": build,
             "mesh_plan": plan,
@@ -218,7 +223,8 @@ class NativeModelRoutes:
         stamp = (key, json.dumps(vars(model.display_units), sort_keys=True))
         hit = ost.payloads.get(which)
         if hit is None or hit[0] != stamp:
-            body = self.model_payload(model, unresolved, last=ost.last_drawing)
+            body = self.model_payload(model, unresolved, last=ost.last_drawing,
+                                      names=nf.asset_names(ost.path / "assets"))
             if body["build"]["ok"]:
                 ost.last_drawing = body["drawing"]
             hit = (stamp, body)
@@ -250,7 +256,8 @@ class NativeModelRoutes:
         with self._held(body, lease=False) as ost:
             where = str(body.get("address") or "")
             model, unresolved, _key = self._which(ost, body.get("which"))
-            out = nview.properties(model, where, model.display_units, list(unresolved))
+            out = nf.named(nview.properties(model, where, model.display_units, list(unresolved)),
+                           {**nf.asset_names(ost.path / "assets"), nf.UNRESOLVED: ""})
             entries = {k.rpartition("/")[2]: v for k, v in unresolved.items()
                        if k.rpartition("/")[0] == where}
             saved: dict[str, Any] = {}
@@ -309,10 +316,13 @@ class NativeModelRoutes:
                 folder.mkdir(exist_ok=True)
                 path = folder / shared.name
                 _copy_file(shared, path)
+                nf.remember_name(folder, path.name, nf.asset_names(self._uploads()).get(
+                    path.name, path.name))
             suffix = "".join(path.suffixes[-2:]) if path.name.endswith(".tfea.h5") else path.suffix
             fmt = {".step": "step", ".stp": "step", ".brep": "brep", ".dxf": "dxf",
                    ".tfea.h5": "results"}.get(suffix.lower(), suffix.lstrip("."))
-            return {"path": ASSET_PREFIX + path.name, "name": path.name, "format": fmt}
+            return {"path": ASSET_PREFIX + path.name, "format": fmt,
+                    "name": nf.asset_names(folder).get(path.name, path.name)}
         return find
 
     def edit_draft(self, ost: OpenStudy, operations: Any, *, label: str, actor: str = "owner",
@@ -891,8 +901,10 @@ class NativeModelRoutes:
             others = [k for k in unresolved if not k.startswith("load:")]
             if others:
                 notes.append("Open entries that the file cannot carry: " + ", ".join(others))
-            data, more = (nf.schema1_model_bytes(model) if kind == "model_schema1"
-                          else nf.compatible_model_bytes(model))
+            model.result_items, lost = items_from_plots(self._presentation(ost)["plots"])
+            notes += lost
+            write = nf.schema1_model_bytes if kind == "model_schema1" else nf.compatible_model_bytes
+            data, more = write(model, nf.asset_names(ost.path / "assets"))
             return 200, {"file": _file(f"{title}.tfea", "application/json", data),
                          "trace": {**trace, "model": which}, "notes": [*notes, *more]}
 
@@ -1024,9 +1036,14 @@ class NativeModelRoutes:
         ost = self._open[view["study"]["handle"]]
         with ost.lock:
             if source not in ("blank", "plate"):  # a copy keeps the display units it came with
-                own = match[0] / VIEWS_FILE if source == "study" else None
-                units = self._read_views(own)["units"] if own else {}
-                _atomic_write_text(ost.path / VIEWS_FILE, json.dumps({"units": units}))
+                views = {"units": {}, "plots": plots_from_items(model.result_items)}
+                model.result_items = []  # from here on they are named plots of this study
+                if source == "study":
+                    own = self._read_views(match[0] / VIEWS_FILE)
+                    views["units"] = own["units"]  # its runs stay behind, its plots come along
+                    views["plots"] += [{**p, "settings": {**p["settings"], "run_ids": []}}
+                                       for p in own["plots"]]
+                _atomic_write_text(ost.path / VIEWS_FILE, json.dumps(views))
             if assets is not None and assets.is_dir():
                 shutil.copytree(assets, ost.path / "assets", dirs_exist_ok=True)
             if label or model.analysis != "planar":

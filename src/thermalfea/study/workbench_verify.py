@@ -73,7 +73,7 @@ def _revision_entry(data: dict[str, Any], revision: int) -> dict[str, Any]:
 def _blocking(data: dict[str, Any], revision: int, model_json: dict[str, Any]) -> list[str]:
     """Open entries and validation errors that prevent a solve of a saved revision."""
     from .. import api
-    from .native_view import object_label
+    from .native_view import open_entry_text
     from .workbench_native import revision_unresolved
 
     model = from_json(model_json)
@@ -82,9 +82,8 @@ def _blocking(data: dict[str, Any], revision: int, model_json: dict[str, Any]) -
                  if i.severity == "error"]
     except ModelError as exc:
         found = [str(exc)]
-    open_ = [key.rpartition("/") for key in revision_unresolved(data, revision)]
-    return [f"{object_label(model, where)}: {name.replace('_', ' ')} is not entered"
-            for where, _, name in open_] + found
+    return [open_entry_text(model, key, entry) for key, entry in
+            revision_unresolved(data, revision).items()] + found
 
 
 def solve(path: Path, revision: int, *, authorize: bool, wait_s: float = 600.0

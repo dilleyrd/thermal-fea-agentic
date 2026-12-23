@@ -401,6 +401,76 @@ def test_a_model_whose_drawing_did_not_come_along_names_the_file(tab: Tab) -> No
     assert "C:/work" not in json.dumps(view)
 
 
+def test_the_owners_file_name_is_shown_exported_and_asked_for_again(tab: Tab) -> None:
+    up = tab.call("files/upload", {"name": "plate.dxf", "data_base64": base64.b64encode(
+        dxf(80, 20)).decode()})["asset"]
+    view = tab.edit({"op": "import_geometry", "asset": up["id"], "id": "cad", "scale": 0.001})
+    assert "import plate.dxf" in json.dumps(view["model"]["tree"])
+    shown = json.dumps(tab.call("model/object", {"address": "geometry:cad"}))
+    assert "plate.dxf" in shown and up["id"] not in shown
+    file = tab.call("export/model", {"which": "draft"})
+    assert any("'plate.dxf'" in n for n in file["notes"])
+    lone = tab.call("files/upload", {"name": "m.tfea", "data_base64": file["file"]["data_base64"]})
+    tab.call("files/new-from", {"source": "asset", "id": lone["asset"]["id"]})
+    model = tab.call("model")["model"]
+    assert {i.get("missing_file") for i in model["issues"]} >= {"plate.dxf"}
+    assert "unresolved:" not in json.dumps([model["tree"], model["issues"], model["build"]])
+    again = tab.call("files/upload", {"name": "plate.dxf", "data_base64": base64.b64encode(
+        dxf(80, 20)).decode()})["asset"]
+    assert tab.call("model/relink", {"address": "geometry:cad", "asset": again["id"]}
+                    )["model"]["build"]["ok"]
+    tab.save()
+    zipped = tab.call("export/portable", {})["file"]["data_base64"]
+    other = tab.call("files/upload", {"name": "c.zip", "data_base64": zipped})["asset"]["id"]
+    tab.call("files/new-from", {"source": "asset", "id": other})
+    assert "import plate.dxf" in json.dumps(tab.call("model")["model"]["tree"])
+
+
+def test_named_plots_travel_with_models_copies_and_portable_studies(tab: Tab) -> None:
+    from thermalfea.model.result_items import ContourItem, PathItem
+    from thermalfea.model.serialize import from_json, to_json
+    from thermalfea.study import native_files as nf
+
+    model = nf.load_example("V-01")
+    items = [ContourItem("Hot side", field="qx", levels=7),
+             PathItem("Middle", points=[(0.0, 0.1), (1.0, 0.1)], samples=21)]
+    model.result_items = items
+    up = tab.call("files/upload", {"name": "m.tfea", "data_base64": base64.b64encode(
+        json.dumps(to_json(model)).encode()).decode()})["asset"]
+    key = tab.call("files/new-from", {"source": "asset", "id": up["id"]})["study"]["study_key"]
+    names = [p["name"] for p in tab.call("result/views")["views"]]
+    assert names == ["Hot side", "Middle"]
+    tab.call("result/views", {"action": "save", "view": {
+        "name": "Probes", "kind": "probes", "settings": {"run_ids": ["x"]}}})
+    out = tab.call("export/model", {"which": "draft"})
+    back = from_json(json.loads(base64.b64decode(out["file"]["data_base64"])))
+    assert back.result_items == items
+    assert any("'Probes'" in n and "not saved" in n for n in out["notes"])
+    tab.save()
+    zipped = tab.call("export/portable", {})["file"]["data_base64"]
+    other = tab.call("files/upload", {"name": "c.zip", "data_base64": zipped})["asset"]["id"]
+    for body in ({"source": "asset", "id": other}, {"source": "study", "id": key}):
+        tab.call("files/new-from", body)
+        got = {p["name"]: p["settings"]["run_ids"] for p in tab.call("result/views")["views"]}
+        assert sorted(got) == ["Hot side", "Middle", "Probes"]
+    assert got["Probes"] == []  # an independent copy has none of the original's runs
+
+
+def test_a_thousands_comma_is_refused_not_read_as_a_decimal_point(tab: Tab) -> None:
+    view = tab.edit({"op": "add_material", "name": "Solid", "fields": {
+        "k": {"value": "1,000", "unit": "W/(m K)"}}})["model"]
+    text = [i["message"] for i in view["issues"] if i["code"] == "unresolved-input"]
+    assert len(text) == 1 and "'1,000' is ambiguous; type 1000 or 1.000" in text[0]
+
+
+def test_an_unusable_entry_says_what_is_wrong_with_it(tab: Tab) -> None:
+    tab.edit({"op": "add_material", "name": "Solid", "fields": {"k": 50}})
+    view = tab.edit({"op": "edit_material", "material": "Solid", "fields": {"k": "5e"}})["model"]
+    text = [i["message"] for i in view["issues"] if i["code"] == "unresolved-input"]
+    assert len(text) == 1 and "Conductivity" in text[0] and "'5e'" in text[0]
+    assert "cannot be used" in text[0]
+
+
 def test_library_units_and_names_in_a_new_study(tab: Tab, monkeypatch: pytest.MonkeyPatch) -> None:
     """Lists follow the display units; a missing input is named after its object."""
     model = tab.call("model")["model"]

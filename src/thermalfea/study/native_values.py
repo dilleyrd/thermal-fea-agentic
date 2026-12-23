@@ -18,6 +18,8 @@ from ..core.functions import Constant, Expression, Function, Table
 from ..core.units import UnitSettings, si_label, to_si, units_of
 
 _NUMBER = re.compile(r"^\s*([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)\s*(.*?)\s*$", re.S)
+#: "1,000" is a thousand to one reader and one to another, so it is never guessed.
+_GROUPED = re.compile(r"^\s*[-+]?[1-9]\d{0,2}(,\d{3})+(?!\d)")
 
 
 def _plain(unit: str) -> str:
@@ -100,6 +102,11 @@ def number(raw: Any, quantity: str | None, where: str) -> float:
             raw = f"{value} {unit}"
     if isinstance(raw, str):
         m = _NUMBER.match(raw)
+        if _GROUPED.match(raw):
+            typed = raw.split()[0]
+            or_point = f" or {typed.replace(',', '.')}" if typed.count(",") == 1 else ""
+            raise ModelError(f"{where}: {typed!r} is ambiguous; type "
+                             f"{typed.replace(',', '')}{or_point}")
         if m is None:
             raise ModelError(f"{where}: {raw.strip()!r} is not a number" if raw.strip()
                              else f"{where}: enter a value")

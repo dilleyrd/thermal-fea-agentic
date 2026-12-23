@@ -23,6 +23,7 @@ from typing import Any
 from ..core.errors import ThermalFEAError
 from ..model.compare import model_changes
 from ..model.serialize import to_json
+from . import native_files as nf
 from . import native_ops, workbench_mesh
 from . import native_tools as ntools
 from . import native_view as nview
@@ -41,10 +42,10 @@ RESTRICTIONS = (
     "no save, approval, submit, cancel, export, file, path, handle or permission operation",
 )
 READINGS = ("info", "probe", "nodal_probe", "path", "history", "heat_flows", "contacts",
-            "energy", "films", "streams", "stream_curves", "network")
+            "energy", "films", "streams", "stream_curves", "network", "summary")
 STAGES = ("define", "inspect", "review", "solve", "evaluate")
-EXPORTS = ("nodal_csv", "vtu", "contour_image", "chart_image", "chart_csv", "report_html",
-           "animation", "model", "model_schema1", "portable")
+EXPORTS = ("nodal_csv", "vtu", "contour_image", "vector_image", "chart_image", "chart_csv",
+           "report_html", "animation", "model", "model_schema1", "portable")
 GRANTS = ("model", "mesh", "prepare", "results")
 
 _STR = {"type": "string"}
@@ -103,7 +104,8 @@ _TOOLS: dict[str, tuple[str | None, str, dict[str, Any], tuple[str, ...]]] = {
          "options": {"type": "object"}}, ("kind",)),
     "read_model": ("model", (
         "Read the current draft: its objects with addresses, issues, open entries, mesh rules "
-        "with their effect, and what differs from the saved revision."),
+        "with their effect, uploaded files that import_geometry can use, and what differs from "
+        "the saved revision."),
         {"group": {"type": "string", "description": "Only one Explorer group."}}, ()),
     "read_object": ("model", (
         "Read every property of one object, with units, defaults, allowed values, source and "
@@ -118,8 +120,9 @@ _TOOLS: dict[str, tuple[str | None, str, dict[str, Any], tuple[str, ...]]] = {
     "read_results": ("results", (
         "Read stored results of one permitted run. reading is info, probe {x_m, y_m}, "
         "nodal_probe, path {spec}, history {spec}, heat_flows, contacts, energy, films, streams, "
-        "stream_curves {stream} or network. step -1 is the last. Heat is positive into the "
-        "solid; contact heat has its stated direction. Ask info first for names and times."),
+        "stream_curves {stream}, network or summary (text). step -1 is the last. Heat is positive "
+        "into the solid; contact heat has its stated direction. Ask info first for names, times "
+        "and convergence."),
         {"run_id": _RUN, "reading": {"type": "string", "enum": list(READINGS)},
          "step": {"type": "integer"}, "options": {"type": "object"}}, ("run_id", "reading")),
     "compare_results": ("results", (
@@ -452,6 +455,8 @@ class AssistantModelTools:
                "geometry": p["build"],
                "mesh_rules": [{k: r[k] for k in ("address", "label", "text", "status", "reason")}
                               for r in (p["mesh_plan"] or {}).get("rules", [])]}
+        files = nf.asset_names(ost.path / "assets")
+        out["uploaded_files"] = [{"asset": k, "name": v} for k, v in files.items()][:MAX_LIST]
         if len(rows) > MAX_ROWS:
             out["objects_shown"] = f"{MAX_ROWS} of {len(rows)}; name a group to read the rest"
         return out

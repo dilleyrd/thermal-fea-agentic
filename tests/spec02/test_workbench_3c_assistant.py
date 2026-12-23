@@ -6,6 +6,7 @@ study service, with real Gmsh meshes and local workers in disposable studies.
 
 from __future__ import annotations
 
+import base64
 import dataclasses
 import json
 from pathlib import Path
@@ -16,7 +17,7 @@ import test_workbench_3a_assistant as harness_3a
 from test_workbench_3a1_assistant_scope import new_study, no_secrets
 from test_workbench_3a_assistant import Client, ask, authorize, serve, stop
 from test_workbench_3b_assistant import export, offline, session, solve, state
-from test_workbench_3c_native import two_parts
+from test_workbench_3c_native import dxf, two_parts
 from wb2c2a import RecordingTransport, answer
 
 from thermalfea.study.workbench_fixture import make_offline_fixture_config
@@ -158,6 +159,30 @@ def test_direct_and_assistant_give_the_same_model(lab: Client) -> None:
     assert status == 200
     assert view["preview"]["candidate_physical"] == first["candidate_physical"]
     assert view["preview"]["changes"] == first["changes"]
+
+
+def test_the_assistant_finds_an_uploaded_drawing_and_reads_the_summary(lab: Client) -> None:
+    c = lab
+    _v, auth = new_study(c)
+    c.ok("/api/study/model/edit", {**auth, "draft_seq": seq(c), "label": "x",
+                                   "operations": two_parts()})
+    save(c, auth)
+    run = solve(c, auth)
+    asset = c.ok("/api/study/files/upload", {**auth, "name": "bracket.dxf", "data_base64":
+                 base64.b64encode(dxf(80, 20)).decode()})["asset"]["id"]
+    handle, conv = session(c, auth, model=True, results=[run])
+    svc = c.server.study_service
+    scope = next(iter(svc._open.values())).assistant_scope["scope_id"]
+    files = svc.assistant_operation(scope, "read_model", {}, {})["uploaded_files"]
+    assert files == [{"asset": asset, "name": "bracket.dxf"}]
+    ops = [{"op": "import_geometry", "asset": files[0]["asset"], "id": "cad", "scale": 0.001}]
+    res = ask(c, handle, conv, "q1", "scripted operations: " + json.dumps(ops))
+    assert res["proposals"][0]["geometry_ok"], res["proposals"][0]
+    got = svc.assistant_operation(scope, "read_results", {"run_id": run, "reading": "summary"},
+                                  {})
+    text = json.dumps(got)
+    assert "Hot side" in text
+    no_secrets(text, auth["lease"], auth["study_handle"], str(Path.home()))
 
 
 def test_proposal_without_permission_does_not_reveal_the_model(lab: Client) -> None:

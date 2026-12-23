@@ -18,7 +18,7 @@ import shutil
 import stat
 import tempfile
 import zipfile
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -28,12 +28,14 @@ import numpy as np
 from .. import api
 from ..core.assets import ASSET_PREFIX
 from ..core.errors import GeometryError, ModelError, ThermalFEAError
+from ..core.units import UnitSettings
 from ..geometry.gmsh_session import GmshSession
 from ..geometry.importers import import_shapes
 from ..model.geometry_ops import ImportFile
 from ..model.model import Model
 from ..model.serialize import from_json, to_json
 from ..post.results import Results
+from .record import _atomic_write_text
 
 log = logging.getLogger(__name__)
 
@@ -102,6 +104,41 @@ def _display_name(name: str) -> str:
 
 def _basename(path: str) -> str:
     return _display_name(path.removeprefix(UNRESOLVED))
+
+
+#: In an ``assets`` folder: what the owner called each stored file (stored names are hashes).
+NAMES_FILE = "names.json"
+
+
+def asset_names(folder: str | Path) -> dict[str, str]:
+    """The owner's file name of every asset stored in ``folder``."""
+    try:
+        raw = json.loads((Path(folder) / NAMES_FILE).read_text("utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    return {k: _display_name(v) for k, v in raw.items()
+            if _ASSET_ID.fullmatch(k) and isinstance(v, str)}
+
+
+def remember_name(folder: str | Path, asset_id: str, name: str) -> None:
+    """Record what the owner calls a stored file."""
+    names = asset_names(folder)
+    if names.get(asset_id) != name:
+        _atomic_write_text(Path(folder) / NAMES_FILE, json.dumps(
+            {**names, asset_id: name}, indent=1, sort_keys=True))
+
+
+def named(value: Any, names: Mapping[str, str]) -> Any:
+    """``value`` with stored file names replaced by the owner's in every text."""
+    if isinstance(value, str):
+        for stored, name in names.items():
+            value = value.replace(stored, name)
+        return value
+    if isinstance(value, dict):
+        return {k: named(v, names) for k, v in value.items()}
+    return [named(v, names) for v in value] if isinstance(value, list) else value
 
 
 def _parse_model(data: bytes) -> tuple[Model, int]:
@@ -197,12 +234,13 @@ def _model_text(data: dict[str, Any]) -> bytes:
     return (json.dumps(data, sort_keys=True, indent=2, allow_nan=False) + "\n").encode("utf-8")
 
 
-def _strip_folders(model: Model) -> tuple[Model, list[str]]:
+def _strip_folders(model: Model, names: Mapping[str, str]) -> tuple[Model, list[str]]:
     """A copy whose file references are bare file names, and a note for each."""
     copied = copy.deepcopy(model)
     notes = []
     for address, owner, attr in _external_links(copied):
         name = _basename(getattr(owner, attr))
+        name = names.get(name, name)
         setattr(owner, attr, name)
         notes.append(f"{address}: put the file {name!r} beside the model; it is not embedded")
     return copied, notes
@@ -275,7 +313,8 @@ def _losses(data: dict[str, Any]) -> tuple[list[str], list[str]]:
     return dropped, refusals
 
 
-def schema1_model_bytes(model: Model) -> tuple[bytes, list[str]]:
+def schema1_model_bytes(model: Model, names: Mapping[str, str] | None = None
+                        ) -> tuple[bytes, list[str]]:
     """A schema 1 file for the original application, and what was left out of it.
 
     Raises
@@ -283,7 +322,7 @@ def schema1_model_bytes(model: Model) -> tuple[bytes, list[str]]:
     ModelError
         If leaving something out would change the physical problem.
     """
-    model, notes = _strip_folders(model)
+    model, notes = _strip_folders(model, names or {})
     data = to_json(model)
     dropped, refusals = _losses(data)
     if refusals:
@@ -309,9 +348,10 @@ def schema1_model_bytes(model: Model) -> tuple[bytes, list[str]]:
     return _model_text(out), dropped + notes
 
 
-def compatible_model_bytes(model: Model) -> tuple[bytes, list[str]]:
+def compatible_model_bytes(model: Model, names: Mapping[str, str] | None = None
+                           ) -> tuple[bytes, list[str]]:
     """The ``.tfea`` a user downloads, with everything the original reader cannot represent."""
-    model, file_notes = _strip_folders(model)
+    model, file_notes = _strip_folders(model, names or {})
     data = to_json(model)
     dropped, refusals = _losses(data)
     notes = [
@@ -633,7 +673,14 @@ def inspect_upload(name: str, data: bytes, workdir: str | Path) -> dict[str, Any
                 dependencies=list(manifest.get("missing_assets", [])),
             )
         stored = sha[:32] + suffix
+        known = (workdir / stored).is_file()
         os.replace(temporary, workdir / stored)
+        try:
+            remember_name(workdir, stored, name)
+        except OSError:
+            if not known:  # an upload is kept with its name or not at all
+                (workdir / stored).unlink(missing_ok=True)
+            raise
     finally:
         temporary.unlink(missing_ok=True)
     return {
@@ -661,7 +708,7 @@ def asset_path(workdir: str | Path, asset_id: str) -> Path:
 
 _SEG = r"[A-Za-z0-9_][A-Za-z0-9_.\- ]{0,120}"
 _ALLOWED = re.compile(
-    rf"(study\.json|draft\.json|models/{_SEG}\.tfea"
+    rf"(study\.json|draft\.json|views\.json|models/{_SEG}\.tfea"
     rf"|runs/{_SEG}/(case\.tfea|status\.json|{_SEG}\.h5)"
     rf"|reports(/{_SEG}){{1,3}}|assets(/{_SEG}){{1,3}})"
 )
@@ -808,7 +855,9 @@ def export_portable(
                 if not path.resolve().is_relative_to(study.resolve()):
                     continue
                 suffix = path.suffix.lower()
-                if name.startswith("assets/"):
+                if name == f"assets/{NAMES_FILE}":
+                    add(name, json.dumps(asset_names(path.parent), sort_keys=True).encode("utf-8"))
+                elif name.startswith("assets/"):
                     if suffix in _ASSET_SUFFIXES:
                         assets.files[name] = path
                 elif suffix == ".h5":
@@ -868,7 +917,8 @@ def _safe_name(name: str) -> bool:
     reserved = re.compile(r"(?i)(con|prn|aux|nul|com\d|lpt\d)(\..*)?")
     return (
         bool(_ALLOWED.fullmatch(name))
-        and (parts[0] != "assets" or Path(name).suffix.lower() in _ASSET_SUFFIXES)
+        and (parts[0] != "assets" or Path(name).suffix.lower() in _ASSET_SUFFIXES
+             or name == f"assets/{NAMES_FILE}")
         and "/".join(parts) == name
         and not any(p.endswith((".", " ")) or reserved.fullmatch(p) for p in parts)
     )
@@ -995,6 +1045,13 @@ def import_portable(zip_bytes: bytes, dest_dir: str | Path, *,
                             if isinstance(raw.get(key), dict):
                                 raw[key] = _restore_model(raw[key], dest, set(entries))
                         data = json.dumps(raw, indent=1, sort_keys=True).encode("utf-8")
+                    elif name == "views.json":  # display units and named plots, nothing else
+                        raw = json.loads(data)
+                        UnitSettings(**raw.get("units", {}))
+                        plots = [{k: p[k] for k in ("name", "kind", "settings")}
+                                 for p in raw.get("plots", [])]
+                        data = json.dumps({"units": raw.get("units", {}), "plots": plots},
+                                          indent=1, sort_keys=True).encode("utf-8")
                 except (ValueError, TypeError, AttributeError, KeyError) as exc:
                     raise ModelError(f"archive entry {name!r} is not valid: {exc}") from None
                 target.write_bytes(data)

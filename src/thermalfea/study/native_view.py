@@ -13,7 +13,7 @@ import dataclasses
 import math
 import os
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 from ..core import registry
@@ -420,7 +420,7 @@ def tree(
         ``"address/field"`` entries of the working draft.
     found : sequence of dict, optional
         Result of :func:`issues` with a built geometry; by default only the checks that
-        need no geometry colour the nodes.
+        need no geometry color the nodes.
 
     Returns
     -------
@@ -489,7 +489,8 @@ def tree(
     contacts = [node(address("contact", c), c.name, _load_summary(c, units))
                 for c in model.contacts]  # fmt: skip
     streams = [
-        node(address("stream", s), s.name, f"{s.fluid or 'no fluid'} · {len(s.walls)} walls")
+        node(address("stream", s), s.name,
+             f"{s.fluid or 'no fluid'} · {len(s.walls)} wall{'' if len(s.walls) == 1 else 's'}")
         for s in model.streams
     ]
     net = model.network
@@ -1288,10 +1289,27 @@ def object_label(model: Model, where: str) -> str:
     return part_name(found) if kind == "part" else found.name or kind
 
 
+def _entry(unresolved: Any, key: Any) -> Mapping[str, Any]:
+    return unresolved[key] if isinstance(unresolved, Mapping) else {}
+
+
+def open_entry_text(model: Model, key: str, entry: Mapping[str, Any]) -> str:
+    """Say which input of which object is open, and why a typed value cannot be used."""
+    where, _, name = key.rpartition("/")
+    typed, reason = entry.get("text"), entry.get("message")
+    lead = object_label(model, where)
+    if typed in (None, "", {}) or not reason:
+        return f"{lead}: {name.replace('_', ' ')} is not entered"
+    if isinstance(typed, Mapping):
+        typed = f"{typed.get('value', typed.get('expression', ''))} {typed.get('unit') or ''}"
+    label = entry.get("label") or name.replace("_", " ")
+    return f"{lead}: {label} {str(typed).strip()[:60]!r} cannot be used: {reason}"
+
+
 def issues(
     model: Model,
     built: BuiltGeometry | None,
-    unresolved: Sequence[str] = (),
+    unresolved: Sequence[str] | Mapping[str, Any] = (),
 ) -> dict[str, Any]:
     """Validation findings mapped to addresses, remedies and tree groups.
 
@@ -1300,8 +1318,9 @@ def issues(
     model : Model
     built : BuiltGeometry or None
         ``None`` runs only the checks that need no geometry.
-    unresolved : sequence of str
-        ``"address/field"`` entries of the working draft; each is a blocking error.
+    unresolved : sequence of str, or mapping
+        ``"address/field"`` entries of the working draft, with what was typed when it is a
+        mapping (``OpContext.unresolved``); each is a blocking error.
 
     Returns
     -------
@@ -1316,7 +1335,7 @@ def issues(
         where, _, name = str(entry).rpartition("/")
         out.append({
             "severity": "error", "code": "unresolved-input",
-            "message": f"{object_label(model, where)}: {name.replace('_', ' ')} is not entered",
+            "message": open_entry_text(model, str(entry), _entry(unresolved, entry)),
             "address": where or None, "remedy": _REMEDIES["unresolved-input"],
             "stage": _GROUP_OF_KIND.get(where.partition(":")[0], "analysis"),
         })  # fmt: skip

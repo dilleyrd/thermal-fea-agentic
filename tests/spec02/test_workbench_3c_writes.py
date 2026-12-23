@@ -403,7 +403,7 @@ def test_asset_upload(tmp_path: Path) -> None:
         assets = [p for p in folder.glob("*/assets/*")]
         assert not assets, (fault.fired, [p.name for p in assets])
         asset = tab.call("files/upload", body)["asset"]["id"]
-        [stored] = folder.glob("*/assets/*")
+        [stored] = [p for p in folder.glob("*/assets/*") if p.name != "names.json"]
         assert stored.name == asset and stored.read_bytes() == data
         tab.svc.shutdown()
         reopen(folder, key).svc.shutdown()
