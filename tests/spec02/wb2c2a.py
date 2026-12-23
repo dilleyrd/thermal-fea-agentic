@@ -69,6 +69,12 @@ def answer(text: str = "Done.") -> tuple[dict[str, Any], str]:
     return {"content": f"{text}\n[[thermalfea-intent: answer]]"}, "stop"
 
 
+#: 3C: assistant tools that return no study data (always offered)
+STUDY_TOOLS = {"propose_plate", "propose_changes", "describe_operations", "look_up",
+               "convert_units", "calculate_film", "request_access", "show_in_workbench",
+               "prepare_export"}
+
+
 def tools(*calls: dict[str, Any]) -> tuple[dict[str, Any], str]:
     return {"content": "", "tool_calls": list(calls)}, "tool_calls"
 

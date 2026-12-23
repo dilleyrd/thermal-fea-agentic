@@ -16,7 +16,7 @@ from typing import Any
 
 import pytest
 from test_workbench_3a_study import PLATE
-from wb2c2a import FAKE_KEY, MODEL, RecordingTransport, answer, tool_call, tools
+from wb2c2a import FAKE_KEY, MODEL, STUDY_TOOLS, RecordingTransport, answer, tool_call, tools
 
 from thermalfea.study.openrouter_adapter import OpenRouterConfig
 from thermalfea.study.record import StudyRecord
@@ -141,7 +141,7 @@ def test_assistant_proposal_correction_owner_edit_apply_and_export(tmp_path: Pat
         res = ask(c, handle, conv, "q1", REQUEST)
         assert res["status"] == "answer_ready"
         # wire: only the proposal tool and the engineering instructions were sent
-        assert [x["function"]["name"] for x in t.bodies[0]["tools"]] == ["propose_plate"]
+        assert {x["function"]["name"] for x in t.bodies[0]["tools"]} == STUDY_TOOLS
         assert t.bodies[0]["tools"][0] == PROPOSE_PLATE_DEFINITION
         assert t.bodies[0]["messages"][0]["content"] == ENGINEERING_SYSTEM_PROMPT
         user = t.bodies[0]["messages"][-1]["content"]

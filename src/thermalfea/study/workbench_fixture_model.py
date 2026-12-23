@@ -1,0 +1,288 @@
+"""Scripted offline stand-in for a model in general 3C studies (fixture only).
+
+It reads the engineer's words with a few patterns, emits real tool calls and composes its reply
+from the real tool results. No number in a reply is written here: each one comes from a tool
+result or from the question. Production code never uses these patterns; a live model chooses its
+own tools.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from typing import Any
+
+Call = tuple[str, dict[str, Any]]
+_NUM = r"(\d+(?:\.\d+)?)"
+_RUNS = re.compile(r"(run-[0-9a-z-]+) \(r(\d+)\)")
+ANSWER = "\n[[thermalfea-intent: answer]]"
+CLARIFY = "\n[[thermalfea-intent: clarification]]"
+
+
+def _q(value: float, unit: str) -> dict[str, Any]:
+    return {"value": value, "unit": unit}
+
+
+def _first(pattern: str, q: str, default: float) -> float:
+    hit = re.search(pattern, q)
+    return float(hit.group(1)) if hit else default
+
+
+def two_parts(q: str) -> Call:
+    """The owner walkthrough's two adjoining parts, with the scripted 4 mm mesh deviation."""
+    size = re.search(rf"{_NUM}\s*(?:x|×|by)\s*{_NUM}\s*mm", q)
+    w, h = (float(size.group(1)), float(size.group(2))) if size else (50.0, 40.0)
+    depth = _first(rf"{_NUM}\s*mm deep", q, 10.0)
+    k = _first(rf"k\s*=\s*{_NUM}", q, 50.0)
+    hot = _first(rf"{_NUM}\s*k\s*(?:at|on)\s*the\s*left", q, 400.0)
+    cold = _first(rf"{_NUM}\s*k\s*(?:at|on)\s*the\s*right", q, 300.0)
+    asked = _first(rf"{_NUM}\s*mm\s*(?:global\s*)?mesh", q, 5.0)
+    ops: list[dict[str, Any]] = []
+    for name, x in (("left", 0.0), ("right", w)):
+        ops.append({"op": "add_geometry", "kind": "rectangle", "id": name, "fields": {
+            "x": _q(x, "mm"), "y": _q(0, "mm"), "width": _q(w, "mm"), "height": _q(h, "mm")}})
+    ops.append({"op": "add_material", "name": "Solid", "fields": {"k": _q(k, "W/(m·K)")}})
+    for name in ("left", "right"):
+        ops.append({"op": "add_part", "name": f"{name.capitalize()} part", "target": {
+            "geometry": [name]}, "material": "Solid", "thickness": _q(depth, "mm")})
+    for side, part, x, t in (("Hot", "Left", 0.0, hot), ("Cold", "Right", 2 * w, cold)):
+        ops.append({"op": "add_load", "kind": "fixed_temperature", "name": f"{side} side",
+                    "target": {"part": f"{part} part", "status": "exterior", "x": [x, x],
+                               "unit": "mm"}, "fields": {"T": _q(t, "K")}})
+    contact = re.search(r"conductance\D*?([\d,]+(?:\.\d+)?)\s*w", q)
+    if contact:
+        ops.append({"op": "add_contact", "name": "Joint", "target": {
+            "between": ["Left part", "Right part"]},
+            "conductance": _q(float(contact.group(1).replace(",", "")), "W/(m²·K)")})
+    ops.append({"op": "set_mesh", "fields": {"global_size": _q(asked - 1, "mm")}})
+    return "propose_changes", {
+        "purpose": "Create two adjoining parts" + (" with a contact joint" if contact else ""),
+        "operations": ops, "assumptions": [
+            "Top and bottom are outer boundaries without a load, so they are insulated."]}
+
+
+def _hole(q: str, model: dict[str, Any]) -> Call:
+    at = re.search(rf"\(\s*{_NUM}\s*,\s*{_NUM}\s*\)", q)
+    x, y = (float(at.group(1)), float(at.group(2))) if at else (43.0, 20.0)
+    r = _first(rf"radius\D*?{_NUM}", q, 5.0)
+    parts = [o for o in model["objects"] if str(o["address"]).startswith("part:")]
+    left = parts[0]["label"]
+    shape = next(o["address"].split(":", 1)[1] for o in model["objects"]
+                 if str(o["address"]).startswith("geometry:"))
+    ops: list[dict[str, Any]] = [{"op": "cut_hole", "object": shape, "x": _q(x, "mm"),
+                                  "y": _q(y, "mm"), "radius": _q(r, "mm")}]
+    target = re.search(rf"(?:part|left)\D{{0,30}}?(?:target|size)\D*?{_NUM}\s*mm", q)
+    if target:
+        ops.append({"op": "set_mesh_rule", "rule": "part_sizes", "target": left,
+                    "size": _q(float(target.group(1)), "mm")})
+    fine = re.search(rf"(?:toward|to|near the rim)\s*{_NUM}\s*mm", q)
+    if fine:
+        ops.append({"op": "set_refinement", "target": {
+            "name": "Rim", "part": left, "status": "exterior", "x": [x - r, x + r],
+            "y": [y - r, y + r], "unit": "mm"}, "size_min": _q(float(fine.group(1)), "mm"),
+            "size_max": _q(float(target.group(1)) if target else 2.0, "mm"),
+            "dist_min": _q(0.5, "mm"), "dist_max": _q(8, "mm")})
+    return "propose_changes", {
+        "purpose": f"Cut a {r:g} mm radius hole" + (" and refine the mesh" if fine else ""),
+        "operations": ops, "assumptions": ["The hole rim has no load, so it is insulated."] + (
+            ["The refinement grows to the part size between 0.5 mm and 8 mm from the rim."]
+            if fine else [])}
+
+
+def _finer(q: str, model: dict[str, Any]) -> Call | None:
+    rows = [r for r in model.get("mesh_rules") or []
+            if str(r["address"]).startswith("meshrule:refinement:")]
+    size = re.search(rf"{_NUM}\s*mm", q)
+    if not rows or not size:
+        return None
+    return "propose_changes", {
+        "purpose": f"Refine near {rows[0]['label']} to {size.group(1)} mm", "assumptions": [
+            "Geometry, loads and the other mesh settings stay as they are."],
+        "operations": [{"op": "set_refinement", "index": int(rows[0]["address"].split(":")[-1]),
+                        "size_min": _q(float(size.group(1)), "mm")}]}
+
+
+def scripted_operations(question: str) -> Call | None:
+    """``scripted operations: [...]`` in a question: the test names the exact proposal."""
+    marker = "scripted operations:"
+    at = question.lower().find(marker)
+    if at < 0:
+        return None
+    text = question[at + len(marker):].strip()
+    try:
+        operations, _end = json.JSONDecoder().raw_decode(text)
+    except ValueError:
+        return None
+    return "propose_changes", {"purpose": "Scripted change", "operations": operations}
+
+
+def _result_call(q: str, rid: str, two: bool) -> Call | None:
+    def read(reading: str, **options: Any) -> Call:
+        return "read_results", {"run_id": rid, "reading": reading,
+                                **({"options": options} if options else {})}
+    if "compare" in q and two:
+        at = re.search(rf"\(\s*{_NUM}\s*,\s*{_NUM}\s*\)\s*mm", q)
+        return "compare_results", ({"probes": [[float(at.group(1)) / 1e3,
+                                                float(at.group(2)) / 1e3]]} if at else {})
+    if "interface" in q or "contact" in q:
+        return read("contacts")
+    if "heat" in q or "balance" in q:
+        return read("heat_flows")
+    for word in ("stream", "network", "film", "energy"):
+        if word in q:
+            return read({"stream": "streams", "film": "films"}.get(word, word))
+    if "minimum" in q or "maximum" in q or "hottest" in q or "times" in q:
+        return read("info")
+    return None
+
+
+def next_step(question: str, header: str, names: set[Any], results: list[dict[str, Any]]
+              ) -> Call | str | None:
+    """The next tool call or the final reply; ``None`` leaves the turn to the plate script."""
+    q = question.lower()
+    scripted = scripted_operations(question)
+    runs = _RUNS.findall(header)
+    rid = runs[-1][0] if runs else ""
+    if scripted is not None:
+        return _proposal_reply(results[-1]) if results else scripted
+    if re.search(r"\btwo\b.*\b(rectangles|parts|blocks)\b", q):
+        return _proposal_reply(results[-1]) if results else two_parts(q)
+    wants_hole = "hole" in q and any(w in q for w in ("cut", "add", "drill"))
+    wants_finer = "finer" in q or "refine" in q
+    if wants_hole or wants_finer:
+        if "read_model" not in names:
+            return _access_reply(results[-1]) if results else ("request_access", {
+                "need": ["model"], "reason": "To find the part and boundaries this change "
+                                             "applies to, I need to read the draft model."})
+        if not results:
+            return "read_model", {}
+        if len(results) == 1:
+            if results[0].get("error"):
+                return _failed(results[0])
+            call = _hole(q, results[0]) if wants_hole else _finer(q, results[0])
+            return call or ("The draft has no distance refinement to change, or no size was "
+                            "given. Which boundary and size do you want?" + CLARIFY)
+        return _proposal_reply(results[-1])
+    if "library" in q or "conductivity of" in q:
+        hit = re.search(r"(?:of|for)\s+([a-z0-9 \-]+?)(?:[?.]|$| in )", q)
+        if results:
+            return _library_reply(results[-1])
+        return "look_up", {"library": "fluids" if "fluid" in q else "materials",
+                           **({"name": hit.group(1).strip()} if hit else {})}
+    if "show" in q and "read_results" not in names and "read_model" in names:
+        where = re.search(r"((?:part|load|contact|geometry|material|stream|selection):[^\s?]+)",
+                          question)
+        if where:
+            return _shown_reply(results[-1]) if results else (
+                "show_in_workbench", {"address": where.group(1).rstrip(".")})
+    if ("what is in" in q or "describe" in q or "missing" in q) and "read_model" in names:
+        return _model_reply(results[-1]) if results else ("read_model", {})
+    if ("report" in q or "export" in q) and rid:
+        return _export_reply(results[-1]) if results else (
+            "prepare_export", {"kind": "report_html", "run_id": rid})
+    if "read_results" in names and rid:
+        call = _result_call(q, rid, len(runs) == 2)
+        if call is not None and "edge" not in q and "center temperature" not in q:
+            return _reading_reply(call, results[-1]) if results else call
+    needs = [n for n, words, tool in (
+        ("mesh", ("mesh", "element"), "generate_mesh"), ("prepare", ("prepare",), "prepare_solve"),
+        ("results", ("compare", "heat rate", "interface", "temperature at"), "read_results"))
+        if tool not in names and any(w in q for w in words)]
+    if needs and re.search(r"\b(generate|read|prepare|compare|what|how)\b", q) and (
+            "saved revision r0" not in header) and "target" not in q:
+        return _access_reply(results[-1]) if results else ("request_access", {
+            "need": needs, "reason": "I need this access to do what you asked."})
+    return None
+
+
+# -------------------------------------------------------------------- replies from results
+def _failed(r: dict[str, Any]) -> str:
+    return f"ThermalFEA did not do this: {r.get('error') or r.get('error_code')}" + ANSWER
+
+
+def _proposal_reply(r: dict[str, Any]) -> str:
+    if r.get("outcome") != "proposed_for_review":
+        return (f"I could not complete a proposal. ThermalFEA says: {r.get('error')} Nothing "
+                "was recorded." + CLARIFY)
+    lines = [f"- {x['label']}" for x in r["results"] if x.get("label")]
+    text = ("I prepared this change for your review (offline scripted fixture). Nothing was "
+            "applied, saved or solved. It creates or changes:\n\n" + "\n".join(
+                dict.fromkeys(lines)))
+    notes = r.get("conversions_and_defaults") or []
+    if notes:
+        text += "\n\nDefaults and conversions:\n\n" + "\n".join(f"- {n}" for n in notes[:8])
+    errors = [i["message"] for i in r.get("issues") or [] if i["severity"] == "error"]
+    if errors:
+        text += "\n\nStill open:\n\n" + "\n".join(f"- {e}" for e in errors[:8])
+    return text + "\n\nCheck every value, including the mesh size, before you decide." + ANSWER
+
+
+def _access_reply(r: dict[str, Any]) -> str:
+    if r.get("error"):
+        return _failed(r)
+    return "I need your permission for this. The request is shown on the page." + CLARIFY
+
+
+def _library_reply(r: dict[str, Any]) -> str:
+    if r.get("error"):
+        return _failed(r)
+    if "names" in r:
+        return "The library has: " + ", ".join(str(n.get("name")) for n in r["names"]) + ANSWER
+    e = r["entry"]
+    return f"The built-in library has {e['name']}. Source: {e.get('reference') or 'not stated'}." \
+        + ANSWER
+
+
+def _shown_reply(r: dict[str, Any]) -> str:
+    return _failed(r) if r.get("error") else "It is highlighted on the page." + ANSWER
+
+
+def _export_reply(r: dict[str, Any]) -> str:
+    return _failed(r) if r.get("error") else (
+        f"The {r['summary']} is prepared. Download it with the button if you want it." + ANSWER)
+
+
+def _model_reply(r: dict[str, Any]) -> str:
+    if r.get("error"):
+        return _failed(r)
+    rows = [f"- {o['group']}: {o['label']}" + (f" ({o['summary']})" if o.get("summary") else "")
+            for o in r["objects"]]
+    problems = [f"- {i['message']}" for i in r["issues"] if i["severity"] == "error"]
+    return ("The draft contains:\n\n" + "\n".join(rows[:40]) + "\n\n" + (
+        "Open before it can be solved:\n\n" + "\n".join(problems) if problems else
+        "Nothing is open.") + ANSWER)
+
+
+def _reading_reply(call: Call, r: dict[str, Any]) -> str:
+    if r.get("error"):
+        return _failed(r)
+    if call[0] == "compare_results":
+        res = r["result"]
+        lines = [f"Stored results, r{r['baseline']['revision']} (baseline) and "
+                 f"r{r['comparison']['revision']}:", ""]
+        rows = [("Lowest", res["min"]), ("Highest", res["max"]),
+                *((f"At {p['name']}", p) for p in res["probes"]),
+                *((f"Heat of {p['name']}", p) for p in res["loads"])]
+        for label, row in rows:
+            unit = row.get("unit") or res["unit"]
+            if row.get("delta") is not None:
+                lines.append(f"- {label}: {row['baseline']:.6g} to {row['comparison']:.6g} "
+                             f"{unit}, change {row['delta']:+.6g}")
+            elif row.get("reason"):
+                lines.append(f"- {label}: no change is stated because {row['reason']}")
+        return "\n".join(lines) + ANSWER
+    res, reading = r["result"], call[1]["reading"]
+    rev = r["source"]["revision"]
+    if reading == "contacts":
+        lines = []
+        for c in res["contacts"]:
+            sides = ", ".join(f"{s['part_name']} side {s['mean']['value']:.3f} "
+                              f"{s['mean']['unit']}" for s in c["sides"])
+            lines.append(f"- {c['name']}: {sides}")
+        return f"Stored interface temperatures of r{rev}:\n\n" + "\n".join(lines) + ANSWER
+    if reading == "heat_flows":
+        lines = [f"- {f['name']}: {f['value_W']:+.4f} W" for f in res["flows"]]
+        return (f"Stored heat rates of r{rev}, positive into the solid:\n\n" + "\n".join(lines)
+                + ANSWER)
+    return (f"ThermalFEA read the {reading.replace('_', ' ')} of r{rev}. The values are in the "
+            "Inspector and on the page." + ANSWER)

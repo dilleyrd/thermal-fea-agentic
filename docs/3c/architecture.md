@@ -101,3 +101,45 @@ all three, panels never see them). Panels call `ctx.api(path, body)`, which reso
 `model` = `{which, name, analysis, units, revision, base_revision, dirty, tree, drawing, issues,
 coverage, undo: [labels], redo: [labels], unresolved: [{key, address, field, label, message, text}],
 build: {ok, error, feature}, recovery: null|{saved_at, base_revision, steps}, mesh_plan}`.
+
+### Added routes and fields
+
+| Path | Body | Reply |
+|---|---|---|
+| `model/mesh` | `{}` | inspection mesh of the *draft*, in memory: `{mesh: native_mesh.inspect(...)}`; never a saved inspection mesh |
+| `model/relink` | `{address, asset}` | `{model}`; connects an uploaded file to an object that lost its external file |
+| `result/<fn>` with `asset` instead of `run_id` | uploaded results | same readings, `eligible:false`-style facts say "uploaded file, not verified by this study" |
+| `run/prepare` with `continue_from: run_id` | | `run_plan.continuation` = `{run_id, revision, from_time_s, end_time_s, stored_steps, changes, problem}` |
+| `files/new-from` `source:"study"` | `{id: study_key, title}` | an independent copy (Save As) |
+| `files/new-from` `source:"plate"` | `{title}` | a new study whose draft is the 3B plate template |
+
+`run_plan.ready:false` lists `problems: [{code, message, address?}]`. `study view.native` =
+`{dirty, undo, redo, problem, recovery}`. `study view.preview.kind` is `"plate"` or `"model"`.
+
+## Assistant contract (3C)
+
+`assistant` body `grants`: `{model, mesh, prepare: bool, results: [run ids, baseline first], once: bool}`.
+Without grants the assistant has no study data. It can propose, look up library data, convert units
+and calculate a film coefficient. `once:true` limits every grant to the first question that uses it.
+
+A proposal record (in `/api/live/requests` and the reply's `proposals`) has `tool: "propose_plate"`
+(field `definition`) or `tool: "propose_changes"` with:
+
+```
+{proposal_id, purpose, operations: [{op, ...}], results: [{op, label, address}], changes: [text],
+ notes: [text], issues: [{severity, message, address}], assumptions: [text],
+ checked: bool, base: {revision, draft_key}}
+```
+
+`adopt {conversation_id, proposal_id, draft_seq, expected_review?, auto?, on_newer_draft?}` applies
+the operations to the native draft as ONE undoable step (actor `assistant`) and opens the review.
+Reply: the study view. `409 draft_changed` when the draft changed after the proposal was made; the
+owner may repeat with `on_newer_draft:true`. A refused operation changes nothing (422 with
+`operation_index`).
+
+`request_access` is a tool without effect: its operation record has
+`{tool:"request_access", outcome:"requested", result:{need: ["model"|"mesh"|"prepare"|"results"], runs, reason}}`.
+The page shows it as a question with Allow once, Allow within r*N*, and Decline. `show_in_workbench`
+records `{outcome:"shown", result:{address}|{run_id, quantity, step}|{stage}}`; the page follows it
+unless the owner has moved on. `prepare_export` records `{outcome:"prepared", result:{kind, body,
+summary}}`; the owner downloads it with one button.

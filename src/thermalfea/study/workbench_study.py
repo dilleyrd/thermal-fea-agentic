@@ -171,7 +171,8 @@ def compute_origins(definition: dict[str, Any], *, saved: dict[str, Any] | None,
     """Who supplied each value: the saved revision, the assistant proposal or the owner."""
     cur = field_values(definition)
     sav = field_values(saved) if saved else {}
-    asst = field_values(assistant["definition"]) if assistant else {}
+    asst = field_values(assistant["definition"]) if (
+        assistant and assistant.get("definition")) else {}
     out: dict[str, Any] = {}
     for f in ORIGIN_FIELDS:
         if assistant and f in asst and asst[f] is not None:
@@ -1485,11 +1486,27 @@ class WritableStudyService(NativeModelRoutes, NativeOperations):
                                       "The open review changed after this choice was shown; it "
                                       "was kept. Compare again before replacing it.",
                                       current_proposal_id=current)
-            self._advance(ost, seq)
+            earlier = ost.assistant
+            typed = rec.get("operations") is not None
+            if not typed:
+                self._advance(ost, seq)
             ost.assistant = {"proposal_id": apid, "conversation_id": cid,
                              "request_id": rec.get("source_question_id"),
                              "adoption": "automatic" if auto else "owner",
-                             "definition": copy.deepcopy(rec["definition"])}
+                             "definition": copy.deepcopy(rec.get("definition"))}
+            if typed:
+                try:
+                    status, view = self.adopt_changes(
+                        ost, rec, auto=auto, on_newer=body.get("on_newer_draft") is True)
+                except StudyRouteError as exc:
+                    ost.assistant = earlier
+                    self._decision(cid, apid, ost, decision="refused", actor="application",
+                                   reason=str(exc))
+                    raise
+                self._advance(ost, seq)
+                self._link(ost, {"decision": "auto_previewed" if auto else "adopted_for_review",
+                                 "actor": "application" if auto else "owner"})
+                return status, view
             self._link(ost, {"decision": "auto_previewed", "actor": "application",
                              "reason": "one valid proposal, requested in a blank r0 study with "
                                        "no owner edits since the request"} if auto else

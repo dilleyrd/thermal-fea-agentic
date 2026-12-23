@@ -15,7 +15,7 @@ import pytest
 from test_workbench_3a1_assistant_scope import new_study, no_secrets, save
 from test_workbench_3a_assistant import Client, ask, authorize, serve, stop
 from test_workbench_3a_study import plate
-from wb2c2a import RecordingTransport, answer, tool_call, tools
+from wb2c2a import STUDY_TOOLS, RecordingTransport, answer, tool_call, tools
 
 from thermalfea.study import workbench_engineering as eng
 from thermalfea.study.workbench_export import (
@@ -110,7 +110,7 @@ def test_scoped_mesh_and_prepare_share_the_operation_and_start_nothing(tmp_path:
         assert all(o["computed_by"] == "ThermalFEA" for o in ops)
         assert doc["authority"]["engineering_scope"]["decision"] == "owner_allowed_capabilities"
         assert set(doc["authority"]["tool_allowlist"]) == {
-            "propose_plate", "generate_mesh", "prepare_solve", "read_job_status"}
+            *STUDY_TOOLS, "generate_mesh", "prepare_solve", "read_job_status"}
         assert "nodes_m" not in json.dumps(doc) and "temperature_K\": [" not in json.dumps(doc)
         no_secrets(json.dumps(doc), auth["lease"], auth["study_handle"], str(tmp_path),
                    view["study"]["title"])
@@ -157,7 +157,8 @@ def test_scoped_results_equal_direct_readings_and_stay_inside_the_selection(
         same = c.ok("/api/study/boundary", {**auth, "run_id": r2, "edge": "left"})
         assert res["operations"][0]["result"]["heat_W"] == same["heat_W"]
         assert set(export(c, conv)["authority"]["tool_allowlist"]) == {
-            "propose_plate", "compare_runs", "probe_temperature", "measure_boundary",
+            *STUDY_TOOLS, "read_results", "compare_results", "compare_runs",
+            "probe_temperature", "measure_boundary",
             "show_result_view"}
         # only the selected run may be read
         svc = server.study_service
@@ -189,7 +190,7 @@ def test_scoped_remote_consent_is_exact_and_revocation_stops_tools(tmp_path: Pat
         d = out["disclosure"]
         assert "generate the inspection mesh" in d["powers"] and "scope_digest" in (
             d["consent_fields"])
-        assert d["allowed_tools"] == ["generate_mesh", "propose_plate"]
+        assert set(d["allowed_tools"]) == STUDY_TOOLS | {"generate_mesh"}
         assert any("node coordinates" in x for x in d["not_sent"])
         # consent to something else (a proposal-only session) does not cover the mesh
         good = {"acknowledged": True, **{k: d[k] for k in d["consent_fields"]}}
@@ -248,9 +249,10 @@ def test_permission_lost_during_a_reply_refuses_the_tool(tmp_path: Path) -> None
 
 def test_proposal_only_catalog_and_prompt_are_unchanged_by_the_scoped_mode() -> None:
     plain = eng.make_engineering_source({"study_key": "S", "saved_revision": 1})
-    assert plain.catalog.names == {"propose_plate"} or list(plain.catalog.names) == [
-        "propose_plate"]
+    assert set(plain.catalog.names) == STUDY_TOOLS
     assert plain.system_prompt == eng.ENGINEERING_SYSTEM_PROMPT and plain.operations is None
+    for name in ("read_model", "read_results", "compare_results", "inspect_topology"):
+        assert name not in plain.catalog.names
     full = eng.scoped_tool_catalog({"mesh": True, "prepare": True, "results": [
         {"run_id": "x", "revision": 1}]})
     assert not [n for n in full.names if any(w in n for w in (

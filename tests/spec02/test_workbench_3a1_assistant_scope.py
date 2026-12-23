@@ -16,7 +16,7 @@ from typing import Any
 import pytest
 from test_workbench_3a_assistant import REQUEST, Client, ask, authorize, serve, stop
 from test_workbench_3a_study import PLATE
-from wb2c2a import MODEL, RecordingTransport, answer, tool_call, tools
+from wb2c2a import MODEL, STUDY_TOOLS, RecordingTransport, answer, tool_call, tools
 
 from thermalfea.study.workbench_export import (
     render_investigation_markdown,
@@ -66,7 +66,7 @@ def test_c5_remote_consent_shows_scope_and_nothing_is_sent_without_it(tmp_path: 
         d = out["disclosure"]
         assert d["remote"] is True and d["model"] == MODEL and "OpenRouter" in d["destination"]
         assert d["study_key"] == view["study"]["study_key"] and d["saved_revision"] == 0
-        assert d["powers"] == ["proposal_only"] and d["allowed_tools"] == ["propose_plate"]
+        assert d["powers"] == ["proposal_only"] and set(d["allowed_tools"]) == STUDY_TOOLS
         assert d["may_contain_engineering_values"] is True and "billed" in d["cost"]
         assert "file paths" in d["not_sent"] and "credentials" in d["not_sent"]
         # declined / omitted / outdated consent: zero transport attempts
@@ -89,7 +89,7 @@ def test_c5_remote_consent_shows_scope_and_nothing_is_sent_without_it(tmp_path: 
         res = ask(c, src["snapshot_handle"], conv["conversation_id"], "q1", REQUEST)
         assert res["status"] == "answer_ready" and len(res["proposals"]) == 1
         assert len(t.bodies) == 2  # provider attempts for ONE logical question
-        assert [x["function"]["name"] for x in t.bodies[0]["tools"]] == ["propose_plate"]
+        assert {x["function"]["name"] for x in t.bodies[0]["tools"]} == STUDY_TOOLS
         wire = json.dumps(t.bodies)
         no_secrets(wire, auth["lease"], auth["study_handle"], str(tmp_path),
                    res["proposals"][0]["scope_id"], view["study"]["title"])

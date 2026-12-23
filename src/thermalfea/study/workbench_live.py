@@ -1294,7 +1294,7 @@ class LiveWorkbenchController:
             "sent": [
                 "your typed request text",
                 "earlier questions and replies of this conversation (history)",
-                "propose_plate tool arguments and ThermalFEA's validation results",
+                "tool arguments and ThermalFEA's checks of them (proposals, library data)",
                 "a header naming the study key and saved revision",
             ],
             "may_contain_engineering_values": True,
@@ -2940,7 +2940,7 @@ class LiveWorkbenchController:
                         "(study.json); the study record holds no transcript."),
                 },
                 "extra_sections": {"proposals": proposals_out, **(
-                    {"native_operations": operations_out} if scoped else {})},
+                    {"native_operations": operations_out} if scoped or operations_out else {})},
                 "extra_limitations": [
                     "Assistant proposals are typed definitions for owner review. The "
                     "assistant cannot apply, approve, save or solve; every saved revision is "

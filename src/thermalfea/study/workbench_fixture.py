@@ -9,6 +9,7 @@ import time
 from typing import Any
 
 from .openrouter_adapter import OPENROUTER_API_BASE, HttpTransport, OpenRouterConfig
+from .workbench_fixture_model import next_step
 
 # ---------------------------------------------------------------------------
 # WB-44: the effective execution path, classified once on the server
@@ -147,6 +148,16 @@ def _scoped_text(name: str, r: dict[str, Any]) -> str:
     if name == "generate_mesh":
         m = r["mesh"]
         verb = "reused the current" if r["outcome"] == "reused" else "generated the"
+        if "lowest_angle_element" not in m:
+            kinds = ", ".join(f"{n} {t}" for t, n in m["families"].items())
+            parts = "\n".join(
+                f"- {p['part']}: sides {p['sides']['min_m'] * 1e3:.3g} to "
+                f"{p['sides']['max_m'] * 1e3:.3g} mm" for p in m["parts"])
+            return (f"ThermalFEA {verb} inspection mesh for saved r{r['revision']}: "
+                    f"**{m['cells']} elements** ({kinds}) and {m['nodes']} nodes. The smallest "
+                    f"angle is {m['quality']['min_angle_deg']:.2f}°.\n\n{parts}\n\nThis "
+                    "describes element shape and size, not solution accuracy. Nothing is solved "
+                    "by this.")
         return (f"ThermalFEA {verb} inspection mesh for saved r{r['revision']}. It has "
                 f"**{m['triangles']} triangles** and {m['nodes']} nodes. Native element "
                 f"**{m['lowest_angle_element']}** has the smallest angle, "
@@ -329,6 +340,11 @@ def make_offline_fixture_transport(*, delay_s: float = 0.0) -> HttpTransport:
         # (the owner walkthrough's plate) and composes its reply from the real tool result.
         # It never approves, applies, saves or reports numerical results.
         tool_names = {((t or {}).get("function") or {}).get("name") for t in req.get("tools") or []}
+        if "propose_changes" in tool_names:
+            general = next_step(question, user_content, tool_names, tool_results)
+            if general is not None:
+                return (_reply_text(general) if isinstance(general, str)
+                        else _reply_tools([general]))
         scoped = tool_names & {"generate_mesh", "prepare_solve", "compare_runs"}
         step = _scoped_step(q_lower, user_content, tool_names, tool_results) if scoped else None
         if step is not None:

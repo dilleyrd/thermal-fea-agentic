@@ -47,6 +47,7 @@ from . import workbench_solve as wsolve
 from .authority import AuthorityError
 from .jobs import results_path
 from .record import now
+from .workbench_model_tools import MODEL_TOOL_NAMES, AssistantModelTools, mesh_summary
 
 if TYPE_CHECKING:
     from .workbench_study import OpenStudy
@@ -95,7 +96,7 @@ class StudyRouteError(Exception):
         return {"error_code": self.code, "error": str(self), **self.details}
 
 
-class NativeOperations:
+class NativeOperations(AssistantModelTools):
     """Mixin for :class:`thermalfea.study.workbench_study.WritableStudyService`."""
 
     #: time limit of one browser-authorized job [s] (tests shorten it)
@@ -563,13 +564,19 @@ class NativeOperations:
 
     # ------------------------------------------------------------------ scoped assistant
     def scope_grants(self, ost: OpenStudy, body: dict[str, Any]) -> dict[str, Any] | None:
-        """The owner's explicit choice of assistant capabilities (``None``: proposals only)."""
+        """The owner's explicit choice of assistant capabilities (``None``: proposals only).
+
+        3C: ``model`` allows reading the draft; ``once`` limits every choice to the first
+        question that uses it.
+        """
         raw = body.get("grants")
         if raw is None:
             return None
         runs = raw.get("results") if isinstance(raw, dict) else None
-        if (not isinstance(raw, dict) or not set(raw) <= {"mesh", "prepare", "results"}
-                or not all(isinstance(raw.get(k, False), bool) for k in ("mesh", "prepare"))
+        if (not isinstance(raw, dict)
+                or not set(raw) <= {"model", "mesh", "prepare", "results", "once"}
+                or not all(isinstance(raw.get(k, False), bool)
+                           for k in ("model", "mesh", "prepare", "once"))
                 or not (runs is None or isinstance(runs, list))):
             raise StudyRouteError(400, "invalid_grants", "Choose what the assistant may do.")
         runs = runs or []
@@ -583,11 +590,13 @@ class NativeOperations:
             why = self._unsaved_reason(ost)
             if why is not None:
                 raise StudyRouteError(409, why[0], why[1])
-        if not (raw.get("mesh") or raw.get("prepare") or runs):
+        if not (raw.get("model") or raw.get("mesh") or raw.get("prepare") or runs):
             return None
         # B1: with two runs the owner's order is part of the permission, by name
         roles = ("baseline", "comparison") if len(runs) == 2 else (None,)
-        return {"mesh": bool(raw.get("mesh")), "prepare": bool(raw.get("prepare")),
+        return {**({"model": True} if raw.get("model") else {}),
+                **({"once": True} if raw.get("once") else {}),
+                "mesh": bool(raw.get("mesh")), "prepare": bool(raw.get("prepare")),
                 "results": [{"run_id": r, "revision": usable[r]["revision"],
                              **({"role": role} if role else {})}
                             for r, role in zip(runs, roles, strict=False)]}
@@ -608,9 +617,17 @@ class NativeOperations:
             raise StudyRouteError(409, "engineering_scope_expired",
                                   "The assistant's permission for this study has expired.")
         grants = scope.get("grants") or {}
+        if grants.get("once"):
+            question = initiator.get("question_id")
+            if scope.setdefault("once_question", question) != question:
+                raise StudyRouteError(403, "allowed_once", "The owner allowed this once, for an "
+                                      "earlier question. Ask for access again.")
         runs = {r["run_id"] for r in grants.get("results") or []}
         body = {"study_handle": ost.handle, "lease": scope["lease"],
                 "expected_revision": scope["revision"]}
+
+        if name in MODEL_TOOL_NAMES:
+            return self._model_tool(ost, scope, name, args, body)
 
         def need(ok: Any, what: str) -> None:
             if not ok:
@@ -624,7 +641,7 @@ class NativeOperations:
             return {"operation_id": op["operation_id"], "outcome": op["status"],
                     "reused_from": op["reused_from"], "revision": op["revision"],
                     "model_hash": op["model_hash"], "elapsed_s": op["elapsed_s"],
-                    "mesh": wmesh.compact(cur["summary"]),
+                    "mesh": mesh_summary(cur),
                     "note": "Inspection mesh in memory. It is not a solution and is not used by "
                             "a run."}
         if name in ("prepare_solve", "read_job_status"):
@@ -636,13 +653,16 @@ class NativeOperations:
                 return {"revision": scope["revision"], "job": job and {k: job[k] for k in (
                     "run_id", "revision", "phase", "stage", "elapsed_s", "reason")},
                     "attempts": js["attempts"]}
-            _s, out = self.run_prepare(body, initiator=initiator)
+            source = args.get("continue_from")
+            _s, out = self.run_prepare(
+                {**body, **({"continue_from": source} if source else {})}, initiator=initiator)
             if out["status"] != "prepared":
                 return {k: out[k] for k in ("status", "run_id", "message")}
             p = out["run_plan"]
             return {"status": "prepared", "plan_id": p["plan_id"], "revision": p["revision"],
                     "settings": p["settings"], "ready": p["ready"], "problems": p["problems"],
                     "wall_time_s": p["wall_time_s"], "started": False,
+                    **({"continuation": p["continuation"]} if p.get("continuation") else {}),
                     "note": f"The owner decides with Run r{p['revision']}. No job was started."}
         rid = args.get("run_id")
         if name == "compare_runs":
