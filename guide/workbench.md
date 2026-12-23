@@ -80,7 +80,7 @@ millimeters.
    Repeat on the right edge with 300.
 7. Press **+** beside **Contacts**. Pick the middle edge under **Shared boundaries**, set
    **Conductance** 1000, then **Create contact**.
-8. Under **Mesh** in the Explorer select **Settings**, type 5 in **Global element size** and
+8. Under **Mesh** in the Explorer select **Target size**, type 5 in **Global element size** and
    press Enter.
 9. Choose **Review changes**, read the list, then **Approve and save r1**.
 10. Choose **4 Solve**, then **Run r1**. Wait for "r1 solved".
@@ -135,16 +135,39 @@ These are area weighted means. With a hole the local difference varies along the
 
 **Model Explorer** (left) lists the model: **Geometry**, **Selections**, **Parts**,
 **Materials**, **Loads and boundary conditions**, **Contacts**, **Flow**, **Mesh**,
-**Analysis** and **Results**. **+** adds an object; the **⋯** menu renames, copies, removes
-or suppresses one. F2 renames and Delete removes.
+**Analysis** and **Results**. Each row has an icon for the type of the object, its name and one
+value, for example "Left edge · 400 K". The icon follows the type, also after you rename the
+object. The arrow keys move through the rows and Enter selects. **+** adds an object; the **⋯**
+menu renames, copies, removes or suppresses one. F2 renames and Delete removes.
 
-**Selection** (below it) describes what you clicked in the drawing, with links to the objects
-that use it. **Properties** (right) edits the chosen object. A typed value takes effect when
+**Selection** (below it) shows the full name and a short description of the chosen object, or what
+you clicked in the drawing, with links to the objects that use it. **Properties** (right) edits the chosen object. A typed value takes effect when
 you press Enter or leave the field; until then it is marked as pending.
 
 In the drawing, the wheel zooms at the pointer, a middle-button drag or Space-drag pans, and
 F or 0 fits. While picking, Enter finishes and Esc cancels. **View** switches panes, colors,
-labels, load symbols and a stretched view for thin parts.
+labels, condition symbols and a stretched view for thin parts.
+
+### Reading the drawing
+
+| Mark | Meaning |
+|---|---|
+| Thermometer and thick edge | Prescribed temperature. With two or more different values the higher is warm and the lower cool; equal values look alike |
+| Short strokes behind an edge | Insulated |
+| Arrows with a signed value | Prescribed heat flux [W/m²]; positive heats the body |
+| Lines on both sides of an edge | Thermal contact |
+
+The legend names the marks in use. A temperature mark says nothing about the direction of heat.
+**Values** and **Conditions** above the drawing switch the text and the marks. When there is no
+room, some labels are left out and the drawing says how many; zoom in or select the object to read
+them. If several conditions lie on the same edge, a click asks which one you mean.
+
+A condition whose edge no longer exists reads **Missing target** and is not applied. Its value is
+kept. Select it and choose the new edge yourself; the program does not pick one for you.
+
+A **selection** is a set of edges, points or surfaces. It is defined by picking or by a rule.
+Properties says which, states the rule in words and gives the current matches.
+**Technical details** shows the stored form.
 
 Drag the bars between panes to resize them; a double-click restores the default width.
 **Reset layout** puts everything back.
@@ -193,9 +216,9 @@ lets h follow the wall temperature. See [Correlations](correlations.md).
 
 Select **Loads and boundary conditions**. Under **Load groups** choose **New load group**, give a
 name and tick existing loads. The group then offers **Suppress all**, **Activate all** and
-**Remove loads** for its members in one step.
+**Delete the … member loads** in one step.
 
-- Naming, changing or dissolving (**Ungroup**) a group changes no load, revision or result.
+- Naming, changing or dissolving (**Ungroup, keep loads**) a group changes no load, revision or result.
 - Suppressing, activating or removing the loads is a model change: Review lists every load, and
   Undo takes the step back.
 - The assistant may propose the same step, for exactly the present members of a group. It cannot
@@ -234,7 +257,8 @@ stored step of a cancelled one. The earlier run is not changed. A continuation i
 the mesh has changed.
 
 **Limits of local solving** shows what a study may use, what it has used and what is left. A new
-study allows 12 solve attempts, 1,800 s in all and 600 s per job. To allow more, or less:
+study allows 12 solve attempts, 30 minutes in all and 10 minutes per job. The next job may take the
+smaller of the time per job and the study time that is left. To allow more, or less:
 
 1. Choose **Change limits** and enter the new values. The highest are 1,000 attempts, 30 days in
    all and 7 days per job.
@@ -266,6 +290,18 @@ runs have playback controls and **Go to time**.
 | **Mesh** | The mesh this run used |
 | **Compare** | Comparison minus baseline |
 | **Export** | Files and the report |
+
+The drawing names what you see: quantity, run, whether it is historical, its role and its size, for
+example "Temperature · r3 · Historical · Baseline · 100 × 40 mm". The Explorer keeps showing the
+current model, which can have another size. A probe belongs to the run named beside it. A point
+outside that run's geometry has no value.
+
+**Color display** in Contour is **Banded** or **Continuous**. It changes the colors only. Measured
+values, the scale, minimum and maximum stay the same. Exported images use the viridis colors,
+whatever you see on the page.
+
+If the stored files of a run no longer verify, its plots are removed and the page names the run and
+the reason. Put the original file back and read the run again to use it.
 
 In **Contour**, "smooth nodal" values are averaged for display; "per element" shows what each
 element gives. Keep a view as a named plot with **Save plot**.

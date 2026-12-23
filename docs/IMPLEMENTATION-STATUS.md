@@ -1,4 +1,6 @@
-# 3C implementation status (resume here)
+# 3C implementation status (closed)
+
+**Accepted.** The owner accepted the corrected 3C at `99f45fa` on December 23, 2026. All 3C commits are pushed to `workbench-web`. The next increment, 3D, is described at the end of this page.
 
 Assignment: complete 2D ThermalFEA workflow in the browser Workbench. One deliverable, one acceptance decision.
 Requirements: [specification](3c/specification.md), [prompt](3c/prompt.md), seed coverage [coverage-seed.csv](3c/coverage-seed.csv).
@@ -17,7 +19,7 @@ Working checklist: [coverage.csv](3c/coverage.csv) (every row needs PASS with ev
 | Item | Value |
 |---|---|
 | Specification reference | `a1d83c2` (= pushed `workbench-web`) |
-| Actual starting HEAD | `0127abb` (reference + local, unpushed correction B1: `c37c429`, `0127abb`) |
+| Actual starting HEAD | `0127abb` (reference + correction B1: `c37c429`, `0127abb`; local then, pushed with 3C) |
 | Original | `42e50de`, clean checkout at `../thermal-fea` |
 | Python suite at start | 3,699 passed |
 
@@ -47,7 +49,7 @@ Working checklist: [coverage.csv](3c/coverage.csv) (every row needs PASS with ev
 
 ## Correction after the independent review (2026-12-23)
 
-3C was pushed as `8d29297`. The review kept it and asked for one correction, held in local commits.
+3C was pushed as `8d29297`. The review kept it and asked for one correction: `1b3a529`, `1371184` (tested code) and `99f45fa` (verdicts and this page), pushed and accepted.
 
 | Item | Result |
 |---|---|
@@ -62,7 +64,7 @@ Working checklist: [coverage.csv](3c/coverage.csv) (every row needs PASS with ev
 
 ## Next concrete action
 
-None is open in the implementation. The owner decides on acceptance, push and merge. To verify again:
+None is open in 3C. To verify again:
 run the drivers at both sizes (three at a time; more can exhaust Windows socket buffers), then
 `coverage.py`, the full test suite in one process, the Node tests and Ruff.
 
@@ -95,3 +97,19 @@ Read the "Verdict" and "Clause review" columns of `docs/3c/coverage.csv`.
 | Browser drivers, both sizes, on `eb3c6ca` | 42 runs, 1,976 checks, 0 failed; logs in the evidence archive |
 | Heat rates recomputed from the saved arrays (`readback.py`) | equal to the stored values within 1e-12 W for walkthrough r1 to r4 and both plate runs |
 | Full suite in one process, on `eb3c6ca` | 4,116 passed; log in the evidence archive |
+
+## 3D: visual design and engineering clarity (local, acceptance open)
+
+3D is the name of the increment; the application stays two-dimensional. Starting commit: `99f45fa`.
+Requirements, tests and affected 3C clauses: [3d/acceptance.md](3d/acceptance.md). Decisions: AD-55 to
+AD-60. Evidence: `Documents/ThermalFEA-Evidence/ThermalFEA-3D-Evidence.zip`, outside Git.
+
+| Part | Where |
+|---|---|
+| Plain words, short values and selection rules from the stored model | `src/thermalfea/study/native_words.py`, `native_view.py` |
+| One symbol table for tree, drawing, legend and review | `web/workbench/wb_symbols.js`, sprite in `study.html` |
+| Explorer rows, Selection pane, Properties | `wb_tree.js`, `wb_props.js`, `wb_page.js` |
+| Drawing: conditions, dimensions, labels, chooser, legend | `wb_canvas.js` |
+| Evaluate: Banded and Continuous, run named on the drawing, runs that stop verifying | `wb_eval.js` |
+| Limits, groups, evidence messages, proposal scope | `study_model.js`, `study_views.js`, `study.js` |
+| Unchanged | solver, physics, authority, journal, typed operations, result readers |
