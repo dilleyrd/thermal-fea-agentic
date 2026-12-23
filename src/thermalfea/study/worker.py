@@ -15,6 +15,7 @@ import os
 import sys
 import time
 import traceback
+from math import isfinite
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +25,10 @@ from .record import _atomic_write_text
 def _write(path: Path, status: dict[str, Any]) -> None:
     status["updated"] = time.time()
     _atomic_write_text(path, json.dumps(status, indent=1, default=str))
+
+
+#: Rows of the convergence record kept in ``status.json`` while a job runs.
+TRACE_ROWS = 400
 
 
 def run_job(job_path: str | Path) -> int:
@@ -69,14 +74,25 @@ def run_job(job_path: str | Path) -> int:
         status["stage"] = "solve"
         _write(status_path, status)
         last = [0.0]
+        trace: list[list[float | None]] = []  # [step, time s, dt s, iterations, residual W]
+        every = [1]
 
         def progress(info: Any) -> bool:
             end = float(getattr(info, "end_time", 0.0) or 0.0)
             frac = 1.0 if end <= 0.0 else min(1.0, float(info.time) / end)
+            residual = float(info.residual)
+            if int(info.step) % every[0] == 0:
+                trace.append([int(info.step), float(info.time), float(info.dt),
+                              int(info.iterations), residual if isfinite(residual) else None])
+            if len(trace) > TRACE_ROWS:  # a long run keeps every second row, over its whole time
+                every[0] *= 2
+                trace[:] = [r for r in trace if int(r[0] or 0) % every[0] == 0]
             now = time.perf_counter()
             if now - last[0] > 0.25 or frac >= 1.0:
                 status.update(progress=frac, step=getattr(info, "step", None),
-                              time=getattr(info, "time", None))
+                              time=getattr(info, "time", None), dt=float(info.dt),
+                              iterations=int(info.iterations), converged=bool(info.converged),
+                              residual=residual if isfinite(residual) else None, trace=trace)
                 _write(status_path, status)
                 last[0] = now
             return not cancel_path.exists()

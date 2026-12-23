@@ -64,6 +64,9 @@ _TIME_REL = 1e-9
 #: Rows of a large temperature history decoded at once.
 _ROWS = 64
 
+#: Part of the finding about a transient that stopped early (:func:`check_partial`).
+_UNFINISHED = "not at the end time"
+
 _CACHE: dict[tuple[Any, ...], dict[str, Any]] = {}
 _CACHE_LOCK = threading.Lock()
 _CACHE_MAX = 512
@@ -209,7 +212,7 @@ def _read_required(path: Any, case_text: str | None) -> list[str]:
         if not np.all(np.isfinite(times)) or np.any(np.diff(times) <= 0.0):
             problems.append("the stored times do not increase")
         elif abs(times[-1] - end) > _TIME_REL * max(1.0, abs(end)):
-            problems.append(f"the stored steps end at {times[-1]:g} s, not at the end time "
+            problems.append(f"the stored steps end at {times[-1]:g} s, {_UNFINISHED} "
                             f"{end:g} s")
     if case and (res.model is None or physical_digest(json.loads(res._attr("meta", "model")))
                  != physical_digest(case)):
@@ -278,6 +281,25 @@ def check_evidence(record: StudyRecord, run: dict[str, Any]) -> dict[str, Any]:
             _CACHE.clear()
         _CACHE[key] = out
     return json.loads(json.dumps(out))
+
+
+def check_partial(record: StudyRecord, run: dict[str, Any]) -> list[str]:
+    """Why the stored steps of a cancelled run cannot be shown; empty when they can (3C).
+
+    Every check of :func:`check_evidence` applies except the two that say the run finished:
+    the file status and the end time. The steps are never a solution of the revision.
+    """
+    path = results_path(record, run) if run.get("results") else None
+    if run.get("state") != "cancelled" or path is None:
+        return ["the run has no stored steps"]
+    try:
+        case_text = (record.run_dir(run["run_id"]) / "case.tfea").read_text("utf-8")
+        checks, problems = _header_checks(path, case_text, run)
+        if all(v for k, v in checks.items() if k not in ("complete", "required_data_readable")):
+            problems = [p for p in _read_required(path, case_text) if _UNFINISHED not in p]
+    except Exception as exc:  # noqa: BLE001 - any unreadable file is refused
+        problems = [f"the stored steps could not be read ({type(exc).__name__})"]
+    return problems
 
 
 def baseline_revisions(data: dict[str, Any]) -> dict[int, dict[str, Any]]:

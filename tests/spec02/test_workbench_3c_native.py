@@ -541,3 +541,57 @@ def test_the_slab_reference_uses_the_contact_that_joins_the_parts(tab: Tab) -> N
     model.contacts[0].sides = [model.parts[0].uid, "elsewhere"]
     with pytest.raises(ModelError, match="does not join"):
         slab_inputs(model)
+
+
+def test_stored_steps_of_a_cancelled_run_are_readable_but_never_a_solution(tab: Tab) -> None:
+    ops = [{**op, "fields": {**op["fields"], "rho": {"value": 8000, "unit": "kg/m³"},
+                             "cp": {"value": 500, "unit": "J/(kg·K)"}}}
+           if op["op"] == "add_material" else op for op in two_parts(size=2)]
+    tab.edit(*ops, {"op": "set_analysis", "fields": {
+        "kind": "transient", "initial_dt": {"value": 0.5, "unit": "s"},
+        "auto_timestep": False,
+        "end_time": {"value": 1e5, "unit": "s"}}})
+    tab.save()
+    plan = tab.call("run/prepare")["run_plan"]
+    assert plan["ready"], plan["problems"]
+    rid = tab.call("run/submit", {"plan_id": plan["plan_id"],
+                                  "plan_digest": plan["plan_digest"]})["run_id"]
+    for _ in range(300):
+        live = tab.call("run/status")["jobs"]["job"]["solver"]
+        if live and live["step"] > 20:
+            break
+        time.sleep(0.1)
+    assert live["dt_s"] == pytest.approx(0.5) and live["time_s"] > 0 and live["iterations"] >= 1
+    assert len(live["trace"]) > 5 and all(len(row) == 5 for row in live["trace"])
+    assert tab.call("result/info", {"run_id": rid, "partial": True})["eligible"] is False
+    tab.call("run/cancel", {"run_id": rid})
+    for _ in range(300):
+        job = tab.call("run/status")["jobs"]["job"]
+        if job["final"]:
+            break
+        time.sleep(0.1)
+    assert job["phase"] == "cancelled", job
+    plain = tab.call("result/info", {"run_id": rid})
+    assert plain["eligible"] is False
+    out = tab.call("result/info", {"run_id": rid, "partial": True})
+    assert out["eligible"] and out["partial"] and "not a finished" in out["source"]["note"]
+    assert out["source"]["steps"] > 20
+    field = tab.call("result/field", {"run_id": rid, "partial": True, "quantity": "T"})
+    assert field["eligible"]
+    assert tab.call("state")["study"]["model_state"] != "solved"
+    path = next(tab.svc._get(tab.auth, lease=True).path.glob(f"runs/{rid}/*.h5"))
+    path.write_bytes(path.read_bytes()[:4000])
+    assert tab.call("result/info", {"run_id": rid, "partial": True})["eligible"] is False
+
+
+def test_changes_since_a_run_list_the_physics_only(tab: Tab) -> None:
+    tab.edit(*two_parts())
+    tab.save()
+    rid = tab.run()
+    assert tab.call("result/changes", {"run_id": rid})["current"] is True
+    tab.edit({"op": "set_units", "units": {"length": "in"}})
+    assert tab.call("result/changes", {"run_id": rid})["changes"] == []
+    tab.edit({"op": "edit_material", "material": "Solid", "fields": {
+        "k": {"value": 60, "unit": "W/(m·K)"}}})
+    out = tab.call("result/changes", {"run_id": rid})
+    assert not out["current"] and len(out["changes"]) == 1 and "60" in out["changes"][0]

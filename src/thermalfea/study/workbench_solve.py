@@ -16,6 +16,7 @@ until its stored results are verified.
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from ..core.errors import ModelError
@@ -214,4 +215,22 @@ def job_view(record: StudyRecord, jobs: Any, run: dict[str, Any]) -> dict[str, A
         "current": cls["current"], "evidence": cls["evidence"],
         "continued_from": run.get("continued_from"), "progress": run.get("progress"),
         "time_s": run.get("time"), "steps": run.get("n_steps"),
+        "solver": solver_progress(record, run["run_id"]),
     }
+
+
+def solver_progress(record: StudyRecord, run_id: str) -> dict[str, Any] | None:
+    """What the worker last reported: step, time [s], dt [s], iterations, residual [W].
+
+    ``trace`` holds ``[step, time, dt, iterations, residual]`` rows of the whole run (thinned
+    for a long one). ``None`` before the first step, or while the file is being replaced.
+    """
+    try:
+        st = json.loads((record.run_dir(run_id) / "status.json").read_text("utf-8"))
+    except (OSError, ValueError):
+        return None
+    if "dt" not in st:
+        return None
+    return {"step": st.get("step"), "time_s": st.get("time"), "dt_s": st["dt"],
+            "iterations": st.get("iterations"), "residual_W": st.get("residual"),
+            "converged": st.get("converged"), "trace": st.get("trace") or []}

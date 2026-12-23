@@ -19,7 +19,17 @@ delete env.THERMALFEA_STUDIES_ROOT;
 const procs = [];
 process.on("exit", () => { for (const p of procs) spawnSync("taskkill", ["/pid", String(p.pid), "/t", "/f"], { stdio: "ignore" }); });
 
+const answers = () => fetch(`${BASE}/api/live/status`).then((r) => r.ok, () => false);
+
+/** Stop a server started here with its whole process tree, and prove that it is gone. */
+export async function stopServer(p) {
+  spawnSync("taskkill", ["/pid", String(p.pid), "/t", "/f"], { stdio: "ignore" }); // never kill the wrapper first: that orphans the server
+  for (let i = 0; i < 100; i += 1) { if (!(await answers())) return; await sleep(100); }
+  throw new Error(`the server on port ${PORT} did not stop`);
+}
+
 export async function serve() {
+  if (await answers()) throw new Error(`port ${PORT} is already served: this run would test another process`);
   const p = spawn("powershell", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", `${REPO}/scripts/workbench.ps1`, "-StudiesRoot", ROOT, "-Port", String(PORT), "-NoOpen"], { env, stdio: ["ignore", "pipe", "pipe"] });
   p.log = "";
   p.stdout.on("data", (d) => { p.log += d; });

@@ -61,6 +61,8 @@ MAX_EDIT_BODY = 8 * 1024 * 1024
 MAX_PLOTS = 200
 _FEATURE = re.compile(r"operation '([^']+)'")
 _BLANK_BOX = [0.0, 0.0, 0.1, 0.1]
+#: Model changes listed for one run (the desktop's out-of-date notice shows as many).
+MAX_CHANGES = 20
 #: Results that may start a continuation: complete, or cancelled with valid stored steps.
 CONTINUABLE = ("complete", "cancelled")
 _FIELD_OPTIONS = {"averaging", "parts"}
@@ -730,6 +732,8 @@ class NativeModelRoutes:
                                          "here and was not verified."}}
             if fn == "compare":
                 return self._compare(body)
+            if body.get("partial") is True:
+                return self._partial(fn, body)
 
             def read(ost: OpenStudy, run_id: str) -> dict[str, Any]:
                 res = self._open_run(ost, run_id)
@@ -738,6 +742,43 @@ class NativeModelRoutes:
                         "source": self.result_source(ost, run_id)}
             return self._read(body, read)
         return call
+
+    def _partial(self, fn: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """A reading of the stored steps of a cancelled run; never a solution of a revision."""
+        from .. import api
+
+        ost = self._get(body, lease=False)
+        record, run_id = StudyRecord.open(ost.path), body.get("run_id")
+        run = (record.data.get("runs") or {}).get(run_id) if isinstance(run_id, str) else None
+        if run is None:
+            raise StudyRouteError(400, "invalid_run", "Choose a run from this study's list.")
+        why = run_identity.check_partial(record, run)
+        if why:
+            return 200, {"eligible": False, "run_id": run_id, "reasons": why}
+        path = results_path(record, run)
+        assert path is not None  # checked above
+        res = api.Results(path)
+        end = float(res.times[-1])
+        return 200, {"eligible": True, "partial": True, "result": read_result(
+            fn, res, body, self._units(ost, res.model or Model())), "source": {
+                "kind": "cancelled run", "run_id": run_id, "revision": run.get("revision"),
+                "last_time_s": end, "steps": int(res.n_steps),
+                "note": f"Cancelled at t = {end:g} s. These stored steps are not a finished "
+                        f"solution of r{run.get('revision')}."}}
+
+    def result_changes(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """What differs between the model a run solved and the current draft."""
+        ost = self._get(body, lease=False)
+        with ost.lock:
+            record, run_id = ost.study.record, body.get("run_id")
+            run = record.data["runs"].get(run_id) if isinstance(run_id, str) else None
+            if run is None or not run.get("case_hash"):
+                raise StudyRouteError(400, "invalid_run", "Choose a run from this study's list.")
+            model, _open, _key = self._which(ost, "draft")
+            solved = record.get_model(run["case_hash"])
+        rows = model_changes(solved, to_json(model), model.display_units)
+        return 200, {"run_id": run_id, "revision": run.get("revision"), "current": not rows,
+                     "changes": rows[:MAX_CHANGES], "more": max(0, len(rows) - MAX_CHANGES)}
 
     def _compare(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         ids = body.get("run_ids")
@@ -1051,7 +1092,8 @@ class NativeModelRoutes:
             "model/review": self.model_review, "model/restore": self.model_restore,
             "model/recover": self.model_recover, "model/relink": self.model_relink,
             "model/mesh": self.model_mesh, "variants": self.variants,
-            "result/checks": self.result_checks, "catalog": self.catalog,
+            "result/checks": self.result_checks,
+            "result/changes": self.result_changes, "catalog": self.catalog,
             "tools/library-save": self.library_save,
             "tools/library-remove": self.library_remove, "result/views": self.result_views,
             "files/upload": self.upload, "files/geometry-preview": self.geometry_preview,
