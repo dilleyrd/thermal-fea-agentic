@@ -167,8 +167,9 @@ class BuildContext:
         """Re-find the entities of a :meth:`snapshot` after gmsh may have renumbered them.
 
         Each entity keeps its tag if the entity now carrying that tag uniquely matches
-        its signature, moves to a single justified match, or is dropped when missing or
-        ambiguous. Every non-trivial transition is recorded in :attr:`reidentifications`.
+        its signature, moves to a match, or is dropped when missing. Several matches are
+        normally coincident copies of one entity; the first is followed and the transition is
+        recorded as ambiguous. Transitions are kept in :attr:`reidentifications`.
         """
         current: dict[int, tuple[ndarray, ndarray]] = {}
         table: dict[DimTag, list[DimTag]] = {}
@@ -188,12 +189,6 @@ class BuildContext:
             same = np.all(np.abs(sigs - sig) <= tol, axis=1) if tags.size else np.zeros(0, bool)
             matched_map[entity] = [(dim, int(t)) for t in tags[same]]
 
-        # Detect many-to-one collisions across distinct snapshot entities.
-        target_claims: dict[DimTag, int] = {}
-        for cands in matched_map.values():
-            if len(cands) == 1:
-                target_claims[cands[0]] = target_claims.get(cands[0], 0) + 1
-
         for entity, candidates in matched_map.items():
             contribs = owners_of[entity]
             if not candidates:
@@ -204,24 +199,24 @@ class BuildContext:
                 continue
             if len(candidates) == 1:
                 target = candidates[0]
-                if target_claims.get(target, 0) > 1:
-                    self.reidentifications.append(
-                        Reidentification(stage, entity, (target,), "ambiguous", contribs)
-                    )
-                    table[entity] = []
-                elif target != entity:
+                # Two coincident entities merged into one are one entity of both operations.
+                if target != entity:
                     self.reidentifications.append(
                         Reidentification(stage, entity, (target,), "changed", contribs)
                     )
                     table[entity] = [target]
                 continue
             # Multiple candidates match the geometric signature.
-            if entity in candidates and sum(1 for c in matched_map.values() if entity in c) == 1:
-                continue  # original tag uniquely preserved
+            if entity in candidates:
+                # Its own tag still carries the same geometry. Coincident entities (two parts
+                # drawn with their own lines on one interface) share a signature, so a second
+                # match is not a reason to forget this one (as in the original program).
+                continue
             self.reidentifications.append(
                 Reidentification(stage, entity, tuple(candidates), "ambiguous", contribs)
             )
-            table[entity] = []
+            # same box and size: follow the first, as in the original, and keep the record above
+            table[entity] = [candidates[0]]
         self.apply_table(table)
 
     def apply_table(self, table: dict[DimTag, list[DimTag]]) -> None:

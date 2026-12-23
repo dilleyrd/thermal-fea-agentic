@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import secrets
 import tempfile
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -195,8 +196,8 @@ def save(model: Model, path: str | Path) -> None:
     ensure_ids(model)
     text = json.dumps(to_json(model), sort_keys=True, indent=2, allow_nan=False)
     target = Path(path)
-    with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as stream:
-        temporary = Path(stream.name)
+    # not tempfile: its owner-only file mode would replace the normal one (umask) on POSIX
+    temporary = target.with_name(f".{target.name}.{secrets.token_hex(4)}.tmp")
     try:
         temporary.write_text(text + "\n", encoding="utf-8")
         os.replace(temporary, target)

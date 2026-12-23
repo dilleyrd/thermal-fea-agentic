@@ -40,3 +40,15 @@ new modules only (`agent/`, `study/`, `geometry/topology.py`, `geometry/loops.py
 - **Results model reads fail:** `Results.model` parses the embedded schema 2 model, so `display_units` and any caller using `model` raise `ModelError`. `Results.problem` reads the `regions` attribute and mesh, so the recovery path still works.
 - **Unknown result keys:** `directed_heat:*` is ignored by the original plots, which read only `contact_heat` and `h_mean`.
 - **Reverse direction:** the derived app reads original v1 `.tfea` files through the v1-to-v2 migration. Contacts in those files get `legacy=True` and keep warnings instead of errors.
+
+
+## Resolution of the actions (3C)
+
+| Action | Result |
+|---|---|
+| `reidentify()` on coincident entities | Confirmed: two parts drawn with their own coincident lines lost those lines after a later boolean. Fixed in `geometry/builder.py`, test `tests/unit/test_coincident_lines.py`. |
+| Same models in both source trees | 26 catalog examples and 3 symmetric or coincident models were built and validated in both trees from schema 1 files. Entity ownership, entity counts, selection membership and validation errors are equal. The mirror model is refused by both for the same missing parameter, so it proves nothing about mirroring. |
+| Original examples through the derived validation | 26 of 26 catalog examples: no errors. |
+| File mode of `api.save` on POSIX | Fixed: the temporary file is created with the normal mode. Tested on Windows only. |
+| `.history/` copies of the desktop solve | Unchanged desktop behavior. Documented in the guide. The browser keeps every run in the study folder instead. |
+| Schema 2 against the original reader | The browser exports a schema 1 file on request and names what the old format cannot hold. |
