@@ -6,7 +6,7 @@ body.sx { --sx-l: 252px; --sx-r: 404px; }
   gap: 7px;
   flex: 1;
   min-height: 0;
-  overflow: hidden;
+  overflow: clip; /* never scrolls, not even to reveal a focused control */
   position: relative;
 }
 .sx #sx-left, .sx #sx-center, .sx #sx-right {
@@ -15,7 +15,7 @@ body.sx { --sx-l: 252px; --sx-r: 404px; }
   min-height: 0;
   display: flex;
   flex-direction: column;
-  overflow: hidden;
+  overflow: clip;
 }
 .sx .top.row { padding: 8px 12px; border-bottom: 1px solid var(--line); gap: 8px; align-items: center; }
 .sx .top.row h3 { margin: 0; font-size: 13px; }
@@ -190,6 +190,8 @@ body.sx { --sx-l: 252px; --sx-r: 404px; }
 @media (min-width: 1700px) { body.sx { --sx-l: 320px; --sx-r: 480px; } }
 
 /* ---------------------------------------------------------------- 3C model workspace */
+/* hidden helper text inside a scrolling list belongs to that list, not to the page */
+.sx :is(.sx-explorer, #sx-selection, .sx-right-scroll, .sx-lower, .sx-insp-scroll) { position: relative; }
 .sx .sx-explorer { flex: 1 1 auto; overflow: auto; min-height: 120px; padding: 4px 8px; }
 .sx #sx-selection { flex: 0 0 auto; max-height: 34%; overflow: auto; padding: 4px 12px 10px; }
 .sx #sx-selection h4 { margin: 4px 0; font-size: 13px; overflow-wrap: anywhere; }

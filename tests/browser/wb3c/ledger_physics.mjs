@@ -151,8 +151,7 @@ const nodes = async () => {
   }
   for (const [name, node, field] of [["mesh", "mesh:settings", "global_size"], ["analysis", "analysis:settings", "analysis"], ["initial", "initial:settings", "kind"], ["model", "model:settings", "name"]]) {
     await p.click(`wbp-node-${node}`);
-    await sleep(500);
-    seen[name] = await p.ev(`!!document.querySelector('#sx-props [data-testid^="wbp-field-${field}"]')`);
+    seen[name] = await p.wait(`!!document.querySelector('#sx-props [data-testid^="wbp-field-${field}"]')`, 5000);
   }
   await p.click("wbp-node-solution");
   await sleep(500);

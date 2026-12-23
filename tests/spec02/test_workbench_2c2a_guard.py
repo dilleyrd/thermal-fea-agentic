@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -343,3 +344,21 @@ def _where(obj: Any, path: str = "") -> list[str]:
     if isinstance(obj, list):
         return [p for i, v in enumerate(obj) for p in _where(v, f"{path}[{i}]")]
     return [path] if CANARY in str(obj) else []
+
+
+@pytest.mark.parametrize(("kept", "note"), [
+    ({}, "No calculations or inspections were recorded for this question."),
+    ({"proposals": 1}, "1 proposal from this question was kept."),
+    ({"inspections": 2, "proposals": 1},
+     "2 inspections and 1 proposal from this question were kept."),
+    ({"operations": ["completed", "refused"]},
+     "1 study operation from this question was kept."),
+])
+def test_the_limit_notice_counts_everything_the_question_left(
+    kept: dict[str, Any], note: str
+) -> None:
+    run = SimpleNamespace(qrec=SimpleNamespace(
+        calculations=[], inspections=[{}] * kept.get("inspections", 0),
+        proposals=[{}] * kept.get("proposals", 0),
+        operations=[{"outcome": o} for o in kept.get("operations", [])]))
+    assert AskRun._evidence_note(run) == note  # type: ignore[arg-type]

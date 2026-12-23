@@ -1585,15 +1585,15 @@ class AskRun:
 
     def _evidence_note(self) -> str:
         """Plain statement of what this question recorded (replaces a blanket notice)."""
-        n_calc, n_insp = len(self.qrec.calculations), len(self.qrec.inspections)
-        parts = []
-        if n_calc:
-            parts.append(f"{n_calc} calculation{'s' if n_calc != 1 else ''}")
-        if n_insp:
-            parts.append(f"{n_insp} inspection{'s' if n_insp != 1 else ''}")
+        counts = (("calculation", len(self.qrec.calculations)),
+                  ("inspection", len(self.qrec.inspections)),
+                  ("proposal", len(self.qrec.proposals)),
+                  ("study operation", sum(
+                      op.get("outcome") == "completed" for op in self.qrec.operations)))
+        parts = [f"{n} {what}{'s' if n != 1 else ''}" for what, n in counts if n]
         if not parts:
             return "No calculations or inspections were recorded for this question."
-        verb = "were" if (n_calc + n_insp) > 1 else "was"
+        verb = "were" if sum(n for _what, n in counts) > 1 else "was"
         return f"{' and '.join(parts)} from this question {verb} kept."
 
     def _evaluate_repeat_guard(self, inv_idx: int) -> Result | None:

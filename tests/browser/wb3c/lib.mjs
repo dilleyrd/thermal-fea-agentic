@@ -128,7 +128,12 @@ export async function tab({ name = "chrome", port = CDP } = {}) {
     held: () => h.wait("window.__q.length>0", 30000),
     release: () => c.eval("(()=>{const z=window.__q.shift(); if(z) z(); return !!z})()"),
     refused: () => c.eval(`window.__got.filter(g=>g[1]>=400).map(g=>({route:g[0],status:g[1],body:String(g[2]).replace(/"(lease|study_handle)":"[^"]*",?/g,''),error:g[3].error,code:g[3].error_code}))`),
-    shot: (name) => c.shot(`${OUT}/${name}-${W}.png`),
+    /** A picture; the shell itself (page, workspace, columns) must never have scrolled. */
+    async shot(name) {
+      const moved = await c.eval(`[document.documentElement,document.body,...['sx-ws','sx-left','sx-center','sx-right'].map(i=>document.getElementById(i))].filter(e=>e&&(e.scrollTop||e.scrollLeft)).map(e=>e.id||e.tagName)`);
+      if (moved.length) check(`the workspace stays in place at ${name}`, false, moved);
+      return c.shot(`${OUT}/${name}-${W}.png`);
+    },
     fits: () => c.eval(`document.documentElement.scrollWidth<=innerWidth && document.documentElement.scrollHeight<=innerHeight+1`),
   };
   return h;
