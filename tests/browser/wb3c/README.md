@@ -38,3 +38,21 @@ Use a new output folder for each run: `lib.mjs` empties it first. Run each drive
 - Keep a driver under about two minutes at one size. Split it when it grows.
 - Save a screenshot at each state an engineer would judge, named with the ledger ID.
 - Nothing may leave the computer, and the page may not log errors. `finish()` checks both.
+
+## Parallel work: who edits what
+
+| Domain | Driver | Web files it may change |
+|---|---|---|
+| geometry | `ledger_geometry.mjs` | `wb_canvas.js`, `wb_page.js`, `wb_layout.js`, `wb_tree.js`, `wb.css` |
+| physics | `ledger_physics.mjs` | `wb_props.js`, `wb_props.css`, `wb_tools.js`, `wb_tools.css` |
+| mesh and runs | `ledger_mesh_run.mjs` | `wb_review.js`, `study_views.js`, `study_model.js` |
+| results | `ledger_results.mjs` | `wb_eval.js`, `wb_eval.css`, `wb_chart.js` |
+| files | `ledger_files.mjs` | `wb_files.js` |
+
+- `study.js`, `study.html`, `study.css` and `lib.mjs` are shared. Make small exact edits only, and
+  read the lines again just before each edit. Never rewrite or reformat them.
+- `src/` belongs to the primary agent. Report a server defect with the route, body and reply.
+- Never commit, stash, reset or check out files. Other agents work in the same folder.
+- Write per-domain helpers in your own driver, or in a new file `help_<domain>.mjs`.
+- Ports: geometry 8820/9420 and 8821/9421, physics 8830/9430 and 8831/9431, mesh and runs 8840/9440
+  and 8841/9441, results 8850/9450 and 8851/9451, files 8860/9460 and 8861/9461.
