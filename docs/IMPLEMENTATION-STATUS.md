@@ -122,6 +122,10 @@ A review of `cd2bdb0` asked for three selection repairs and stronger picture che
 reproduced, changed and proved: [3d/acceptance.md](3d/acceptance.md), "Correction after the review".
 Evidence: `Documents/ThermalFEA-Evidence/ThermalFEA-3D-Correction-Evidence.zip`, outside Git.
 
+Verified on `da6c35a`: 4,193 Python tests in one process; 27 Node files; 46 3C browser runs, 2,118
+checks; 10 runs of the 3D driver, 206 checks; 2 runs of `rules.mjs`, 94 checks; 0 failed. Three runs
+were repeated: too many browsers ran at once, and the repeats on a quiet computer passed.
+
 Seen at `cd2bdb0` and not changed, because they are outside this correction:
 
 - After the first save of an imported model, the change list of the next review says "redefined" for
