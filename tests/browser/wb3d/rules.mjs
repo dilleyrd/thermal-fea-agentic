@@ -59,7 +59,7 @@ async function inspect(stem, name, shot) {
   };
   const said = (await p.object(where)).selection, stored = (await p.field(where, "recipe")), boxes = lit.map(box).sort((a, b) => J(a) < J(b) ? -1 : 1);
   await p.shot(shot || `${stem}-${name.replaceAll(" ", "-")}`);
-  record[`${stem} / ${name}`] = { defined_by: said.defined_by, rule: said.rule, complete: said.complete, tolerance: said.tolerance?.text ?? null, stored: stored.value ?? stored.si, count, highlighted_mm: boxes };
+  record[shot ? `${stem} / ${name} (${shot})` : `${stem} / ${name}`] = { defined_by: said.defined_by, rule: said.rule, complete: said.complete, tolerance: said.tolerance?.text ?? null, stored: stored.value ?? stored.si, count, highlighted_mm: boxes };
   const want = MEMBERS[stem][name].slice().sort((a, b) => J(a) < J(b) ? -1 : 1);
   check(`${stem}: ${name}: the highlighted entities are the ones written by hand`, J(boxes) === J(want) && count.startsWith(`${want.length} `), { boxes, want, count });
   check(`${stem}: ${name}: no identifier, key or bracketed number in the normal view`, !/[0-9a-f]{12}|null|"owner|fingerprint/.test(await p.ev(`(()=>{const c=document.querySelector('[data-testid="wbp-definition"]').cloneNode(true); c.querySelectorAll('details').forEach(d=>d.remove()); return c.innerText})()`)));
@@ -79,7 +79,7 @@ async function radius() {
   const stored = J(record["annulus / Inner wall"].stored);
   await p.seed([{ op: "set_units", units: { length: "m" } }], "Meters");
   const metres = await inspect("annulus", "Inner wall", "annulus-Inner-wall-in-m");
-  check("D1 in meters the same rule reads R = 0.01 m; the stored rule is unchanged", metres.definition.includes("Exterior boundary at R = 0.01 m") && J(record["annulus / Inner wall"].stored) === stored, metres.definition);
+  check("D1 in meters the same rule reads R = 0.01 m; the stored rule is unchanged", metres.definition.includes("Exterior boundary at R = 0.01 m") && J(record["annulus / Inner wall (annulus-Inner-wall-in-m)"].stored) === stored, metres.definition);
   await openModel("planar");
   const corner = await inspect("planar", "Near corner");
   check("D1 planar: radius stays the distance from the origin; the corner (6, 8) mm is 10 mm away", corner.definition.includes("Points at distance from the origin = 10 mm"), corner.definition);
