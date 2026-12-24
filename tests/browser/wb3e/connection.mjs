@@ -83,14 +83,19 @@ try {
   if (!(await h.vis("sx-assistant"))) await h.click("sx-tab-assistant");
   check("K5 the save ended the permission", await waitText("#sx-assistant", "/ended because r1 was saved/"), (await h.txt("#sx-assistant")).slice(-400));
   text = await dialog();
+  check("K5 the page says that a new session does not remember", /will not remember them/.test(await h.txt("sx-chat-expired")));
   check("K5 the dialog says consent has ended", /ended/.test(text), text);
   await h.shot("k7-expired");
   await close();
   await h.click('#sx-assistant [data-sx-act="fresh-chat"]');
   await sleep(300);
 
+  const many = await ask("simulate many tool calls", true);
+  check("K5 the page states that ThermalFEA's limit ended the question", /limit of the model profile: .*limit \(50\) reached/.test(await h.txt("sx-limit")), [many.status, many.data.error, await h.txt("sx-limit")]);
+  await h.shot("k7c-tool-limit");
+
   // ---- a lost reply stays reserved in full; the next call no longer fits
-  const lost = await ask("simulate lost reply", true);
+  const lost = await ask("simulate lost reply");
   check("K6 a lost reply is reported and its bound stays held", kinds("hold") === 1 && /held for 1 unresolved/.test(await h.txt("sx-live")), [lost.status, lost.data.error, await h.txt("sx-live")]);
   await h.shot("k8-lost");
   await ask("simulate lost reply");

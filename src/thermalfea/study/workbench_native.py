@@ -43,6 +43,7 @@ from .jobs import results_path
 from .native_draft import NativeDraft
 from .native_plots import items_from_plots, plots_from_items
 from .record import SUFFIX, StudyRecord, _atomic_write_text, now, physical_digest
+from .workbench_compare import input_changes
 from .workbench_messages import message_log, run_messages
 from .workbench_operations import StudyRouteError
 
@@ -897,8 +898,13 @@ class NativeModelRoutes:
             a, b = self._open_run(ost, ids[0]), self._open_run(ost, ids[1])
             args = {k: body[k] for k in ("quantity", "steps", "probes", "loads")
                     if body.get(k) is not None}
-            return {"result": nres.compare(a, b, units=self._units(ost, b.model or Model()),
-                                           **_compare_args(args)),
+            result = nres.compare(a, b, units=self._units(ost, b.model or Model()),
+                                  **_compare_args(args))
+            for side, run_id in zip(("baseline", "comparison"), ids, strict=True):
+                result[side]["run_id"] = run_id  # the study's run, not the name of its file
+            return {"result": result,
+                    "input_differences": input_changes(
+                        ost.study.record, ids[0], ids[1])[:MAX_CHANGES],
                     "baseline": self.result_source(ost, ids[0]),
                     "comparison": self.result_source(ost, ids[1])}
         status, out = self._read({**body, "run_id": ids[1]}, read)

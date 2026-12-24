@@ -279,7 +279,7 @@ export function createEvaluate(host, lowerHost, ctx) {
     const data = r?.data || {};
     if (!r?.ok) errors[section] = data.error || `The request failed (${r?.status ?? "no reply"}).`;
     else if (data.eligible === false) return refuse(data.run_id ?? body.run_id ?? null, [data.reasons || data.facts?.reasons || "the run cannot be read"].flat());
-    else return data.result ?? data;
+    else return data.input_differences ? { ...data.result, input_differences: data.input_differences } : data.result ?? data;
     return null;
   }
   const start = (section) => {
@@ -1089,7 +1089,8 @@ ${chart("quality", { title: `${label} by element`, x_label: label, y_label: "Ele
       return `<p data-testid="wbe-compare-facts">Baseline ${esc(labelOf(c.baseline.run_id))} step ${esc(c.baseline.step)} (t = ${esc(fmt(c.baseline.time_s / TIME[S.timeUnit]))} ${esc(S.timeUnit)}) · comparison ${esc(labelOf(c.comparison.run_id))} step ${esc(c.comparison.step)} (t = ${esc(fmt(c.comparison.time_s / TIME[S.timeUnit]))} ${esc(S.timeUnit)})</p>
 ${c.compatible ? "" : `<p class="wbe-error" data-testid="wbe-compare-reason">No differences: ${esc(c.reason)}</p>`}
 ${table("compare", ["Item", "Baseline", "Comparison", "Comparison minus baseline"], [row("Minimum", c.min, c.unit), row("Maximum", c.max, c.unit),
-    ...c.probes.map((p) => row(`Probe ${p.name}`, p, c.unit)), ...c.loads.map((l) => row(`Heat ${l.name}`, l, l.unit))])}`;
+    ...c.probes.map((p) => row(`Probe ${p.name}`, p, c.unit)), ...c.loads.map((l) => row(`Heat ${l.name}`, l, l.unit))])}
+<h4>What differs between the two models</h4>${c.input_differences.length ? `<ul class="sx-plain" data-testid="wbe-compare-inputs">${c.input_differences.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>${note("A change of geometry or mesh settings also changes the mesh, so a difference in a result contains both effects.")}` : '<p data-testid="wbe-compare-inputs">No input differs.</p>'}`;
     },
     export() {
       const t = D.trace, text = D.summary;

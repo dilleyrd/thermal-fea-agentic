@@ -71,7 +71,7 @@ const INFO = {
 };
 const FIELD = (step) => ({ step, quantity: "temperature", unit: "°C", label: "Temperature [°C]", min: 20 + step, max: 80 + step, min_at: [0, 0], max_at: [0.1, 0], parts: [] });
 
-function panel({ hold = {}, refuse = {} } = {}) {
+function panel({ hold = {}, refuse = {}, differs = ["Added geometry step <hole>"] } = {}) {
   const host = element(), lower = element(), sent = [], drawn = {}, waiting = [], files = [];
   const canvas = new Proxy({}, { get: (_, name) => (...args) => { drawn[name] = args; } });
   const reply = (path, body) => {
@@ -89,7 +89,7 @@ function panel({ hold = {}, refuse = {} } = {}) {
     api: (path, body) => {
       sent.push([path, structuredClone(body)]);
       const answer = refuse[path] ? { ok: true, data: { eligible: false, reasons: [refuse[path]] } }
-        : { ok: true, data: path.startsWith("result/") && path !== "result/views" ? { result: reply(path, body), eligible: true } : reply(path, body) };
+        : { ok: true, data: path.startsWith("result/") && path !== "result/views" ? { result: reply(path, body), eligible: true, ...(path === "result/compare" ? { input_differences: differs } : {}) } : reply(path, body) };
       return hold[path]?.(body) ? new Promise((done) => waiting.push(() => done(answer))) : Promise.resolve(answer);
     },
   };
@@ -191,6 +191,8 @@ test("two runs: common scale, comparison request and the reason for no differenc
   assert.match(p.out(), /<td>1 K<\/td>/, "a temperature difference uses the difference unit");
   await p.click("swap");
   assert.deepEqual(p.of("result/compare").at(-1).run_ids, ["r2", "r1"]);
+  // 3E: the server sends the model differences beside the result; the page must not lose them
+  assert.match(p.html() + p.out(), /wbe-compare-inputs[^]*Added geometry step &lt;hole&gt;[^]*also changes the mesh/);
 });
 
 test("an export sends SI limits and shows the trace; state restores", async () => {

@@ -318,9 +318,13 @@ def scoped_disclosure(identity: dict[str, Any], tools: list[str]) -> dict[str, A
     if grants.get("results"):
         sent.append("stored temperatures at requested points, paths and times, heat rates, "
                     "energy terms, inputs and mesh counts of the selected runs")
+    pair = len(grants.get("results") or []) == 2
+    if pair:
+        sent.append("the differences between the two solved models, with names and values")
+    names = "the rest of the model" if pair else "the model's names and dimensions"
     return {
         "powers": scoped_powers(grants), "grants": copy.deepcopy(grants), "sent": sent,
-        "not_sent": [*([] if grants.get("model") else ["the model's names and dimensions"]),
+        "not_sent": [*([] if grants.get("model") else [names]),
                      "node coordinates, elements or full temperature fields", "other runs",
                      "the study title", "file paths", "credentials",
                      "editing lease or handles"],

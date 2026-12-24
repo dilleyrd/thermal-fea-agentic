@@ -4,7 +4,8 @@ Usage: python serve_live_mock.py FOLDER PORT LIMIT_USD
 
 The page, consent, profiles, budget ledger and study services are the real ones. Only the
 innermost transport is replaced: it answers from the offline script, states a cost and loses the
-reply of a question with "simulate lost reply". The key is a placeholder. The page names this
+reply of a question with "simulate lost reply". A question with "simulate many tool calls" asks for
+more tools than the profile allows. The key is a placeholder. The page names this
 connection "Simulated test provider".
 """
 
@@ -24,6 +25,21 @@ LISTING = {"data": {"id": MODEL, "endpoints": [{
     "pricing": {"prompt": "0.0000001", "completion": "0.0000005"}}]}}
 
 
+def many_tools(request: dict[str, Any]) -> dict[str, Any]:
+    """51 requests for a harmless lookup, then a closing sentence once results are back."""
+    done = request["messages"][-1]["role"] == "tool"
+    message: dict[str, Any] = {"role": "assistant", "content": "I could not finish."}
+    if not done:
+        message = {"role": "assistant", "content": None, "tool_calls": [
+            {"id": f"many{k}", "type": "function",
+             "function": {"name": "describe_operations", "arguments": "{}"}} for k in range(51)]}
+    return {"id": "gen-many", "model": MODEL, "provider": "OpenAI",
+            "choices": [{"index": 0, "finish_reason": "stop" if done else "tool_calls",
+                         "message": message}],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 10, "total_tokens": 110,
+                      "cost": 0.000015}}
+
+
 def scripted(inner: Any) -> Any:
     from thermalfea.study.openrouter_adapter import OpenRouterError
     from thermalfea.study.workbench_fixture import mark_test_double
@@ -34,6 +50,8 @@ def scripted(inner: Any) -> Any:
         text = str(asked[-1]["content"]) if asked else ""
         if "simulate lost reply" in text:
             raise OpenRouterError("timeout", "The provider did not reply in time (simulated).")
+        if "simulate many tool calls" in text:
+            return 200, {}, json.dumps(many_tools(json.loads(body or b"{}"))).encode()
         return inner(method, url, headers, body, timeout_s)
 
     return mark_test_double(transport)

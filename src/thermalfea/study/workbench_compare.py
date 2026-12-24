@@ -17,6 +17,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from ..model.compare import model_changes
 from ..model.serialize import from_json
 from . import plate_definition as pdef
 from . import run_identity
@@ -119,8 +120,31 @@ def _boundary_reason(a: dict[str, Any] | None, b: dict[str, Any] | None) -> str 
     return None
 
 
-def compare(a: dict[str, Any] | None, b: dict[str, Any] | None) -> dict[str, Any]:
-    """Rows, input differences and attribution for two measured runs (either may be absent)."""
+def input_changes(record: StudyRecord, baseline: str, comparison: str) -> list[str]:
+    """What differs between the models that two runs solved, in the words of the review (3E).
+
+    The members of a selection with a rule are a cache. A geometry edit can leave it behind until
+    something resolves the rule, so the rules are compared, and the geometry that decides them.
+    """
+    old, new = (record.get_model(record.data["runs"][r]["case_hash"])
+                for r in (baseline, comparison))
+    return model_changes(_without_cached_members(old), _without_cached_members(new),
+                         from_json(new).display_units)
+
+
+def _without_cached_members(model: dict[str, Any]) -> dict[str, Any]:
+    return {**model, "selections": {
+        name: {**sel, "fingerprints": []} if sel.get("recipe") else sel
+        for name, sel in model.get("selections", {}).items()}}
+
+
+def compare(a: dict[str, Any] | None, b: dict[str, Any] | None,
+            changes: list[str] | None = None) -> dict[str, Any]:
+    """Rows, input differences and attribution for two measured runs (either may be absent).
+
+    ``changes`` are the model differences of two general models, from :func:`input_changes`.
+    Without them a general pair states that its differences are unknown, never that none exist.
+    """
     a = a if a and a.get("eligible") else None
     b = b if b and b.get("eligible") else None
     if a is None and b is None:
@@ -174,8 +198,15 @@ def compare(a: dict[str, Any] | None, b: dict[str, Any] | None) -> dict[str, Any
         if a["run_id"] == b["run_id"]:
             text = "Both selections are the same run."
         elif general:
-            text = ("The input differences of these models are listed with their revisions; "
-                    "compare fields, probes and heat rates in Evaluate.")
+            diffs = list(changes or [])
+            if changes is None:
+                text = "The input differences of these models were not determined."
+            elif not changes:
+                text = "No input differs between the two solved models."
+            else:
+                text = ("These entries are all differences between the two solved models. A "
+                        "change of geometry or mesh settings also changes the mesh, so a "
+                        "difference in a result contains both effects.")
         elif not diffs:
             text = "No input differs between the two saved cases."
         elif len(diffs) == 1:
@@ -211,4 +242,5 @@ def results(path: Path, baseline: str | None = None, comparison: str | None = No
     return {"study_key": record.data.get("study_id"),
             "saved_revision": run_identity.current_revision(record.data),
             "jobs": len(entries), "runs": entries, "baseline": a, "comparison": b,
-            **compare(a, b)}
+            **compare(a, b, input_changes(record, a["run_id"], b["run_id"])
+                      if a and b and a["eligible"] and b["eligible"] else None)}

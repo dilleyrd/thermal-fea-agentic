@@ -537,7 +537,8 @@ class AssistantModelTools:
         if [out["baseline"]["run_id"], out["comparison"]["run_id"]] != ids:
             raise self._refusal(409, "comparison_order", "The comparison did not follow the "
                                 "order the owner allowed; no value was returned.")
-        return {k: compact_reading(out[k]) for k in ("result", "baseline", "comparison")}
+        return {k: compact_reading(out[k])
+                for k in ("result", "input_differences", "baseline", "comparison")}
 
     def _usable(self: Any, out: dict[str, Any]) -> None:
         if not out["eligible"]:

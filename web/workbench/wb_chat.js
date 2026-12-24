@@ -253,7 +253,7 @@ export function createAssistant(ctx) {
       const item = {
         role: "assistant", rid, question: q, conv: chat.conv, text: res.data.text || "", status: res.data.status,
         original: res.data.original_response?.original?.text ?? null,
-        proposals: res.data.proposals || [], operations, request: namedRequest(asked?.result) || null,
+        proposals: res.data.proposals || [], operations, limit: res.data.trace?.limit_notice || "", request: namedRequest(asked?.result) || null,
       };
       chat.items.push(item);
       item.late = !!chat.expired; // B1: kept as evidence, never presented as the current answer
@@ -333,7 +333,9 @@ export function createAssistant(ctx) {
     const reply = `<div class="sx-md">${renderSafeMarkdown(m.text)}</div>`;
     const raw = m.original != null ? `<details class="sx-orig"><summary>View original response</summary><pre>${esc(m.original)}</pre></details>` : "";
     const late = m.late ? '<p class="sx-note" data-testid="sx-late">This reply arrived after its permission ended. It belongs to the earlier selection, not to what Compare shows now.</p>' : "";
-    return `<div class="sx-msg bot" data-testid="sx-reply">${late}${cards ? `${cards}<details data-testid="sx-reply-text"><summary>Assistant's reply</summary>${reply}</details>` : `${m.note ? `<p class="sub">${esc(m.note)}</p>` : ""}${reply}${done}`}${cards ? done : ""}${request}${raw}</div>`;
+    // 3E: ThermalFEA's own limit, not the assistant, ended the work of this question
+    const limit = m.limit ? `<p class="sx-note" data-testid="sx-limit">ThermalFEA stopped this question at a limit of the model profile: ${esc(m.limit)} Ask for a smaller part, or use a profile with a higher limit under Connection.</p>` : "";
+    return `<div class="sx-msg bot" data-testid="sx-reply">${late}${limit}${cards ? `${cards}<details data-testid="sx-reply-text"><summary>Assistant's reply</summary>${reply}</details>` : `${m.note ? `<p class="sub">${esc(m.note)}</p>` : ""}${reply}${done}`}${cards ? done : ""}${request}${raw}</div>`;
   }
 
   function render() {
@@ -346,7 +348,7 @@ export function createAssistant(ctx) {
     const chat = { ...S.chat, grants: S.chat.used ? null : S.chat.grants };
     el.innerHTML = `${offline ? '<p class="sub sx-pad0" data-testid="sx-scripted">Offline scripted assistant: replies are prepared examples computed on this computer. Nothing leaves it.</p>' : connectionLine(S.status)}
       ${S.view ? `<p class="sx-access-now" data-testid="sx-access-now">${esc(S.chat.used ? "The one-question access has been used. The assistant no longer sees study data." : statusSentence({ chat, view: S.view }))}</p>` : ""}${grants}
-      <div class="sx-chat" data-testid="sx-chat">${S.chat.items.map(replyHtml).join("")}</div>${S.chat.busy ? '<p class="sub" role="status">Waiting for the assistant. You can keep working.</p>' : ""}${expired}`;
+      <div class="sx-chat" data-testid="sx-chat">${S.chat.items.map(replyHtml).join("")}${S.chat.items.length && S.chat.items.at(-1).old ? '<p class="sx-note" data-testid="sx-new-session">New session. The assistant does not remember the messages above. Repeat what it needs.</p>' : ""}</div>${S.chat.busy ? '<p class="sub" role="status">Waiting for the assistant. You can keep working.</p>' : ""}${expired}`;
     [...el.querySelectorAll("details")].forEach((d, i) => { if (open.has(i)) d.open = true; });
   }
 

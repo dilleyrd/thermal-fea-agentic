@@ -163,6 +163,7 @@ try {
   await waitText("sx-access-now", "/for one question only/");
   note("owner", "allowed reading the model once");
   check("UX-02 allow once is stated", /for one question only/.test(await h.txt("sx-access-now")), await h.txt("sx-access-now"));
+  check("W5 the page says that the new session does not remember", /does not remember the messages above/.test(await h.txt("sx-new-session")));
   const drilled = await ask(HOLE);
   note("assistant", drilled.proposals[0].purpose);
   const later = await ask("What is in this model?");
@@ -264,8 +265,18 @@ try {
   note("owner", "allowed reading r1 (baseline) and r2 (comparison)");
   const drill = (await ask("Compare the two runs at (80, 20) mm.")).operations[0].result;
   check("W5 the assistant compared r1 with r2 and its difference equals the direct reading", drill.baseline.run_id === r1 && drill.comparison.run_id === r2 && near(drill.result.loads.find((x) => x.name === "Hot side").delta, q[1] - q[0], 1e-9), drill.result?.loads);
+  check("W5 the assistant is told that the hole is what differs", drill.input_differences.some((x) => /^Added geometry step/.test(x)), drill.input_differences);
   await h.shot("w11b-compared-hole");
   await h.click("sx-tab-results");
+  await sleep(300);
+  await h.click("wbe-section-compare");
+  await h.waitId("wbe-compare-inputs", 20000);
+  const shownInputs = await h.txt("wbe-compare-inputs");
+  check("W5 the page lists the same differences", drill.input_differences.every((x) => shownInputs.includes(x)), shownInputs);
+  const named = await h.txt("wbe-compare-facts");
+  check("W5 the comparison names both runs", /Baseline r1 .*comparison r2 /.test(named), named);
+  await h.shot("w11c-compared-inputs");
+  await h.click("wbe-section-contour");
   await sleep(300);
   await setRun(0, r3); await setRun(1, r4);
   await h.click("sx-tab-assistant");
