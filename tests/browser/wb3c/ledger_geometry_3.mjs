@@ -1,9 +1,11 @@
 // Ledger rows C05 (picking), C06 (viewport display) and C38.3 (picture of the view).
 // Usage: node tests/browser/wb3c/ledger_geometry_3.mjs REPO OUT W H HTTP_PORT CDP_PORT [sections]
-import { inflateSync } from "node:zlib";
+import { writeFileSync } from "node:fs";
 import { allowDownloads, download, evaluate, save as saveRevision, solve } from "./help_files.mjs";
 import { check, near, run, sleep, start } from "./help_geometry.mjs";
 import { LOADS, panel, seeded } from "./help_geometry_2.mjs";
+import { decode, encode, features, painted } from "./help_pictures.mjs";
+import { OUT } from "./lib.mjs";
 
 const g = await start();
 const p = panel(g);
@@ -214,45 +216,6 @@ async function display() {
   check("C06.4 true scale comes back", near((await size())[0] / (await size())[1], 50, 0.05) && !(await g.vis("wb-stretch")), await size());
 }
 
-/** Size and content of an 8-bit RGB(A) PNG: pixels unlike the corner, and distinct colors. */
-function decode(bytes) {
-  const width = bytes.readUInt32BE(16), height = bytes.readUInt32BE(20), step = bytes[25] === 6 ? 4 : 3;
-  const data = [];
-  for (let at = 8; at < bytes.length; at += 12 + bytes.readUInt32BE(at)) if (bytes.toString("ascii", at + 4, at + 8) === "IDAT") data.push(bytes.subarray(at + 8, at + 8 + bytes.readUInt32BE(at)));
-  const raw = inflateSync(Buffer.concat(data)), row = width * step, px = Buffer.alloc(row * height);
-  for (let y = 0; y < height; y += 1) {
-    const filter = raw[y * (row + 1)];
-    for (let x = 0; x < row; x += 1) {
-      const a = x >= step ? px[y * row + x - step] : 0, b = y ? px[(y - 1) * row + x] : 0, c = x >= step && y ? px[(y - 1) * row + x - step] : 0;
-      const pa = Math.abs(b - c), pb = Math.abs(a - c), pc = Math.abs(a + b - 2 * c);
-      const guess = [0, a, b, (a + b) >> 1, pa <= pb && pa <= pc ? a : pb <= pc ? b : c][filter];
-      px[y * row + x] = (raw[y * (row + 1) + 1 + x] + guess) & 255;
-    }
-  }
-  const colors = new Set();
-  let inked = 0, dark = 0, red = 0;
-  for (let i = 0; i < px.length; i += step) {
-    const color = px.readUIntBE(i, 3);
-    colors.add(color);
-    if (color !== px.readUIntBE(0, 3)) inked += 1;
-    if (px[i] < 90 && px[i + 1] < 110 && px[i + 2] < 130) dark += 1;
-    if (px[i] > 140 && px[i + 1] < 110 && px[i + 2] < 90) red += 1; // the fixed temperature glyphs and lines
-  }
-  // letters: dark pixels that are part of no long line, so that a drawing fitted larger adds none
-  const isDark = (x, y) => { const i = y * row + x * step; return px[i] < 90 && px[i + 1] < 110 && px[i + 2] < 130; };
-  let letters = 0;
-  for (let y = 0; y < height; y += 1) for (let x = 0; x < width; x += 1) {
-    if (!isDark(x, y)) continue;
-    let h = 1, v = 1;
-    for (let k = x - 1; k >= 0 && h < 16 && isDark(k, y); k -= 1) h += 1;
-    for (let k = x + 1; k < width && h < 16 && isDark(k, y); k += 1) h += 1;
-    for (let k = y - 1; k >= 0 && v < 16 && isDark(x, k); k -= 1) v += 1;
-    for (let k = y + 1; k < height && v < 16 && isDark(x, k); k += 1) v += 1;
-    if (h < 16 && v < 16) letters += 1;
-  }
-  return { letters, width, height, inked: inked / (width * height), dark, red, colors: colors.size };
-}
-
 async function picture() {
   await seeded(g, "Picture", LOADS);
   await allowDownloads(g);
@@ -261,8 +224,23 @@ async function picture() {
     await g.click("wbg-view");
     await g.choose("wbg-dpi", `${dpi} dpi`);
     const file = await download(g, "wbg-save-picture", name);
-    const at = await view();
-    return { file, at, ...decode(file.bytes) };
+    const at = await view(), map = await g.mapping();
+    // model mm to picture pixels, measured with the pointer and the page's own readout
+    const to = (x, y) => { const [px, py] = map.to(x, y); return [((px - map.box.l) * dpi) / 96, ((py - map.box.t) * dpi) / 96]; };
+    const shot = { file, at, to, ratio: dpi / 96, ...decode(file.bytes) };
+    return note(name, shot);
+  };
+  const facts = {}, note = (name, shot) => {
+    shot.seen = features(shot);
+    facts[name] = { width: shot.width, height: shot.height, inked_fraction: +shot.inked.toFixed(4), colors: shot.colors, dark: shot.dark, letters: shot.letters, features: shot.seen };
+    writeFileSync(`${OUT}/pictures.json`, JSON.stringify(facts, null, 1));
+    return shot;
+  };
+  /** The same saved picture with one region painted over: margins and legend stay. */
+  const without = (name, shot, x0, y0, x1, y1, color) => {
+    const px = painted(shot, shot.to(x0, y1), shot.to(x1, y0), color), bytes = encode(px, shot.width, shot.height, shot.step);
+    writeFileSync(`${OUT}/${name}`, bytes);
+    return note(name, { ...shot, ...decode(bytes) });
   };
   const low = await save(96, "view96.png");
   check("C38.3 Save picture downloads a PNG of the view without any result", low.file.name === `${(await g.model()).name}.png` && low.file.bytes.subarray(1, 4).toString() === "PNG", low.file.name);
@@ -276,6 +254,11 @@ async function picture() {
   await viewItem(() => g.click("wbg-show-symbols"));
   const bare = await save(96, "bare.png");
   check("C38.3 hidden labels and loads are absent from the picture, as on screen", unlabeled.letters < low.letters - 40 && low.red > 500 && bare.red === 0 && bare.inked > 0.1, [low.letters, unlabeled.letters, low.red, bare.red]);
+  for (const [name, shot] of [["96 dpi", low], ["300 dpi", high]]) check(`C38.3 at ${name} both parts, the five boundaries, both temperature edges with their labels and the part texts are where the model has them`, shot.seen.left.ok && shot.seen.right.ok && shot.seen.partsDiffer && shot.seen.lines.every((n) => n >= 0.9) && shot.seen.hot >= 0.8 && shot.seen.cold >= 0.8 && shot.seen.hotLabel && shot.seen.coldLabel && shot.seen.partText, shot.seen);
+  check("C38.3 without labels only the condition labels are gone", !unlabeled.seen.hotLabel && !unlabeled.seen.coldLabel && unlabeled.seen.partText && unlabeled.seen.hot >= 0.8 && unlabeled.seen.cold >= 0.8 && unlabeled.seen.left.ok && unlabeled.seen.lines.every((n) => n >= 0.9), unlabeled.seen);
+  check("C38.3 without conditions the temperature edges are gone too, the parts, their texts and all boundaries stay", !bare.seen.hotLabel && bare.seen.partText && bare.seen.hot === 0 && bare.seen.cold === 0 && bare.seen.left.ok && bare.seen.right.ok && bare.seen.lines.every((n) => n >= 0.9), bare.seen);
+  const edgeless = without("control-no-hot-edge.png", low, -12, -2, 1.2, 42, [255, 255, 255]);
+  check("C38.3 control: with the hot edge painted out the feature check fails while the area check still passes", edgeless.seen.hot === 0 && edgeless.seen.lines[0] === 0 && edgeless.seen.cold >= 0.8 && edgeless.inked > 0.1, [edgeless.seen, edgeless.inked]);
   await viewItem(() => g.click("wbg-show-labels"));
   await viewItem(() => g.click("wbg-show-symbols"));
   await g.shot("C38.3-view");
@@ -287,6 +270,12 @@ async function picture() {
   await sleep(800);
   const contour = await save(150, "contour.png");
   check("C38.3 the contour picture holds the field colors and the color scale", contour.colors > 200 && contour.inked > 0.2 && contour.width > contour.at.w * 1.5, { colors: contour.colors, inked: contour.inked, width: contour.width, view: contour.at });
+  // one-dimensional conduction without a contact: T = 400 K - 1 K/mm x, read back through the scale
+  const f = contour.seen.field;
+  check("C38.3 the color scale runs from the hottest to the coldest color of its map, with a text at both ends", f.scale.ends && f.scale.texts, f.scale);
+  check("C38.3 the colors in both parts read T = 400 K - 1 K/mm x on that scale", typeof f.worst_K === "number" && f.worst_K <= 6 && !contour.seen.partText, f);
+  const empty = without("control-no-field.png", contour, 0.5, 0.5, 99.5, 39.5, [252, 254, 255]);
+  check("C38.3 control: with the field painted out its colors cannot be read while the legend stays", empty.seen.field.worst_K === null && empty.seen.field.scale.ends && empty.inked > 0.2, [empty.inked, empty.seen.field]);
   await g.shot("C38.3-contour");
 }
 

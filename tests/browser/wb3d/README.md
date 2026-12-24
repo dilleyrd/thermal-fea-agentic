@@ -11,6 +11,8 @@ node tests/browser/wb3d/<driver>.mjs <repo> <output folder> <width> <height> <ht
 |---|---|
 | `visual.mjs` | Builds the same models in any checkout and photographs them at the same stage, zoom, theme and revision. Writes `gallery.json`, `numbers.json` and `trace.json`. Run it on the old and the new checkout, then compare |
 | `accept.mjs` | Checks A1 to A5 of [docs/3d/acceptance.md](../../../docs/3d/acceptance.md) and saves screenshots |
+| `rules.mjs` | Imports models whose rules cannot be entered in the Workbench, reads each rule in Properties and Review, and compares the highlighted entities with coordinates written by hand. Writes `selections.json`. Run it on the old and the new checkout |
+| `rule_models.py` | The model files of `rules.mjs`, and the expected members |
 | `models.mjs` | The models of both: plate, drilled contact, crowded thin model |
 
 `LEDGER_ONLY=layout,groups` runs some sections of `accept.mjs`. Every section uses its own study.
