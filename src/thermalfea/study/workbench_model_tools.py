@@ -22,7 +22,7 @@ from typing import Any
 
 from ..core.errors import ThermalFEAError
 from ..model.compare import model_changes
-from ..model.serialize import to_json
+from ..model.serialize import from_json, to_json
 from . import native_files as nf
 from . import native_ops, workbench_mesh
 from . import native_tools as ntools
@@ -347,9 +347,17 @@ class AssistantModelTools:
         need, runs = args["need"], args.get("runs") or []
         if not isinstance(need, list) or not need or set(need) - set(GRANTS):
             raise self._refusal(400, "invalid_request", "need names " + ", ".join(GRANTS) + ".")
-        return {"outcome": "requested", "need": [g for g in GRANTS if g in need],
-                "runs": [str(r)[:80] for r in runs][:2], "reason": str(args["reason"])[:400],
-                "note": "The engineer sees this request. Nothing was granted."}
+        need, runs = [g for g in GRANTS if g in need], [str(r)[:80] for r in runs][:2]
+        shared = {r["run_id"] for r in grants.get("results") or []}
+        held = [g for g in need if grants.get(g) and (g != "results" or set(runs) <= shared)]
+        if held == need:
+            return {"outcome": "already_allowed", "need": need, "runs": runs,
+                    "note": "The engineer has allowed this already and nothing is pending. Use "
+                            "the tools for it now."}
+        return {"outcome": "requested", "need": need, "runs": runs,
+                "reason": str(args["reason"])[:400], "already_allowed": held,
+                "note": "The engineer sees this request. Not allowed yet: "
+                        + ", ".join(g for g in need if g not in held) + "."}
 
     def _tool_show_in_workbench(self: Any, ost: Any, grants: dict[str, Any],
                                 args: dict[str, Any], body: dict[str, Any]) -> dict[str, Any]:
@@ -436,6 +444,15 @@ class AssistantModelTools:
                             "Nothing was recorded."}
         payload = self.model_payload(scratch.model(), scratch.unresolved)
         changes = model_changes(before, scratch.model_json, units)
+        if any(c.endswith("members changed") for c in changes):
+            # the draft may not hold the members of its rules yet: find them before saying so
+            base = from_json(copy.deepcopy(before))
+            try:
+                with self._build_lock, self._gmsh():
+                    self._build(base)
+                changes = model_changes(to_json(base), scratch.model_json, units)
+            except ThermalFEAError:
+                log.debug("the draft before the proposal does not build")
         issues = [{k: i.get(k) for k in ("severity", "code", "message", "address")}
                   for i in payload["issues"]]
         proposal = {

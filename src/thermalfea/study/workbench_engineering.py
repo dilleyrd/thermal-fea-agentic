@@ -426,7 +426,8 @@ def _scoped_source(identity: dict[str, Any], operations: Any) -> Any:
                      for r in grants.get("results") or [])
     header = (_study_line(key, rev) + "Use the supplied scope for access. The engineer allowed "
               "you to "
-              + "; ".join(scoped_powers(grants)) + "."
+              + "; ".join(scoped_powers(grants)) + ". This is in force now: use these tools "
+              "without asking for access again."
               + (f" Selected runs, baseline first: {runs}." if runs else ""))
     return SourceContext(
         kind="engineering",

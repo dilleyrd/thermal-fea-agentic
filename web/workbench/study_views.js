@@ -372,6 +372,7 @@ export function operationCard(op, { late = false } = {}) {
   const r = op.result || {}, card = (html) => `<div class="sx-prop-card" data-testid="sx-op-card" data-tool="${esc(op.tool)}" data-outcome="${esc(op.outcome)}">${html}</div>`;
   if (op.outcome === "refused") return card(`<b>ThermalFEA refused this request.</b> ${esc(op.error)}`);
   const rev = revName(op.study_revision);
+  if (op.tool === "request_access" && op.outcome === "already_allowed") return card("The assistant asked for access that you had already allowed. ThermalFEA told it so.");
   if (op.tool === "suggest_plan") return card("The assistant suggested entries for the study plan. They wait above for your decision.");
   if (op.tool === "generate_mesh") return card(`<b>Inspection mesh of ${rev} ${op.outcome === "reused" ? "reused" : "generated"} by ThermalFEA</b> · ${esc((r.mesh?.cells ?? r.mesh?.triangles ?? 0).toLocaleString("en-US"))} cells · not a solution ${btn("stage-inspect", "Open mesh", { cls: "link" })}`);
   if (op.tool === "prepare_solve") return card(`<b>${r.status === "prepared" ? `Run of ${rev} prepared` : esc(r.message)}</b>${r.status === "prepared" ? " · not started, your decision" : ""} ${btn("stage-solve", "Open Solve", { cls: "link" })}`);

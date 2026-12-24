@@ -172,4 +172,3 @@ AD-77. Evidence: `Documents/ThermalFEA-Evidence/ThermalFEA-3F-Evidence.zip`, out
 | Engineering Decision History | done | `study/decision_history.py`, `web/workbench/wb_history.js` |
 | Offline scenario, control study | done | `tests/browser/wb3f` |
 | Live evaluation | authorized, not run yet | `3f/acceptance.md` |
-

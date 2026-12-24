@@ -135,7 +135,7 @@ async function definitions() {
   await p.click("wbp-pick-finish");
   await p.edited(n);
   const picked = await word("Picked corner edge");
-  check("A3 a picked set says that it is a picked set", /picked in the drawing/i.test(picked) && /1 boundary/.test(picked) && !/ Rule /.test(picked), picked);
+  check("A3 a picked set says that it is a picked set", /A fixed list of members, without a rule/.test(picked) && /1 boundary/.test(picked) && !/ Rule /.test(picked), picked);
   await p.shot("A3-picked");
   await p.click("wbp-undo"); await sleep(500);
   await p.click("wbp-undo"); await sleep(500);

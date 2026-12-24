@@ -456,7 +456,7 @@ def _defined_by(model: Model, selection: Any) -> tuple[str, bool]:
     if selection.name == ALL_SELECTION:
         return "Every surface of the model", True
     if not rule:
-        return "Members picked in the drawing", True
+        return "A fixed list of members, without a rule", True
     if _joint(rule) is not None:
         kinds = {isinstance(leaf, str) for leaf in _leaves(rule)}
         return ("Combination of other selections" if kinds == {True}

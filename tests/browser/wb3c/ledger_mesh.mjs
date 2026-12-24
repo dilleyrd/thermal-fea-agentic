@@ -423,7 +423,7 @@ sections.stale = async () => {
   await h.waitId("wbe-section-mesh", 30000);
   await sleep(1200);
   const old = `${await h.txt("sx-view-label")}\n${await h.txt("sx-evaluate")}\n${await h.txt("sx-lower")}`;
-  check("C23.1 the earlier result is still shown and marked as Rev1 with current Rev2 unsolved", /· Rev1 · Historical/.test(old) && /Current model: r2, unsolved/.test(old), old.slice(0, 500));
+  check("C23.1 the earlier result is still shown and marked as Rev1 with current Rev2 unsolved", /· Rev1 · Historical/.test(old) && /Current model: Rev2, unsolved/.test(old), old.slice(0, 500));
   await h.shot("C23.1-out-of-date");
   await h.waitId("sx-outdated", 15000);
   const box = await h.txt("sx-outdated");
