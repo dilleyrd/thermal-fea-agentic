@@ -17,6 +17,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from ..core.units import UnitSettings
 from ..model.compare import model_changes
 from ..model.serialize import from_json
 from . import plate_definition as pdef
@@ -120,7 +121,8 @@ def _boundary_reason(a: dict[str, Any] | None, b: dict[str, Any] | None) -> str 
     return None
 
 
-def input_changes(record: StudyRecord, baseline: str, comparison: str) -> list[str]:
+def input_changes(record: StudyRecord, baseline: str, comparison: str,
+                  units: UnitSettings | None = None) -> list[str]:
     """What differs between the models that two runs solved, in the words of the review (3E).
 
     The members of a selection with a rule are a cache. A geometry edit can leave it behind until
@@ -129,7 +131,7 @@ def input_changes(record: StudyRecord, baseline: str, comparison: str) -> list[s
     old, new = (record.get_model(record.data["runs"][r]["case_hash"])
                 for r in (baseline, comparison))
     return model_changes(_without_cached_members(old), _without_cached_members(new),
-                         from_json(new).display_units)
+                         units or from_json(new).display_units)
 
 
 def _without_cached_members(model: dict[str, Any]) -> dict[str, Any]:

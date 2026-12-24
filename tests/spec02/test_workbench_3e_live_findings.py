@@ -43,6 +43,7 @@ def test_a_comparison_names_the_hole_and_the_mesh_change(lab):  # noqa: F811
     assert [direct["result"][k]["run_id"] for k in ("baseline", "comparison")] == [r1, r2]
     (r4,) = _runs(c, auth, [*R3, *R4])
     mesh = c.ok("/api/study/result/compare", {**auth, "run_ids": [r2, r4]})["input_differences"]
+    assert any("smallest size 0.125 mm" in x for x in mesh), mesh  # the study's units
     assert mesh and all(x.startswith(("Mesh:", "Added selection Rim")) for x in mesh), mesh
     assert c.ok("/api/study/result/compare", {
         **auth, "run_ids": [r4, r4]})["input_differences"] == []
