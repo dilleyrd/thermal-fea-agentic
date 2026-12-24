@@ -1,6 +1,6 @@
 # Workbench studies: define, mesh, solve and evaluate (3B)
 
-One local plate study across five stages: **Define, Inspect, Review, Solve, Evaluate**. A stage only changes the view. Saving is your decision in Review. Starting a job is a separate decision, **Run rN** in Solve. After the launcher starts, everything happens in the browser. The rules underneath (one writer, exact review, verified evidence, scoped assistant) are in the [3A and 3A.1 guide](workbench-3a-guide.md). Decisions: AD-34 to AD-41 in [DECISIONS-2C.md](DECISIONS-2C.md).
+One local plate study across five stages: **Define, Inspect, Review, Solve, Evaluate**. A stage only changes the view. Saving is your decision in Review. Starting a job is a separate decision, **Run RevN** in Solve. After the launcher starts, everything happens in the browser. The rules underneath (one writer, exact review, verified evidence, scoped assistant) are in the [3A and 3A.1 guide](workbench-3a-guide.md). Decisions: AD-34 to AD-41 in [DECISIONS-2C.md](DECISIONS-2C.md).
 
 ## Start and resume
 
@@ -35,15 +35,15 @@ Saved revisions, decisions and jobs survive a restart. Unsaved form values, the 
 
 ## Exercise: Plate mesh exercise (about 15 minutes)
 
-1. **New study**, title *Plate mesh exercise*. In **Assistant**, send: *Create a steady planar plate 100 mm wide, 40 mm high and 10 mm deep. Use one material with isotropic conductivity 50 W/(m·K). Hold the left edge at 400 K and the right at 300 K. Insulate top and bottom. Use 5 mm linear triangles.* ThermalFEA previews the plate in **Review**. **Accept and save** gives r1, unsolved.
+1. **New study**, title *Plate mesh exercise*. In **Assistant**, send: *Create a steady planar plate 100 mm wide, 40 mm high and 10 mm deep. Use one material with isotropic conductivity 50 W/(m·K). Hold the left edge at 400 K and the right at 300 K. Insulate top and bottom. Use 5 mm linear triangles.* ThermalFEA previews the plate in **Review**. **Accept and save** gives Rev1, unsolved.
 2. **Inspect → Generate mesh.** Select the right edge: its segments add up to 40 mm, and 40 mm × 10 mm depth is 0.0004 m². Choose **Locate element…** to see the triangle with the smallest angle.
-3. Open **Assistant**, choose **Start a new session**, open **Allow more for saved r1**, select the mesh and choose **Allow and start session**. Ask: *Generate the mesh for this saved plate and tell me how many triangles it has and which element has the smallest angle.* The mesh is *reused*: the plate did not change.
-4. **Solve → Run r1**, then **View results**. The contour runs from 400 K to 300 K. Probe (50, 20) mm: 350 K. Left heat is +20 W, right −20 W.
-5. In **Define**, change only the conductivity to 25 and save r2. It has no mesh and no solution. **Predict first:** does the center temperature change? Does the heat rate?
-6. Allow the assistant to generate the mesh and prepare the run. Look at Solve: the run is prepared, and nothing has started. Choose **Run r2** yourself.
-7. **Evaluate**: both centers are 350 K, and the heat is +10 and −10 W. With fixed end temperatures the temperature line stays the same, and Q = k·A·ΔT/L halves. The contours use one shared scale. Allow the assistant to read both runs, ask it to compare them, and check its numbers against the table: left −10 W, right +10 W. Choose **Swap**. The permission ends. Allow both again (r2 is now the baseline) and ask once more: table and assistant both give left +10 W, right −10 W.
-8. Change only the mesh target to 2.5 mm, save r3 and generate its mesh. It has more, smaller triangles. Leave r3 unsolved. This plate's exact solution is linear, so a finer mesh cannot show better accuracy here.
-9. Close the study, stop and restart the launcher, and open the study by name. r1 and r2 still show their own meshes, contours and values. No job starts.
+3. Open **Assistant**, choose **Start a new session**, open **Allow more for saved Rev1**, select the mesh and choose **Allow and start session**. Ask: *Generate the mesh for this saved plate and tell me how many triangles it has and which element has the smallest angle.* The mesh is *reused*: the plate did not change.
+4. **Solve → Run Rev1**, then **View results**. The contour runs from 400 K to 300 K. Probe (50, 20) mm: 350 K. Left heat is +20 W, right −20 W.
+5. In **Define**, change only the conductivity to 25 and save Rev2. It has no mesh and no solution. **Predict first:** does the center temperature change? Does the heat rate?
+6. Allow the assistant to generate the mesh and prepare the run. Look at Solve: the run is prepared, and nothing has started. Choose **Run Rev2** yourself.
+7. **Evaluate**: both centers are 350 K, and the heat is +10 and −10 W. With fixed end temperatures the temperature line stays the same, and Q = k·A·ΔT/L halves. The contours use one shared scale. Allow the assistant to read both runs, ask it to compare them, and check its numbers against the table: left −10 W, right +10 W. Choose **Swap**. The permission ends. Allow both again (Rev2 is now the baseline) and ask once more: table and assistant both give left +10 W, right −10 W.
+8. Change only the mesh target to 2.5 mm, save Rev3 and generate its mesh. It has more, smaller triangles. Leave Rev3 unsolved. This plate's exact solution is linear, so a finer mesh cannot show better accuracy here.
+9. Close the study, stop and restart the launcher, and open the study by name. Rev1 and Rev2 still show their own meshes, contours and values. No job starts.
 
 *About the agent:* which steps could it do, and which one always waited for you? *About the physics:* why do two different heat rates belong to identical contours?
 
@@ -51,10 +51,10 @@ Saved revisions, decisions and jobs survive a restart. Unsaved form values, the 
 
 | | Inspection mesh | Run mesh |
 |---|---|---|
-| Made by | **Generate mesh**, or the assistant if you allowed it | the job, when you choose Run rN |
+| Made by | **Generate mesh**, or the assistant if you allowed it | the job, when you choose Run RevN |
 | Of | the current saved revision | the run's own saved case |
 | Kept | in the server's memory; dropped by an edit, save, close or restart | in the run's stored results |
-| Label | *Inspection mesh · r1 · unsolved* | *Run mesh · r1 · historical · 1a2b3c4d* |
+| Label | *Inspection mesh · Rev1 · unsolved* | *Run mesh · Rev1 · historical · 1a2b3c4d* |
 | Use | look at triangles, shape and edge coverage | drawn with that run's temperatures and heat rates |
 
 A job never uses the inspection mesh; it makes its own. The two usually match, but only the run mesh belongs to the results. The smallest angle and aspect ratio describe shape. They do not show how accurate a solution is.
@@ -67,7 +67,7 @@ A job never uses the inspection mesh; it makes its own. The two usually match, b
 | Accept and save | yes | no | no |
 | Generate the inspection mesh | yes | no | *mesh* selected |
 | Prepare a run, read job status | yes | no | *prepare* selected |
-| **Run rN, cancel** | **yes** | **no** | **no** |
+| **Run RevN, cancel** | **yes** | **no** | **no** |
 | Read stored results | yes | no | only the one or two runs you selected |
 | Repair, transfer editing, change permission | yes | no | no |
 
@@ -82,7 +82,7 @@ Permission covers one saved revision and one session. It ends when you save, tra
 
 ## Running a job
 
-- **Solve** lists the saved case, the time limit and the attempts left. Showing this starts nothing. **Run rN** records your authorization and starts one local worker process.
+- **Solve** lists the saved case, the time limit and the attempts left. Showing this starts nothing. **Run RevN** records your authorization and starts one local worker process.
 - A repeated click or a repeated request for the same decision returns the same job. If the reply is lost, **Check run status** asks again without starting a second job.
 - The job does not depend on the page. You may reload or close the tab; the server keeps watching and enforces the time limit (10 minutes). While a job runs, editing and closing the study wait. Earlier results stay readable.
 - **Cancel job** asks the worker to stop, then ends it. A cancelled, failed or timed-out job leaves the revision unsolved, and you may run it again as a new attempt (12 attempts and 30 minutes of solver time per study).
@@ -100,7 +100,7 @@ Choose the displayed run in Evaluate. Its drawing, dimensions, probe and heat ra
 
 ## What the application decides, and where to see it
 
-- **Automatic preview** happens only when all of these hold: the study is a clean, blank r0; the reply is a completed answer with exactly one valid proposal; and you did nothing to the draft since sending. Its place in the edit order is reserved when you press Send, so a later edit of yours always wins, in the browser and on the server. Otherwise the proposal stays beside your work with the reason, **Keep my draft** and **Compare with my draft**.
+- **Automatic preview** happens only when all of these hold: the study is a clean, blank Rev0; the reply is a completed answer with exactly one valid proposal; and you did nothing to the draft since sending. Its place in the edit order is reserved when you press Send, so a later edit of yours always wins, in the browser and on the server. Otherwise the proposal stays beside your work with the reason, **Keep my draft** and **Compare with my draft**.
 - **Review** shows values from the validated candidate, not from the assistant's prose. Changes are compared in SI units, so 0.1 m and 100 mm are the same.
 - **Agent Inspector** separates *Decisions saved with the study* (who previewed, approved, authorized and solved; survives a restart) from the assistant session (original request, arguments, replies; this server session only). Sessions that end are kept in the page until you close or reload it. Download what you need.
 - **Evaluate** reads each run's own case, field and named reactions with the same function as the `read` command, and verifies them again on every visit. A difference is withheld, with the reason, when the center is at another point, an edge's length or heat-flow area differs, or an edge has a fixed temperature in only one case. For heat rates through different areas this is a comparison convention of this plate workflow, not a physical limit: total heat can still be compared in a design trade, so both values stay visible. Insulated edges are conditions, not measured zeros.
@@ -113,9 +113,9 @@ Choose the displayed run in Evaluate. Its drawing, dimensions, probe and heat ra
 2. `workbench_ask.AskRun` → `workbench_engineering._execute` validates `propose_plate` and records `aprop-…`.
 3. `autoPreviewDecision` → `autoPreview` posts `/api/study/adopt` with `auto`.
 4. `WritableStudyService.adopt` rechecks order (`_fresh`), scope, consent and `_auto_problem`, then `_preview_locked` builds the geometry and a native proposal.
-5. `study_views.reviewHtml` shows it. **Accept and save** → `applySave` → `WritableStudyService.apply` → `_apply_checked` grants the owner approval and commits r1.
+5. `study_views.reviewHtml` shows it. **Accept and save** → `applySave` → `WritableStudyService.apply` → `_apply_checked` grants the owner approval and commits Rev1.
 6. **Generate mesh**: `generateMesh` → `/api/study/mesh` → `NativeOperations.generate_mesh` → `api.build`, `api.mesh` → `workbench_mesh.project`. `study_field.paintSource` draws the arrays from `/api/study/mesh/view`.
-7. **Run rN**: `preparePlan` → `run_prepare`; `runNow` → `run_submit` → `workbench_solve.submit_saved` records the authorization and queues the job (`JobQueue` → `study.worker`). `_start_supervisor` watches it; `watchJob` only reads.
+7. **Run RevN**: `preparePlan` → `run_prepare`; `runNow` → `run_submit` → `workbench_solve.submit_saved` records the authorization and queues the job (`JobQueue` → `study.worker`). `_start_supervisor` watches it; `watchJob` only reads.
 8. `/api/study/field`, `probe` and `boundary` → `workbench_results` read the stored file after verification.
 9. An allowed assistant request: `sharedSelection` fixes the order shown → `allowSession` → `/api/study/assistant` with `grants` → `workbench_engineering._scoped_source`; a tool call → `AskRun._execute` rechecks permission → `NativeOperations.assistant_operation` → the same `generate_mesh`, `run_prepare`, `probe` and `boundary`. Every change of the Compare pair goes through `setPair`; a different pair calls `endPermission` → `/api/live/revoke`.
 10. `/api/study/results` → `workbench_compare.results` → `measure` → `workbench_verify.read_one` → `compare` → `compareTable`. The same reply carries `facts` (`_solution_facts`), which `withSolutionFacts` puts into the open study.

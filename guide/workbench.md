@@ -40,10 +40,16 @@ last opened first. To make one, type a
 Three words matter:
 
 - The **draft** is the model you are editing. It is kept, but it cannot be solved.
-- A **saved revision** (r1, r2, …) is a fixed copy of the model that you have approved.
+- A **saved revision** (Rev1, Rev2, …) is a fixed copy of the model that you have approved.
+  **Rev0** is the study before the first save: there is no approved model yet. In the guide,
+  RevN stands for any number.
 - A **run** is one solution of one saved revision.
 
-Saving never solves anything. The page says so after each save: "Saved rN. No analysis was
+`Rev` and a number always mean a revision. A name such as r0 or r2 that you give to a radius or an
+object stays as you wrote it: "Rev2 · Rim radius r0 = 5 mm". Studies from earlier versions open
+unchanged and show the new wording.
+
+Saving never solves anything. The page says so after each save: "Saved RevN. No analysis was
 started."
 
 The numbered buttons at the top change only what you are looking at. Choosing a stage never
@@ -53,7 +59,7 @@ saves, starts or discards anything.
 |---|---|---|
 | **1 Define** | Geometry, materials, loads, mesh settings | The draft |
 | **2 Inspect** | Mesh the saved revision, or preview the draft's mesh | Nothing stored |
-| **3 Review** | Compare the draft with the last saved revision | **Approve and save rN** |
+| **3 Review** | Compare the draft with the last saved revision | **Approve and save RevN** |
 | **4 Solve** | Run a saved revision | A new run and its results |
 | **5 Evaluate** | Read the results of runs | Named plots; the model stays |
 
@@ -84,8 +90,8 @@ millimeters.
    **Conductance** 1000, then **Create contact**.
 8. Under **Mesh** in the Explorer select **Target size**, type 5 in **Global element size** and
    press Enter.
-9. Choose **Review changes**, read the list, then **Approve and save r1**.
-10. Choose **4 Solve**, then **Run r1**. Wait for "r1 solved".
+9. Choose **Review changes**, read the list, then **Approve and save Rev1**.
+10. Choose **4 Solve**, then **Run Rev1**. Wait for "Rev1 solved".
 11. Choose **5 Evaluate** and open the **Heat and energy** tab.
 
 **Reactions and heat flows** shows 13.3333 W: positive where heat enters the body, negative
@@ -99,29 +105,29 @@ By hand: each plate has a resistance of L/(kA) = 0.05/(50 x 0.0004) = 2.5 K/W an
 
 1. In **1 Define**, press **+** beside **Geometry**, choose **Cut a circular hole**, set
    **Feature to cut** to left, **Center x** 43, **Center y** 20, **Radius** 5, and choose
-   **Create geometry feature**. Review, save r2 and run it. This is the effect of the hole.
+   **Create geometry feature**. Review, save Rev2 and run it. This is the effect of the hole.
 2. Press **+** beside **Rules** under **Mesh**. Choose **Part element size**, pick the left
    plate as **Target**, set **Element size** 2, **Create mesh rule**.
 3. Add a **Distance refinement**: **Target kind** **Boundaries**, pick the hole rim under
    **Refine near**, **Smallest size** 0.25, **Largest size** 2, **Inner distance** 0.5,
-   **Outer distance** 8. Save r3 and run it.
-4. Edit that rule, set **Smallest size** to 0.125, then save r4 and run it.
+   **Outer distance** 8. Save Rev3 and run it.
+4. Edit that rule, set **Smallest size** to 0.125, then save Rev4 and run it.
 
 | Run | Model and mesh | Heat rate [W] |
 |---|---|---|
-| r1 | No hole, 5 mm | 13.33333 |
-| r2 | Hole, 5 mm | 13.03617 |
-| r3 | Hole, left plate 2 mm, rim 0.25 mm | 12.94678 |
-| r4 | Hole, left plate 2 mm, rim 0.125 mm | 12.94638 |
+| Rev1 | No hole, 5 mm | 13.33333 |
+| Rev2 | Hole, 5 mm | 13.03617 |
+| Rev3 | Hole, left plate 2 mm, rim 0.25 mm | 12.94678 |
+| Rev4 | Hole, left plate 2 mm, rim 0.125 mm | 12.94638 |
 
 Read these numbers with care:
 
-- **r1** has an exact answer, 13.33333 W.
-- **r2** draws the hole with only seven nodes on its rim. Its heat rate holds the effect of the
+- **Rev1** has an exact answer, 13.33333 W.
+- **Rev2** draws the hole with only seven nodes on its rim. Its heat rate holds the effect of the
   hole and the error of that coarse outline together.
-- **r3** changes two things: the outline of the hole and the element size of the left plate. Its
+- **Rev3** changes two things: the outline of the hole and the element size of the left plate. Its
   -0.089 W is not a pure mesh effect of either one.
-- **r4** changes only the rim size. The heat rate moves by -0.0004 W (-0.003 %), so the total heat
+- **Rev4** changes only the rim size. The heat rate moves by -0.0004 W (-0.003 %), so the total heat
   is not sensitive to this last step.
 
 That last step is a sensitivity, not an error bound. It says nothing about peak flux at the hole.
@@ -130,7 +136,7 @@ does not come from this program. The last digits depend on the mesher; do not ex
 agree exactly on another installation. To compare two runs side by side, pick them as
 **Baseline** and **Comparison** in Evaluate and open the **Compare** tab.
 
-The mean temperatures of the two contact sides differ by 33.333 K in r1 and about 32.37 K in r4.
+The mean temperatures of the two contact sides differ by 33.333 K in Rev1 and about 32.37 K in Rev4.
 These are area weighted means. With a hole the local difference varies along the joint.
 
 ## Finding your way around
@@ -252,7 +258,7 @@ and y the axis), steady or transient, and the tolerances. A transient also has a
 time**, time step settings and a choice of which steps to store. **Initial state** sets the
 starting temperature.
 
-In **4 Solve** choose **Run rN**. You see the step, time, iterations and residual. The job
+In **4 Solve** choose **Run RevN**. You see the step, time, iterations and residual. The job
 keeps running if you close the page. A solution that does not converge is not accepted.
 
 **Cancel job** stops a run. The steps already stored can be viewed with
@@ -269,7 +275,7 @@ smaller of the time per job and the study time that is left. To allow more, or l
 1. Choose **Change limits** and enter the new values. The highest are 1,000 attempts, 30 days in
    all and 7 days per job.
 2. Choose **Set limits**. The run is described again under the new limits. Nothing starts.
-3. Choose **Run rN** as usual.
+3. Choose **Run RevN** as usual.
 
 Attempts and time already used stay used; a job that was stopped at its time limit counts too. A
 limit does not lift a stop that was set for the study elsewhere. The assistant cannot change
@@ -298,7 +304,7 @@ runs have playback controls and **Go to time**.
 | **Export** | Files and the report |
 
 The drawing names what you see: quantity, run, whether it is historical, its role and its size, for
-example "Temperature · r3 · Historical · Baseline · 100 × 40 mm". The Explorer keeps showing the
+example "Temperature · Rev3 · Historical · Baseline · 100 × 40 mm". The Explorer keeps showing the
 current model, which can have another size. A probe belongs to the run named beside it. A point
 outside that run's geometry has no value.
 
@@ -352,14 +358,15 @@ your computer, and nothing leaves it. It is not a language model.
 - **What it can see.** Without permission it cannot see your study. It can still propose
   changes, look up materials, convert units and calculate film coefficients.
 - **Permission.** Share what it asks for under **Share study data** with **Allow and start
-  session**, or answer a request with **Allow once**, **Allow within rN** (until you save the
+  session**, or answer a request with **Allow once**, **Allow within RevN** (until you save the
   next revision) or **Decline**. **Revoke** ends a permission; so does saving.
 - **Proposals.** Changes appear as "Proposed changes, not used yet". Choose **Use in my
   draft** or **Keep my draft**.
 - **Who decides.** The assistant never saves, approves, starts or cancels a run. You press
   **Approve and save** and **Run**.
 
-**Agent Inspector** shows what the assistant was allowed to do and which tools it called.
+**Agent Inspector** shows what the assistant was allowed to do, which tools it called, and the
+[history of decisions](#engineering-decision-history).
 
 ### Use a live model
 
@@ -381,12 +388,67 @@ It opens **Assistant connection**:
 - A profile limits the model calls and tool calls of one question. If a limit ends a question, the
   reply says so. Ask for a smaller part, or use a profile with higher limits.
 - Saving, or another permission, starts a new session. The assistant does not remember the earlier
-  messages, so repeat what it needs.
+  messages. Share the study plan, or repeat what it needs.
 - **Stop sharing** ends the permission. **Return to offline** also turns the profile off.
 
 With `-LiveBudget` the server refuses a call that could pass the ceiling. A call without a clear
 reply stays counted at its highest possible cost. Create a budget folder with
 `python -m thermalfea.study.workbench_spend create --help`.
+
+### Study objective and next step
+
+The card **Study objective** at the top of the assistant tab keeps the question of the study. Choose
+**Write** or **Edit** and fill in what helps: engineering question, quantity of interest, decision
+criterion, assumptions, next step, decision needed. The card also works without the assistant.
+
+- The plan is stored with the study on your computer. It stays after a save, a new session and a
+  restart. Changing it makes no revision, approval or run.
+- The assistant can suggest entries. They are marked as its words. Choose **Use in the plan** for
+  the ones you want, or **Dismiss**.
+- **Keep in the study plan**, in Evaluate, stores a verified heat rate or comparison with its
+  revisions and runs.
+- If the model or the question changed after an entry was written, the card asks you to check it.
+  Choose **Still valid** or edit it.
+
+**Context for next request** shows what the next message would carry: the study and runs, the text of
+the plan, and what stays on your computer with the reason. The plan is sent only if you tick **Send
+the study plan** under **Share study data**. An entry that may repeat a result is held back until the
+runs it came from are shared too.
+
+After a save the page says "Saved Rev3. Your plan is here. Choose what to share for the next
+request." The permission has ended; the plan has not.
+
+While the assistant works, **Stop and end access** ends the permission and stops further steps. A
+message that was already sent cannot be called back.
+
+### Engineering Decision History
+
+Open **Agent Inspector**. The history lists, in order, your requests, the original replies, the checks
+of ThermalFEA, your decisions, and the runs with their verified results. Choose an entry to see its
+values and where each came from:
+
+| Source | Meaning |
+|---|---|
+| Engineer supplied | Found in your words or entered by you |
+| Assistant proposed, assistant derived | Chosen or worked out by the assistant. A proposal shows only that it was proposed |
+| Application converted | Changed by ThermalFEA, for example mm to m |
+| Verified from run | Read from the stored files of a checked run |
+| Engineer changed | You changed the proposed value |
+| Unknown | The records do not say |
+
+- Filter by revision, run or object. **Decision history** beside a selected object, a revision and a
+  result opens the matching part. **Include where it came from** adds the earlier steps.
+- A refused proposal keeps every field as it was received, with the reason.
+- **Show every call and check** adds the routine steps.
+- **Export JSON** and **Export Markdown** save the entries shown, without paths and credentials. They
+  do hold your questions and the replies, so read them before you pass them on.
+
+"Engineer" is the person at this Workbench; ThermalFEA does not check who that is. For a test, set the
+environment variable `THERMALFEA_OPERATOR` before the start, for example to `Test operator`; the
+history then shows that name.
+
+The plan and the assistant log stay in the study folder. **Portable study archive**, **Save a copy** and
+`.tfea` files do not contain them. To pass on the reasoning, export the history as well.
 
 ## Limits you will notice
 

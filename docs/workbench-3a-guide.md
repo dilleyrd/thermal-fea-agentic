@@ -1,5 +1,7 @@
 # Workbench 3A: create, review and save a local study
 
+> A record of 3A as it was. It writes revisions as r0, r1; the page now shows Rev0, Rev1.
+
 > **Using the Workbench now?** Start with the [studies guide (3A.2)](workbench-studies-guide.md). It has the current launcher, stages and exercise. This page explains the underlying rules and keeps the 3A and 3A.1 history. Its button names and click paths describe the earlier editor.
 
 3A adds one narrow exception to the Workbench's read-only operation. A **new** local study created by the browser editor can be defined, reviewed, saved and reopened. A separate offline command solves a selected saved revision once and reads the stored results back. Imported models and studies stay read-only (the existing **Inspect** route). The assistant can only *propose*.

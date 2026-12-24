@@ -136,7 +136,7 @@ Seen at `cd2bdb0` and outside that correction. All three are repaired in 3E:
 - In a planar model, a radius rule on whole extents measures the corners of the bounding box, so it
   does not find a circle around the origin.
 
-## 3E: live assistance for a drilled thermal joint (local, live run done, acceptance open)
+## 3E: live assistance for a drilled thermal joint (pushed at `47232b2`, acceptance open)
 
 Starting commit: `97b329d`. Requirements, tests, control study and finding log:
 [3e/acceptance.md](3e/acceptance.md). Decisions: AD-63 to AD-70. Evidence:
@@ -157,3 +157,19 @@ Verified on `620227b`: 4,258 Python tests in one process; 28 Node files; 46 3C b
 checks; 10 runs of the 3D driver, 206 checks; 2 runs of `rules.mjs`, 96 checks; 2 runs of
 `connection.mjs`, 56 checks; 0 failed.
 The two runs of `rules.mjs` on the old code were repeated, because their environment was missing.
+
+## 3F: engineering context, revision clarity, bounded assistant (local, acceptance open)
+
+Starting commit: `47232b2`. Proof and numbers: [3f/acceptance.md](3f/acceptance.md). Decisions: AD-71 to
+AD-77. Evidence: `Documents/ThermalFEA-Evidence/ThermalFEA-3F-Evidence.zip`, outside Git.
+
+| Part | State | Where |
+|---|---|---|
+| Revision wording | done | `study/revision_label.py`, `web/workbench/rev.js` |
+| One comparison | done | `study/comparison.py`, used by `native_results.py` and `workbench_compare.py` |
+| Original replies and arguments | done | `study/assistant_log.py`, written from `workbench_ask.py` |
+| Plan and context preview | done | `study/investigation.py`, `study/workbench_plan.py`, `web/workbench/wb_plan.js` |
+| Engineering Decision History | done | `study/decision_history.py`, `web/workbench/wb_history.js` |
+| Offline scenario, control study | done | `tests/browser/wb3f` |
+| Live evaluation | authorized, not run yet | `3f/acceptance.md` |
+

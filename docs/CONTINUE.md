@@ -7,7 +7,9 @@ Start with [PROJECT_DIRECTION.md](../PROJECT_DIRECTION.md), [2C architectural de
 
 **3D passed the owner's review.** The corrected 3D, the visual design of the Workbench (AD-55 to AD-62), passed the owner's UI review at `97b329d` on December 24, 2026, and is pushed there. The application stays two-dimensional; 3D is the name of the increment. [3d/acceptance.md](3d/acceptance.md) maps its requirements.
 
-**Awaiting the owner's decision: 3E, live assistance for a drilled thermal joint** (AD-63 to AD-70). The commits after `97b329d` are local: list them with `git log --oneline 97b329d..HEAD`, and compare with `git ls-remote origin workbench-web` before you say what is pushed. The budget, the connection on the study page, three carried repairs and six repairs from live findings are done. **The live evaluation with `openai/gpt-6-luna` ran on December 24, 2026**: USD 0.03683 of the authorized USD 10.00, nothing reserved. The authorization covered this evaluation only; it does not carry over to later work. State, proof and finding log: [3e/acceptance.md](3e/acceptance.md).
+**3E is pushed; the owner has not recorded an acceptance.** 3E is live assistance for a drilled thermal joint (AD-63 to AD-70). On the owner's request it was pushed at `47232b2` on December 24, 2026. Its live evaluation with `openai/gpt-6-luna` cost USD 0.03683. State, proof and finding log: [3e/acceptance.md](3e/acceptance.md).
+
+**Awaiting the owner's decision: 3F, engineering context and revision clarity** (AD-71 to AD-77). The commits after `47232b2` are local: list them with `git log --oneline 47232b2..HEAD`, and compare with `git ls-remote origin workbench-web` before you say what is pushed. The owner authorized a live evaluation for 3F; its outcome is in the acceptance map. State and proof: [3f/acceptance.md](3f/acceptance.md). The authorization for live use covered the 3F evaluation only; it does not carry over to later work.
 
 Acceptance and push are separate facts. The owner accepts an increment; a push only copies commits. Record each with its commit.
 
