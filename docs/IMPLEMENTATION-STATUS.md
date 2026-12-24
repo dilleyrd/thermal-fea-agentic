@@ -172,3 +172,8 @@ AD-77. Evidence: `Documents/ThermalFEA-Evidence/ThermalFEA-3F-Evidence.zip`, out
 | Engineering Decision History | done | `study/decision_history.py`, `web/workbench/wb_history.js` |
 | Offline scenario, control study | done | `tests/browser/wb3f` |
 | Live evaluation | done, USD 0.02099; attempt 1 failed, attempt 2 complete | [3f/acceptance.md](3f/acceptance.md#live-evaluation) |
+
+Verified on `eee69d1`: 4,319 Python tests in one process, 3 skipped; 30 Node files; 46 3C browser runs, 2,128
+checks; 10 runs of the 3D driver, 206 checks; 2 runs of `rules.mjs`, 96 checks; 2 runs of
+`connection.mjs`, 58 checks; 4 runs of the 3F drivers, 146 checks; 0 failed. No run was repeated.
+Skipped: two tests of the Windows build and one of an original application that is not on this computer.
