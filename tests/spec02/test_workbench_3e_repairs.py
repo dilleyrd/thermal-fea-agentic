@@ -217,5 +217,3 @@ def test_the_circle_rule_is_independent_of_the_entered_unit(tab):  # noqa: F811
     ost = next(iter(tab.svc._open.values()))
     got = api.build(ost.native.model()).selection_resolution
     assert [len(got[f"Rim {u}"]["tags"]) for u in ("mm", "m", "in")] == [1, 1, 1]
-
-

@@ -149,3 +149,7 @@ Starting commit: `97b329d`. Requirements, tests, control study and finding log:
 | Three carried repairs | done | `model/compare.py`, `model/invalidation.py`, `model/recipes.py` |
 | Control study r1 to r4 with real jobs | done, scripted assistant | `wb3c/walkthrough.mjs` |
 | Live baseline and live run after the changes | **not run**: no `OPENROUTER_API_KEY`; spent USD 0.00 | steps in `tests/browser/wb3e/README.md` |
+
+Verified on `19240c4`: 4,253 Python tests in one process; 28 Node files; 46 3C browser runs, 2,120
+checks; 10 runs of the 3D driver, 206 checks; 2 runs of `rules.mjs`, 96 checks; 2 runs of
+`connection.mjs`, 52 checks; 0 failed. No run was repeated on that commit.
