@@ -253,6 +253,20 @@ try {
   await sleep(800);
   const selects = await h.ev(`[...document.querySelectorAll('#sx-eval select')].slice(0,2).map(s=>s.dataset.testid)`);
   const setRun = async (which, id) => { await h.ev(`(()=>{const s=document.querySelector('[data-testid="${selects[which]}"]'); s.value=${JSON.stringify(id)}; s.dispatchEvent(new Event('change',{bubbles:true}))})()`); await sleep(1200); };
+  // 3E: first the geometry change, r1 against r2, in its own permission
+  await setRun(0, r1); await setRun(1, r2);
+  await h.click("sx-tab-assistant");
+  await freshSession();
+  await openGrants();
+  for (const id of [r1, r2]) await h.click(`sx-grant-run:${id}`);
+  await h.click("sx-allow");
+  await h.waitId("sx-revoke", 15000);
+  note("owner", "allowed reading r1 (baseline) and r2 (comparison)");
+  const drill = (await ask("Compare the two runs at (80, 20) mm.")).operations[0].result;
+  check("W5 the assistant compared r1 with r2 and its difference equals the direct reading", drill.baseline.run_id === r1 && drill.comparison.run_id === r2 && near(drill.result.loads.find((x) => x.name === "Hot side").delta, q[1] - q[0], 1e-9), drill.result?.loads);
+  await h.shot("w11b-compared-hole");
+  await h.click("sx-tab-results");
+  await sleep(300);
   await setRun(0, r3); await setRun(1, r4);
   await h.click("sx-tab-assistant");
   await freshSession();

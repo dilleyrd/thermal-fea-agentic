@@ -9,6 +9,7 @@ import { renderRequestView } from "./inspector.js";
 import { renderSafeMarkdown } from "./markdown.js";
 import { autoPreviewDecision, cleanBlank, eligibleRuns, pairKey, plateSummary, proposalDifferences, sharedSelection } from "./study_model.js";
 import { btn, esc, expiredHtml, grantHtml, kv, mono, operationCard, runsTable, timelineHtml } from "./study_views.js";
+import { connectionLine } from "./wb_connection.js";
 import { changesCardHtml, exportCardHtml, requestCardHtml, shownCardHtml, statusSentence } from "./wb_access.js";
 
 const $ = (id) => document.getElementById(id);
@@ -225,11 +226,19 @@ export function createAssistant(ctx) {
     chat.items.push({ role: "user", text: q });
     S.askText = "";
     ctx.render();
-    if (!(await ensureConversation(chat))) { chat.busy = false; if (S.chat === chat) render(); return; }
+    if (!(await ensureConversation(chat))) {
+      chat.busy = false;
+      if (S.chat !== chat) return;
+      // 3E: declined or refused before anything was sent: the words go back to the composer
+      if (!chat.expired) { chat.items.pop(); S.askText = S.askText || q; }
+      ctx.render(); // the page draws the composer and enables Send again
+      return;
+    }
     chat.n += 1;
     const rid = `q${chat.n}-${crypto.getRandomValues(new Uint32Array(1))[0].toString(36)}`;
     const res = await api("/api/live/ask", { conversation_id: chat.conv, snapshot_handle: chat.handle, request_id: rid, question: q });
     chat.busy = false;
+    await ctx.refreshStatus(); // what the question cost, also when its session was replaced
     if (S.chat !== chat) return;
     if (chat.grants?.once) chat.used = true;
     if (!res.ok) {
@@ -335,7 +344,7 @@ export function createAssistant(ctx) {
     const expired = S.chat.expired ? expiredHtml(S.chat, S.view?.runs) : "";
     const grants = S.view && !S.leaseLost ? grantHtml({ view: S.view, want: S.want, picks: S.evaluate.picks, chat: S.chat, clean: ctx.cleanSaved(), busy: S.chat.busy }) : "";
     const chat = { ...S.chat, grants: S.chat.used ? null : S.chat.grants };
-    el.innerHTML = `${offline ? '<p class="sub sx-pad0" data-testid="sx-scripted">Offline scripted assistant: replies are prepared examples computed on this computer. Nothing leaves it.</p>' : ""}
+    el.innerHTML = `${offline ? '<p class="sub sx-pad0" data-testid="sx-scripted">Offline scripted assistant: replies are prepared examples computed on this computer. Nothing leaves it.</p>' : connectionLine(S.status)}
       ${S.view ? `<p class="sx-access-now" data-testid="sx-access-now">${esc(S.chat.used ? "The one-question access has been used. The assistant no longer sees study data." : statusSentence({ chat, view: S.view }))}</p>` : ""}${grants}
       <div class="sx-chat" data-testid="sx-chat">${S.chat.items.map(replyHtml).join("")}</div>${S.chat.busy ? '<p class="sub" role="status">Waiting for the assistant. You can keep working.</p>' : ""}${expired}`;
     [...el.querySelectorAll("details")].forEach((d, i) => { if (open.has(i)) d.open = true; });

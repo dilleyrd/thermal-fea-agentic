@@ -28,9 +28,11 @@ export async function stopServer(p) {
   throw new Error(`the server on port ${PORT} did not stop`);
 }
 
-export async function serve() {
+/** Start the real launcher, or another command that serves the same page. */
+export async function serve(command = null) {
   if (await answers()) throw new Error(`port ${PORT} is already served: this run would test another process`);
-  const p = spawn("powershell", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", `${REPO}/scripts/workbench.ps1`, "-StudiesRoot", ROOT, "-Port", String(PORT), "-NoOpen"], { env, stdio: ["ignore", "pipe", "pipe"] });
+  const [exe, ...args] = command || ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", `${REPO}/scripts/workbench.ps1`, "-StudiesRoot", ROOT, "-Port", String(PORT), "-NoOpen"];
+  const p = spawn(exe, args, { env, stdio: ["ignore", "pipe", "pipe"] });
   p.log = "";
   p.stdout.on("data", (d) => { p.log += d; });
   p.stderr.on("data", (d) => { p.log += d; });

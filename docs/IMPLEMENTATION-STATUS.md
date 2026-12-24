@@ -98,7 +98,7 @@ Read the "Verdict" and "Clause review" columns of `docs/3c/coverage.csv`.
 | Heat rates recomputed from the saved arrays (`readback.py`) | equal to the stored values within 1e-12 W for walkthrough r1 to r4 and both plate runs |
 | Full suite in one process, on `eb3c6ca` | 4,116 passed; log in the evidence archive |
 
-## 3D: visual design and engineering clarity (pushed at `cd2bdb0`, acceptance open)
+## 3D: visual design and engineering clarity (corrected version passed the owner's UI review at `97b329d`, pushed)
 
 3D is the name of the increment; the application stays two-dimensional. Starting commit: `99f45fa`.
 Requirements, tests and affected 3C clauses: [3d/acceptance.md](3d/acceptance.md). Decisions: AD-55 to
@@ -116,7 +116,7 @@ AD-62. Evidence: `Documents/ThermalFEA-Evidence/ThermalFEA-3D-Evidence.zip`, out
 | Unchanged | equations, assembly, authority, journal, typed operations |
 | Verified on `bfed44e` | 4,168 Python tests in one process; 26 Node files; 46 3C browser runs, 2,102 checks; 10 runs of the 3D driver, 206 checks; 0 failed. Two of the 46 runs were repeated after a port conflict and a dropped local connection |
 
-### 3D correction (local commits after `cd2bdb0`)
+### 3D correction (pushed at `97b329d`)
 
 A review of `cd2bdb0` asked for three selection repairs and stronger picture checks. What was
 reproduced, changed and proved: [3d/acceptance.md](3d/acceptance.md), "Correction after the review".
@@ -126,7 +126,7 @@ Verified on `da6c35a`: 4,193 Python tests in one process; 27 Node files; 46 3C b
 checks; 10 runs of the 3D driver, 206 checks; 2 runs of `rules.mjs`, 94 checks; 0 failed. Three runs
 were repeated: too many browsers ran at once, and the repeats on a quiet computer passed.
 
-Seen at `cd2bdb0` and not changed, because they are outside this correction:
+Seen at `cd2bdb0` and outside that correction. All three are repaired in 3E:
 
 - After the first save of an imported model, the change list of the next review says "redefined" for
   every rule selection, because the saved copy had no stored members yet. The list in words under it
@@ -135,3 +135,17 @@ Seen at `cd2bdb0` and not changed, because they are outside this correction:
   as plain text in a combination.
 - In a planar model, a radius rule on whole extents measures the corners of the bounding box, so it
   does not find a circle around the origin.
+
+## 3E: live assistance for a drilled thermal joint (local, live run blocked, acceptance open)
+
+Starting commit: `97b329d`. Requirements, tests, control study and finding log:
+[3e/acceptance.md](3e/acceptance.md). Decisions: AD-63 to AD-67. Evidence:
+`Documents/ThermalFEA-Evidence/ThermalFEA-3E-Evidence.zip`, outside Git.
+
+| Part | State | Where |
+|---|---|---|
+| Enforced budget, pinned route | done offline | `workbench_spend.py`, `openrouter_adapter.py` |
+| Live start, connection on the study page, return to offline | done offline | `workbench.ps1`, `workbench_live.py`, `wb_connection.js`, `wb_chat.js` |
+| Three carried repairs | done | `model/compare.py`, `model/invalidation.py`, `model/recipes.py` |
+| Control study r1 to r4 with real jobs | done, scripted assistant | `wb3c/walkthrough.mjs` |
+| Live baseline and live run after the changes | **not run**: no `OPENROUTER_API_KEY`; spent USD 0.00 | steps in `tests/browser/wb3e/README.md` |

@@ -121,6 +121,10 @@ body.sx { --sx-l: 300px; --sx-r: 392px; }
 .sx .sx-chip.prop { background: #dff3f2; color: #00494c; }
 .sx .sx-chip.bad { background: #fde2dd; color: #84200f; }
 .sx .sx-mode { color: #cfe0ea; font-size: 12px; white-space: nowrap; }
+.sx .sx-conn-form { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 12px; margin: 8px 0; }
+.sx .sx-conn-form label { display: grid; gap: 2px; font-size: 12px; }
+.sx .sx-conn-form p { grid-column: 1 / -1; margin: 0; }
+.sx .sx-conn-form button { justify-self: start; }
 .sx .header-actions { display: flex; align-items: center; gap: 8px; }
 .sx .sx-stages { display: flex; background: var(--card); border-bottom: 1px solid var(--line); flex: none; }
 .sx .sx-stage:not(.sel):hover { background: #f1f4f6; }

@@ -1893,6 +1893,20 @@ class LiveWorkbenchController:
                 "spending": self._spending_dict_locked(),
             }
 
+    def go_offline(self) -> tuple[int, dict[str, Any]]:
+        """End consent and deactivate the profile: nothing can be sent until one is applied (3E).
+
+        A running question is stopped as by Stop. Saved profiles, usage and the record of the
+        ended conversation stay. The activation number moves on, so an earlier consent can
+        never match again.
+        """
+        _status, out = self.revoke(None)
+        with self._lock:
+            self._active_profile = None
+            self._active_profile_version += 1
+            return 200, {**out, "active_profile": None,
+                         "active_profile_version": self._active_profile_version}
+
     def reconcile_unknown_charge(self) -> tuple[int, dict[str, Any]]:
         """Voluntarily clear the advisory unknown-charge banner (never required to send)."""
         with self._lock:

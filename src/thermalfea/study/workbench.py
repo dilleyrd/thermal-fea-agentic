@@ -52,6 +52,7 @@ from ..model.model import Model
 from ..model.serialize import from_json, to_json
 from . import Study, authority, inspect, open_study
 from .openrouter_adapter import (
+    DEFAULT_TIMEOUT_S,
     HttpTransport,
     OpenRouterConfig,
     load_openrouter_config,
@@ -77,6 +78,9 @@ from .workbench_suites import SuiteStore
 log = logging.getLogger(__name__)
 
 SCHEMA_VERSION = "workbench-snapshot/1"
+#: Wait of ``--live`` for one reply [s]. A reasoning model that uses a whole output allowance of
+#: 8,192 tokens can need more than the 45 s default, and a reply that is given up is still billed.
+LIVE_TIMEOUT_S = 180.0
 _PART_PALETTE = ("#e97a51", "#368cc3", "#4ca68a", "#8d74c7", "#d98f2b", "#4e8fa6")
 _BC_COLORS = {
     "FixedTemperature": "#c4452b",
@@ -1823,6 +1827,7 @@ def create_workbench_server(
     catalog_fetcher: Callable[[], list[dict[str, str]]] | None | str = "default",
     studies_root: Path | None = None,
     read_only_label: str | None = None,
+    live_timeout_s: float = DEFAULT_TIMEOUT_S,
 ) -> _ReusableTCPServer:
     """Create a localhost-only stdlib HTTP server for ``web/workbench`` and Workbench APIs.
 
@@ -1848,6 +1853,7 @@ def create_workbench_server(
         snapshot_cache,
         transport=live_transport if live_transport is not None else stdlib_https_transport,
         profile_store_path=profile_store_path,
+        timeout_s=live_timeout_s,
     )
 
     # Built-in samples are immutable: build each once per server process and reuse it, so
@@ -2146,6 +2152,10 @@ def create_workbench_server(
                 )
                 self._send_json(status_code, payload)
                 return
+            if route == "/api/live/offline":
+                status_code, payload = live_controller.go_offline()
+                self._send_json(status_code, payload)
+                return
             if route == "/api/live/reconcile":
                 status_code, payload = live_controller.reconcile_unknown_charge()
                 self._send_json(status_code, payload)
@@ -2388,6 +2398,7 @@ def main(argv: list[str] | None = None) -> int:
             runner_output_root=Path(args.runner_output_root) if args.runner_output_root else None,
             studies_root=Path(args.studies_root) if args.studies_root else None,
             read_only_label=None if is_sample_mode else Path(args.model or args.study).name,
+            live_timeout_s=LIVE_TIMEOUT_S if args.live else DEFAULT_TIMEOUT_S,
         )
         host, port = server.server_address[:2]
         url = (

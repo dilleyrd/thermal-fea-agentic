@@ -26,6 +26,8 @@ computer can reach that address. Press Ctrl+C in PowerShell to stop.
 | `-StudiesRoot FOLDER` | Keep your studies in another folder |
 | `-Model FILE.tfea` | Show a model in the read-only viewer |
 | `-Study FOLDER.tfstudy` | Show a study folder in the read-only viewer |
+| `-Live` | Use a language model through OpenRouter, see [The assistant](#the-assistant-optional) |
+| `-LiveBudget FOLDER` | With `-Live`: enforce the ceiling of a budget folder |
 
 A **study** is your model together with its saved versions and results. Studies are kept in
 `%APPDATA%\ThermalFEA\workbench-studies`, or in the folder named by the environment variable
@@ -359,16 +361,28 @@ your computer, and nothing leaves it. It is not a language model.
 
 **Agent Inspector** shows what the assistant was allowed to do and which tools it called.
 
-A live language model is possible but is not what the script starts. Set
-`OPENROUTER_API_KEY`, start the server without the scripted assistant and apply a model
-profile in the Agent Inspector of the viewer at `http://127.0.0.1:8765/`:
+### Use a live model
+
+The script starts offline. For a live model, set `OPENROUTER_API_KEY` in the PowerShell window and
+start with `-Live`:
 
 ```powershell
-.\.venv\Scripts\python.exe -m thermalfea.study.workbench --serve --studies
+.\scripts\workbench.ps1 -Live
 ```
 
-The page then asks **Send to a remote assistant?** before anything is sent. The provider may
-charge you.
+The button in the header shows the mode: **Offline**, **Assistant off** or **Live** with the model.
+It opens **Assistant connection**:
+
+- **Saved profiles** and **New profile** choose the model and its limits.
+- **Consent** and **May send** say what is shared now. The page asks **Send to a remote assistant?**
+  before the first message. If you cancel, nothing is sent and your words stay in the box.
+- **Cost** is what the provider reported. Without a budget folder no spending limit is enforced, and
+  the provider may charge you.
+- **Stop sharing** ends the permission. **Return to offline** also turns the profile off.
+
+With `-LiveBudget` the server refuses a call that could pass the ceiling. A call without a clear
+reply stays counted at its highest possible cost. Create a budget folder with
+`python -m thermalfea.study.workbench_spend create --help`.
 
 ## Limits you will notice
 

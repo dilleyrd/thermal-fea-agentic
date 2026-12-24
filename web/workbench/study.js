@@ -13,6 +13,7 @@ import {
 } from "./study_model.js";
 import { LIMITS, btn, esc, evidenceHtml, mono, outdatedHtml, solveHtml, stageNav, studiesHtml } from "./study_views.js";
 import { createAssistant, noWant } from "./wb_chat.js";
+import { createConnection, modeText } from "./wb_connection.js";
 import { createEvaluate, viewRequest } from "./wb_eval.js";
 import { openExport, openImportGeometry, missingFile, openNew, openRelink, openSummary } from "./wb_files.js";
 import { initLayout } from "./wb_layout.js";
@@ -1294,8 +1295,9 @@ function follow(result) {
 const waitResults = () => new Promise((resolve) => { const tick = () => (S.evaluate.busy ? setTimeout(tick, 60) : resolve()); tick(); });
 
 const assistant = createAssistant({
-  S, api, drafts, auth, ctxKey, handleError, banner, render: () => render(), cleanSaved, unsaved, autoPreview, refreshNative, follow, download, setPair,
+  S, api, drafts, auth, ctxKey, handleError, banner, render: () => render(), cleanSaved, unsaved, autoPreview, refreshNative, follow, download, setPair, refreshStatus: () => link.refresh(),
 });
+const link = createConnection({ S, api, $, assistant, render: () => render(), powers: () => (S.chat.scope?.sent || []).join("; ") || "your messages and what you allowed" });
 
 // ------------------------------------------------------------------ rendering
 /** Replace markup only when it changed, so a click is never lost to a re-render. */
@@ -1354,9 +1356,9 @@ function renderHeader() {
   chip("sx-state", v ? solutionStatus(v) : null);
   $("sx-close").hidden = !v || S.leaseLost;
   $("sx-menu").hidden = !v;
-  const path = S.status?.config?.execution_path;
-  $("sx-mode").textContent = path?.key === "offline_fixture" ? "Offline" : path?.label || "Assistant unavailable";
-  $("sx-mode").title = path?.key === "offline_fixture" ? "The assistant is a local scripted fixture. Nothing leaves this computer." : "The assistant uses a remote provider after your consent.";
+  const mode = modeText(S.status);
+  $("sx-mode").textContent = mode.text;
+  $("sx-mode").title = `${mode.title} Open the connection.`;
 }
 
 function renderLeft() {
@@ -1549,6 +1551,7 @@ function wire() {
     const act = ev.target.closest("[data-sx-act]");
     if (act) {
       const a = act.dataset.sxAct;
+      if (a === "connection" || a.startsWith("conn-")) { link.act(a, act.dataset); return; }
       if (a.startsWith("stage-")) {
         if (a === "stage-edit") setStage("define", { tab: "props" });
         else setStage(a.slice(6));
