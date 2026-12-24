@@ -64,7 +64,7 @@ approval. The assistant's list is applied to a copy. Only the engineer puts it i
 | Mesh sizes and rim refinement | Mesh rules | `propose_changes` (`set_mesh`, `set_mesh_rule`, `set_refinement`) | model access | `native_ops` | Engineer |
 | Read the model and what a rule matches | Explorer, Properties | `read_model`, `read_object`, `inspect_topology` | model access | `native_view` | |
 | Inspection mesh | Inspect, Generate | `generate_mesh` | mesh access | mesh service | |
-| Prepare a run | Solve | `prepare_run` | prepare access | run plan | Engineer: Run |
+| Prepare a run | Solve | `prepare_solve` | prepare access | run plan | Engineer: Run |
 | Probe, contact sides, heat rates, summary | Evaluate | `read_results` | the named run | `native_results` | |
 | Compare two runs | Evaluate, Compare | `compare_results` | both runs, in this order | `workbench_compare` | |
 | Report or data file | Export | `prepare_export` | the named run | `native_exports` | Engineer downloads |
