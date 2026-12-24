@@ -8,16 +8,17 @@ node tests/browser/wb3e/connection.mjs <repo> <output folder> <width> <height> <
 
 | File | What it does |
 |---|---|
-| `connection.mjs` | Assistant connection: profile, first send, decline, cost, end of a permission, lost reply, budget refusal, return to offline, restart |
-| `serve_live_mock.py` | The real server and budget over a scripted provider. The page names it "Simulated test provider" |
+| `connection.mjs` | Assistant connection: profile, first send, decline, cost, end of a permission, tool limit, lost reply, budget refusal, return to offline, restart |
+| `serve_live_mock.py` | The real server and budget over a scripted provider, which can also ask for too many tools. The page names it "Simulated test provider" |
 
 The control study of 3E is [walkthrough.mjs](../wb3c/walkthrough.mjs): r1 to r4 with real jobs and the
 offline scripted assistant.
 
-## The live evaluation, when a key is available
+## A live evaluation
 
-It needs the owner's authorization for purpose, model and amount. The 3E authorization is for
-`openai/gpt-6-luna` and USD 10.00 in total. Prices and route were read on 2026-12-24: check them again.
+The 3E evaluation ran on December 24, 2026; see the [acceptance map](../../../docs/3e/acceptance.md). A new
+one needs the owner's authorization for purpose, model and amount. Prices and route were read on that
+day: check them again.
 
 1. Save the reply of `https://openrouter.ai/api/v1/models/openai/gpt-6-luna/endpoints` to a file. It
    needs no key.

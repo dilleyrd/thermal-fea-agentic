@@ -87,6 +87,9 @@ When screen space is scarce, move detail into an accessible secondary view while
 | AD-65 | Words that were not sent are not part of the conversation. | A declined or refused first send returns the text to the composer. (3E) |
 | AD-66 | A selection has changed when its rule has changed. | Review compares definitions with resolved members removed when there is a rule. A selection with the same rule and other members says so. Tolerance and owner belong to the definition. (3E, extends AD-62) |
 | AD-67 | Dependencies and radii follow the resolver. | The mesh check follows every reference form that the resolver accepts, nested ones included. A radius rule measures the curve, not the corners of its box. (3E) |
+| AD-68 | A comparison states what differs, or that it does not know. | Two solved models are compared by definitions, in the words of Review. Members that a rule has stored are a cache and no difference. An empty list means equal inputs. When the difference is unknown, the text says so. (3E, live finding) |
+| AD-69 | ThermalFEA names its own limits and gaps to the user. | When a profile limit ends a question, or a new session has no memory, the page says it. A session still gets no memory from an earlier permission. (3E, live finding) |
+| AD-70 | Tool text states field names and meaning, not solutions. | After a live failure, a schema or refusal may become more exact. It gets no hint for a particular task. (3E, live finding) |
 
 **Review-label crosswalk (2C.2A.2).** WB-42 to WB-46 were unused before this increment and keep their meaning: WB-42 context measurement (AD-19), WB-43 preview freshness (AD-19), WB-44 execution path (AD-20), WB-45 source first (AD-20), WB-46 package lifecycle (AD-18). Pre-change experiment baseline: `0234ad0`.
 

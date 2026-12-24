@@ -294,7 +294,7 @@ runs have playback controls and **Go to time**.
 | **Checks** | Run checks and a textbook reference where one applies |
 | **Convergence** | Nonlinear iterations |
 | **Mesh** | The mesh this run used |
-| **Compare** | Comparison minus baseline |
+| **Compare** | Comparison minus baseline, and what differs between the two models |
 | **Export** | Files and the report |
 
 The drawing names what you see: quantity, run, whether it is historical, its role and its size, for
@@ -378,6 +378,10 @@ It opens **Assistant connection**:
   before the first message. If you cancel, nothing is sent and your words stay in the box.
 - **Cost** is what the provider reported. Without a budget folder no spending limit is enforced, and
   the provider may charge you.
+- A profile limits the model calls and tool calls of one question. If a limit ends a question, the
+  reply says so. Ask for a smaller part, or use a profile with higher limits.
+- Saving, or another permission, starts a new session. The assistant does not remember the earlier
+  messages, so repeat what it needs.
 - **Stop sharing** ends the permission. **Return to offline** also turns the profile off.
 
 With `-LiveBudget` the server refuses a call that could pass the ceiling. A call without a clear

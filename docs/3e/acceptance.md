@@ -2,23 +2,61 @@
 
 3E is live assistance for a drilled thermal joint. The owner decides on acceptance.
 
-**The live evaluation has not run.** `OPENROUTER_API_KEY` was not available to the process, the user
-or the computer. No request was sent to a provider, nothing was spent and nothing is reserved. The
-sections below keep offline proof apart from live outcomes. An offline script shows tools,
-permissions and numbers. It says nothing about what GPT-6 Luna does.
+**The live evaluation ran on December 24, 2026** with `openai/gpt-6-luna` through OpenRouter, provider
+OpenAI, medium effort, at most 8,192 output tokens. Claude Code operated the browser as the test
+engineer. Its approvals are test actions, not decisions of the owner. Spent: USD 0.03683 of USD 10.00
+in 107 calls, all settled, nothing reserved.
+
+The sections below keep live outcomes apart from offline proof. An offline script shows tools,
+permissions and numbers. It says nothing about what Luna does.
 
 ## Live outcome, stage by stage
 
-| Stage | Baseline | After the changes |
-|---|---|---|
-| Opening request, missing inputs asked for | Blocked: no key | Blocked: no key |
-| r1 to r4 proposed by Luna, reviewed, saved, solved | Blocked | Blocked |
-| Mesh and run access, continuity after a save | Blocked | Blocked |
-| Comparison r1/r2 and r3/r4, explanation of limits | Blocked | Blocked |
-| Reopened study, trace of one live request | Blocked | Blocked |
+Each column is its own study. The baseline has two sessions, because its first one could not go on.
 
-The first failure is the missing key, before the first request. How to run it later:
-[wb3e/README.md](../../tests/browser/wb3e/README.md).
+| Stage | Baseline, `44a654a` | Repeat 1, `08b9014` | Repeat 2, `1868f80` | Repeat 3, `2c138c8` |
+|---|---|---|---|---|
+| Opening request | Asked for the missing inputs, assumed nothing | Same | Same | Same |
+| r1 proposed | **First failure:** no proposal in two attempts, F11. Then right at once, after the test engineer raised the limits | Asked to read the unsaved study first, F14. Right after "Allow once" | **No proposal**, F16. Ended here to repair the cause | Right at once |
+| r1 mesh, preparation, no start | Done. Could not compare with the requested size: new session, F12 | Done, with the comparison | | Done, with the comparison |
+| r2 to r4 proposed | Right. r2 needed model access and an explicit repeat | Right. One refused attempt that Luna corrected itself, F15 | | Right at once |
+| r1/r2 compared | Right values. **The tool said that no input differs**, F13 | Right values, hole and mesh named as causes | | Same |
+| r3/r4 compared | Right values, no claim of mesh independence | Same | | Same |
+| Reopened after a server restart | 4 runs, same values, no new job | Same | | Same |
+| Calls, cost | 38, USD 0.01351 | 35, USD 0.01188 | 6, USD 0.00325 | 27, USD 0.00798 |
+
+One more call, USD 0.00021, tested the connection. Repeat 3 is the claimed live success. It is one
+study from start to finish.
+
+**After repeat 3** only the units of the difference list in Compare changed (`620227b`: "0.25 mm"
+instead of "0.00025 m"). No live request ran on that commit.
+
+### Numbers of repeat 3
+
+Recomputed from the stored temperatures without the solver; largest difference 3.6e-13 W.
+
+| Revision | Heat rate, W | Change, W | Triangles | Nodes on the hole |
+|---|---|---|---|---|
+| r1 | 13.33333 | | 404 | |
+| r2 | 13.03617 | -0.29716 | 419 | 7 |
+| r3 | 12.94678 | -0.08939 | 5,232 | 126 |
+| r4 | 12.94638 | -0.00040 | 9,254 | 252 |
+
+All three studies with results, baseline included, have the same values. They also equal the control
+study below. The joint of r1 is at 366.667 K and 333.333 K.
+
+### Interventions of the test engineer
+
+| Study | What | Why |
+|---|---|---|
+| Baseline | Repeated the request once, then raised the limits from 3 model calls and 4 tool calls to 20 and 50, the defaults of a saved profile | F11 |
+| Baseline | Typed over the question that the page had restored, then sent the restored one | Error of the test engineer, not of Luna |
+| Repeat 1 | Allowed reading r0 once and sent the restored question unchanged | F14 |
+| Repeats 1 and 3 | Allowed reading the model together with the mesh and the run preparation after the first save | In the baseline Luna had to ask for it before r2, so that step is not a like-for-like comparison |
+| Repeat 2 | Added that the rim is insulated | Luna asked for it |
+| Repeats | Named the requested element size again after the save | The page now says that a new session does not remember, F12 |
+
+Luna received no expected value, no hint about tools and no rubric. No proposal was edited.
 
 ## Offline proof
 
@@ -85,6 +123,15 @@ limit, grant itself access, open, import or close a study.
 | F7 | Seven change lines for two changes after an import | Review | `model/compare.py`, `normalised_pair` | Exactly "Bottom of A redefined" and "Union of both: rule unchanged, members changed" | `test_workbench_3e_repairs.py`, `rules.mjs` |
 | F8 | A mesh could be kept although a named boundary changed | Mesh validity | `model/invalidation.py` | Desktop marks the mesh out of date | `test_workbench_3e_repairs.py` |
 | F9 | A radius rule missed a circle around the origin | Geometry | `model/recipes.py`: extent of the curve, not of its box | The circle is found | same |
-| F10 | The adapter sends `temperature`, which this model does not list. OpenRouter documents that unknown parameters are ignored | Provider | Not changed | None | Watch in the first live run |
+| F10 | The adapter sends `temperature`, which this model does not list | Provider | Not changed | None | All 107 live calls were accepted |
+| F11 | Live: a profile from the environment allows 4 tool calls. Luna used them to look up operations, and the page did not say that ThermalFEA ended the question | Interface | `wb_chat.js`. A profile created on the page allows 20 and 50 | The reply names the limit | K5 of `connection.mjs` |
+| F12 | Live: after a save the new session knows nothing of the earlier messages | Missing context | `wb_chat.js`, `study_views.js`. No memory across permissions was added | The page says so at the end of a session and in the next one | K5; W5 of `walkthrough.mjs` |
+| F13 | Live: comparing the plate with and without the hole reported no input difference, for the page and for Luna | Wrong statement | `workbench_compare.py` `input_changes`, `workbench_native.py`, `wb_eval.js` | Compare lists the differences, or says that they are not determined | `test_workbench_3e_live_findings.py`; W5 |
+| F14 | Live: the header said "saved revision r0", not that nothing is saved. Luna asked to read it | Missing context | `workbench_engineering.py` | One round less at the start | same test file; repeat 3 |
+| F15 | Live: a target's `radius` is the distance from the origin. The schema did not say so, and Luna used it for the radius of the hole | Schema | `native_ops.py` | None on the page | same; repeat 3 |
+| F16 | Live: a misnamed field of `set_mesh` was answered with "use set_mesh_rule". Luna did not guess and stopped | Schema | `native_ops.py`: the description names the fields, the refusal names the wrong one | None on the page | same; repeat 3 |
+| F17 | Live: `compare_runs` cannot match the boundaries of a general model and gives no edge difference. Luna subtracted the two stored values and said so | Schema | Not changed; `compare_results` gives the difference | None | Backlog |
+| F18 | Live: a refused proposal is recorded with the names of its operations, without their fields. The field behind F16 is inferred from the refusal | Evidence | Not changed | None | Backlog |
 
-No finding is about the model's reasoning, because no model was asked.
+F11 to F16 are gaps in what ThermalFEA said or allowed. No live answer had a wrong number or an
+unmarked assumption. Four studies with one model are not a measure of its reliability.

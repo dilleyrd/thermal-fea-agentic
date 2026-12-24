@@ -136,20 +136,24 @@ Seen at `cd2bdb0` and outside that correction. All three are repaired in 3E:
 - In a planar model, a radius rule on whole extents measures the corners of the bounding box, so it
   does not find a circle around the origin.
 
-## 3E: live assistance for a drilled thermal joint (local, live run blocked, acceptance open)
+## 3E: live assistance for a drilled thermal joint (local, live run done, acceptance open)
 
 Starting commit: `97b329d`. Requirements, tests, control study and finding log:
-[3e/acceptance.md](3e/acceptance.md). Decisions: AD-63 to AD-67. Evidence:
+[3e/acceptance.md](3e/acceptance.md). Decisions: AD-63 to AD-70. Evidence:
 `Documents/ThermalFEA-Evidence/ThermalFEA-3E-Evidence.zip`, outside Git.
 
 | Part | State | Where |
 |---|---|---|
-| Enforced budget, pinned route | done offline | `workbench_spend.py`, `openrouter_adapter.py` |
-| Live start, connection on the study page, return to offline | done offline | `workbench.ps1`, `workbench_live.py`, `wb_connection.js`, `wb_chat.js` |
+| Enforced budget, pinned route | done | `workbench_spend.py`, `openrouter_adapter.py` |
+| Live start, connection on the study page, return to offline | done | `workbench.ps1`, `workbench_live.py`, `wb_connection.js`, `wb_chat.js` |
 | Three carried repairs | done | `model/compare.py`, `model/invalidation.py`, `model/recipes.py` |
 | Control study r1 to r4 with real jobs | done, scripted assistant | `wb3c/walkthrough.mjs` |
-| Live baseline and live run after the changes | **not run**: no `OPENROUTER_API_KEY`; spent USD 0.00 | steps in `tests/browser/wb3e/README.md` |
+| Live baseline on `44a654a` | done; first failure kept: tool limit before the first proposal | `3e/acceptance.md` |
+| Live repeat | done; repeat 3 on `2c138c8` is complete from the opening request to both comparisons | same |
+| Six repairs from the live findings (F11 to F16) | done | same |
+| Spending | USD 0.03683 of 10.00, 107 calls, nothing reserved | ledger in the evidence ZIP |
 
-Verified on `19240c4`: 4,253 Python tests in one process; 28 Node files; 46 3C browser runs, 2,120
+Verified on `620227b`: 4,258 Python tests in one process; 28 Node files; 46 3C browser runs, 2,128
 checks; 10 runs of the 3D driver, 206 checks; 2 runs of `rules.mjs`, 96 checks; 2 runs of
-`connection.mjs`, 52 checks; 0 failed. No run was repeated on that commit.
+`connection.mjs`, 56 checks; 0 failed.
+The two runs of `rules.mjs` on the old code were repeated, because their environment was missing.
