@@ -59,6 +59,8 @@ def classify_execution_path(config: OpenRouterConfig, transport: Any,
     """
     if config.is_fixture:
         return "offline_fixture"
+    # 3E: a spending guard only admits or refuses; the transport inside it carries the call.
+    transport = getattr(transport, "guarded_transport", transport)
     if transport is https_transport:
         return "live_openrouter"
     if getattr(transport, TEST_DOUBLE_ATTR, False) is True:

@@ -674,6 +674,10 @@ class LiveWorkbenchController:
             "active": active,
         }
 
+    def _budget(self) -> dict[str, Any]:
+        ledger = getattr(self._transport, "ledger", None)
+        return {"budget": ledger.summary()} if ledger is not None else {}
+
     def _spending_dict_locked(self) -> dict[str, Any]:
         """Advisory spending/usage view (compatible with 2B/2B.2 UI & tests; never blocks)."""
         led = self._active_ledger_locked()
@@ -684,6 +688,8 @@ class LiveWorkbenchController:
         )
         return {
             "spending_policy": "advisory_owner_managed",
+            # 3E: the enforced budget of an evaluation, when the server was started with one
+            **self._budget(),
             "spent_usd": round(led.reported_usd, 6),
             "reported_usd_decimal": f"{led.reported_usd:.6f}",
             "max_usd": warn_usd,

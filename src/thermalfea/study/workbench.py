@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import dataclasses
 import http.server
 import json
 import logging
@@ -69,6 +70,7 @@ from .workbench_live import (
 )
 from .workbench_native import MAX_EDIT_BODY, MAX_UPLOAD_BODY
 from .workbench_runner import RunnerService, default_runner_output_root
+from .workbench_spend import SpendError, SpendGuard, SpendLedger
 from .workbench_study import WritableStudyService, default_studies_root
 from .workbench_suites import SuiteStore
 
@@ -2317,7 +2319,23 @@ def main(argv: list[str] | None = None) -> int:
         help="Print and open the local studies page (study.html) instead of the read-only "
              "viewer.",
     )
+    parser.add_argument(
+        "--live",
+        action="store_true",
+        help="Use OpenRouter with OPENROUTER_API_KEY. Nothing is sent until you apply a "
+             "profile, give consent and ask a question.",
+    )
+    parser.add_argument(
+        "--live-budget",
+        metavar="FOLDER",
+        help="With --live: enforce the ceiling of this budget folder (see "
+             "thermalfea.study.workbench_spend).",
+    )
     args = parser.parse_args(argv)
+    if args.live and args.live_fixture:
+        parser.error("choose --live or --live-fixture, not both")
+    if args.live_budget and not args.live:
+        parser.error("--live-budget needs --live")
 
     is_sample_mode = not (args.model or args.study)
 
@@ -2347,6 +2365,18 @@ def main(argv: list[str] | None = None) -> int:
         )
         live_cfg = make_offline_fixture_config() if args.live_fixture else None
         live_tr = make_offline_fixture_transport() if args.live_fixture else None
+        guard = None
+        if args.live:
+            live_cfg = load_openrouter_config()
+            if not live_cfg.api_key:
+                parser.error("--live needs OPENROUTER_API_KEY in this process environment")
+            if args.live_budget:
+                try:
+                    guard = SpendGuard(SpendLedger(args.live_budget))
+                except SpendError as exc:
+                    parser.error(str(exc))
+                live_tr = guard
+                live_cfg = dataclasses.replace(live_cfg, request_options=guard.request_options)
         server = create_workbench_server(
             _load,
             host="127.0.0.1",
@@ -2370,6 +2400,7 @@ def main(argv: list[str] | None = None) -> int:
         mode_note = (
             "read-only + OFFLINE LIVE TEST FIXTURE (no network)"
             if args.live_fixture
+            else ("LIVE OpenRouter" + (", enforced budget" if guard else "")) if args.live
             else "read-only"
         )
         sys.stdout.write(f"ThermalFEA Workbench ({mode_note}) serving at {url}\n")
@@ -2386,6 +2417,8 @@ def main(argv: list[str] | None = None) -> int:
         finally:
             server.study_service.shutdown()  # release every study writer lock
             server.server_close()
+            if guard is not None:
+                guard.ledger.close()
     return 0
 
 

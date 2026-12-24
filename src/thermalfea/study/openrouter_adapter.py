@@ -211,6 +211,8 @@ class OpenRouterConfig:
     env_max_output_tokens_set: bool = False
     env_max_provider_calls_set: bool = False
     env_max_tool_calls_set: bool = False
+    #: 3E: routing fields (``provider``, ``service_tier``) added to every request, or None.
+    request_options: dict[str, Any] | None = None
 
     @property
     def credentials_ready(self) -> bool:
@@ -658,11 +660,13 @@ def chat_completion(
     timeout_s: float = DEFAULT_TIMEOUT_S,
     transport: HttpTransport = stdlib_https_transport,
     on_request: Callable[[dict[str, Any], int], None] | None = None,
+    request_options: dict[str, Any] | None = None,
 ) -> ChatTurn:
     """Execute one non-streaming OpenRouter Chat Completions turn with tools.
 
     ``on_request`` (2C.2A) receives the exact body object and its serialized byte length
     immediately before the transport is called, so a record is made from what is sent.
+    ``request_options`` (3E) pins the provider route of a budgeted evaluation.
     """
     url = f"{OPENROUTER_API_BASE}/chat/completions"
     effective_max_tokens = int(max_tokens)
@@ -677,6 +681,9 @@ def chat_completion(
     }
     if reasoning_effort is not None:
         body_obj["reasoning"] = {"effort": reasoning_effort}
+    for key in ("provider", "service_tier"):
+        if request_options and key in request_options:
+            body_obj[key] = request_options[key]
     body_bytes = json.dumps(body_obj, allow_nan=False).encode("utf-8")
     if on_request is not None:
         on_request(body_obj, len(body_bytes))

@@ -420,6 +420,7 @@ class AskRun:
                 timeout_s=ctrl._timeout_s,
                 transport=ctrl._transport,
                 on_request=lambda body, n: self._record_request(body, n, inv_idx),
+                request_options=ctrl.config.request_options,
             )
         except OpenRouterError as exc:
             if self._current_request is not None:
