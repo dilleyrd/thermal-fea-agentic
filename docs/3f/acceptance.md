@@ -7,7 +7,9 @@ acceptance. Decisions: AD-71 to AD-77.
 Offline runs use a scripted assistant with the real application, server and solver workers. They show
 integration, numbers and permissions. They do not show how a language model reasons.
 
-**Live evaluation:** authorized by the owner on December 24, 2026 (`openai/gpt-6-luna`, at most USD 10.00); not run yet on this commit.
+**Live evaluation:** done on December 24, 2026 with `openai/gpt-6-luna`, as the owner authorized (at most USD
+10.00). It cost USD 0.02099. The first attempt failed on a fault of ThermalFEA, the second reached a
+justified end: [live evaluation](#live-evaluation).
 
 ## Proof map
 
@@ -22,7 +24,7 @@ Drivers named `wb3c`, `wb3d`, `wb3e` and `wb3f` are in [tests/browser](../../tes
 | A4 | A refused call with its original fields, correction and approval; malformed and escaped text | `test_workbench_3f_plan.py`, `test_workbench_3f_history.py`; the refused mesh request of `investigation.mjs`, reopened and exported |
 | A5 | One comparison for the page and both tools | `test_workbench_3f_comparison.py`: drilled joint and plate, order, names, area, invalid run, zero baseline. `control.mjs`, and `wb3c/readback.py`, which recomputes the heat rates without the solver |
 | A6 | One investigation through all five stages | `investigation.mjs` |
-| A7 | Nothing else changed | Python suite in one process, Node tests, 3C ledger, 3D and 3E drivers at both sizes, Runner archive |
+| A7 | Nothing else changed; live findings repaired | `test_workbench_3f_live_findings.py`, `wb3e/connection.mjs`; Python suite in one process, Node tests, 3C ledger, 3D and 3E drivers at both sizes, Runner archive |
 | A8 | Documents for the owner | [Guide](../../guide/workbench.md), this page, evidence archive |
 
 ## Numbers
@@ -43,6 +45,48 @@ Rev3 → Rev4 is -0.000404684 W, -0.003126 % of Rev3. One setting differs: the s
 13.0362 W, Rev3 12.9518 W. The hole step is -0.2972 W and the refinement step -0.0843 W (-0.65 %). The
 second is not small against the first, so Rev2 was too coarse to state the effect of the hole. One
 refinement does not show that Rev3 is fine enough.
+
+## Live evaluation
+
+Claude Code operated the page as test operator and approved, saved and ran. Luna received the verbatim
+question of the specification, never the refinement of the control study, an expected value or a hint
+which tool to use. Both attempts started from a new study with Rev1 (no hole) and Rev2 (hole) solved.
+
+| | Attempt 1 | Attempt 2 |
+|---|---|---|
+| Commit | `65b158f` | `92a82ac` |
+| End | **Failed** after Rev3 was saved: ThermalFEA told Luna that access it had was not granted, and Luna asked for it again and again | Complete: Rev4 meets the criterion |
+| Questions, calls, cost | 4, 10, USD 0.00537 | 8, 30, USD 0.01561 |
+
+Both answered with the numbers that ThermalFEA stored. Attempt 2:
+
+| Step | Heat rate at the hot side, W | Change | Chosen by |
+|---|---|---|---|
+| Rev1 | 13.33333 | | setup |
+| Rev2, hole | 13.03617 | -2.23 % | setup |
+| Rev3, 2.5 mm and 1.25 mm at the hole | 12.95598 | -0.615 %, above the limit | Luna |
+| Rev4, 1.25 mm and 0.625 mm at the hole | 12.94844 | -0.058 %, below the limit | Luna |
+
+- **Strategy:** Luna asked for the plan, model, mesh and results that it needed. It first asked the operator for sizes.
+  After "I leave the sizes to you" it chose both and halved them after Rev3.
+- **Criterion:** the operator set 0.5 % in the plan, because Luna asked for a number.
+- **Claims:** it limited the result to the total heat rate, and said that Rev1 and Rev2 have different meshes, so their
+  difference is not the pure effect of the hole. It recommended a matched study without the hole. That was not done.
+- **Without access** after a restart, it gave no earlier result and asked for access.
+
+This is one model and one task, not a measure of reliability.
+
+## Findings of the live evaluation
+
+| ID | Finding | Repair |
+|---|---|---|
+| F19 | A request for access that exists was answered with "Nothing was granted" | `request_access` says what is allowed already and what is missing |
+| F20 | A mesh proposal also listed a selection whose members had only not been looked up yet | The card and the age of a plan entry list only real changes |
+| F21 | 241 and 250 nodes for one mesh, without a reason | The reading gives the nodes that a contact doubles |
+| F22 | Unsent words were lost when a profile was chosen (seen after a restart) | They stay in the composer |
+
+F19 to F21 were repaired for attempt 2, except the age of a plan entry. That and F22 came from attempt 2, so
+their repairs were tested offline only.
 
 ## The two gaps of 3E
 

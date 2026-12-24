@@ -171,4 +171,4 @@ AD-77. Evidence: `Documents/ThermalFEA-Evidence/ThermalFEA-3F-Evidence.zip`, out
 | Plan and context preview | done | `study/investigation.py`, `study/workbench_plan.py`, `web/workbench/wb_plan.js` |
 | Engineering Decision History | done | `study/decision_history.py`, `web/workbench/wb_history.js` |
 | Offline scenario, control study | done | `tests/browser/wb3f` |
-| Live evaluation | authorized, not run yet | `3f/acceptance.md` |
+| Live evaluation | done, USD 0.02099; attempt 1 failed, attempt 2 complete | [3f/acceptance.md](3f/acceptance.md#live-evaluation) |

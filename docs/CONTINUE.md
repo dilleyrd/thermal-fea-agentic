@@ -9,7 +9,7 @@ Start with [PROJECT_DIRECTION.md](../PROJECT_DIRECTION.md), [2C architectural de
 
 **3E is pushed; the owner has not recorded an acceptance.** 3E is live assistance for a drilled thermal joint (AD-63 to AD-70). On the owner's request it was pushed at `47232b2` on December 24, 2026. Its live evaluation with `openai/gpt-6-luna` cost USD 0.03683. State, proof and finding log: [3e/acceptance.md](3e/acceptance.md).
 
-**Awaiting the owner's decision: 3F, engineering context and revision clarity** (AD-71 to AD-77). The commits after `47232b2` are local: list them with `git log --oneline 47232b2..HEAD`, and compare with `git ls-remote origin workbench-web` before you say what is pushed. The owner authorized a live evaluation for 3F; its outcome is in the acceptance map. State and proof: [3f/acceptance.md](3f/acceptance.md). The authorization for live use covered the 3F evaluation only; it does not carry over to later work.
+**Awaiting the owner's decision: 3F, engineering context and revision clarity** (AD-71 to AD-77). The commits after `47232b2` are local: list them with `git log --oneline 47232b2..HEAD`, and compare with `git ls-remote origin workbench-web` before you say what is pushed. The owner authorized a live evaluation for 3F: it cost USD 0.02099 with `openai/gpt-6-luna`; its first attempt failed, its second was complete. State and proof: [3f/acceptance.md](3f/acceptance.md). The authorization for live use covered the 3F evaluation only; it does not carry over to later work.
 
 Acceptance and push are separate facts. The owner accepts an increment; a push only copies commits. Record each with its commit.
 

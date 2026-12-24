@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 from test_workbench_3a1_assistant_scope import new_study
 from test_workbench_3a_assistant import ask, serve, stop
-from test_workbench_3b_assistant import session
+from test_workbench_3b_assistant import session, state
 from test_workbench_3e_connection import R1, R2, mm
 from test_workbench_3e_live_findings import _runs
 from wb2c2a import RecordingTransport, answer, tools
@@ -75,3 +75,14 @@ def test_a_reading_explains_the_second_node_at_a_contact(remote: Any) -> None:
     (r1,) = _runs(c, auth, R1)
     info = c.ok("/api/study/result/info", {**auth, "run_id": r1})["result"]
     assert info["n_nodes_doubled_at_contacts"] == 9  # 40 mm at 5 mm: nine places
+
+
+def test_the_plan_names_only_what_was_changed_after_an_entry(remote: Any) -> None:
+    """After a mesh change the plan also named a rule that finds its members again."""
+    c, _t = remote
+    _v, auth = new_study(c)
+    _runs(c, auth, R1, R2)
+    c.ok("/api/study/plan", {**auth, "action": "set", "fields": {"next_step": "Refine"}})
+    _runs(c, auth, [{"op": "set_mesh", "fields": {"global_size": mm(2.5)}}])
+    (entry,) = state(c, auth)["plan"]["fields"]
+    assert "5 mm → 2.5 mm" in entry["note"] and "members changed" not in entry["note"]

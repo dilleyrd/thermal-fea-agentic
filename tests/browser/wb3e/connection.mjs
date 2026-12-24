@@ -45,6 +45,14 @@ try {
   await h.shot("k2-dialog");
   check("K2 the dialog names the mode, consent and enforced budget", /Consent/i.test(text) && /not given/.test(text) && /enforced \$0\.25/.test(text), text);
 
+  // ---- a question that was not sent keeps its words when another profile is chosen
+  await close();
+  await send("Written before the profile");
+  await h.waitId("sx-consent", 20000);
+  await h.click("sx-consent-cancel");
+  await sleep(500);
+  await dialog();
+
   // ---- a profile through the form
   if (!(await h.vis("sx-conn-name"))) await h.click('[data-testid="sx-new-profile"] > summary');
   await h.type("sx-conn-name", "Evaluation");
@@ -55,6 +63,7 @@ try {
   check("K2 model, limits and pinned route are stated", /openai\/gpt-6-luna/.test(text) && /8192 output tokens, reasoning medium/.test(text) && /no fallback/.test(text), text);
   await h.shot("k3-profile");
   await close();
+  check("K2 the unsent words are still in the composer, unsent", (await h.ev("document.querySelector('[data-testid=\"sx-ask\"]').value")) === "Written before the profile" && (await count("/api/live/ask")) === 0);
   check("K2 the header names a test provider, never live", /^Simulated test provider · gpt-6-luna$/.test(await h.txt("sx-mode")), await h.txt("sx-mode"));
 
   // ---- first send: consent, declined, then given

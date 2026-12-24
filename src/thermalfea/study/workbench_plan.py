@@ -108,8 +108,11 @@ class StudyPlan:
             rec = ost.study.record
             entry = run_identity.baseline_revisions(rec.data).get(revision) or {}
             try:
-                hit = model_changes(rec.get_model(entry["model_hash"]),
-                                    rec.get_model(rec.data["baseline"]["model_hash"]), units)
+                # a rule that finds other members follows from a change that is listed itself
+                hit = [c for c in model_changes(
+                    rec.get_model(entry["model_hash"]),
+                    rec.get_model(rec.data["baseline"]["model_hash"]), units)
+                    if not c.endswith(": rule unchanged, members changed")]
             except (ThermalFEAError, OSError, KeyError, ValueError):
                 hit = ["the earlier model could not be read"]
             ost.plan_cache[key] = hit

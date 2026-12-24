@@ -49,7 +49,11 @@ export function createAssistant(ctx) {
    */
   function expire(reason) {
     if (S.chat.conv && !S.chat.expired) S.chat.expired = { reason };
-    else if (!S.chat.conv) reset();
+    else if (!S.chat.conv) {
+      const typed = S.askText; // nothing was sent yet: the words stay in the composer
+      reset();
+      S.askText = typed;
+    }
   }
 
   /** Owner decision on what a remote engineering conversation would send (never for the fixture). */
