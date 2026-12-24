@@ -40,6 +40,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ..study.revision_label import rev_name
+
 _DASH = "—"
 _ROLE_PREFIX = {"analyst": "You", "assistant": "Assistant", "tool": "Tool", "system": "Note"}
 _PROPOSAL_WORD = {
@@ -451,7 +453,7 @@ class StudyDock(QWidget):
             "Confirmed model" if status == "confirmed" else "Draft model" if status else _DASH
         )
         rev = study.get("revision")
-        self.revision_label.setText(f"Revision r{rev}" if rev is not None else "Revision —")
+        self.revision_label.setText(rev_name(rev) if rev is not None else "Revision —")
         self.confirm_button.setVisible(status == "draft")
         self.confirm_note.setVisible(status == "draft")
 
@@ -715,7 +717,7 @@ class StudyDock(QWidget):
         if p.get("variant"):
             lines.append(f"Variant: {p['variant']}")
         if p.get("base_revision") is not None:
-            lines.append(f"Based on model revision r{p['base_revision']}")
+            lines.append(f"Based on model {rev_name(p['base_revision'])}")
         lines += ["", "Changes:"]
         lines += [f"  • {c}" for c in p.get("changes") or []] or ["  (none)"]
         lines += ["", "Targets:"]

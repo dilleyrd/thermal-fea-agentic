@@ -32,6 +32,7 @@ from .openrouter_adapter import (
     stdlib_https_transport,
 )
 from .record import new_id
+from .revision_label import rev_name
 from .workbench_analytical import (
     extract_wall_model,
     is_live_eligible_snapshot,
@@ -170,7 +171,7 @@ _WALL_CATALOG = wall_tool_catalog()
 def make_wall_source(snapshot: dict[str, Any], wall: dict[str, Any]) -> SourceContext:
     """Frozen source context for a built-in sample wall (historical prompt and catalog)."""
     rev = wall.get("source_revision")
-    rev_tag = f"r{rev}" if rev is not None else "baseline"
+    rev_tag = rev_name(rev) if rev is not None else "baseline"
     header = (
         f"Active wall: {wall['model_name']} (sample={wall['sample_key']}, source={rev_tag})."
     )
@@ -487,6 +488,8 @@ class LiveWorkbenchController:
         #: 3A.1: ``identity -> (code, message) | None`` from the writable study service
         self._engineering_guard: Callable[[dict[str, Any]], tuple[str, str] | None] | None = None
         self._engineering_operations: Callable[..., dict[str, Any]] | None = None
+        self._study_record: Callable[[str, dict[str, Any]], bool] | None = None
+        self._study_plan: Callable[[str, str], dict[str, Any] | None] | None = None
         self._dispatch_label = dispatch_label
         self._config = config
         self._cache = snapshot_cache
@@ -1277,6 +1280,19 @@ class LiveWorkbenchController:
         """Install the study service's scoped operations (3B)."""
         self._engineering_operations = run
 
+    def set_study_records(self, record: Callable[[str, dict[str, Any]], bool],
+                          plan: Callable[[str, str], dict[str, Any] | None]) -> None:
+        """Install the study's private assistant log and its shareable plan (3F)."""
+        self._study_record = record
+        self._study_plan = plan
+
+    def _keep_locked(self, conv: ConversationState, kind: str, **facts: Any) -> None:
+        """Add a conversation event to the assistant log of its study (engineering only)."""
+        src = conv.source_context
+        if src is not None and src.record is not None:
+            src.record({"kind": kind, "conversation_id": conv.conversation_id,
+                        "study_revision": src.revision, **facts})
+
     def _engineering_disclosure(self, source: SourceContext,
                                 prof: dict[str, Any] | None,
                                 activation: int | None = None) -> dict[str, Any]:
@@ -1378,10 +1394,13 @@ class LiveWorkbenchController:
         from .workbench_engineering import make_engineering_source
 
         run = self._engineering_operations
-        scope_id = identity.get("scope_id")
+        scope_id, key = identity.get("scope_id"), str(identity["study_key"])
+        keep, plan = self._study_record, self._study_plan
         source = make_engineering_source(
             identity, None if run is None else lambda name, args, who: run(
-                scope_id, name, args, who))
+                scope_id, name, args, who),
+            record=None if keep is None else lambda entry: keep(key, entry),
+            plan=None if plan is None else lambda question_id: plan(scope_id, question_id))
         return self._cache.put_source(copy.deepcopy(source.snapshot), source)
 
     def proposal_record(self, conversation_id: str, proposal_id: str) -> dict[str, Any] | None:
@@ -1612,6 +1631,11 @@ class LiveWorkbenchController:
             conv.engineering_consent = eng_consent
             conv.record_used_profile(active_prof)
             self._conv = conv
+            if eng_consent is not None:
+                kept = ("decision", "destination", "remote", "model", "profile_id",
+                        "profile_revision", "powers", "sent", "not_sent")
+                self._keep_locked(conv, "consent", event="given",
+                                  **{k: eng_consent.get(k) for k in kept})
             return 200, {
                 "authorized": True,
                 **({"engineering_scope": copy.deepcopy(eng_consent)} if eng_consent else {}),
@@ -1877,6 +1901,8 @@ class LiveWorkbenchController:
                     eng.engineering_consent["revoked_at_utc"] = utc_now_iso()
                     eng.emit_conversation_event("engineering_consent_revoked", payload={
                         "conversation_id": eng.conversation_id})
+                    self._keep_locked(eng, "consent", event="ended",
+                                      in_flight_provider_call=self._in_provider_call)
                 return 200, {
                     "authorized": False, "engineering_consent_revoked": True,
                     "conversation_id": eng.conversation_id,
@@ -2412,10 +2438,12 @@ class LiveWorkbenchController:
                 }
 
             user_prompt, eng_header, attached_json = source.build_user_prompt(q_clean, refs_list)
+            plan_ctx = source.plan(req_id) if source.plan is not None else None
+            plan_text = (plan_ctx or {}).get("text")
             planned_ctx = estimate_input_context(
                 system_prompt_text=source.system_prompt,
                 tool_schemas=source.catalog.wire_schemas,
-                engineering_header=eng_header,
+                engineering_header=eng_header + (f"\n\n{plan_text}" if plan_text else ""),
                 attached_objects=refs_list,
                 attached_json=attached_json,
                 history_exchanges=history_copy,
@@ -2541,7 +2569,9 @@ class LiveWorkbenchController:
             prof_snap=prof_snap,
             history_copy=history_copy,
             history_projection=history_projection,
-            user_prompt=user_prompt,
+            user_prompt=(source.build_user_prompt(q_clean, refs_list, plan_text)[0]
+                         if plan_text else user_prompt),
+            plan_context=plan_ctx,
             eng_header=eng_header,
             attached_json=attached_json,
             api_key=api_key,

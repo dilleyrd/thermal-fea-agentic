@@ -11,9 +11,10 @@ import { autoPreviewDecision, cleanBlank, eligibleRuns, pairKey, plateSummary, p
 import { btn, esc, expiredHtml, grantHtml, kv, mono, operationCard, runsTable, timelineHtml } from "./study_views.js";
 import { connectionLine } from "./wb_connection.js";
 import { changesCardHtml, exportCardHtml, requestCardHtml, shownCardHtml, statusSentence } from "./wb_access.js";
+import { revName } from "./rev.js";
 
 const $ = (id) => document.getElementById(id);
-const NONE = () => ({ model: false, mesh: false, prepare: false, runs: [] });
+const NONE = () => ({ plan: false, model: false, mesh: false, prepare: false, runs: [] });
 
 export { NONE as noWant };
 
@@ -57,7 +58,7 @@ export function createAssistant(ctx) {
       $("sx-dialog-title").textContent = "Send to a remote assistant?";
       $("sx-dialog-body").innerHTML = `<div class="sx-dialog-sec" data-testid="sx-consent">
         <p><b>Destination:</b> ${esc(d.destination)} · model <span class="sx-mono">${esc(d.model)}</span>${d.profile ? ` · profile ${esc(d.profile)} (revision ${esc(d.profile_revision)}, activation ${esc(d.activation)})` : ""}</p>
-        <p><b>Scope:</b> study <span class="sx-mono">${esc(d.study_key)}</span>, saved revision r${esc(d.saved_revision)} · powers: ${esc((d.powers || []).join(", "))} · tool: <span class="sx-mono">${esc((d.allowed_tools || []).join(", "))}</span></p>
+        <p><b>Scope:</b> study <span class="sx-mono">${esc(d.study_key)}</span>, saved ${revName(d.saved_revision)} · powers: ${esc((d.powers || []).join(", "))} · tool: <span class="sx-mono">${esc((d.allowed_tools || []).join(", "))}</span></p>
         <p><b>Sent:</b> ${esc((d.sent || []).join("; "))}. These may contain engineering values.</p>
         <p><b>Never sent:</b> ${esc((d.not_sent || []).join(", "))}.</p>
         <p class="sub">${esc(d.cost)} The approval expires ${esc(d.expires)}.</p>
@@ -147,9 +148,9 @@ export function createAssistant(ctx) {
   /** The owner allows the ticked capabilities: a new session, for this saved revision only. */
   async function allowSelected() {
     const want = S.want;
-    if (S.chat.busy || !(want.model || want.mesh || want.prepare || want.runs.length)) return;
+    if (S.chat.busy || !(want.plan || want.model || want.mesh || want.prepare || want.runs.length)) return;
     const { order: results } = sharedSelection(want.runs, S.evaluate.picks, S.view.runs); // as shown to the owner
-    await grant({ ...(want.model ? { model: true } : {}), mesh: want.mesh, prepare: want.prepare, results });
+    await grant({ ...(want.plan ? { plan: true } : {}), ...(want.model ? { model: true } : {}), mesh: want.mesh, prepare: want.prepare, results });
   }
 
   /** Only the newest unanswered request can be answered. */
@@ -173,7 +174,7 @@ export function createAssistant(ctx) {
     const have = !once && S.chat.grants && !S.chat.expired ? S.chat.grants : {};
     const results = need.includes("results") ? runs.map((r) => (typeof r === "string" ? r : r.run_id)) : have.results || [];
     item.answer = "granted";
-    const grants = { model: need.includes("model") || !!have.model, mesh: need.includes("mesh") || !!have.mesh, prepare: need.includes("prepare") || !!have.prepare, results, ...(once ? { once: true } : {}) };
+    const grants = { ...(need.includes("plan") || have.plan ? { plan: true } : {}), model: need.includes("model") || !!have.model, mesh: need.includes("mesh") || !!have.mesh, prepare: need.includes("prepare") || !!have.prepare, results, ...(once ? { once: true } : {}) };
     const ok = await grant(grants, { keep: true });
     const mine = S.chat.items.find((m) => m.rid === item.rid && m.request);
     if (mine) mine.answer = ok ? "granted" : undefined;
@@ -211,6 +212,12 @@ export function createAssistant(ctx) {
     return chat.ending;
   }
 
+  /** Bring the newest message to the top of the task panel; nothing else on the page moves. */
+  function showNewest() {
+    const pane = $("sx-right-scroll"), last = document.querySelector('#sx-assistant [data-testid="sx-chat"]')?.lastElementChild;
+    if (pane && last?.getClientRects().length) pane.scrollTop += last.getBoundingClientRect().top - pane.getBoundingClientRect().top - 8;
+  }
+
   async function send() {
     const q = $("sx-ask")?.value || "";
     if (!q.trim() || S.chat.busy || !S.view) return;
@@ -225,7 +232,9 @@ export function createAssistant(ctx) {
     chat.busy = true;
     chat.items.push({ role: "user", text: q });
     S.askText = "";
+    S.plan.contextOpen = false; // it described this request; the Inspector keeps what was sent
     ctx.render();
+    showNewest();
     if (!(await ensureConversation(chat))) {
       chat.busy = false;
       if (S.chat !== chat) return;
@@ -262,11 +271,13 @@ export function createAssistant(ctx) {
       item.note = d.reason;
       if (d.auto) await ctx.autoPreview(reserved, item);
       if (item.operations.length) await ctx.refreshNative();
+      if (operations.some((o) => o.tool === "suggest_plan" && o.outcome === "suggested")) await ctx.plan().refresh();
       const view = item.late ? null : [...operations].reverse().find((o) => o.tool === "show_in_workbench" && o.outcome === "shown");
       S.inspector.export = null;
       ctx.render();
       // the page follows a shown view only if the owner has not moved on since asking
       if (view && moved === `${ctx.drafts.gen}|${S.stage}|${watch}`) ctx.follow(view.result);
+      showNewest();
     }
     if (S.inspector.open) loadInspector();
   }
@@ -297,7 +308,7 @@ export function createAssistant(ctx) {
     const v = S.view;
     const pv = v?.preview;
     const id = p.proposal_id;
-    if (pv?.origin?.proposal_id === id) return `<div class="sx-prop-card" data-testid="sx-proposal-card"><b>${pv.blocking ? "Plate needs attention" : "Plate ready for review"}</b> · Unsaved · Based on r${esc(pv.base_revision)} ${btn("stage-review", "Open review", { cls: "link" })}</div>`;
+    if (pv?.origin?.proposal_id === id) return `<div class="sx-prop-card" data-testid="sx-proposal-card"><b>${pv.blocking ? "Plate needs attention" : "Plate ready for review"}</b> · Unsaved · Based on ${revName(pv.base_revision)} ${btn("stage-review", "Open review", { cls: "link" })}</div>`;
     const saved = (v?.timeline || []).find((t) => ["review_built", "model_reviewed"].includes(t.event) && t.assistant_proposal === id && t.status === "applied");
     if (saved) return '<div class="sx-prop-card" data-testid="sx-proposal-card">You accepted and saved this plate.</div>';
     if (S.chat.expired || m.old) return '<div class="sx-prop-card" data-testid="sx-proposal-card">This proposal can no longer be previewed. It stays available as evidence.</div>';
@@ -344,11 +355,11 @@ export function createAssistant(ctx) {
     const offline = S.status?.config?.execution_path?.key === "offline_fixture";
     const open = new Set([...el.querySelectorAll("details")].map((d, i) => (d.open ? i : -1)));
     const expired = S.chat.expired ? expiredHtml(S.chat, S.view?.runs) : "";
-    const grants = S.view && !S.leaseLost ? grantHtml({ view: S.view, want: S.want, picks: S.evaluate.picks, chat: S.chat, clean: ctx.cleanSaved(), busy: S.chat.busy }) : "";
+    const grants = S.view && !S.leaseLost ? grantHtml({ view: S.view, want: S.want, picks: S.evaluate.picks, chat: S.chat, clean: ctx.cleanSaved(), busy: S.chat.busy, open: S.wantOpen }) : "";
     const chat = { ...S.chat, grants: S.chat.used ? null : S.chat.grants };
     el.innerHTML = `${offline ? '<p class="sub sx-pad0" data-testid="sx-scripted">Offline scripted assistant: replies are prepared examples computed on this computer. Nothing leaves it.</p>' : connectionLine(S.status)}
       ${S.view ? `<p class="sx-access-now" data-testid="sx-access-now">${esc(S.chat.used ? "The one-question access has been used. The assistant no longer sees study data." : statusSentence({ chat, view: S.view }))}</p>` : ""}${grants}
-      <div class="sx-chat" data-testid="sx-chat">${S.chat.items.map(replyHtml).join("")}${S.chat.items.length && S.chat.items.at(-1).old ? '<p class="sx-note" data-testid="sx-new-session">New session. The assistant does not remember the messages above. Repeat what it needs.</p>' : ""}</div>${S.chat.busy ? '<p class="sub" role="status">Waiting for the assistant. You can keep working.</p>' : ""}${expired}`;
+      <div class="sx-chat" data-testid="sx-chat">${S.chat.items.map(replyHtml).join("")}${S.chat.items.length && S.chat.items.at(-1).old ? '<p class="sx-note" data-testid="sx-new-session">New session. The assistant does not remember the messages above. Repeat what it needs.</p>' : ""}</div>${S.chat.busy ? `<div class="sx-note" data-testid="sx-working"><span role="status">Waiting for the assistant. You can keep working.</span> <div class="row">${btn("stop-assistant", "Stop and end access", { id: "sx-stop-assistant" })}</div><small>No further operation or model call follows. A request already sent to the provider can still finish there and may be billed.</small></div>` : ""}${expired}`;
     [...el.querySelectorAll("details")].forEach((d, i) => { if (open.has(i)) d.open = true; });
   }
 
@@ -360,7 +371,7 @@ export function createAssistant(ctx) {
       el.innerHTML = `<textarea id="sx-ask" rows="3" aria-label="Request to the assistant" data-testid="sx-ask"></textarea>${btn("send", "Send", { cls: "p", id: "sx-send" })}`;
       $("sx-ask").value = S.askText || "";
     }
-    const ticked = S.want.model || S.want.mesh || S.want.prepare || S.want.runs.length > 0; // decide first
+    const ticked = S.want.plan || S.want.model || S.want.mesh || S.want.prepare || S.want.runs.length > 0; // decide first
     const stop = S.chat.busy || !S.view || !!S.chat.expired || S.leaseLost || ticked;
     $("sx-ask").placeholder = S.chat.grants ? "Ask about what you allowed." : "Describe the problem or ask for a change.";
     if ($("sx-ask").value !== (S.askText || "")) $("sx-ask").value = S.askText || "";
@@ -406,11 +417,11 @@ export function createAssistant(ctx) {
     const v = S.view;
     const studyTrace = v ? `<div class="sx-card"><div class="sx-caps">Decisions saved with the study</div>
       <p class="sub">These records survive closing, reopening and a restart.</p>${timelineHtml(v.timeline)}
-      <details><summary>Study identifiers</summary>${kv("Study key", mono(v.study.study_key))}${kv("Saved revision", `r${esc(v.study.saved_revision)}`)}${v.preview ? kv("Open review", mono(v.preview.proposal_id)) + kv("Candidate", mono(v.preview.candidate_hash)) : ""}${(v.revisions || []).map((r) => kv(`r${r.revision}`, `${mono(r.proposal_id)} · journal ${esc(r.journal_seq)}`)).join("")}</details>
+      <details><summary>Study identifiers</summary>${kv("Study key", mono(v.study.study_key))}${kv("Saved revision", revName(v.study.saved_revision))}${v.preview ? kv("Open review", mono(v.preview.proposal_id)) + kv("Candidate", mono(v.preview.candidate_hash)) : ""}${(v.revisions || []).map((r) => kv(revName(r.revision), `${mono(r.proposal_id)} · journal ${esc(r.journal_seq)}`)).join("")}</details>
       <details><summary>Recorded jobs</summary>${runsTable(v)}</details>
-      <div class="sx-kv"><span>Assistant scope</span><b data-testid="sx-insp-scope">${S.chat.conv ? (S.chat.expired ? `ended: ${esc(S.chat.expired.reason)}` : `active for saved r${esc(S.chat.revision)}`) : v.assistant_scope?.active ? `active for saved r${esc(v.assistant_scope.saved_revision)}` : v.assistant_scope?.expired ? `ended: ${esc(v.assistant_scope.expired.reason)}` : "none"}</b></div></div>` : "";
+      <div class="sx-kv"><span>Assistant scope</span><b data-testid="sx-insp-scope">${S.chat.conv ? (S.chat.expired ? `ended: ${esc(S.chat.expired.reason)}` : `active for saved ${revName(S.chat.revision)}`) : v.assistant_scope?.active ? `active for saved ${revName(v.assistant_scope.saved_revision)}` : v.assistant_scope?.expired ? `ended: ${esc(v.assistant_scope.expired.reason)}` : "none"}</b></div></div>` : "";
     const kept = S.captured.length ? `<div class="sx-card" data-testid="sx-captured"><div class="sx-caps">Earlier sessions kept in this page</div>
-      <p class="sub">Kept until this page is closed or reloaded. Download what you need.</p>${S.captured.map((c, k) => `<div class="row"><span class="grow">${esc(c.title)} r${esc(c.revision)}: ${esc(c.reason)}</span>${btn("captured-json", "JSON", { cls: "link", attrs: `data-k="${k}"` })}${btn("captured-md", "Markdown", { cls: "link", attrs: `data-k="${k}"` })}</div>`).join("")}</div>` : "";
+      <p class="sub">Kept until this page is closed or reloaded. Download what you need.</p>${S.captured.map((c, k) => `<div class="row"><span class="grow">${esc(c.title)} ${revName(c.revision)}: ${esc(c.reason)}</span>${btn("captured-json", "JSON", { cls: "link", attrs: `data-k="${k}"` })}${btn("captured-md", "Markdown", { cls: "link", attrs: `data-k="${k}"` })}</div>`).join("")}</div>` : "";
     let conv = '<p class="sub">No assistant session yet.</p>';
     if (exp) {
       const cat = (exp.tool_catalogs || [])[0] || {};
@@ -425,24 +436,31 @@ export function createAssistant(ctx) {
           <button type="button" class="link" data-sx-act="records" data-rid="${esc(q.question_id)}">Requests sent for this question</button>
           ${recs ? renderRequestView(recs, S.inspector.call, q.question_id) : ""}</div>`;
       }).join("");
-      const props = (exp.proposals || []).map((p) => `<li><span class="sx-mono">${esc(p.proposal_id)}</span> (question ${esc(p.source_question_order)}, attempt ${esc(p.source_attempt_index)}) → ${(p.decisions || []).map((d) => `${esc(d.decision)}${d.actor ? ` [${esc(d.actor)}]` : ""}${d.reason ? ` (${esc(d.reason)})` : ""}${d.native_proposal_id ? ` <span class="sx-mono">${esc(d.native_proposal_id)}</span>` : ""}${d.revision ? ` r${esc(d.revision)}` : ""}${d.approval_id ? ` approval <span class="sx-mono">${esc(d.approval_id)}</span>` : ""}${(d.owner_corrections || []).length ? ` (owner corrected ${esc(d.owner_corrections.join(", "))})` : ""}`).join(" → ") || "no owner decision yet"}</li>`).join("");
+      const props = (exp.proposals || []).map((p) => `<li><span class="sx-mono">${esc(p.proposal_id)}</span> (question ${esc(p.source_question_order)}, attempt ${esc(p.source_attempt_index)}) → ${(p.decisions || []).map((d) => `${esc(d.decision)}${d.actor ? ` [${esc(d.actor)}]` : ""}${d.reason ? ` (${esc(d.reason)})` : ""}${d.native_proposal_id ? ` <span class="sx-mono">${esc(d.native_proposal_id)}</span>` : ""}${d.revision ? ` ${revName(d.revision)}` : ""}${d.approval_id ? ` approval <span class="sx-mono">${esc(d.approval_id)}</span>` : ""}${(d.owner_corrections || []).length ? ` (owner corrected ${esc(d.owner_corrections.join(", "))})` : ""}`).join(" → ") || "no owner decision yet"}</li>`).join("");
       conv = `<div class="sx-card"><div class="sx-caps">Assistant session (this server session only)</div>
         <div class="sx-kv"><span>Execution path</span><b>${esc(exp.export?.mode)}</b></div>
         <div class="sx-kv"><span>Tool catalog</span><b class="sx-mono">${esc(cat.catalog_id)} (${esc(cat.schema_version)})</b></div>
         <div class="sx-kv"><span>Allowed tools</span><b class="sx-mono">${esc((exp.authority?.tool_allowlist || []).join(", "))}</b></div>
         <div class="sx-kv"><span>Powers (server-enforced)</span><b>${esc((exp.authority?.powers || []).join(", "))}</b></div>
         <div class="sx-kv"><span>Instructions</span><b class="sx-mono">${esc((exp.instructions || []).map((i) => `${i.version} (${i.instruction_id})`).join(", "))}</b></div>
-        ${exp.authority?.engineering_scope ? `<div class="sx-kv"><span>Scope and consent</span><b>${esc(exp.authority.engineering_scope.decision)} · ${esc(exp.authority.engineering_scope.destination)} · r${esc(exp.authority.engineering_scope.saved_revision)} · ${exp.authority.engineering_scope.valid_now ? "valid now" : "expired"}</b></div>` : ""}
+        ${exp.authority?.engineering_scope ? `<div class="sx-kv"><span>Scope and consent</span><b>${esc(exp.authority.engineering_scope.decision)} · ${esc(exp.authority.engineering_scope.destination)} · ${revName(exp.authority.engineering_scope.saved_revision)} · ${exp.authority.engineering_scope.valid_now ? "valid now" : "expired"}</b></div>` : ""}
         <div class="sx-kv"><span>Denied actions</span><b>${esc((exp.authority?.denied_actions || []).map((d) => d.tool).join(", ") || "none")}</b></div>
         <div class="sx-caps">Proposals and decisions</div><ul data-testid="sx-insp-proposals">${props || "<li>none</li>"}</ul>
-        ${exp.native_operations ? `<div class="sx-caps">Operations done by ThermalFEA for the assistant</div><ul data-testid="sx-insp-ops">${exp.native_operations.map((o) => `<li>${mono(o.native_operation_id)} ${mono(o.tool)} · r${esc(o.study_revision)} · ${esc(o.outcome)}${o.error ? ` (${esc(o.error)})` : ""} · question ${esc(o.source_question_order)}, attempt ${esc(o.source_attempt_index)} · ${esc(Math.round(o.elapsed_ms))} ms<details><summary>Result</summary><pre>${esc(JSON.stringify(o.result, null, 1))}</pre></details></li>`).join("") || "<li>none</li>"}</ul><p class="sub">These requests started no job. Your Run decisions are listed with the study's saved decisions.</p>` : ""}
+        ${exp.native_operations ? `<div class="sx-caps">Operations done by ThermalFEA for the assistant</div><ul data-testid="sx-insp-ops">${exp.native_operations.map((o) => `<li>${mono(o.native_operation_id)} ${mono(o.tool)} · ${revName(o.study_revision)} · ${esc(o.outcome)}${o.error ? ` (${esc(o.error)})` : ""} · question ${esc(o.source_question_order)}, attempt ${esc(o.source_attempt_index)} · ${esc(Math.round(o.elapsed_ms))} ms<details><summary>Result</summary><pre>${esc(JSON.stringify(o.result, null, 1))}</pre></details></li>`).join("") || "<li>none</li>"}</ul><p class="sub">These requests started no job. Your Run decisions are listed with the study's saved decisions.</p>` : ""}
         <div class="row sx-actions"><button type="button" data-sx-act="export-json" data-testid="sx-export-json">Download export (JSON)</button><button type="button" data-sx-act="export-md">Download export (Markdown)</button></div></div>${qs}`;
     }
+    // redrawn often: keep the reader's place and what they opened
+    const at = el.querySelector(".scroll")?.scrollTop || 0;
+    const shown = new Set([...el.querySelectorAll(".sx-insp-more details")].map((d, i) => (d.open ? i : -1)));
+    const more = el.querySelector('[data-testid="sx-insp-more"]')?.open;
     el.innerHTML = `<div class="top row"><h3>Agent Inspector</h3><button type="button" class="plain right" data-sx-act="inspector-close" aria-label="Close Agent Inspector">✕</button></div>
-      <div class="scroll sx-insp-scroll">${studyTrace}${conv}${kept}</div>`;
+      <div class="scroll sx-insp-scroll">${v ? ctx.history().html() : ""}<details class="sx-insp-more" data-testid="sx-insp-more"${more ?? !v ? " open" : ""}><summary>Session record and requests sent</summary>${studyTrace}${conv}${kept}</details></div>`;
+    [...el.querySelectorAll(".sx-insp-more details")].forEach((d, i) => { if (shown.has(i)) d.open = true; });
+    el.querySelector(".scroll").scrollTop = at;
   }
 
   return {
+    grantsInForce: () => (S.chat.conv && !S.chat.expired ? S.chat.grants : null),
     reset, captureEvidence, expire, freshConversation, allowSelected, answerRequest, decline, endPermission, send, keepDraft,
     conversationOf, assistantExport, render, renderComposer, renderInspector, loadInspector, loadRecords, downloadExport, saveFile,
     captured: (fmt, k) => (fmt === "json" ? saveFile("json", S.captured[k].json) : saveFile("md", null, S.captured[k].md)),

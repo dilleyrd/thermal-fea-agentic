@@ -5,6 +5,7 @@
  */
 
 import { btn, esc, kv, mono } from "./study_views.js";
+import { revName } from "./rev.js";
 
 const usd = (v, digits = 4) => `$${Number(v || 0).toFixed(digits)}`;
 
@@ -53,7 +54,7 @@ export function connectionHtml({ status, chat, powers, busy = false }) {
       <p class="sub">To use a live model, stop this server and start it with <span class="sx-mono">scripts\\workbench.ps1 -Live</span>. It needs OPENROUTER_API_KEY in that PowerShell window.</p></div>`;
   }
   const off = busy ? "disabled" : "";
-  const consent = chat?.conv ? (chat.expired ? "ended" : `given for saved r${chat.revision}`) : "not given; you are asked before the first message is sent";
+  const consent = chat?.conv ? (chat.expired ? "ended" : `given for saved ${revName(chat.revision)}`) : "not given; you are asked before the first message is sent";
   const s = c.profile?.settings;
   const now = `${kv("Mode", c.state === "live" ? esc(c.mode) : "Off")}${s ? kv("Model", mono(s.model)) + kv("Profile", `${esc(c.profile.name)} (revision ${esc(c.profile.revision)})`)
     + kv("Limits per question", `${esc(s.max_provider_calls_per_ask)} model calls, ${esc(s.max_tool_calls_per_ask)} tool calls, ${esc(s.max_output_tokens)} output tokens, reasoning ${esc(s.reasoning_effort || "provider default")}`) : ""}

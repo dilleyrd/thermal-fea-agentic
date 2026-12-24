@@ -9,6 +9,7 @@
 import { LENGTH_UNITS, formatLength, insideLoops } from "./wb_canvas.js";
 import { icon } from "./wb_symbols.js";
 import { esc, issueList } from "./wb_tree.js";
+import { revName } from "./rev.js";
 
 /* ------------------------------------------------------------------ pure helpers */
 
@@ -120,7 +121,7 @@ export function pictureName(name) {
 
 /** The Messages list: server records, stored run logs, then reply warnings not among them. */
 export function messageRows(records, runs, replies) {
-  const rows = [...records, ...(runs || []).map((r) => ({ ...r, source: `run of r${r.revision}` }))];
+  const rows = [...records, ...(runs || []).map((r) => ({ ...r, source: `run of ${revName(r.revision)}` }))];
   const seen = new Set(rows.map((r) => r.text));
   return [...rows, ...replies.filter((r) => !seen.has(r.text))];
 }

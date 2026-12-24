@@ -9,6 +9,7 @@ import time
 from typing import Any
 
 from .openrouter_adapter import OPENROUTER_API_BASE, HttpTransport, OpenRouterConfig
+from .revision_label import rev_name
 from .workbench_fixture_model import next_step
 
 # ---------------------------------------------------------------------------
@@ -75,13 +76,14 @@ def execution_path_view(key: str) -> dict[str, Any]:
             "note": EXECUTION_PATH_NOTE}
 
 
-def make_offline_fixture_config() -> OpenRouterConfig:
+def make_offline_fixture_config(**limits: int) -> OpenRouterConfig:
     """Create disposable fake credentials for the isolated ``--live-fixture`` test harness."""
     return OpenRouterConfig(
         api_key="or-offline-test-fixture-not-a-real-key",
         model="offline-fixture/thermal-wall-sim",
         max_usd=5.0,
         is_fixture=True,
+        **limits,
     )
 
 
@@ -112,7 +114,7 @@ def _scoped_step(q: str, header: str, names: set[Any], results: list[dict[str, A
         plate = copy.deepcopy(FIXTURE_PLATE_PROPOSAL)
         plate["mesh_size"] = {"value": float(target.group(1)), "unit": "mm"}
         return None if results else ("propose_plate", plate)
-    runs = re.findall(r"(run-[0-9a-z-]+) \(r(\d+)\)", header)
+    runs = re.findall(r"(run-[0-9a-z-]+) \((?:r|Rev)(\d+)\)", header)
     rid = runs[-1][0] if runs else ""
     at = re.search(r"\(?([\d.]+)\s*,\s*([\d.]+)\)?\s*mm", q)
     edge = re.search(r"\b(left|right|top|bottom)\b", q)
@@ -155,12 +157,12 @@ def _scoped_text(name: str, r: dict[str, Any]) -> str:
             parts = "\n".join(
                 f"- {p['part']}: sides {p['sides']['min_m'] * 1e3:.3g} to "
                 f"{p['sides']['max_m'] * 1e3:.3g} mm" for p in m["parts"])
-            return (f"ThermalFEA {verb} inspection mesh for saved r{r['revision']}: "
+            return (f"ThermalFEA {verb} inspection mesh for saved {rev_name(r['revision'])}: "
                     f"**{m['cells']} elements** ({kinds}) and {m['nodes']} nodes. The smallest "
                     f"angle is {m['quality']['min_angle_deg']:.2f}°.\n\n{parts}\n\nThis "
                     "describes element shape and size, not solution accuracy. Nothing is solved "
                     "by this.")
-        return (f"ThermalFEA {verb} inspection mesh for saved r{r['revision']}. It has "
+        return (f"ThermalFEA {verb} inspection mesh for saved {rev_name(r['revision'])}. It has "
                 f"**{m['triangles']} triangles** and {m['nodes']} nodes. Native element "
                 f"**{m['lowest_angle_element']}** has the smallest angle, "
                 f"{m['min_angle_deg']:.2f}°. This describes element shape, not solution "
@@ -168,30 +170,33 @@ def _scoped_text(name: str, r: dict[str, Any]) -> str:
     if name == "prepare_solve":
         if r["status"] != "prepared":
             return str(r.get("message"))
-        return (f"The run of saved r{r['revision']} is prepared. Nothing has started. Review "
-                f"it in Solve and choose Run r{r['revision']} if you agree.")
+        return (f"The run of saved {rev_name(r['revision'])} is prepared. Nothing has started. "
+                "Review "
+                f"it in Solve and choose Run {rev_name(r['revision'])} if you agree.")
     if name == "read_job_status":
         job = r.get("job")
-        return (f"The job for r{job['revision']} is recorded as {job['phase']}." if job
-                else f"No job is recorded for r{r['revision']}.")
+        return (f"The job for {rev_name(job['revision'])} is recorded as {job['phase']}." if job
+                else f"No job is recorded for {rev_name(r['revision'])}.")
     if name == "probe_temperature":
         return (str(r["reason"]) if r["T_K"] is None else
-                f"The stored temperature of r{r['source']['revision']} at that point is "
+                f"The stored temperature of {rev_name(r['source']['revision'])} at that point is "
                 f"{r['T_K']:.3f} K.")
     if name == "measure_boundary":
-        edge = f"the {r['label'].lower()} edge of r{r['source']['revision']}"
+        edge = f"the {r['label'].lower()} edge of {rev_name(r['source']['revision'])}"
         return (f"{edge[0].upper()}{edge[1:]} is insulated: a condition, not a measurement."
                 if r["heat_W"] is None else
                 f"The stored heat rate through {edge} is {r['heat_W']:+.3f} W "
                 "(positive into the solid).")
     if name == "show_result_view":
-        return f"The {r['view']} of r{r['source']['revision']} is ready to show in Evaluate."
+        return (f"The {r['view']} of {rev_name(r['source']['revision'])} is ready to show in "
+                "Evaluate.")
     a, b = r.get("baseline"), r["comparison"]
     if a is None:
         return "\n".join(f"- {x['label']}: {x['comparison']:.4g} {x['unit']}"
                          for x in r["rows"] if x["comparison"] is not None)
-    lines = [f"Stored results of r{a['revision']} (baseline) and r{b['revision']}:", "",
-             f"| Quantity | r{a['revision']} | r{b['revision']} | Change |",
+    lines = [f"Stored results of {rev_name(a['revision'])} (baseline) and "
+             f"{rev_name(b['revision'])}:", "",
+             f"| Quantity | {rev_name(a['revision'])} | {rev_name(b['revision'])} | Change |",
              "| --- | ---: | ---: | ---: |"]
     for x in r["rows"]:
         if x["id"] == "T_center" or x["id"].startswith("Q:"):
@@ -265,8 +270,8 @@ def make_offline_fixture_transport(*, delay_s: float = 0.0) -> HttpTransport:
         attached_id_match = re.search(r'"id":\s*"([^"]+)"', user_content)
         attached_id = attached_id_match.group(1) if attached_id_match else None
 
-        rev_match = re.search(r"source=(r\d+|baseline)", user_content)
-        source_rev_tag = rev_match.group(1) if rev_match else "r6"
+        rev_match = re.search(r"source=((?:r|Rev)\d+|baseline)", user_content)
+        source_rev_tag = rev_match.group(1) if rev_match else "Rev6"
 
         tool_results: list[dict[str, Any]] = []
         for m in messages[last_user_idx + 1:]:
@@ -346,7 +351,8 @@ def make_offline_fixture_transport(*, delay_s: float = 0.0) -> HttpTransport:
             general = next_step(question, user_content, tool_names, tool_results)
             if general is not None:
                 return (_reply_text(general) if isinstance(general, str)
-                        else _reply_tools([general]))
+                        else _reply_tools(general if isinstance(general, list)
+                                               else [general]))
         scoped = tool_names & {"generate_mesh", "prepare_solve", "compare_runs"}
         step = _scoped_step(q_lower, user_content, tool_names, tool_results) if scoped else None
         if step is not None:

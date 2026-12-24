@@ -25,6 +25,7 @@ from ..core.errors import ModelError
 from .authority import AuthorityError
 from .jobs import JobQueue
 from .record import _atomic_write_text, new_id, now
+from .revision_label import rev_name
 from .session import StudySession
 
 _SUCCESS = re.compile(
@@ -215,7 +216,7 @@ def write_report(
         manifest["narrative"] = narrative
     # ------------------------------------------------------------------ markdown
     md = [f"# {title}", "",
-          f"Study `{data['study_id']}` · model revision r{session.revision()} · "
+          f"Study `{data['study_id']}` · model {rev_name(session.revision())} · "
           f"baseline `{data['baseline']['model_hash']}`", ""]
     obj = data["objective"]["current"]
     md += ["## Objective", "", (obj or {}).get("question", "_not recorded_"), ""]

@@ -12,7 +12,7 @@ generate an inspection mesh     owner, or an   one bounded mesh in memory; nothi
 prepare a run                   owner, or an   a described job; nothing is started
                                 assistant the
                                 owner allowed
-**Run rN**, cancel              owner only     one authorized local worker
+**Run RevN**, cancel             owner only     one authorized local worker
 read field, probe, edge heat    owner, or an   a fresh verified readback; no write
                                 assistant with
                                 selected runs
@@ -48,6 +48,7 @@ from . import workbench_solve as wsolve
 from .authority import AuthorityError
 from .jobs import results_path
 from .record import now
+from .revision_label import rev_name
 from .workbench_model_tools import MODEL_TOOL_NAMES, AssistantModelTools, mesh_summary
 
 if TYPE_CHECKING:
@@ -132,7 +133,8 @@ class NativeOperations(AssistantModelTools):
         if run is not None:
             raise StudyRouteError(
                 409, "job_active",
-                f"{what} is not available while the job for r{run.get('revision')} is running. "
+                f"{what} is not available while the job for {rev_name(run.get('revision'))} is "
+                "running. "
                 "Wait for it to finish or cancel it. Nothing was changed; saved revisions and "
                 "earlier results stay readable.", run_id=run["run_id"])
 
@@ -200,7 +202,8 @@ class NativeOperations(AssistantModelTools):
             model, rev, definition = self._saved(ost)
             expected = body.get("expected_revision")
             if expected is not None and expected != rev:
-                refuse(409, "stale_revision", f"The study is now at r{rev}, not r{expected}. "
+                refuse(409, "stale_revision", f"The study is now at {rev_name(rev)}, not "
+                                              f"{rev_name(expected)}. "
                        "No mesh was generated.")
             norm, _issues = pdef.validate_definition(definition) if definition else (None, [])
             op["model_hash"] = ost.study.record.data["baseline"]["model_hash"]
@@ -378,10 +381,12 @@ class NativeOperations(AssistantModelTools):
         """Report the job or result that already exists for the saved revision."""
         rev = ost.study.session.revision()
         text = {
-            "already_solved": f"r{rev} already has verified results. No job was started.",
-            "in_progress": f"The job for r{rev} is already running. No second job was started.",
+            "already_solved": f"{rev_name(rev)} already has verified results. No job was started.",
+            "in_progress": f"The job for {rev_name(rev)} is already running. No second job was "
+                           "started.",
             "evidence_invalid": (
-                f"Run {prior['run_id']} is recorded complete for r{rev}, but its stored results "
+                f"Run {prior['run_id']} is recorded complete for {rev_name(rev)}, but its stored "
+                "results "
                 "failed verification. It is neither repaired nor solved again; save a new "
                 "revision to solve again."),
         }[prior["status"]]
@@ -443,7 +448,7 @@ class NativeOperations(AssistantModelTools):
         return copy.deepcopy(ost.run_plan)
 
     def run_submit(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        """**Run rN**: the owner authorizes the displayed plan; starts at most one job.
+        """**Run RevN**: the owner authorizes the displayed plan; starts at most one job.
 
         The plan is server-issued. Repeating the same decision (double click, lost response)
         returns the job it started; any other case, revision or tab is refused.
@@ -492,7 +497,8 @@ class NativeOperations(AssistantModelTools):
                 run = wsolve.submit_saved(
                     ost.study, revision=plan["revision"], model_hash=plan["model_hash"],
                     basis=plan["basis_physical"], channel="workbench", event=wsolve.RUN_EVENT,
-                    operation_id=plan["operation_id"], label=f"Workbench run r{plan['revision']}",
+                    operation_id=plan["operation_id"],
+                    label=f"Workbench run {rev_name(plan['revision'])}",
                     purpose="continuation" if source else "run authorized in the browser",
                     restart_from=source,
                     wall_time_s=plan["wall_time_s"], plan_id=plan_id, plan_digest=shown,
@@ -601,16 +607,16 @@ class NativeOperations(AssistantModelTools):
         """The owner's explicit choice of assistant capabilities (``None``: proposals only).
 
         3C: ``model`` allows reading the draft; ``once`` limits every choice to the first
-        question that uses it.
+        question that uses it. 3F: ``plan`` sends the study plan with a question.
         """
         raw = body.get("grants")
         if raw is None:
             return None
         runs = raw.get("results") if isinstance(raw, dict) else None
         if (not isinstance(raw, dict)
-                or not set(raw) <= {"model", "mesh", "prepare", "results", "once"}
+                or not set(raw) <= {"plan", "model", "mesh", "prepare", "results", "once"}
                 or not all(isinstance(raw.get(k, False), bool)
-                           for k in ("model", "mesh", "prepare", "once"))
+                           for k in ("plan", "model", "mesh", "prepare", "once"))
                 or not (runs is None or isinstance(runs, list))):
             raise StudyRouteError(400, "invalid_grants", "Choose what the assistant may do.")
         runs = runs or []
@@ -624,11 +630,12 @@ class NativeOperations(AssistantModelTools):
             why = self._unsaved_reason(ost)
             if why is not None:
                 raise StudyRouteError(409, why[0], why[1])
-        if not (raw.get("model") or raw.get("mesh") or raw.get("prepare") or runs):
+        if not (runs or any(raw.get(k) for k in ("plan", "model", "mesh", "prepare"))):
             return None
         # B1: with two runs the owner's order is part of the permission, by name
         roles = ("baseline", "comparison") if len(runs) == 2 else (None,)
-        return {**({"model": True} if raw.get("model") else {}),
+        return {**({"plan": True} if raw.get("plan") else {}),
+                **({"model": True} if raw.get("model") else {}),
                 **({"once": True} if raw.get("once") else {}),
                 "mesh": bool(raw.get("mesh")), "prepare": bool(raw.get("prepare")),
                 "results": [{"run_id": r, "revision": usable[r]["revision"],
@@ -661,7 +668,8 @@ class NativeOperations(AssistantModelTools):
                 "expected_revision": scope["revision"]}
 
         if name in MODEL_TOOL_NAMES:
-            return self._model_tool(ost, scope, name, args, body)
+            return self._model_tool(ost, scope, name, args, {
+                **body, "_scope_id": scope_id, "_initiator": initiator})
 
         def need(ok: Any, what: str) -> None:
             if not ok:
@@ -697,7 +705,8 @@ class NativeOperations(AssistantModelTools):
                     "settings": p["settings"], "ready": p["ready"], "problems": p["problems"],
                     "wall_time_s": p["wall_time_s"], "started": False,
                     **({"continuation": p["continuation"]} if p.get("continuation") else {}),
-                    "note": f"The owner decides with Run r{p['revision']}. No job was started."}
+                    "note": f"The owner decides with Run {rev_name(p['revision'])}. No job was "
+                            "started."}
         rid = args.get("run_id")
         if name == "compare_runs":
             need(runs, "read results")

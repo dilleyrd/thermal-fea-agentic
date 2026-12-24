@@ -280,3 +280,33 @@ body.sx { --sx-l: 300px; --sx-r: 392px; }
 .sx .sx-times { max-height: 220px; overflow: auto; }
 .sx .sx-residual svg { max-width: 100%; height: auto; }
 .sx .canvas-bar:has(.sx-view-label [data-testid="sx-view-mesh"].wide) .sx-view-label { flex: 1 1 100%; }
+
+/* ---------------------------------------------------------------- 3F study plan and decision history */
+.sx .sx-plan .sx-plan-entry { margin: 2px 0 5px; }
+.sx .sx-plan .sx-plan-label { font-weight: 650; }
+.sx .sx-plan .sx-plan-label::after { content: ":"; }
+.sx .sx-plan .sx-plan-entry p { margin: 1px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.sx .sx-plan h3 { margin-top: 8px; font-size: 14px; }
+.sx .sx-plan .row:first-child h3 { margin-top: 0; }
+.sx .sx-plan .sx-recheck { border-left: 3px solid #b7791f; background: #fff7e6; color: #5c3d00; padding: 3px 7px; font-size: 12.5px; white-space: normal; }
+.sx .sx-plan-readings { margin: 2px 0 6px; padding-left: 18px; font-size: 13px; }
+.sx .sx-plan-suggest { border: 1px solid #e3dbf0; background: #f6f3fb; border-radius: 6px; padding: 8px; margin: 8px 0; font-size: 13px; }
+.sx .sx-plan-field { display: grid; gap: 2px; margin: 6px 0; font-size: 12.5px; font-weight: 600; }
+.sx .sx-plan-field textarea { font: inherit; font-weight: 400; border: 1px solid #c4d1db; border-radius: 6px; padding: 5px; resize: vertical; }
+.sx .sx-context-text, .sx .sx-hist-pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; background: #fff; border: 1px solid var(--line); border-radius: 4px; padding: 6px; margin: 2px 0; max-height: 260px; overflow: auto; }
+.sx .sx-hist { list-style: none; margin: 4px 0 8px; padding: 0; }
+.sx .sx-ev { border-left: 3px solid #b8c6d0; padding: 3px 0 5px 8px; margin: 0 0 3px; }
+.sx .sx-ev.engineer { border-left-color: #1b7fb8; }
+.sx .sx-ev.assistant { border-left-color: #7b5ea7; }
+.sx .sx-ev.solver { border-left-color: #006f70; }
+.sx .sx-ev-head { display: flex; gap: 8px; align-items: baseline; width: 100%; border: 0; background: none; padding: 1px 0; text-align: left; font-size: 13px; cursor: pointer; }
+.sx .sx-ev-who { flex: none; min-width: 82px; font-weight: 650; }
+.sx .sx-ev-title { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.sx .sx-ev-body { padding: 4px 0 4px 8px; font-size: 13px; }
+.sx .sx-ev-links { overflow-wrap: anywhere; }
+.sx .sx-ev-links button { text-align: left; }
+.sx .sx-hist-filter { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; margin: 6px 0; }
+.sx .sx-hist-filter label { display: grid; gap: 2px; font-size: 12px; min-width: 0; }
+.sx .sx-hist-filter select { min-width: 0; width: 100%; }
+.sx .sx-inline { display: inline-flex; gap: 5px; align-items: center; }
+.sx .sx-insp-more > summary { padding: 6px 2px; font-weight: 600; }

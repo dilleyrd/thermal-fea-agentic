@@ -406,6 +406,8 @@ class ParsedToolCall:
     raw_arguments: str
     arguments: dict[str, Any] | None
     parse_error: str | None = None
+    #: how ``raw_arguments`` came about: ``exact`` text, ``reserialized`` values or ``missing``
+    arguments_form: str = "exact"
 
 
 @dataclass
@@ -856,7 +858,9 @@ def chat_completion(
             call_id = str(tc.get("id") or f"call_{idx + 1}")
             name = str(fn.get("name") or "").strip()
             raw_args = fn.get("arguments")
+            form = "exact" if isinstance(raw_args, str) else "missing"
             if isinstance(raw_args, dict):
+                form = "reserialized"
                 args_str = json.dumps(raw_args, allow_nan=False)
                 args_obj: dict[str, Any] | None = raw_args
                 parse_err = None
@@ -885,6 +889,7 @@ def chat_completion(
                     raw_arguments=args_str,
                     arguments=args_obj,
                     parse_error=parse_err,
+                    arguments_form=form,
                 )
             )
             # Preserve provider-specific tool_call fields (e.g. thought signatures) for active loop

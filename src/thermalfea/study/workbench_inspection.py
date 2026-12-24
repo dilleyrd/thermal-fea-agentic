@@ -33,6 +33,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .record import canonical
+from .revision_label import rev_name
 from .workbench_tools import ToolCatalog, ToolResult, ToolSpec, build_catalog
 
 # 2C.2A.2: /3 adds contact length, exterior area basis, table input domains, the model's
@@ -1669,7 +1670,7 @@ def make_import_source(snapshot: dict[str, Any], index: InspectionIndex) -> Any:
     rev = ident["revision"]
     header = (
         f"Loaded source: {ident['source_kind']}"
-        + (f", study revision r{rev}" if rev is not None else ", no study revision")
+        + (f", study {rev_name(rev)}" if rev is not None else ", no study revision")
         + f"; snapshot {index.snapshot_id}. Read-only inspection tools are bound to this "
         "snapshot."
     )

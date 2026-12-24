@@ -16,6 +16,7 @@ from ..core.errors import ModelError
 from ..core.forms import FieldSpec
 from ..core.functions import Constant, Expression, Function, Table
 from ..core.units import UnitSettings, si_label, to_si, units_of
+from .assistant_log import note_conversion
 
 _NUMBER = re.compile(r"^\s*([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)\s*(.*?)\s*$", re.S)
 #: "1,000" is a thousand to one reader and one to another, so it is never guessed.
@@ -65,11 +66,14 @@ def unit_id(unit: str, quantity: str) -> str:
                      f"{', '.join(units_of(quantity))}")
 
 
-def convert(value: float, quantity: str, unit: str) -> float:
+def convert(value: float, quantity: str, unit: str, where: str = "") -> float:
     """``value`` given in ``unit``, in SI."""
     u = unit_id(unit, quantity)
     field = "temperature" if quantity == "temperature_difference" else quantity
-    return float(to_si(float(value), quantity, UnitSettings(**{field: u})))
+    out = float(to_si(float(value), quantity, UnitSettings(**{field: u})))
+    if where:  # an entered value, not the scale of an expression
+        note_conversion(where, value, u, quantity, out)
+    return out
 
 
 def _finite(value: Any, where: str) -> float:
@@ -121,7 +125,7 @@ def number(raw: Any, quantity: str | None, where: str) -> float:
     if not unit:
         raise ModelError(f"{where}: give the unit ({', '.join(units_of(quantity))})")
     try:
-        return convert(value, quantity, unit)
+        return convert(value, quantity, unit, where)
     except ModelError as exc:
         raise ModelError(f"{where}: {exc}") from None
 

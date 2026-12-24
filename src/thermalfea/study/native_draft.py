@@ -27,6 +27,7 @@ from ..model.model import Model
 from ..model.serialize import from_json, to_json
 from . import native_ops as ops
 from .record import _atomic_write_text, digest, now, physical_digest
+from .revision_label import rev_name
 
 log = logging.getLogger(__name__)
 
@@ -224,7 +225,7 @@ class NativeDraft:
             return
         state = data["states"][data["current"]]
         self.put(state["model"], state["unresolved"],
-                 label=f"Continue the draft of r{data['base_revision']}")
+                 label=f"Continue the draft of {rev_name(data['base_revision'])}")
 
     @staticmethod
     def forget_stored(folder: Path) -> None:

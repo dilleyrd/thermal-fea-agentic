@@ -9,7 +9,8 @@ Only a run that is bound to a saved baseline revision **and** verified by the sh
 rule and every readback check may be compared. Other runs stay listed with their reasons.
 Differences are ``comparison - baseline`` in SI at full precision; a difference is withheld,
 with the reason, when the two values do not describe the same physical quantity (another
-probe point, another boundary extent, or a condition that exists in only one case).
+probe point, another boundary extent, or a condition that exists in only one case). Heat rates
+follow the shared rule in :mod:`thermalfea.study.comparison`.
 """
 
 from __future__ import annotations
@@ -20,6 +21,8 @@ from typing import Any
 from ..core.units import UnitSettings
 from ..model.compare import model_changes
 from ..model.serialize import from_json
+from ..post.results import Results
+from . import comparison as rule
 from . import plate_definition as pdef
 from . import run_identity
 from . import workbench_verify as verify
@@ -64,7 +67,7 @@ def run_entry(record: StudyRecord, run: dict[str, Any]) -> dict[str, Any]:
             "recorded_complete": c["recorded_complete"], "eligible": c["solution_available"],
             # being historical is not a reason for exclusion
             "reasons": [] if c["solution_available"] else [
-                x for x in c["reasons"] if not x.startswith("solved r")],
+                x for x in c["reasons"] if not x.startswith("solved Rev")],
             "finished": run.get("ended")}
 
 
@@ -82,6 +85,8 @@ def measure(record: StudyRecord, run_id: str) -> dict[str, Any]:
         return {**entry, "eligible": False, "reasons": [
             r.get("error") or "the stored results failed verification: "
             + ", ".join(k for k, v in r["checks"].items() if not v)]}
+    path = run_identity.results_path(record, run)
+    assert path is not None  # read_one verified it
     edges = _edges(record, r)
     by_condition = {e["condition"]: e for e in edges}
     return {
@@ -90,7 +95,7 @@ def measure(record: StudyRecord, run_id: str) -> dict[str, Any]:
         "reactions": [{**x, "edge": by_condition.get(x["source"], {}).get("edge"),
                        "boundary": by_condition.get(x["source"])} for x in r["reactions"]],
         "insulated": [e["label"] for e in edges if e["kind"] == "adiabatic"],
-        "edges": edges,
+        "edges": edges, "heat": rule.heat_reading(Results(path)),
         "imbalance_W": r["energy_balance"].get("imbalance"),
         "identity": {
             "study_key": record.data.get("study_id"), "revision": entry["revision"],
@@ -107,18 +112,6 @@ def _row(rid: str, label: str, group: str, unit: str, a: Any, b: Any, *,
     return {"id": rid, "label": label, "group": group, "unit": unit, "baseline": a,
             "comparison": b, "delta": (b - a) if both and reason is None else None,
             "withheld": reason, **extra}
-
-
-def _boundary_reason(a: dict[str, Any] | None, b: dict[str, Any] | None) -> str | None:
-    """Why two fixed-edge heat rates do not describe the same boundary (``None``: same)."""
-    if a is None or b is None:
-        return "this edge has a fixed temperature in only one of the two cases"
-    ba, bb = a.get("boundary"), b.get("boundary")
-    if not ba or not bb:
-        return "the boundary definition could not be matched"
-    if not _close(ba["length_m"], bb["length_m"]) or not _close(ba["area_m2"], bb["area_m2"]):
-        return "the edge length or heat-flow area differs between the two cases"
-    return None
 
 
 def input_changes(record: StudyRecord, baseline: str, comparison: str,
@@ -138,6 +131,30 @@ def _without_cached_members(model: dict[str, Any]) -> dict[str, Any]:
     return {**model, "selections": {
         name: {**sel, "fingerprints": []} if sel.get("recipe") else sel
         for name, sel in model.get("selections", {}).items()}}
+
+
+def _heat_rows(a: dict[str, Any] | None, b: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """One row per heat rate; differences only where the shared rule allows them."""
+    facts = {x["source"]: x for m in (b, a) if m for x in m["reactions"]}
+    if a and b:
+        compared = rule.heat_rows(a["heat"], b["heat"])
+    else:
+        only, side = a or b or {}, "baseline" if a else "comparison"
+        compared = [{"name": n, "role": only["heat"]["targets"][n].get("role"),
+                     "baseline": None, "comparison": None, side: v, f"{side}_name": n}
+                    for n, v in only["heat"]["heat_W"].items()]
+    rows = []
+    for r in compared:
+        ref = facts.get(r["name"], {})
+        edge = pdef.EDGE_LABEL.get(r["role"])
+        rows.append(_row(
+            f"Q:{r['name']}", f"Heat rate, {edge} edge" if edge else r["name"], "measured", "W",
+            r["baseline"], r["comparison"], reason=r.get("reason"), edge=r["role"],
+            source=r["name"], method=ref.get("method"), aggregation=ref.get("aggregation"),
+            sign=ref.get("sign"), reason_code=r.get("reason_code"), percent=r.get("percent"),
+            percent_reason=r.get("percent_reason"), baseline_source=r.get("baseline_name"),
+            comparison_source=r.get("comparison_name")))
+    return rows
 
 
 def compare(a: dict[str, Any] | None, b: dict[str, Any] | None,
@@ -176,23 +193,15 @@ def compare(a: dict[str, Any] | None, b: dict[str, Any] | None,
     if pa and pb and not all(_close(x, y) for x, y in zip(pa["point_m"], pb["point_m"],
                                                           strict=True)):
         why = "the plate center is at a different physical point in each case"
+    if a and b and (other := rule.basis_reason(a["heat"]["basis"], b["heat"]["basis"])):
+        why = other[1]
     if pa or pb:
         rows.append(_row("T_center", "Temperature at the plate center", "measured", "K",
                          (pa or {}).get("T_K"), (pb or {}).get("T_K"), reason=why,
                          baseline_point_m=(pa or {}).get("point_m"),
                          comparison_point_m=(pb or {}).get("point_m"),
                          method=(pa or pb or {}).get("method")))
-    ra = {x["source"]: x for x in (a or {}).get("reactions", [])}
-    rb = {x["source"]: x for x in (b or {}).get("reactions", [])}
-    for source in [*ra, *(s for s in rb if s not in ra)]:
-        x, y = ra.get(source), rb.get(source)
-        ref = x or y or {}
-        name = (ref.get("boundary") or {}).get("label")
-        rows.append(_row(f"Q:{source}", f"Heat rate, {name} edge" if name else source,
-                         "measured", "W", (x or {}).get("W"), (y or {}).get("W"),
-                         reason=_boundary_reason(x, y) if a and b else None,
-                         edge=ref.get("edge"), source=source, method=ref.get("method"),
-                         aggregation=ref.get("aggregation"), sign=ref.get("sign")))
+    rows += _heat_rows(a, b)
     rows.append(_row("imbalance", "Energy imbalance", "check", "W",
                      (a or {}).get("imbalance_W"), (b or {}).get("imbalance_W")))
     text = None

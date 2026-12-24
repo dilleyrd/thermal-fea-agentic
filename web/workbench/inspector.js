@@ -18,6 +18,7 @@ import {
 } from "./exec_nav.js";
 import { HISTORY_TOOL_PAYLOAD_NOTE, executionPathInfo, formatNumber } from "./state.js";
 import { esc } from "./viewport.js";
+import { revName } from "./rev.js";
 
 export const INSPECTOR_TABS = [
   { id: "Overview", label: "Overview" },
@@ -141,7 +142,7 @@ function renderOverviewTab(state, trace) {
   const activeProf = liveStatus.active_profile || null;
   const activeSt = activeProf?.settings || {};
   const snap = state.snapshot || {};
-  const rev = snap.study?.revision != null ? `r${snap.study.revision}` : "baseline";
+  const rev = snap.study?.revision != null ? revName(snap.study.revision) : "baseline";
   const pinnedRefs = Array.isArray(state.attachedObjects) ? state.attachedObjects : [];
   // 2C.1: imported sources show their own catalog, sharing scope and what was actually sent.
   const imported = Boolean(snap.inspection) && ["tfea", "tfstudy"].includes(snap.meta?.source?.kind);
@@ -181,7 +182,7 @@ function renderOverviewTab(state, trace) {
       <div class="insp-kv"><span>New ThermalFEA evidence</span><b>${renderEvidenceCounts(trace)}</b></div>
       <div class="insp-kv"><span>Recorded model</span><b class="mono">${esc(recProf?.settings?.model || (trace.models_reported || []).join(", ") || "Unavailable")}</b></div>
       <div class="insp-kv"><span>Recorded profile</span><b>${recProf ? `${esc(recProf.name)} v${recProf.revision}` : "Unavailable"}</b></div>
-      <div class="insp-kv"><span>Source revision</span><b>${esc(trace.model_name || "Wall")} (${trace.source_revision != null ? `r${trace.source_revision}` : trace.source_kind === "import" ? "no study revision" : "baseline"})</b></div>
+      <div class="insp-kv"><span>Source revision</span><b>${esc(trace.model_name || "Wall")} (${trace.source_revision != null ? revName(trace.source_revision) : trace.source_kind === "import" ? "no study revision" : "baseline"})</b></div>
       <div class="insp-kv"><span>Explicit references sent</span><b>${
         (trace.attached_objects || []).length
           ? esc(trace.attached_objects.map((r) => r.name || r.id).join(", "))
@@ -872,7 +873,7 @@ export function evidenceVisibilityHtml(cur, currentSnapshotId = null, origins = 
   }
   const chip = (id) => {
     const o = origins[id];
-    const older = o && o.snapshotId && currentSnapshotId && o.snapshotId !== currentSnapshotId ? ` <small>(snapshot ${esc(o.snapshotId)}${o.revision != null ? ` r${esc(o.revision)}` : ""})</small>` : "";
+    const older = o && o.snapshotId && currentSnapshotId && o.snapshotId !== currentSnapshotId ? ` <small>(snapshot ${esc(o.snapshotId)}${o.revision != null ? ` ${revName(o.revision)}` : ""})</small>` : "";
     return `<button type="button" class="link ev-chip" data-insp-action="follow-inspection" data-inspection-id="${esc(id)}">${esc(id)}</button>${older}`;
   };
   const list = (ids) => (ids && ids.length ? ids.map(chip).join(" ") : '<span class="sub">none</span>');

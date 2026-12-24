@@ -46,7 +46,7 @@ READINGS = ("info", "probe", "nodal_probe", "path", "history", "heat_flows", "co
 STAGES = ("define", "inspect", "review", "solve", "evaluate")
 EXPORTS = ("nodal_csv", "vtu", "contour_image", "vector_image", "chart_image", "chart_csv",
            "report_html", "animation", "model", "model_schema1", "portable")
-GRANTS = ("model", "mesh", "prepare", "results")
+GRANTS = ("plan", "model", "mesh", "prepare", "results")
 
 _STR = {"type": "string"}
 _NUM = {"type": "number"}
@@ -88,10 +88,22 @@ _TOOLS: dict[str, tuple[str | None, str, dict[str, Any], tuple[str, ...]]] = {
         "fluid, inputs...} as look_up correlations describes. Returns h, the dimensionless "
         "numbers, the valid range and warnings."), {"spec": {"type": "object"}}, ("spec",)),
     "request_access": (None, (
-        "Ask the engineer for access you need: model (read the draft), mesh, prepare or results "
+        "Ask the engineer for access you need: plan (the study plan), model (read the draft), "
+        "mesh, prepare or results "
         "(name run IDs, baseline first). The engineer decides; nothing is granted by asking."),
         {"need": {"type": "array", "items": {"type": "string", "enum": list(GRANTS)}},
          "runs": {"type": "array", "items": _STR}, "reason": _STR}, ("need", "reason")),
+    "suggest_plan": (None, (
+        "Suggest entries for the study plan that stays with the study when a revision is saved. "
+        "Give only the entries you want to add or change, each in one to three sentences: the "
+        "engineering question, the quantity of interest, assumptions, the next step, the "
+        "decision you need from the engineer, or a difference you found between the objective "
+        "and the model. keep_loads names loads of the permitted runs; ThermalFEA then keeps "
+        "their stored heat rates, or the change between the two runs, with the plan. The "
+        "engineer uses, edits or dismisses the entries. A plan gives no permission."),
+        {"question": _STR, "quantity": _STR, "assumptions": _STR, "next_step": _STR,
+         "decision": _STR, "discrepancy": _STR,
+         "keep_loads": {"type": "array", "items": _STR}}, ()),
     "show_in_workbench": (None, (
         "Show something on the engineer's page: an object by address, a stage, or a quantity of "
         "a permitted run (temperature, flux_magnitude, flux_x, flux_y) at a step."),
@@ -128,7 +140,8 @@ _TOOLS: dict[str, tuple[str | None, str, dict[str, Any], tuple[str, ...]]] = {
          "step": {"type": "integer"}, "options": {"type": "object"}}, ("run_id", "reading")),
     "compare_results": ("results", (
         "Compare the two permitted runs, in the engineer's order, as comparison minus baseline: "
-        "extremes, probes [[x_m, y_m], ...] and heat of named loads. Says why a difference has "
+        "extremes, probes [[x_m, y_m], ...] and heat of named loads (default all), with the "
+        "percentage of the baseline. Says why a difference has "
         "no meaning when it has none."),
         {"quantity": _STR, "probes": {"type": "array", "items": {"type": "array", "items": _NUM}},
          "loads": {"type": "array", "items": _STR}}, ()),
@@ -147,6 +160,7 @@ def _executor(name: str, props: dict[str, Any], required: tuple[str, ...]) -> An
                              + [f"does not take {', '.join(wrong)}"] * bool(wrong))
             return ToolResult(ok=False, summary=f"{name}: invalid arguments", payload={
                 "outcome": "invalid_arguments",
+                "unknown_fields": wrong, "missing_fields": missing,
                 "error": f"{name} {text or 'takes an object of arguments'}."})
         try:
             out = ctx.operations(name, copy.deepcopy(given))
@@ -193,11 +207,20 @@ def model_tool_specs(grants: dict[str, Any] | None = None) -> list[ToolSpec]:
                 "type": "object", "properties": copy.deepcopy(props),
                 "required": list(required), "additionalProperties": False}}}
         specs.append(ToolSpec(
-            name=name, definition=definition, version=f"{name}/1",
+            name=name, definition=definition,
+            version=f"{name}/{2 if name == 'compare_results' else 1}",
             execute=_executor(name, props, required), target_desc=_target,
             units="each value carries its unit; stored values are SI",
             restrictions=RESTRICTIONS, authority_class=SCOPED_CLASS))
     return specs
+
+
+def _place(target: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Owner, extent and area of a compared load, without identifiers."""
+    if not target:
+        return None
+    return {k: target[k] for k in ("owner_names", "extent_m", "length_m", "area_m2")
+            if target.get(k) is not None}
 
 
 def compact_reading(value: Any, limit: int = MAX_LIST) -> Any:
@@ -405,9 +428,12 @@ class AssistantModelTools:
             if not readable and exc.code != "unknown_operation":
                 text = ("This operation does not fit the current draft. Request access to the "
                         "model to read its objects.")
+            fields = {f"{k}_fields": v for k, v in (("unknown", exc.unknown),
+                                                    ("missing", exc.missing)) if v}
             return {"outcome": "needs_correction", "operation_index": exc.index, "op": exc.op,
-                    "error": text, "next": "Correct this operation, or ask the engineer for a "
-                                           "missing value. Nothing was recorded."}
+                    **fields, "error": text,
+                    "next": "Correct this operation, or ask the engineer for a missing value. "
+                            "Nothing was recorded."}
         payload = self.model_payload(scratch.model(), scratch.unresolved)
         changes = model_changes(before, scratch.model_json, units)
         issues = [{k: i.get(k) for k in ("severity", "code", "message", "address")}
@@ -537,6 +563,11 @@ class AssistantModelTools:
         if [out["baseline"]["run_id"], out["comparison"]["run_id"]] != ids:
             raise self._refusal(409, "comparison_order", "The comparison did not follow the "
                                 "order the owner allowed; no value was returned.")
+        for load in out["result"]["loads"]:  # the place once, and both only when they differ
+            a, b = load.pop("baseline_target"), load.pop("comparison_target")
+            load["place"] = _place(b or a)
+            if load.get("reason") and a and b:
+                load["baseline_place"] = _place(a)
         return {k: compact_reading(out[k])
                 for k in ("result", "input_differences", "baseline", "comparison")}
 

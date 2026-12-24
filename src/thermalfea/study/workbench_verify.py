@@ -40,6 +40,7 @@ from . import open_study, run_identity, workbench_solve
 from . import plate_definition as pdef
 from .jobs import results_path
 from .record import SUFFIX, StudyRecord, WriterLock, now, physical_digest
+from .revision_label import rev_name
 
 
 def find_study(root: Path | None, key: str | None, study: Path | None) -> Path:
@@ -67,7 +68,7 @@ def _revision_entry(data: dict[str, Any], revision: int) -> dict[str, Any]:
     for r in data["revisions"]:
         if r.get("variant") is None and r["revision"] == revision:
             return r
-    raise ModelError(f"the study has no saved revision r{revision}")
+    raise ModelError(f"the study has no saved {rev_name(revision)}")
 
 
 def _blocking(data: dict[str, Any], revision: int, model_json: dict[str, Any]) -> list[str]:
@@ -99,7 +100,7 @@ def solve(path: Path, revision: int, *, authorize: bool, wait_s: float = 600.0
     definition, _problems = pdef.definition_from_model(from_json(model_json))
     blocked = _blocking(data, revision, model_json)
     if blocked:
-        raise ModelError(f"r{revision} cannot be solved yet: " + "; ".join(blocked))
+        raise ModelError(f"{rev_name(revision)} cannot be solved yet: " + "; ".join(blocked))
     basis = physical_digest(model_json)
     plan = {"study_key": data["study_id"], "revision": revision,
             "model_hash": entry["model_hash"], "basis_physical": basis,
@@ -127,7 +128,8 @@ def solve(path: Path, revision: int, *, authorize: bool, wait_s: float = 600.0
                                       "results); use the read command",
                     "in_progress": "a job for this revision is already queued or running",
                     "evidence_invalid": (
-                        f"run {prior['run_id']} is recorded complete for r{revision}, but its "
+                        f"run {prior['run_id']} is recorded complete for {rev_name(revision)}, "
+                        "but its "
                         "stored results failed verification ("
                         + "; ".join(prior.get("problems") or []) + "). It is not treated as a "
                         "solution. No job was started and nothing was repaired; inspect it with "
@@ -138,7 +140,7 @@ def solve(path: Path, revision: int, *, authorize: bool, wait_s: float = 600.0
             run = workbench_solve.submit_saved(
                 st, revision=revision, model_hash=entry["model_hash"], basis=basis,
                 channel="cli", event=workbench_solve.CLI_EVENT, operation_id=op_id,
-                label=f"3A verification r{revision}", purpose="3A offline numerical check")
+                label=f"3A verification {rev_name(revision)}", purpose="3A offline numerical check")
             run = st.jobs.wait(run["run_id"], timeout=wait_s)
             return {"status": run["state"], "plan": plan, "run_id": run["run_id"],
                     "operation_id": op_id, "case_hash": run.get("case_hash"),
@@ -257,7 +259,7 @@ def read(path: Path) -> dict[str, Any]:
     """Read every run of the study (read-only: no writer lock, no mesh, no solve)."""
     record = StudyRecord.open(path)
     before = len(record.data["runs"])
-    runs = [read_one(record, src) for src in record.data["runs"].values()]
+    runs = [read_one(record, src) for src in run_identity.ordered_runs(record.data)]
     after = len(StudyRecord.open(path).data["runs"])
     saved = run_identity.current_revision(record.data)
     return {"study_key": record.data["study_id"], "saved_revision": saved,
@@ -292,11 +294,12 @@ def _fmt(report: dict[str, Any]) -> str:
         state = "NOT solved: a run is recorded complete but its results failed verification"
     else:
         state = "unsolved"
-    lines = [f"Study {report['study_key']}  saved revision r{saved} ({state})  "
+    lines = [f"Study {report['study_key']}  saved {rev_name(saved)} ({state})  "
              f"jobs {report['jobs_after']} (no job started by this command)"]
     by_id = {r["run_id"]: r for r in report["runs"]}
     for rv in report.get("revisions", []):
-        lines.append(f"  r{rv['revision']} {'current' if rv['current'] else 'historical'}: "
+        lines.append(f"  {rev_name(rv['revision'])} "
+                     f"{'current' if rv['current'] else 'historical'}: "
                      + ("; ".join(f"{rid} ({_run_label(by_id[rid])})" for rid in rv["runs"])
                         or "no run"))
     for rid in report.get("other_runs", []):
@@ -304,7 +307,7 @@ def _fmt(report: dict[str, Any]) -> str:
         lines.append(f"  {rid} (not bound to a saved baseline revision: {_run_label(r)})")
     for r in report["runs"]:
         if "identity" not in r:
-            lines.append(f"  {r['run_id']} r{r['revision']}: {_run_label(r)}"
+            lines.append(f"  {r['run_id']} {rev_name(r['revision'])}: {_run_label(r)}"
                          + (f" - {'; '.join(r['evidence_problems'])}"
                             if r.get("evidence_problems") else "")
                          + (f" ({r['error']})" if r.get("error") else ""))
@@ -312,7 +315,7 @@ def _fmt(report: dict[str, Any]) -> str:
         tag = _run_label(r)
         what = (f"k={r['case']['k_W_mK']:g} W/(m K)" if "k_W_mK" in r["case"]
                 else r["case"]["analysis"])
-        lines.append(f"  {r['run_id']}  r{r['revision']} ({tag})  {what}  "
+        lines.append(f"  {r['run_id']}  {rev_name(r['revision'])} ({tag})  {what}  "
                      f"mesh {r['mesh']['nodes']} nodes / {r['mesh']['elements']} elements")
         if r["probe"]:
             x_mm, y_mm = (c * 1000 for c in r["probe"]["point_m"])

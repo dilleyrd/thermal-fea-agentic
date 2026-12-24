@@ -43,6 +43,7 @@ from .jobs import results_path
 from .native_draft import NativeDraft
 from .native_plots import items_from_plots, plots_from_items
 from .record import SUFFIX, StudyRecord, _atomic_write_text, now, physical_digest
+from .revision_label import rev_name
 from .workbench_compare import input_changes
 from .workbench_messages import message_log, run_messages
 from .workbench_operations import StudyRouteError
@@ -463,10 +464,11 @@ class NativeModelRoutes:
                 raise StudyRouteError(404, "unknown_revision",
                                       "This study has no such saved revision.")
             changed = ost.native.put(ost.study.record.get_model(entry["model_hash"]),
-                                     revision_unresolved(data, rev), label=f"Restore r{rev}",
+                                     revision_unresolved(data, rev),
+                                     label=f"Restore {rev_name(rev)}",
                                      source={"restored_revision": rev})
             if changed:
-                self._changed(ost, f"r{rev} was restored into the draft")
+                self._changed(ost, f"{rev_name(rev)} was restored into the draft")
             return 200, {"changed": changed, "model": self._payload(ost)}
 
     def variants(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
@@ -598,7 +600,7 @@ class NativeModelRoutes:
             self._supersede_preview(ost, "the draft matches the saved revision")
             return 200, {"ok": False, "issues": [{
                 "field": None, "code": "no_change", "severity": "info",
-                "message": f"The draft matches saved revision r{rev}; nothing to save."
+                "message": f"The draft matches saved {rev_name(rev)}; nothing to save."
                 if rev else "The study is still blank; add geometry first."}], **self._view(ost)}
         steps = [{"label": s.label, "actor": s.actor, "time": s.time, "operations": s.operations,
                   "source": s.source} for s in ost.native.undo_steps]
@@ -620,7 +622,7 @@ class NativeModelRoutes:
         base_json = to_json(base_model)
         prop = session.propose(
             tool=MODEL_TOOL, args={"steps": steps, "unresolved": open_, "origin": origin},
-            title="Create the model" if rev == 0 else f"Revise the model (r{rev})",
+            title="Create the model" if rev == 0 else f"Revise the model ({rev_name(rev)})",
             mutate=mutate, cls="consequential",
             reason="the owner reviews and approves every saved revision in the browser editor",
             targets=[], assumptions=[], resolved_base=base_json)
@@ -811,7 +813,7 @@ class NativeModelRoutes:
         c = run_identity.classify_run(record.data, run, record=record)
         if not c["solution_available"]:
             raise wres.RunUnusable(run_id, [r for r in c["reasons"]
-                                            if not r.startswith("solved r")]
+                                            if not r.startswith("solved Rev")]
                                    or ["the stored results are not usable"])
         path = results_path(record, run)
         assert path is not None  # verified above
@@ -873,7 +875,7 @@ class NativeModelRoutes:
                 "kind": "cancelled run", "run_id": run_id, "revision": run.get("revision"),
                 "last_time_s": end, "steps": int(res.n_steps),
                 "note": f"Cancelled at t = {end:g} s. These stored steps are not a finished "
-                        f"solution of r{run.get('revision')}."}}
+                        f"solution of {rev_name(run.get('revision'))}."}}
 
     def result_changes(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         """What differs between the model a run solved and the current draft."""
@@ -898,6 +900,7 @@ class NativeModelRoutes:
             a, b = self._open_run(ost, ids[0]), self._open_run(ost, ids[1])
             args = {k: body[k] for k in ("quantity", "steps", "probes", "loads")
                     if body.get(k) is not None}
+            args.setdefault("loads", None)  # every heat rate either run has
             units = self._units(ost, b.model or Model())
             result = nres.compare(a, b, units=units, **_compare_args(args))
             for side, run_id in zip(("baseline", "comparison"), ids, strict=True):
@@ -1109,7 +1112,7 @@ class NativeModelRoutes:
             model = from_json(record.get_model(
                 run_identity.baseline_revisions(record.data)[rev]["model_hash"]))
             title = title or f"{record.data.get('title')} copy"[:60]
-            label, assets = f"Copy of r{rev}", match[0] / "assets"
+            label, assets = f"Copy of {rev_name(rev)}", match[0] / "assets"
             facts.update(study_key=key, revision=rev)
         elif source == "asset":
             path = self._asset_file(body, key)

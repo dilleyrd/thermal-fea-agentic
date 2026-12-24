@@ -5,6 +5,8 @@
  * status words, guard late replies and word what a study view already says.
  */
 
+import { revName } from "./rev.js";
+
 export const EDGES = ["left", "right", "bottom", "top"];
 export const EDGE_LABEL = { left: "Left", right: "Right", bottom: "Bottom", top: "Top" };
 export const UNIT_TEXT = { degC: "°C", degF: "°F", "W/(m K)": "W/(m·K)", "W/(mm K)": "W/(mm·K)",
@@ -261,14 +263,14 @@ export const longTime = (s) => { const e = exactSeconds(s); return e ? `${durati
 
 export const seconds = (s) => (typeof s === "number" && Number.isFinite(s) ? (s < 1 ? `${s.toFixed(2)} s` : s < 10 ? `${s.toFixed(1)} s` : `${Math.round(s)} s`) : "—");
 
-/** "Inspection mesh · r1 · unsolved" or "Run mesh · r1 · historical · 1a2b3c4d". */
+/** "Inspection mesh · Rev1 · unsolved" or "Run mesh · Rev1 · historical · 1a2b3c4d". */
 export function sourceLabel(src, view, what) {
   if (!src) return "";
   if (src.kind === "inspection") {
     const open = view?.study?.saved_revision === src.revision && !["solved", "evidence_invalid"].includes(view.study.model_state) && !unconfirmedCurrent(view);
-    return `Inspection mesh · r${src.revision}${open ? " · unsolved" : ""}`;
+    return `Inspection mesh · ${revName(src.revision)}${open ? " · unsolved" : ""}`;
   }
-  return `${what || "Run mesh"} · r${src.revision} · ${src.current ? "current" : "historical"} · ${shortRun(src.run_id)}`;
+  return `${what || "Run mesh"} · ${revName(src.revision)} · ${src.current ? "current" : "historical"} · ${shortRun(src.run_id)}`;
 }
 export const shortRun = (id) => String(id || "").replace(/^run-/, "").slice(0, 8);
 
@@ -279,6 +281,15 @@ export function revisionStatus(view, r) {
   const sol = live && live.revision === r.revision ? "job running" : view.unconfirmed && runs.some(complete) ? "not confirmed" : runs.some((x) => x.solution_available) ? "verified results"
     : runs.length ? "unusable results" : "unsolved";
   return `${r.revision === view.study.saved_revision ? "current" : "historical"} · ${sol}`;
+}
+
+/** One sentence on what is on screen: the revision, its draft and what is solved (3F). */
+export function revisionLine(view, { dirty } = {}) {
+  if (!view) return "";
+  const rev = view.study.saved_revision, draft = dirty || hasUnsaved({ view }), s = solutionStatus(view).word;
+  if (!rev) return `${revName(rev)} · ${draft ? "Unsaved draft" : "Blank study"}`;
+  if (draft) return `Unsaved draft based on ${revName(rev)} · Saved ${revName(rev)} ${s === "solved" ? "remains solved" : `is ${s}`}`;
+  return s === "solved" ? `${revName(rev)} · Solved` : `${revName(rev)} · Saved · ${s[0].toUpperCase()}${s.slice(1)}`;
 }
 
 /** Draft status, independent of the saved revision and of any solution. */
@@ -296,13 +307,14 @@ export function draftStatus({ view, dirty, busy, uncertain }) {
 /** Solution status of the CURRENT saved revision only. */
 export function solutionStatus(view) {
   const s = view?.study?.model_state;
-  if (!view || s === "blank") return { text: "No solution", tone: "none" };
+  if (!view || s === "blank") return { text: "No solution", tone: "none", word: "unsolved" };
   const job = activeJob(view);
-  if (job && job.revision === view.study.saved_revision) return { text: `r${job.revision} ${job.phase === "queued" ? "queued" : job.phase === "verifying" ? "verifying" : job.phase === "cancelling" ? "stopping" : "running"}`, tone: "prop" };
-  if (unconfirmedCurrent(view)) return { text: `r${view.study.saved_revision} status not confirmed`, tone: "warn" };
-  if (s === "solved") return { text: `r${view.study.saved_revision} solved`, tone: "ok" };
-  if (s === "evidence_invalid") return { text: `r${view.study.saved_revision} results failed verification`, tone: "bad" };
-  return { text: `r${view.study.saved_revision} unsolved`, tone: "warn" };
+  const say = (word, tone, text = word) => ({ text: `${revName(view.study.saved_revision)} ${text}`, tone, word });
+  if (job && job.revision === view.study.saved_revision) return say({ queued: "queued", verifying: "verifying", cancelling: "stopping" }[job.phase] || "running", "prop");
+  if (unconfirmedCurrent(view)) return say("not confirmed", "warn", "status not confirmed");
+  if (s === "solved") return say("solved", "ok");
+  if (s === "evidence_invalid") return say("not solved: its results failed verification", "bad", "results failed verification");
+  return say("unsolved", "warn");
 }
 
 /** Readiness and a short next action or blocking reason for each stage (never an authority). */
@@ -312,30 +324,30 @@ export function stageInfo({ view, dirty, busy, uncertain, handoff }) {
   const n = eligibleRuns(view).length;
   if (!view) {
     return { define: { note: "Open a study" }, inspect: { note: "Open a study" }, review: { note: "Open a study" },
-      solve: handoff ? { note: `r${handoff.external_solve?.revision}: run the command`, attention: true } : { note: "Open a study" }, evaluate: { note: "Open a study" } };
+      solve: handoff ? { note: `${revName(handoff.external_solve?.revision)}: run the command`, attention: true } : { note: "Open a study" }, evaluate: { note: "Open a study" } };
   }
   const st = view.study.model_state;
   const changed = dirty || !!view.native?.dirty;
   return {
-    define: { note: changed || pv ? "Draft in progress" : rev ? `r${rev} saved` : "Build the model", ready: true },
-    inspect: changed || pv ? { note: "Unsaved draft", ready: true } : rev ? { note: `Saved r${rev}`, ready: true } : { note: "Nothing built yet" },
+    define: { note: changed || pv ? "Draft in progress" : rev ? `${revName(rev)} saved` : "Build the model", ready: true },
+    inspect: changed || pv ? { note: "Unsaved draft", ready: true } : rev ? { note: `Saved ${revName(rev)}`, ready: true } : { note: "Nothing built yet" },
     review: uncertain ? { note: "Check save status", attention: true, ready: true }
       : dirty || busy ? { note: "Updating", ready: true }
         : pv ? { note: pv.blocking ? "Needs attention" : "Your decision", attention: true, ready: true } : view.native?.dirty ? { note: "Draft changes to review", ready: true } : { note: "Nothing to review" },
-    solve: !rev ? { note: "Save a revision first" } : activeJob(view) ? { note: solutionStatus(view).text, attention: true, ready: true } : unconfirmedCurrent(view) ? { note: "Status not confirmed", attention: true, ready: true } : st === "solved" ? { note: `r${rev} solved`, ready: true }
-      : st === "evidence_invalid" ? { note: "Results failed", attention: true, ready: true } : { note: `r${rev} unsolved`, attention: true, ready: true },
+    solve: !rev ? { note: "Save a revision first" } : activeJob(view) ? { note: solutionStatus(view).text, attention: true, ready: true } : unconfirmedCurrent(view) ? { note: "Status not confirmed", attention: true, ready: true } : st === "solved" ? { note: `${revName(rev)} solved`, ready: true }
+      : st === "evidence_invalid" ? { note: "Results failed", attention: true, ready: true } : { note: `${revName(rev)} unsolved`, attention: true, ready: true },
     evaluate: view.unconfirmed ? { note: "Read again", attention: true, ready: true } : n ? { note: n === 1 ? "1 verified run" : `${n} verified runs`, ready: true } : { note: "No verified run" },
   };
 }
 
-/** §4: only a clean blank r0 study may receive an automatic preview. */
+/** §4: only a clean blank Rev0 study may receive an automatic preview. */
 export function cleanBlank({ view, dirty, busy }) {
   return !!view && view.study?.saved_revision === 0 && !view.preview && !dirty && !busy && !view.native?.dirty && !view.native?.recovery && view.draft?.definition == null;
 }
 
 /**
  * Whether a completed reply's proposal is previewed automatically. ``ticket`` was reserved at
- * send (null when the study was not a clean blank r0 then); ``fresh`` says no owner action,
+ * send (null when the study was not a clean blank Rev0 then); ``fresh`` says no owner action,
  * study change or lease change happened since. The server rechecks all of this.
  */
 export function autoPreviewDecision({ ticket, fresh, status, proposals }) {

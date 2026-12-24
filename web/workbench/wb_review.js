@@ -8,6 +8,7 @@ import { activeJob, revisionStatus, seconds, sourceLabel } from "./study_model.j
 import { btn, esc, icon, kv, mono, reviewHtml, whenText } from "./study_views.js";
 import { typeInfo } from "./wb_symbols.js";
 import { groupState, plainIssue } from "./wb_tree.js";
+import { REV0_NOTE, revName } from "./rev.js";
 
 const goto = (address, text = "Open") => btn("goto", esc(text), { cls: "link", attrs: `data-address="${esc(address)}"` });
 const num = (v, digits = 6) => (typeof v === "number" && Number.isFinite(v) ? String(+v.toPrecision(digits)) : "—");
@@ -50,13 +51,13 @@ export function modelReviewHtml({ view, updating, blockers }) {
   const steps = pv.steps || [];
   const open = pv.unresolved || [];
   const refs = pv.references || [];
-  const hist = [...new Set((pv.invalidates || []).map((r) => `r${r.revision}`))];
+  const hist = [...new Set((pv.invalidates || []).map((r) => `${revName(r.revision)}`))];
   const fixes = pv.origin?.owner_corrections || [];
   return `<div class="sx-card review${updating ? " outdated" : ""}" data-testid="sx-review-card">
-    <h3 data-testid="sx-review-status">${esc(head)}</h3><p class="sub">Unsaved · Based on r${esc(rev)}</p>
+    <h3 data-testid="sx-review-status">${esc(head)}</h3><p class="sub">Unsaved · Based on ${revName(rev)}</p>
     ${pv.blocking_reason ? `<p class="sx-note" role="alert">${esc(pv.blocking_reason)}</p>` : ""}
     <p data-testid="sx-solve-ready">${pv.solve_ready ? "<b>Ready to solve</b> after saving." : `<b>${esc(pv.open_items ?? open.length)} open item(s).</b> ${pv.blocking ? "" : "You may save an incomplete revision; it cannot be solved until these are settled."}`}</p>
-    <div class="sx-caps">Changes${rev ? ` from r${esc(rev)}` : ""}</div>
+    <div class="sx-caps">Changes${rev ? ` from ${revName(rev)}` : ""}</div>
     ${changes.length ? `<ul class="sx-changes" data-testid="sx-changes">${changes.map((c) => `<li>${esc(c)}</li>`).join("")}</ul>` : '<p class="sub" data-testid="sx-changes">No change of the physical model.</p>'}
     ${(pv.selections || []).length ? selectionsHtml(pv.selections) : ""}
     ${open.length ? `<div class="sx-caps">Still to enter</div><ul class="sx-issues" data-testid="sx-review-open">${open.map((u) => `<li class="error">${esc(u.label)}: ${esc(u.message)} ${u.address ? goto(u.address) : ""}</li>`).join("")}</ul>` : ""}
@@ -77,10 +78,10 @@ export function reviewPanelHtml({ view, updating, blockers, issues, lastApply })
   const rev = view.study.saved_revision;
   const list = issues.length ? `<ul class="sx-issues" data-testid="sx-review-issues">${issueItems(issues)}</ul>` : "";
   if (lastApply && lastApply.revision === rev && !view.native?.dirty) {
-    return `<div class="sx-card" data-testid="sx-review-empty"><h3 data-testid="sx-saved">Saved r${esc(rev)}</h3><p>You approved this revision. No analysis was started.</p>
+    return `<div class="sx-card" data-testid="sx-review-empty"><h3 data-testid="sx-saved">Saved ${revName(rev)}</h3><p>You approved this revision. No analysis was started.</p>
       <details><summary>View execution details</summary>${kv("Review", `<span class="sx-mono" data-testid="sx-saved-review">${esc(lastApply.proposal_id)}</span>`)}${kv("Owner approval", `<span class="sx-mono" data-testid="sx-saved-approval">${esc(lastApply.approval_id)}</span>`)}${kv("Journal entry", `<span data-testid="sx-saved-journal">${esc(lastApply.journal_seq)}</span>`)}${lastApply.replayed ? kv("Outcome", "recorded save returned; not saved twice") : ""}</details></div>`;
   }
-  return `<div class="sx-card" data-testid="sx-review-empty"><h3>${view.native?.dirty ? "Changes not reviewed yet" : "Nothing to review"}</h3><p>${updating ? "The draft is being checked." : view.native?.dirty ? "Choose Review changes to see the draft against the saved revision." : rev ? `The draft matches saved r${esc(rev)}.` : "The study is blank. Create the model in Define."}</p>${view.native?.dirty && !updating && !view.study.needs_reconcile ? btn("preview", "Review changes", { cls: "p", id: "sx-preview" }) : ""}${list}</div>`;
+  return `<div class="sx-card" data-testid="sx-review-empty"><h3>${view.native?.dirty ? "Changes not reviewed yet" : "Nothing to review"}</h3><p>${updating ? "The draft is being checked." : view.native?.dirty ? "Choose Review changes to see the draft against the saved revision." : rev ? `The draft matches saved ${revName(rev)}.` : "The study is blank. Create the model in Define."}</p>${view.native?.dirty && !updating && !view.study.needs_reconcile ? btn("preview", "Review changes", { cls: "p", id: "sx-preview" }) : ""}${list}</div>`;
 }
 
 /* ------------------------------------------------------------------ Inspect: mesh */
@@ -161,11 +162,11 @@ export function meshPanelHtml({ view, plan, saved, preview, quality = "", cleare
   const cur = view.inspection?.current?.operation_id === cleared ? null : view.inspection?.current;
   const dirty = !!view.native?.dirty || !!view.preview;
   const why = saved.hold || (dirty ? "The draft has unsaved changes. Save or discard them to mesh the saved revision." : !rev ? "Nothing is saved yet." : "");
-  const savedCard = `<div class="sx-card" data-testid="sx-mesh-card"><h3>${cur && !why ? esc(sourceLabel({ kind: "inspection", revision: cur.revision }, view)) : `Inspection mesh of saved r${esc(rev)}`}</h3>
+  const savedCard = `<div class="sx-card" data-testid="sx-mesh-card"><h3>${cur && !why ? esc(sourceLabel({ kind: "inspection", revision: cur.revision }, view)) : `Inspection mesh of saved ${revName(rev)}`}</h3>
     ${why ? `<p class="sub" data-testid="sx-mesh-why">${esc(why)}</p>`
     : `${saved.error ? `<p class="sx-note" role="alert" data-testid="sx-mesh-error">${esc(saved.error)}</p>` : ""}
     ${saved.busy || view.inspection?.busy ? '<p role="status" data-testid="sx-mesh-busy">Generating the mesh…</p>' : cur ? `${saved.data ? meshStatsHtml(saved.data.general, saved.data.drawn, quality) : '<p role="status">Loading the drawing…</p>'}<small class="sub" data-testid="sx-mesh-origin">Generated ${cur.initiator?.kind === "assistant" ? "at the assistant's request" : "by you"} in ${seconds(cur.elapsed_s)}. Kept in memory until you edit, save or close. A run builds its own mesh.</small><div class="row">${btn("clear-mesh", "Clear mesh", { id: "sx-clear-mesh" })}</div>`
-      : `${view.inspection?.dropped ? `<p class="sub" data-testid="sx-mesh-dropped">The mesh of r${esc(view.inspection.dropped.revision)} was dropped: ${esc(view.inspection.dropped.reason)}.</p>` : ""}<p class="sub">Look at the cells before solving. Nothing is saved, and solving does not need it.</p>
+      : `${view.inspection?.dropped ? `<p class="sub" data-testid="sx-mesh-dropped">The mesh of ${revName(view.inspection.dropped.revision)} was dropped: ${esc(view.inspection.dropped.reason)}.</p>` : ""}<p class="sub">Look at the cells before solving. Nothing is saved, and solving does not need it.</p>
       <div class="row">${btn("mesh", "Generate mesh", { cls: "p", id: "sx-generate-mesh" })}</div>`}`}
     ${activeJob(view) ? '<small class="sub">A job is running. Inspection does not affect it.</small>' : ""}</div>`;
   const draftCard = dirty || preview.data ? `<div class="sx-card" data-testid="sx-draft-mesh-card"><h3>Draft preview mesh</h3>
@@ -218,8 +219,8 @@ export function selectionHtml({ view, model, selected, entity }) {
     const r = view.revisions.find((x) => `rev:${x.revision}` === selected);
     if (!r) return "";
     const runs = (view.runs || []).filter((x) => x.revision === r.revision);
-    return `<h4>Revision r${esc(r.revision)}</h4>${kv("Status", esc(revisionStatus(view, r)))}${kv("Saved", esc(whenText(r.time)))}${kv("Journal entry", esc(r.journal_seq))}${runs.map((x) => kv("Job", mono(x.run_id))).join("")}
-      <div class="row sx-meshacts">${btn("restore", "Restore as new draft", { id: "sx-restore", attrs: `data-revision="${esc(r.revision)}"` })}</div><small class="sub">Nothing is saved until you review and approve the restored draft.</small>`;
+    return `<h4>${revName(r.revision)}</h4>${kv("Status", esc(revisionStatus(view, r)))}${kv("Saved", esc(whenText(r.time)))}${kv("Journal entry", esc(r.journal_seq))}${runs.map((x) => kv("Job", mono(x.run_id))).join("")}
+      <div class="row sx-meshacts">${btn("restore", "Restore as new draft", { id: "sx-restore", attrs: `data-revision="${esc(r.revision)}"` })}${btn("history-open", "Decision history", { cls: "link", id: "sx-rev-history", attrs: `data-revision="${esc(r.revision)}"` })}</div><small class="sub">Nothing is saved until you review and approve the restored draft.</small>`;
   }
   if (Array.isArray(selected)) return `<h4>${selected.length} objects selected</h4><p class="sub">Common values are edited in Properties.</p>`;
   const group = typeof selected === "string" && selected.startsWith("loadgroup:") && (model?.load_groups || []).find((g) => g.name === selected.slice(10));
@@ -236,14 +237,15 @@ export function selectionHtml({ view, model, selected, entity }) {
     <p class="sx-sel-type">${esc(info.word)}${on ? ` on ${node.target.address && !lost ? goto(node.target.address, on) : `“${esc(on)}”`}` : ""}</p>
     ${lost ? `<p class="sx-note" data-testid="sx-missing-target"><b>Missing target.</b> ${esc(node.target.why || "The boundary is not found")}. ${node.stored ? `The entered ${esc(node.stored)} is kept, but not applied.` : "It is not applied."} ${goto(node.address, "Repair in Properties")}</p>`
     : node.value ? kv(node.address.startsWith("selection:") ? "Current matches" : "Value", esc(node.value)) : ""}
-    ${users ? kv("Used by", users) : ""}${node.alias ? kv("Identifier", mono(node.label)) : ""}${STATE[node.state] && !lost ? kv("State", esc(STATE[node.state])) : ""}${lost ? "" : issues.map((i) => `<p class="sx-issue">${esc(plainIssue(i.message))}</p>`).join("")}${lost ? "" : details(node.address)}`;
+    ${users ? kv("Used by", users) : ""}${node.alias ? kv("Identifier", mono(node.label)) : ""}${STATE[node.state] && !lost ? kv("State", esc(STATE[node.state])) : ""}${lost ? "" : issues.map((i) => `<p class="sx-issue">${esc(plainIssue(i.message))}</p>`).join("")}${lost ? "" : details(node.address)}${historyLink(node.address, node.label)}`;
 }
+const historyLink = (address, label) => `<div class="sx-goto">${btn("history-open", "Decision history", { cls: "link", id: "sx-selection-history", attrs: `data-address="${esc(address)}" data-label="${esc(label)}"` })}</div>`;
 const details = (address) => `<div class="sx-goto">${btn("goto", "All settings in Properties", { cls: "link", id: "sx-selection-details", attrs: `data-address="${esc(address)}"` })}</div>`;
 
 /** Saved revisions, newest first, below the model tree. */
 export function historyHtml({ view, selected, shut, variants = null }) {
   if (!view?.revisions?.length) return "";
-  const items = [...view.revisions].reverse().map((r) => `<button type="button" class="sx-node${selected === `rev:${r.revision}` ? " sel" : ""}" data-sx-sel="rev:${esc(r.revision)}" data-testid="sx-node-rev-${esc(r.revision)}">${icon("hist")}<span class="sx-node-label">r${esc(r.revision)}</span><small>${esc(revisionStatus(view, r))}</small></button>`).join("");
+  const items = [...view.revisions].reverse().map((r) => `<button type="button" class="sx-node${selected === `rev:${r.revision}` ? " sel" : ""}" data-sx-sel="rev:${esc(r.revision)}" data-testid="sx-node-rev-${esc(r.revision)}">${icon("hist")}<span class="sx-node-label">${revName(r.revision)}</span><small>${esc(revisionStatus(view, r))}</small></button>`).join("");
   return `<div class="sx-group"><button type="button" data-sx-group="history" aria-expanded="${!shut}" data-testid="sx-group-history">${icon(shut ? "right" : "down")} History</button>${shut ? "" : items}</div>${variants ? variantsHtml(view, variants) : ""}`;
 }
 
@@ -252,7 +254,7 @@ export function variantsHtml(view, { list = [], name = "", error = null, busy = 
   const head = `<button type="button" data-sx-group="variants" aria-expanded="${!shut}" data-testid="sx-group-variants">${icon(shut ? "right" : "down")} Variants${list.length ? ` (${list.length})` : ""}</button>`;
   if (shut) return `<div class="sx-group">${head}</div>`;
   const off = busy || readOnly;
-  const rows = list.map((v, i) => `<li data-testid="sx-variant-${i}"><b>${esc(v.name)}</b><small>${v.source_revision ? `from r${esc(v.source_revision)}` : "from the draft"} · ${v.changes?.length ? esc(v.changes.join("; ")) : "same as the saved revision"}</small>${btn("variant-open", "Open in draft", { id: `sx-variant-open-${i}`, attrs: `data-name="${esc(v.name)}"${off ? " disabled" : ""}` })}</li>`).join("");
+  const rows = list.map((v, i) => `<li data-testid="sx-variant-${i}"><b>${esc(v.name)}</b><small>${v.source_revision ? `from ${revName(v.source_revision)}` : "from the draft"} · ${v.changes?.length ? esc(v.changes.join("; ")) : "same as the saved revision"}</small>${btn("variant-open", "Open in draft", { id: `sx-variant-open-${i}`, attrs: `data-name="${esc(v.name)}"${off ? " disabled" : ""}` })}</li>`).join("");
   return `<div class="sx-group">${head}<div class="sx-variants" data-testid="sx-variants">
     <input type="text" data-sx-variant-name data-testid="sx-variant-name" aria-label="Name of the new variant" placeholder="Variant name" maxlength="60" value="${esc(name)}">
     <div class="row">${btn("variant-saved", "Keep saved", { id: "sx-variant-saved", attrs: off || !view.study.saved_revision ? "disabled" : "" })}${btn("variant-draft", "Keep draft", { id: "sx-variant-draft", attrs: off ? "disabled" : "" })}</div>
@@ -266,7 +268,7 @@ export function recoveryHtml(rec, busy) {
   if (!rec) return "";
   const steps = rec.steps?.length ?? 0;
   const off = busy ? "disabled" : "";
-  return `<b>Unfinished work from an earlier session.</b> ${rec.readable === false ? "It cannot be read." : `Stored ${esc(whenText(rec.saved_at))}: ${steps} step(s) on r${esc(rec.base_revision)}.`}
+  return `<b>Unfinished work from an earlier session.</b> ${rec.readable === false ? "It cannot be read." : `Stored ${esc(whenText(rec.saved_at))}: ${steps} step(s) on ${revName(rec.base_revision)}.`}
     <span class="sx-banner-actions">${rec.readable === false ? "" : btn("recover-continue", "Continue this work", { cls: "p", id: "sx-recover-continue", attrs: off })}${btn("recover-discard", "Discard it", { id: "sx-recover-discard", attrs: off })}</span>`;
 }
 
@@ -274,7 +276,7 @@ export function recoveryHtml(rec, busy) {
 export function startsHtml(disabled) {
   const off = disabled ? "disabled" : "";
   const start = (act, title, text) => `<button type="button" class="sx-start" data-sx-act="${act}" data-testid="sx-${act}" ${off}><b>${title}</b><small>${text}</small></button>`;
-  return `<div class="sx-card" data-testid="sx-starts"><h3>Start this study</h3><p class="sub">The model is blank. Nothing is assumed.</p><div class="sx-starts">
+  return `<div class="sx-card" data-testid="sx-starts"><h3>Start this study</h3><p class="sub">The model is blank. Nothing is assumed.</p><p class="sub" data-testid="sx-rev0-note">${esc(REV0_NOTE)} Your first save makes Rev1.</p><div class="sx-starts">
     ${start("start-geometry", "Create geometry", "Rectangles, circles, polygons and more, by numbers or in the drawing.")}
     ${start("start-example", "Open an example", "A verification case, as a new study.")}
     ${start("start-import", "Import a file", "CAD into this study, or a .tfea or portable study as a new one.")}

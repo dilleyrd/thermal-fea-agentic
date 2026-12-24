@@ -58,6 +58,8 @@ from thermalfea.study.record import SUFFIX
 from thermalfea.study.session import ConflictError
 from thermalfea.study.tools import call as call_tool
 
+from ..study.revision_label import rev_name
+
 _log = logging.getLogger(__name__)
 
 EXAMPLES = [
@@ -164,8 +166,8 @@ class DocumentStore:
         def do() -> int:
             if self.document.revision != expected_revision:
                 raise ConflictError(
-                    f"stale revision: expected r{expected_revision}, the document is at "
-                    f"r{self.document.revision}",
+                    f"stale revision: expected {rev_name(expected_revision)}, the document is at "
+                    f"{rev_name(self.document.revision)}",
                     expected=expected_revision, actual=self.document.revision)
             fresh = from_json(copy.deepcopy(model_json))
 
@@ -649,7 +651,7 @@ class StudyController(QObject):
         if out:
             self.dock_widget.append_message(
                 "system", f"Applied: {self.study.record.data['proposals'][proposal_id]['title']}"
-                          f" (now revision r{out['revision']}). Undo reverses it.")
+                          f" (now {rev_name(out['revision'])}). Undo reverses it.")
 
     def decline(self, proposal_id: str, reason: str = "") -> None:
         if self.study is not None:

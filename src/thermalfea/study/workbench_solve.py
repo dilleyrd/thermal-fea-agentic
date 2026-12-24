@@ -1,7 +1,7 @@
 """Submission of one saved revision, shared by the browser and the command line (3B).
 
 The verification command (:mod:`thermalfea.study.workbench_verify`) and the Workbench's
-**Run rN** action start a job through the same two functions:
+**Run RevN** action start a job through the same two functions:
 
 * :func:`recorded_outcome` answers "is there already a job or result for this revision?"
   from the shared run binding and evidence rule, so nothing is ever solved twice by accident;
@@ -26,6 +26,7 @@ from ..model.serialize import to_json
 from . import analyst, authority, run_identity
 from .jobs import FINAL_STATES
 from .record import StudyRecord, digest, physical_digest
+from .revision_label import rev_name
 
 #: Time limit of one browser-authorized job [s]; also bounded by the study's remaining time.
 RUN_WALL_TIME_S = 600.0
@@ -76,7 +77,8 @@ def submit_saved(st: Any, *, revision: int, model_hash: str, basis: str, channel
     if (st.session.revision() != revision or st.session.current_digest() != basis
             or data["baseline"].get("model_hash") != model_hash):
         raise ModelError(
-            f"r{revision} is no longer the saved baseline (now r{st.session.revision()}); only "
+            f"{rev_name(revision)} is no longer the saved baseline (now "
+            f"{rev_name(st.session.revision())}); only "
             "the current revision can be solved. Nothing was run.")
     model, rev_now = st.session.snapshot()
     case = to_json(model)

@@ -63,15 +63,24 @@ class SourceContext:
     #: 3B: ``(name, args, initiator) -> result`` for the operations the owner allowed; the
     #: study service checks the scope again. ``None``: this source has no such tools.
     operations: Callable[[str, dict[str, Any], dict[str, Any]], dict[str, Any]] | None = None
+    #: 3F: writes one entry to the study's private assistant log; ``None``: not kept
+    record: Callable[[dict[str, Any]], bool] | None = None
+    #: 3F: ``question_id -> shared plan`` (text, included, withheld) under the scope in force
+    plan: Callable[[str], dict[str, Any] | None] | None = None
 
     @property
     def is_wall(self) -> bool:
         return self.kind == "sample_wall"
 
     def build_user_prompt(
-        self, question: str, attached_objects: list[dict[str, Any]]
+        self, question: str, attached_objects: list[dict[str, Any]],
+        plan_text: str | None = None,
     ) -> tuple[str, str, str]:
-        """Return ``(wire_prompt, engineering_header, attached_json)`` (wall format kept)."""
+        """Return ``(wire_prompt, engineering_header, attached_json)`` (wall format kept).
+
+        ``plan_text`` stands between header and question of this request only. The version
+        kept for later history is built without it, so an old plan is never sent again.
+        """
         eng_header = self.header()
         attached_json = ""
         header = eng_header
@@ -84,4 +93,6 @@ class SourceContext:
                 f"\nUser explicitly attached {len(attached_objects)} ordered references: "
                 + attached_json
             )
+        if plan_text:
+            header += f"\n\n{plan_text}"
         return f"{header}\n\nEngineer question: {question}", eng_header, attached_json

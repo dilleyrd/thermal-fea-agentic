@@ -23,8 +23,10 @@ from . import workbench_compare as compare
 from . import workbench_mesh as wmesh
 from . import workbench_verify as verify
 from .build import si
+from .comparison import PERCENT_LABEL
 from .jobs import results_path
 from .record import StudyRecord
+from .revision_label import rev_name
 
 _TAGS = "stored in the results file"
 
@@ -136,7 +138,8 @@ def probe(path: Path, run_id: str, x: float, y: float) -> dict[str, Any]:
     if not out["inside"]:
         w, h = r.norm["width_m"], r.norm["height_m"]
         return {**out, "T_K": None, "reason": (
-            f"({x * 1000:g}, {y * 1000:g}) mm is outside the plate of r{r.entry['revision']} "
+            f"({x * 1000:g}, {y * 1000:g}) mm is outside the plate of "
+            f"{rev_name(r.entry['revision'])} "
             f"(0 to {w * 1000:g} mm by 0 to {h * 1000:g} mm).")}
     return {**out, "T_K": value}
 
@@ -187,10 +190,14 @@ def compact_compare(path: Path, run_ids: list[str]) -> dict[str, Any]:
     return {"baseline": run(res["baseline"]), "comparison": run(res["comparison"]),
             "rows": [{k: r[k] for k in ("id", "label", "unit", "baseline", "comparison", "delta")}
                      | ({"not_compared": r["withheld"]} if r["withheld"] else {})
+                     | {k: r[k] for k in ("percent", "percent_reason", "reason_code",
+                                          "baseline_source", "comparison_source")
+                        if r.get(k) is not None}
                      for r in res["rows"]],
             "input_differences": res["input_differences"], "attribution": res["attribution"],
-            "conventions": "SI; change is comparison minus baseline; heat is positive into the "
-                           "solid and covers the whole named edge"}
+            "conventions": "SI; change is comparison minus baseline; percent is "
+                           f"{PERCENT_LABEL}; heat is positive into the solid and "
+                           "covers the whole named boundary"}
 
 
 def source_of(path: Path, run_id: str) -> dict[str, Any]:

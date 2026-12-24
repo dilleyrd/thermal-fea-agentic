@@ -40,6 +40,7 @@ from ..post.plots import (
 )
 from ..post.results import Results
 from ..post.summary import text_summary
+from . import comparison
 
 #: Public quantity id -> native field key of :data:`thermalfea.post.plots.FIELDS`.
 QUANTITY_FIELDS: dict[str, str] = {
@@ -1409,7 +1410,7 @@ def compare(
     quantity: str = "temperature",
     steps: int | Sequence[int | None] | None = None,
     probes: Sequence[Any] = (),
-    loads: Sequence[str] = (),
+    loads: Sequence[str] | None = (),
     units: UnitSettings | None = None,
 ) -> dict[str, Any]:
     """Compare run B (comparison) with run A (baseline).
@@ -1424,7 +1425,8 @@ def compare(
     probes : sequence
         ``{"x_m", "y_m"[, "name"]}`` or ``(x_m, y_m)``.
     loads : sequence of str
-        Names of boundary conditions or loads whose heat flow is compared.
+        Names of boundary conditions or loads whose heat flow is compared; ``None`` for all.
+        :mod:`thermalfea.study.comparison` decides which belong together and may be subtracted.
     units : UnitSettings, optional
         Both runs are shown in these; default those of ``res_a``.
 
@@ -1433,7 +1435,9 @@ def compare(
     dict
         ``quantity, unit, baseline{run_id, step, time_s}, comparison{...}, compatible,
         reason, min, max, probes[..], loads[..]``; each row has ``baseline, comparison,
-        delta`` (comparison minus baseline) and ``reason`` when ``delta`` is ``None``.
+        delta`` (comparison minus baseline) and ``reason`` when ``delta`` is ``None``. A load
+        also has ``percent`` of the baseline or ``percent_reason``, its places in both runs and
+        the SI values.
     """
     units = _units(res_a, units)
     public, key = _field_key(quantity)
@@ -1446,14 +1450,9 @@ def compare(
     runs = (res_a, res_b)
     index = [_step(r, s) for r, s in zip(runs, pair, strict=True)]
     times = [float(r.times[i]) for r, i in zip(runs, index, strict=True)]
-    kinds = [r.meta["settings"]["kind"] for r in runs]
-    reason = None
-    if kinds[0] != kinds[1]:
-        reason = f"different time bases: {kinds[0]} baseline and {kinds[1]} comparison"
-    elif kinds[0] == "transient" and not math.isclose(*times, rel_tol=1e-9, abs_tol=1e-9):
-        reason = f"the chosen steps are at different times ({times[0]:g} s and {times[1]:g} s)"
-    elif res_a.mesh.axisymmetric != res_b.mesh.axisymmetric:
-        reason = "a planar and an axisymmetric run do not share a basis"
+    bases = [comparison.basis(r, i) for r, i in zip(runs, index, strict=True)]
+    why_not = comparison.basis_reason(*bases)
+    reason = why_not[1] if why_not else None
 
     delta_quantity = "temperature_difference" if key == "T" else None
 
@@ -1517,18 +1516,19 @@ def compare(
              **row(values[0], values[1], show, show_delta, "; ".join(problems) or None)}
         )
     load_rows = []
-    for name in loads:
-        values = [None, None]
-        problems = []
-        for i, (res, label) in enumerate(zip(runs, ("baseline", "comparison"), strict=True)):
-            if name not in res.heat_flow_names:
-                problems.append(f"the {label} has no heat flow for {name!r}")
-                continue
-            values[i] = _num(res.heat_flow(name)[index[i]])
-        load_rows.append(
-            {"name": name, "unit": unit_label("power", units),
-             **row(values[0], values[1], power, power, "; ".join(problems) or None)}
-        )
+    read = [comparison.heat_reading(r, i) for r, i in zip(runs, index, strict=True)]
+    for r in comparison.heat_rows(*read, names=loads):
+        si = {k: r[k] for k in ("baseline", "comparison", "difference")}
+        shown = {k: None if v is None else _num(power(v)) for k, v in si.items()}
+        load_rows.append({
+            "name": r["name"], "unit": unit_label("power", units),
+            "baseline": shown["baseline"], "comparison": shown["comparison"],
+            "delta": shown["difference"], "percent": r["percent"],
+            **({"reason": r["reason"], "reason_code": r["reason_code"]} if r["reason"] else {}),
+            **({"percent_reason": r["percent_reason"]} if r["percent_reason"] else {}),
+            "baseline_name": r["baseline_name"], "comparison_name": r["comparison_name"],
+            "baseline_target": r["baseline_target"], "comparison_target": r["comparison_target"],
+            "si_W": si})
     return {
         "quantity": public,
         "unit": _field_unit(key, units),
@@ -1538,6 +1538,8 @@ def compare(
         "comparison": {"run_id": res_b.run_id, "step": index[1], "time_s": times[1]},
         "compatible": reason is None,
         "reason": reason,
+        "reason_code": why_not[0] if why_not else None,
+        "percent_of": comparison.PERCENT_LABEL,
         **extrema,
         "probes": probe_rows,
         "loads": load_rows,

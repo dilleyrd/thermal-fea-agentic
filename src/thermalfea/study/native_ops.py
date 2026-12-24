@@ -55,10 +55,12 @@ _WORD = {0: "points", 1: "boundaries", 2: "parts"}
 class OperationError(ModelError):
     """One operation of a batch was refused; nothing of the batch was applied."""
 
-    def __init__(self, index: int, op: str, message: str, code: str = "invalid_operation"
-                 ) -> None:
+    def __init__(self, index: int, op: str, message: str, code: str = "invalid_operation", *,
+                 unknown: Sequence[str] = (), missing: Sequence[str] = ()) -> None:
         super().__init__(message)
         self.index, self.op, self.code = index, op, code
+        #: argument names the operation does not take, and required ones that were not given
+        self.unknown, self.missing = list(unknown), list(missing)
 
 
 @dataclass
@@ -1428,7 +1430,8 @@ def apply_operations(ctx: OpContext, operations: Any) -> list[dict[str, Any]]:
         if extra or missing:
             raise OperationError(i, spec.name, f"{spec.title}: " + "; ".join(
                 ([f"missing {', '.join(missing)}"] if missing else [])
-                + ([f"does not take {', '.join(extra)}"] if extra else [])))
+                + ([f"does not take {', '.join(extra)}"] if extra else [])),
+                                 unknown=extra, missing=missing)
         try:
             out.append({"op": spec.name, "title": spec.title, **spec.run(ctx, args)})
         except ThermalFEAError as exc:

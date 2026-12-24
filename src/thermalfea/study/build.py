@@ -25,6 +25,7 @@ from ..model import bcs
 from ..model.identity import create_part, ensure_ids
 from ..model.model import Model, RegionAssignment
 from ..model.selections import Selection
+from .assistant_log import note_conversion
 
 _NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _\-\.\(\)/]{0,63}$")
 
@@ -54,7 +55,9 @@ def si(value: Any, quantity: str, what: str) -> float:
             f"{what}: unit {unit!r} is not a {quantity.replace('_', ' ')} unit; "
             f"use one of {', '.join(units_of(quantity))}"
         )
-    return float(to_si(float(v), quantity, UnitSettings(**{quantity: unit})))
+    out = float(to_si(float(v), quantity, UnitSettings(**{quantity: unit})))
+    note_conversion(what, v, unit, quantity, out)
+    return out
 
 
 def length(value: Any, unit: str | None, what: str) -> float:

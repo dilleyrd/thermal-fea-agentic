@@ -17,6 +17,7 @@ import {
   formatTemp,
   normalizeUnits,
 } from "./state.js";
+import { revName } from "./rev.js";
 
 const ELIGIBLE_SAMPLE_KEYS = new Set(["wall", "wall_asymmetric"]);
 const CONDUCTANCE_UNIT = "W/(m²·K)";
@@ -378,7 +379,7 @@ function buildCalculationEvidence({
   baseline = null,
   topEdgeAssumed = false,
 }) {
-  const revTag = sourceRevision != null ? `r${sourceRevision}` : "baseline";
+  const revTag = sourceRevision != null ? revName(sourceRevision) : "baseline";
   const hasUnassignedEdge = analytical.uncoveredObjs.length > 0;
   const label =
     kind === "comparison" && baseline
@@ -448,7 +449,7 @@ export function createInitialDemoState(snapshot, { seeded = true } = {}) {
   const sampleKey = snapshot.meta?.source?.sample_key || "";
   const label = snapshot.meta?.source?.label || snapshot.meta?.model_name || sampleKey;
   const rev = snapshot.study?.revision;
-  const revTag = rev != null ? ` (r${rev})` : "";
+  const revTag = rev != null ? ` (${revName(rev)})` : "";
   const hasUncovered = Boolean(analytical && analytical.uncoveredObjs.length > 0);
   const sampleProp = sampleProposalConductance(snapshot, analytical);
 
@@ -812,7 +813,7 @@ export function generateAssistantReply({
 
 function buildComparisonClearedTransition(demoState) {
   if (!demoState?.comparison) return null;
-  const revTag = demoState.sourceRevision != null ? `r${demoState.sourceRevision}` : "baseline";
+  const revTag = demoState.sourceRevision != null ? revName(demoState.sourceRevision) : "baseline";
   const b = demoState.comparison.before;
   const a = demoState.comparison.after;
   return {
@@ -1139,7 +1140,7 @@ export function runDemoComparison(demoState) {
 
   const pctQ = ((after.Q_W - before.Q_W) / before.Q_W) * 100;
   const dirWord = after.Q_W >= before.Q_W ? "increased" : "decreased";
-  const revTag = demoState.sourceRevision != null ? `r${demoState.sourceRevision}` : "baseline";
+  const revTag = demoState.sourceRevision != null ? revName(demoState.sourceRevision) : "baseline";
   const topNote = demoState.demoApplied.topEdgeAssumed
     ? " This 1D steady conduction formulation assumes zero flux along the unassigned top edge (analyst-confirmed demo assumption; real coverage remains implicit q = 0, not assigned insulation)."
     : "";

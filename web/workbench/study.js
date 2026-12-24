@@ -8,18 +8,21 @@
 
 import {
   activeJob, applyBlockers, autoPreviewDecision, createApplyTracker, createDraftTracker, createReplyGuard,
-  draftStatus, hasUnsaved, isLeaseConflict, keepNewerReading, pairKey, revisionStatus, shortRun, solutionStatus,
+  draftStatus, hasUnsaved, isLeaseConflict, keepNewerReading, pairKey, revisionLine, revisionStatus, sharedSelection, shortRun, solutionStatus,
   sourceLabel, stageInfo, unconfirmedCurrent, withSolutionFacts,
 } from "./study_model.js";
 import { LIMITS, btn, esc, evidenceHtml, mono, outdatedHtml, solveHtml, stageNav, studiesHtml } from "./study_views.js";
 import { createAssistant, noWant } from "./wb_chat.js";
 import { createConnection, modeText } from "./wb_connection.js";
 import { createEvaluate, viewRequest } from "./wb_eval.js";
+import { createHistory, noHistory } from "./wb_history.js";
 import { openExport, openImportGeometry, missingFile, openNew, openRelink, openSummary } from "./wb_files.js";
 import { initLayout } from "./wb_layout.js";
 import { createWorkspace } from "./wb_page.js";
+import { createPlan, noPlan } from "./wb_plan.js";
 import { historyHtml, meshPanelHtml, qualityField, recoveryHtml, reviewPanelHtml, selectionHtml, startsHtml } from "./wb_review.js";
 import { openHtc, openMaterials, openUnits } from "./wb_tools.js";
+import { REV0_NOTE, revName } from "./rev.js";
 
 const $ = (id) => document.getElementById(id);
 const TABS = { define: ["props", "assistant"], inspect: ["mesh", "props", "assistant"], review: [], solve: ["run", "assistant"], evaluate: ["results", "assistant"] };
@@ -37,6 +40,7 @@ const S = {
   captured: [], autoPending: false, reviewing: false, applying: false, notice: null, op: null,
   chat: { handle: null, conv: null, items: [], busy: false, n: 0, revision: null, expired: null },
   want: noWant(), // capabilities ticked, not yet allowed
+  wantOpen: false, plan: noPlan(), hist: noHistory(),
   inspector: { open: false, export: null, rid: null, records: {}, call: null },
 };
 const drafts = createDraftTracker();
@@ -165,7 +169,7 @@ async function mayLeave(next) {
     return false;
   }
   if (activeJob(S.view) || S.run.submit) {
-    await ask({ title: "A job is running", html: `<p>${esc(next)} would stop the job for r${esc(S.view.study.saved_revision)}. Wait for it to finish, or cancel it in Solve first.</p>`, actions: [["stay", "Return to study", "p"]] });
+    await ask({ title: "A job is running", html: `<p>${esc(next)} would stop the job for ${revName(S.view.study.saved_revision)}. Wait for it to finish, or cancel it in Solve first.</p>`, actions: [["stay", "Return to study", "p"]] });
     return false;
   }
   const typed = await flushTyped({ tell: false });
@@ -174,7 +178,7 @@ async function mayLeave(next) {
   const canSave = (dirty || !!S.view.preview) && !readOnly();
   const choice = await ask({
     title: "Unsaved work",
-    html: `<p><b>${esc(S.view.study.title)}</b> has work that is not saved. Saved r${esc(S.view.study.saved_revision)} is not affected.</p>
+    html: `<p><b>${esc(S.view.study.title)}</b> has work that is not saved. Saved ${revName(S.view.study.saved_revision)} is not affected.</p>
       ${dirty ? `<p>${esc(next)} can keep the draft: it is offered again when you reopen this study.</p>` : ""}
       ${typed.ok ? "" : `<p data-testid="sx-leave-unsent">Typed but not sent, and lost if you leave: ${esc(fieldNames(typed.unsent))}.</p>`}`,
     actions: [["stay", "Keep working", "p"], ...(canSave ? [["save", "Save…"]] : []), ["leave", dirty ? "Keep the draft and leave" : "Give up the draft"], ...(dirty ? [["discard", "Discard the draft and leave"]] : [])],
@@ -250,7 +254,7 @@ function takeStash() {
 function applyView(data) {
   if (data.lease) { S.lease = data.lease; S.leaseLost = false; }
   const changedStudy = S.view?.study?.study_key !== data.study?.study_key;
-  if (changedStudy) { dropWorkspace(); S.evaluate = noEvaluate(); S.lastApply = null; S.lastIssues = []; S.want = noWant(); S.run = noRun(); S.quality = ""; S.stored = null; S.changes = []; S.variants = { list: [], name: "", error: null, busy: false, shut: true }; }
+  if (changedStudy) { dropWorkspace(); S.evaluate = noEvaluate(); S.lastApply = null; S.lastIssues = []; S.want = noWant(); S.wantOpen = false; S.plan = noPlan(); S.hist = noHistory(); S.run = noRun(); S.quality = ""; S.stored = null; S.changes = []; S.variants = { list: [], name: "", error: null, busy: false, shut: true }; }
   S.view = keepNewerReading(S.view, data);
   if (S.view.inspection?.current?.operation_id !== S.mesh.op) S.mesh = { op: null, data: null, busy: false, error: S.mesh.error };
   const reread = !changedStudy && !!S.evaluate.results && S.stage === "evaluate"; // shown numbers follow the study
@@ -458,7 +462,7 @@ async function restoreRevision(revision) {
   const res = await draftStep("model/restore", { revision: Number(revision) });
   if (!res.ok) return banner(esc(res.error), "error");
   await refreshState();
-  banner(res.data.changed ? `r${esc(revision)} is in your draft. Review and save it to make a new revision.` : `The draft already matches r${esc(revision)}.`);
+  banner(res.data.changed ? `${revName(revision)} is in your draft. Review and save it to make a new revision.` : `The draft already matches ${revName(revision)}.`);
 }
 
 // ------------------------------------------------------------------ named variants
@@ -532,7 +536,7 @@ function handleError(res, what) {
   const d = res.data || {};
   let extra = "";
   if (d.error_code === "save_failed") {
-    extra = ` The study is still at saved r${esc(d.persisted_revision)}.`;
+    extra = ` The study is still at saved ${revName(d.persisted_revision)}.`;
     if (d.view) applyView(d.view);
   }
   if (["reconcile_required", "save_uncertain"].includes(d.error_code) && S.view) {
@@ -596,7 +600,7 @@ async function openStudy(key, how) {
     const d = res.data;
     const go = await ask({
       title: "Transfer editing to this tab?",
-      html: `<p><b>${esc(d.title)}</b> (saved r${esc(d.saved_revision)}) is being edited in another tab.</p><ul><li>That tab can no longer save.</li><li>Its assistant session ends.</li><li>Its unfinished draft stays with the study and can be continued here${d.unsaved_review ? ". <b>It has unsaved work now.</b>" : "."}</li></ul>`,
+      html: `<p><b>${esc(d.title)}</b> (saved ${revName(d.saved_revision)}) is being edited in another tab.</p><ul><li>That tab can no longer save.</li><li>Its assistant session ends.</li><li>Its unfinished draft stays with the study and can be continued here${d.unsaved_review ? ". <b>It has unsaved work now.</b>" : "."}</li></ul>`,
       actions: [["cancel", "Cancel", "p"], ["transfer", "Transfer editing"]],
     });
     if (go !== "transfer") { if (!S.view) openStudies(); return false; }
@@ -608,8 +612,8 @@ async function openStudy(key, how) {
   const chk = res.data.saved?.check;
   const rev = res.data.study.saved_revision;
   await enter(res, chk && chk.ok === false
-    ? `<b>Opened r${esc(rev)}, but its saved edges did not resolve:</b> ${esc((chk.issues || []).map((i) => i.message).join(" "))}`
-    : `Opened <b>${esc(res.data.study.title)}</b> at saved r${esc(rev)}. No analysis was started.`, previous);
+    ? `<b>Opened ${revName(rev)}, but its saved edges did not resolve:</b> ${esc((chk.issues || []).map((i) => i.message).join(" "))}`
+    : `Opened <b>${esc(res.data.study.title)}</b> at saved ${revName(rev)}. No analysis was started.`, previous);
   if (chk && chk.ok === false && S.notice) { S.notice.kind = "error"; renderBanner(); }
   return true;
 }
@@ -1014,7 +1018,7 @@ function takeJobs(d) {
 }
 
 /**
- * Run rN: the owner's one authorization of the plan on screen. A repeated click or a retry
+ * Run RevN: the owner's one authorization of the plan on screen. A repeated click or a retry
  * after a lost reply sends the same decision, which the server answers with the same job.
  */
 async function runNow() {
@@ -1074,8 +1078,8 @@ function watchJob() {
       takeJobs(res.data);
       const job = S.view.jobs?.job;
       if (job?.final && job.run_id === before.run_id) {
-        if (job.phase === "verified") banner(`<b>r${esc(job.revision)} is solved.</b> Its stored results are verified. ${btn("view-results", "View results", { cls: "link", id: "sx-banner-results" })}`, "ok");
-        else banner(`<b>The job for r${esc(job.revision)} ended without a usable result.</b> See Solve for the reason.`, "warn");
+        if (job.phase === "verified") banner(`<b>${revName(job.revision)} is solved.</b> Its stored results are verified. ${btn("view-results", "View results", { cls: "link", id: "sx-banner-results" })}`, "ok");
+        else banner(`<b>The job for ${revName(job.revision)} ended without a usable result.</b> See Solve for the reason.`, "warn");
         if (S.stage === "solve") preparePlan();
       }
       render();
@@ -1175,10 +1179,28 @@ function settleApply(res, p) {
   newContext();
   dropNative();
   S.saved = null;
-  assistant.captureEvidence(`r${res.data.revision} was saved`); // the session record, before it can be replaced
-  assistant.expire(`r${res.data.revision} was saved`);
+  assistant.captureEvidence(`${revName(res.data.revision)} was saved`); // the session record, before it can be replaced
+  assistant.expire(`${revName(res.data.revision)} was saved`);
   applyView(res.data);
-  banner(`<b data-testid="sx-saved-banner">Saved r${esc(res.data.revision)}.</b> No analysis was started.${editedDuringSave ? " Edits you made during the save are kept as an unsaved draft." : ""}`, "ok");
+  const planned = S.view.plan && !S.view.plan.empty ? ` <span data-testid="sx-plan-here">Your plan is here. Choose what to share for the next request.</span> ${btn("plan-share", "Choose what to share", { cls: "link", id: "sx-plan-share" })}` : "";
+  if (S.inspector.open) history.load();
+  banner(`<b data-testid="sx-saved-banner">Saved ${revName(res.data.revision)}.</b>${planned} No analysis was started.${editedDuringSave ? " Edits you made during the save are kept as an unsaved draft." : ""}`, "ok");
+}
+
+/** From the save message: a new session, and the choices open. Nothing is ticked or shared. */
+async function choosePlanSharing() {
+  S.wantOpen = true;
+  await setStage(TABS[S.stage].includes("assistant") ? S.stage : "define", { tab: "assistant" });
+  if (S.chat.expired) await assistant.freshConversation();
+  render();
+  document.querySelector('[data-testid="sx-grants"] input:not(:disabled)')?.focus();
+}
+
+/** The stored results behind a kept reading, in Evaluate. */
+async function showReading(ids) {
+  S.tabs.evaluate = "results";
+  setPair({ baseline: ids[0], comparison: ids[1] || "" });
+  await setStage("evaluate");
 }
 
 /** Re-read the server's view (after a change of the draft); ordered like any reply. */
@@ -1192,7 +1214,7 @@ async function refreshState() {
 async function discard() {
   if (locked() || !S.view) return;
   const rev = S.view.study.saved_revision;
-  const sure = await ask({ title: "Discard the draft?", html: `<p>All unsaved changes are removed. ${rev ? `Saved r${esc(rev)} is not affected.` : "The study becomes blank again."} This cannot be undone.</p>`, actions: [["keep", "Keep my draft", "p"], ["discard", "Discard draft"]] });
+  const sure = await ask({ title: "Discard the draft?", html: `<p>All unsaved changes are removed. ${rev ? `Saved ${revName(rev)} is not affected.` : "The study becomes blank again."} This cannot be undone.</p>`, actions: [["keep", "Keep my draft", "p"], ["discard", "Discard draft"]] });
   if (sure !== "discard" || locked()) return;
   const pv = S.view?.preview;
   newContext();
@@ -1213,7 +1235,7 @@ async function discard() {
   dropNative();
   applyView(res.data);
   S.lastIssues = [];
-  banner(`Draft discarded. ${res.data.study.saved_revision ? `Showing saved r${esc(res.data.study.saved_revision)}.` : "The study is blank again."}`);
+  banner(`Draft discarded. ${res.data.study.saved_revision ? `Showing saved ${revName(res.data.study.saved_revision)}.` : "The study is blank again."}`);
 }
 
 async function reconcile() {
@@ -1222,7 +1244,7 @@ async function reconcile() {
   if (!drafts.latest(t)) return;
   if (!res.ok) return handleError(res, "Reconcile");
   applyView(res.data);
-  banner(`The study on disk is at saved r${esc(res.data.study.saved_revision)}.`, "ok");
+  banner(`The study on disk is at saved ${revName(res.data.study.saved_revision)}.`, "ok");
 }
 
 // ------------------------------------------------------------------ assistant actions on the draft
@@ -1296,7 +1318,10 @@ const waitResults = () => new Promise((resolve) => { const tick = () => (S.evalu
 
 const assistant = createAssistant({
   S, api, drafts, auth, ctxKey, handleError, banner, render: () => render(), cleanSaved, unsaved, autoPreview, refreshNative, follow, download, setPair, refreshStatus: () => link.refresh(),
+  plan: () => plan, history: () => history,
 });
+const history = createHistory({ S, studyApi, handleError, renderInspector: () => assistant.renderInspector(), loadInspector: () => assistant.loadInspector() });
+const plan = createPlan({ S, api, studyApi, banner, history, render: () => render(), orderOf: (runs) => sharedSelection(runs, S.evaluate.picks, S.view?.runs).order });
 const link = createConnection({ S, api, $, assistant, render: () => render(), powers: () => (S.chat.scope?.sent || []).join("; ") || "your messages and what you allowed" });
 
 // ------------------------------------------------------------------ rendering
@@ -1344,6 +1369,14 @@ function renderAll() {
 
 const facts = () => ({ view: S.view, dirty: false, busy: S.reviewing, uncertain: applies.uncertain, handoff: S.handoff });
 
+const isDraft = (v) => hasUnsaved({ view: v });
+/** The draft chip stands before this one: "Unsaved draft", "Saved Rev1", "Rev1 remains solved". */
+function headerRev(v) {
+  const rev = v.study.saved_revision;
+  if (!rev) return `${revName(rev)} · ${isDraft(v) ? "Nothing saved yet" : "Blank study"}`;
+  return `Saved ${revName(rev)}`;
+}
+
 function renderHeader() {
   const v = S.view;
   const title = v ? v.study.title : S.handoff ? S.handoff.title : "No study open";
@@ -1351,9 +1384,10 @@ function renderHeader() {
   $("sx-title").title = title;
   const chip = (id, x) => { const el = $(id); el.hidden = !x?.text; el.className = `sx-chip ${x?.tone || ""}`; el.textContent = x?.text || ""; };
   chip("sx-access", v ? S.leaseLost ? { text: "Read-only here", tone: "bad" } : { text: "Editing here", tone: "ok" } : S.handoff ? { text: "Closed", tone: "none" } : null);
-  chip("sx-rev", v || S.handoff ? { text: `Saved r${v ? v.study.saved_revision : S.handoff.external_solve.revision}`, tone: "none" } : null);
+  chip("sx-rev", v || S.handoff ? { text: v ? headerRev(v) : `Saved ${revName(S.handoff.external_solve.revision)}`, tone: "none" } : null);
+  $("sx-rev").title = v && !v.study.saved_revision ? REV0_NOTE : "";
   chip("sx-draft", v ? draftStatus(facts()) : null);
-  chip("sx-state", v ? solutionStatus(v) : null);
+  chip("sx-state", v ? { ...solutionStatus(v), ...(isDraft(v) && solutionStatus(v).word === "solved" ? { text: `${revName(v.study.saved_revision)} remains solved` } : {}) } : null);
   $("sx-close").hidden = !v || S.leaseLost;
   $("sx-menu").hidden = !v;
   const mode = modeText(S.status);
@@ -1369,7 +1403,7 @@ function renderLeft() {
   // the Explorer always describes the model being edited, also while a stored run is on the canvas
   const rev = v?.study?.saved_revision, now = $("sx-now");
   now.hidden = !v;
-  now.textContent = !v ? "" : v.native?.dirty || v.preview ? (rev ? `Draft on r${rev}` : "Draft") : rev ? `Current model · r${rev}` : "Blank";
+  now.textContent = !v ? "" : v.native?.dirty || v.preview ? `Draft on ${revName(rev)}` : rev ? `Current model · ${revName(rev)}` : `${revName(rev)} · Blank study`;
   now.title = v ? "The Explorer and Properties describe this model" : "";
   setHtml($("sx-history"), v ? historyHtml({ view: v, selected: workspace?.selected, shut: !!S.collapsed.history, variants: { ...S.variants, readOnly: !!readOnly() } }) : "");
   setHtml($("sx-selection-body"), v ? selectionHtml({ view: v, model: S.model, selected: workspace?.selected, entity: workspace?.entity }) : "");
@@ -1389,6 +1423,7 @@ function renderPanels() {
     setHtml($("sx-define"), v ? startsHtml(!!readOnly()) : '<div class="sx-card"><h3>No study open</h3><p>Open or create a study from Studies.</p></div>');
   }
   show("sx-props", !!v && tab === "props");
+  if (show("sx-plan", !!v && tab === "assistant")) { keepOpen("sx-plan", () => setHtml($("sx-plan"), plan.html())); plan.loadContext(); }
   if (show("sx-assistant", !!v && tab === "assistant")) assistant.render();
   if (show("sx-inspect", S.stage === "inspect" && tab === "mesh" && !!v)) {
     const hold = S.leaseLost ? "Editing moved to another tab, so no mesh can be generated here." : applies.uncertain ? "The outcome of your save is unknown. Check it before generating a mesh." : v.study.needs_reconcile ? "The last save is not confirmed on disk. Reconcile it before generating a mesh." : "";
@@ -1407,7 +1442,7 @@ function renderPanels() {
     setHtml($("sx-eval-note"), !v ? '<div class="sx-card"><h3>No study open</h3></div>'
       : E.busy ? '<div class="sx-card" role="status">Reading stored results…</div>'
         : E.error ? `<div class="sx-card" data-testid="sx-eval-error"><h3>Stored results could not be read</h3><p>${esc(E.error)}</p><p>The solution status of this study is not confirmed until a read succeeds. Nothing was changed.</p>${btn("refresh-results", "Read again")}</div>`
-          : `${outdatedHtml(S.changes)}${E.results && !E.results.runs.some((r) => r.eligible) ? '<div class="sx-card" data-testid="sx-eval-none">${out.length ? "No run of this study has usable results now." : "There is no verified result yet. Solve a saved revision first."}</div>' : ""}${out.length ? `<details class="sx-card" data-testid="sx-excluded"${out.length === E.results.runs.length ? " open" : ""}><summary>${out.length} run${out.length === 1 ? "" : "s"} not available</summary><ul class="sx-plain">${out.map((r) => `<li><b>${r.revision != null ? `r${esc(r.revision)}` : "No revision"}</b> ${mono(r.run_id)} · ${esc(r.binding)} · recorded ${esc(r.lifecycle)}${evidenceHtml(r.reasons)}</li>`).join("")}</ul></details>` : ""}`);
+          : `${outdatedHtml(S.changes)}${E.results && !E.results.runs.some((r) => r.eligible) ? '<div class="sx-card" data-testid="sx-eval-none">${out.length ? "No run of this study has usable results now." : "There is no verified result yet. Solve a saved revision first."}</div>' : ""}${out.length ? `<details class="sx-card" data-testid="sx-excluded"${out.length === E.results.runs.length ? " open" : ""}><summary>${out.length} run${out.length === 1 ? "" : "s"} not available</summary><ul class="sx-plain">${out.map((r) => `<li><b>${r.revision != null ? revName(r.revision) : "No revision"}</b> ${mono(r.run_id)} · ${esc(r.binding)} · recorded ${esc(r.lifecycle)}${evidenceHtml(r.reasons)}</li>`).join("")}</ul></details>` : ""}`);
     $("sx-eval").hidden = !E.results;
   }
   $("sx-lower").hidden = !results || !S.evaluate.results;
@@ -1460,15 +1495,15 @@ function viewLabel() {
     const shown = evalRuns().filter((r) => shownRunIds.includes(r.run_id));
     if (!shown.length) return '<span class="sub" data-testid="sx-view-source">No stored result is shown.</span>';
     const other = shown.every((r) => r.revision !== rev);
-    return `<b class="sx-tag wide ${other ? "hist" : "saved"}" data-testid="sx-view-mesh" title="Stored results of ${shown.map((r) => `r${esc(r.revision)}`).join(" and ")}; the values and the shape are those of that run">${esc(resultTitle || `Stored results of ${shown.map((r) => `r${r.revision}`).join(" and ")}`)}</b>${other ? ` <span class="sub" data-testid="sx-view-current">Current model: r${esc(rev)}, ${v.study.model_state === "solved" ? "solved" : "unsolved"}</span>` : ""}`;
+    return `<b class="sx-tag wide ${other ? "hist" : "saved"}" data-testid="sx-view-mesh" title="Stored results of ${shown.map((r) => `${revName(r.revision)}`).join(" and ")}; the values and the shape are those of that run">${esc(resultTitle || `Stored results of ${shown.map((r) => `${revName(r.revision)}`).join(" and ")}`)}</b>${other ? ` <span class="sub" data-testid="sx-view-current">Viewing ${shown.map((r) => revName(r.revision)).join(" and ")} results · Current model: ${revName(rev)}, ${v.study.model_state === "solved" ? "solved" : "unsolved"}</span>` : ""}`;
   }
   if (S.stage === "inspect" && inspectMesh()) {
     return dirty || v.preview ? '<b class="sx-tag prop" data-testid="sx-view-mesh">Draft preview mesh · not used by a run</b>'
       : `<b class="sx-tag saved" data-testid="sx-view-mesh">${esc(sourceLabel({ kind: "inspection", revision: rev }, v))}</b>`;
   }
-  if (S.stage === "solve") return `<span class="sx-tag saved" data-testid="sx-view-saved">Saved r${esc(rev)}</span>`;
-  return dirty || v.preview ? `<span class="sx-tag prop" data-testid="sx-view-proposed">Unsaved draft</span> ${rev ? `based on r${esc(rev)}` : ""}`
-    : rev ? `<span class="sx-tag saved" data-testid="sx-view-saved">Saved r${esc(rev)}</span>` : '<span class="sx-tag">Blank study</span>';
+  if (S.stage === "solve") return `<span class="sx-tag saved" data-testid="sx-view-saved">Saved ${revName(rev)}</span>`;
+  const line = revisionLine(v, { dirty }), draft = dirty || v.preview;
+  return `<span class="sx-tag ${draft ? "prop" : rev ? "saved" : ""}" data-testid="${draft ? "sx-view-proposed" : rev ? "sx-view-saved" : "sx-view-blank"}">${esc(line)}</span>`;
 }
 
 /**
@@ -1496,11 +1531,11 @@ function renderStrip() {
   const v = S.view;
   let html = "";
   if (v && !S.leaseLost && !applies.uncertain && ["define", "inspect"].includes(S.stage)) {
-    if (activeJob(v)) html = `r${esc(v.jobs.job.revision)} is running. Editing waits until it finishes. ${btn("stage-solve", "Open Solve", { cls: "link" })}`;
+    if (activeJob(v)) html = `${revName(v.jobs.job.revision)} is running. Editing waits until it finishes. ${btn("stage-solve", "Open Solve", { cls: "link" })}`;
     else if (S.autoPending) html = "Checking the proposal…";
-    else if (v.preview?.unchanged) html = `The draft matches saved r${esc(v.study.saved_revision)}.`;
-    else if (v.preview) html = `<b>${v.preview.blocking ? "Draft needs attention" : "Draft ready for review"}</b> · Unsaved · Based on r${esc(v.preview.base_revision)} ${btn("stage-review", "Open review", { cls: "link", id: "sx-open-review" })}`;
-    else if (v.native?.dirty) html = `<b>Unsaved changes</b> on r${esc(v.study.saved_revision)}${S.model?.errors ? ` · ${esc(S.model.errors)} item(s) still open` : ""}`;
+    else if (v.preview?.unchanged) html = `The draft matches saved ${revName(v.study.saved_revision)}.`;
+    else if (v.preview) html = `<b>${v.preview.blocking ? "Draft needs attention" : "Draft ready for review"}</b> · Unsaved · Based on ${revName(v.preview.base_revision)} ${btn("stage-review", "Open review", { cls: "link", id: "sx-open-review" })}`;
+    else if (v.native?.dirty) html = `<b>Unsaved changes</b> on ${revName(v.study.saved_revision)}${S.model?.errors ? ` · ${esc(S.model.errors)} item(s) still open` : ""}`;
   }
   el.hidden = !html;
   setHtml(el, html);
@@ -1517,7 +1552,7 @@ function renderActions() {
   else if (S.stage === "define") html = `${v.native?.dirty || v.preview ? btn("discard", "Discard draft", { id: "sx-discard", attrs: off(locked() || S.leaseLost) }) : v.study.saved_revision ? btn("stage-solve", "Go to Solve") : ""}${btn("preview", "Review changes", { cls: "p", id: "sx-preview", attrs: off(locked() || S.leaseLost || !(v.native?.dirty || v.preview)) })}`;
   else if (S.stage === "inspect") html = v.preview || v.native?.dirty ? btn("preview", "Review changes", { cls: "p", id: "sx-preview" }) : `${btn("stage-define", "Edit in Define")}${v.study.saved_revision ? btn("stage-solve", "Go to Solve", { cls: "p" }) : ""}`;
   else if (S.stage === "review" && v.preview) {
-    html = `${btn("discard", "Discard draft", { id: "sx-discard", attrs: off(locked() || S.applying || S.leaseLost) })}${btn("stage-edit", "Back to editing", { id: "sx-edit" })}${btn("apply", S.applying ? "Saving…" : `Approve and save r${v.preview.base_revision + 1}`, { cls: "p", id: "sx-apply", attrs: off(currentBlockers().length || S.leaseLost) })}`;
+    html = `${btn("discard", "Discard draft", { id: "sx-discard", attrs: off(locked() || S.applying || S.leaseLost) })}${btn("stage-edit", "Back to editing", { id: "sx-edit" })}${btn("apply", S.applying ? "Saving…" : `Approve and save ${revName(v.preview.base_revision + 1)}`, { cls: "p", id: "sx-apply", attrs: off(currentBlockers().length || S.leaseLost) })}`;
   } else if (S.stage === "review") html = `${btn("stage-edit", "Go to Define")}${v.study.saved_revision && !v.native?.dirty ? btn("stage-solve", "Go to Solve", { cls: "p" }) : ""}`;
   else if (S.stage === "solve" && v) html = solveActions(v);
   else if (S.stage === "solve") html = `${btn("refresh-handoff", "Refresh", { id: "sx-refresh" })}${btn("open-after", `Open ${esc(S.handoff.title)}`, { cls: "p sx-elide", id: "sx-open-after" })}`;
@@ -1535,7 +1570,7 @@ function solveActions(v) {
   if (!v.external_solve?.eligible) return btn("stage-define", "Go to Define");
   if (S.run.submit) return S.run.busy ? btn("run", "Starting…", { cls: "p", id: "sx-run", attrs: "disabled" }) : "";
   if (S.run.error) return btn("prepare", "Check again", { cls: "p", id: "sx-prepare", attrs: off(S.run.busy || S.leaseLost) });
-  return btn("run", `Run r${esc(rev)}`, { cls: "p", id: "sx-run", attrs: off(!v.run_plan?.ready || S.run.busy || !cleanSaved()) });
+  return btn("run", `Run ${revName(rev)}`, { cls: "p", id: "sx-run", attrs: off(!v.run_plan?.ready || S.run.busy || !cleanSaved()) });
 }
 
 function renderBanner() {
@@ -1552,6 +1587,8 @@ function wire() {
     if (act) {
       const a = act.dataset.sxAct;
       if (a === "connection" || a.startsWith("conn-")) { link.act(a, act.dataset); return; }
+      if (plan.act[a]) { plan.act[a](act.dataset); return; }
+      if (history.act[a]) { history.act[a](act.dataset); return; }
       if (a.startsWith("stage-")) {
         if (a === "stage-edit") setStage("define", { tab: "props" });
         else setStage(a.slice(6));
@@ -1587,7 +1624,8 @@ function wire() {
         records: () => assistant.loadRecords(act.dataset.rid),
         "export-json": () => assistant.downloadExport("json"), "export-md": () => assistant.downloadExport("md"),
         "captured-json": () => assistant.captured("json", act.dataset.k), "captured-md": () => assistant.captured("md", act.dataset.k),
-        "fresh-chat": assistant.freshConversation, allow: assistant.allowSelected, revoke: () => assistant.endPermission(),
+        "fresh-chat": assistant.freshConversation, allow: assistant.allowSelected, revoke: () => assistant.endPermission(), "stop-assistant": () => assistant.endPermission("you stopped the assistant"),
+        "plan-share": choosePlanSharing, "plan-reading": () => showReading(act.dataset.runs.split(",")),
         "change-grants": async () => { if (await assistant.endPermission("you changed its permission")) await assistant.freshConversation(); },
       })[a]?.();
       return;
@@ -1615,11 +1653,14 @@ function wire() {
   });
   document.body.addEventListener("input", (ev) => {
     if (ev.target.id === "sx-ask") S.askText = ev.target.value;
+    if (ev.target.dataset.sxPlan) plan.typed(ev.target.dataset.sxPlan, ev.target.value);
     if (ev.target.dataset.sxLimit && S.run.limits?.edit) S.run.limits.edit[ev.target.dataset.sxLimit] = ev.target.value;
     if (ev.target.dataset.sxVariantName !== undefined) S.variants.name = ev.target.value;
   });
   document.body.addEventListener("change", (ev) => {
     const t = ev.target;
+    if (t.dataset.sxPlanUse) { plan.choose(t.dataset.sxPlanUse, t.checked); return; }
+    if (t.dataset.sxHist) { history.change(t.dataset.sxHist, t); return; }
     if (t.dataset.sxGrant) {
       const k = t.dataset.sxGrant;
       if (k.startsWith("run:")) S.want.runs = t.checked ? [...S.want.runs, k.slice(4)].slice(0, 2) : S.want.runs.filter((id) => id !== k.slice(4));
@@ -1664,7 +1705,7 @@ function wire() {
   $("sx-dialog-close").addEventListener("click", () => $("sx-dialog").close());
   $("sx-tool-close").addEventListener("click", closeTool);
   $("sx-tool").addEventListener("close", () => render());
-  $("sx-inspector-btn").addEventListener("click", () => { S.inspector.open = !S.inspector.open; assistant.renderInspector(); if (S.inspector.open) assistant.loadInspector(); });
+  $("sx-inspector-btn").addEventListener("click", () => { S.inspector.open = !S.inspector.open; assistant.renderInspector(); if (S.inspector.open) { assistant.loadInspector(); history.load(); } });
 }
 
 async function init() {

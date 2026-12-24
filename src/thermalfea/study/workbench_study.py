@@ -33,6 +33,7 @@ import hashlib
 import hmac
 import json
 import logging
+import os
 import re
 import secrets
 import threading
@@ -49,10 +50,12 @@ from ..model.model import Model
 from ..model.serialize import from_json, to_json
 from . import Study, authority, open_study, run_identity
 from . import plate_definition as pdef
+from .assistant_log import AssistantLog
 from .authority import AuthorityError
 from .jobs import FINAL_STATES
 from .native_draft import NativeDraft
 from .record import SUFFIX, StudyRecord, WriterLock, _atomic_write_text, now, physical_digest
+from .revision_label import rev_name
 from .workbench_messages import message_log
 from .workbench_native import (
     MODEL_TOOL,
@@ -62,6 +65,7 @@ from .workbench_native import (
     revision_unresolved,
 )
 from .workbench_operations import NativeOperations, StudyRouteError
+from .workbench_plan import StudyPlan
 from .workbench_solve import AUTHORIZATION_EVENTS
 
 log = logging.getLogger(__name__)
@@ -83,6 +87,13 @@ _TITLE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _\-\.\(\)]{0,59}$")
 _KEY = re.compile(r"^study-[0-9a-f]{6,40}$")
 #: 3A.2: optional studies folder shared by the launcher, the server and the verifier
 ROOT_ENV = "THERMALFEA_STUDIES_ROOT"
+#: 3F: who acts in this session when it is not the engineer, for example "Test operator"
+OPERATOR_ENV = "THERMALFEA_OPERATOR"
+
+
+def _operator() -> dict[str, str]:
+    name = os.environ.get(OPERATOR_ENV, "").strip()[:60]
+    return {"operator": name} if name else {}
 
 
 def default_studies_root(*, env: bool = True) -> Path:
@@ -92,8 +103,6 @@ def default_studies_root(*, env: bool = True) -> Path:
     The server and the verification command resolve it the same way, so the command shown
     in the Solve stage never carries a path. ``env=False`` ignores the variable.
     """
-    import os
-
     if env and os.environ.get(ROOT_ENV):
         return Path(os.environ[ROOT_ENV])
     if os.name == "nt":
@@ -145,6 +154,13 @@ class OpenStudy:
     draft_problem: str | None = None
     payloads: dict[str, Any] = field(default_factory=dict)
     last_drawing: dict[str, Any] | None = None
+    #: 3F: the study plan (replaced, never changed in place), its recheck notes, and the log
+    plan: dict[str, Any] = field(default_factory=dict)
+    plan_problem: str | None = None
+    plan_notes: dict[str, str] = field(default_factory=dict)
+    plan_cache: dict[tuple[int, int], list[str]] = field(default_factory=dict)
+    log: AssistantLog | None = None
+    touched_cache: dict[str, list[dict[str, str]]] = field(default_factory=dict)
 
 
 def field_values(definition: dict[str, Any] | None) -> dict[str, Any]:
@@ -305,7 +321,7 @@ def edge_report(model: Model, built: Any, norm: dict[str, Any]) -> tuple[list[di
     return edges, issues
 
 
-class WritableStudyService(NativeModelRoutes, NativeOperations):
+class WritableStudyService(NativeModelRoutes, NativeOperations, StudyPlan):
     """Create, review, save and reopen writable local studies (one server process).
 
     Parameters
@@ -405,6 +421,8 @@ class WritableStudyService(NativeModelRoutes, NativeOperations):
         if ost.assistant_scope is not None:
             ost.scope_expired = {"time": now(), "reason": reason,
                                  "revision": ost.assistant_scope["revision"]}
+            self._log(ost, "permission", event="ended", reason=reason,
+                      granted_for=ost.assistant_scope["revision"])
         ost.assistant_scope = None
 
     def _writable(self, ost: OpenStudy) -> None:
@@ -518,7 +536,7 @@ class WritableStudyService(NativeModelRoutes, NativeOperations):
                 d["workbench"] = {"origin": ORIGIN, "created": now(),
                                   "definition_schema": pdef.SCHEMA}
                 d["history"].append({"time": now(), "kind": "workbench_created",
-                                     "channel": CHANNEL})
+                                     "channel": CHANNEL, **_operator()})
             _atomic_write_text(path / VIEWS_FILE, json.dumps({"units": NEW_STUDY_UNITS}))
         finally:
             st.close()
@@ -584,14 +602,16 @@ class WritableStudyService(NativeModelRoutes, NativeOperations):
             raise
         ost = OpenStudy(handle=secrets.token_urlsafe(16), study_id=st.record.data["study_id"],
                         path=path, study=st, lease=secrets.token_urlsafe(16),
-                        holder=self._holder(), writer=writer)
+                        holder=self._holder(), writer=writer, log=AssistantLog(path))
+        self._load_plan(ost)
         with self._lock:
             self._open[ost.handle] = ost
         try:
             with ost.lock:
                 add_asset_folder(ost.path / "assets")
                 ost.study.record.event("workbench_opened", channel=CHANNEL,
-                                       revision=ost.study.session.revision())
+                                       revision=ost.study.session.revision(),
+                                       **_operator())
                 self._reset_draft(ost)
                 ost.reopen_check = self._reopen_check(ost)
                 self._attach_jobs(ost)
@@ -614,7 +634,7 @@ class WritableStudyService(NativeModelRoutes, NativeOperations):
             built = api.build(model)
             edges, edge_issues = edge_report(model, built, norm)
             snap = self._snapshot(model, built, {
-                "kind": "engineering_saved", "label": f"Saved revision r{rev}"})
+                "kind": "engineering_saved", "label": f"Saved {rev_name(rev)}"})
         return {"revision": rev, "ok": not edge_issues, "issues": edge_issues, "edges": edges,
                 "snapshot": snap}
 
@@ -630,7 +650,7 @@ class WritableStudyService(NativeModelRoutes, NativeOperations):
                 built = api.build(model)
                 found = native_view.issues(model, built, open_)["issues"]
                 snap = self._snapshot(model, built, {
-                    "kind": "engineering_saved", "label": f"Saved revision r{rev}"})
+                    "kind": "engineering_saved", "label": f"Saved {rev_name(rev)}"})
             except ThermalFEAError as exc:
                 found = [{"severity": "error", "code": "geometry-failed", "message": str(exc),
                           "address": None}]
@@ -664,11 +684,12 @@ class WritableStudyService(NativeModelRoutes, NativeOperations):
         elif not _KEY.match(ost.study_id):
             why = "This study's key cannot be used in a command."
         elif any(r["solves_current"] for r in cur):
-            why = f"r{rev} already has verified results; nothing needs to be solved."
+            why = f"{rev_name(rev)} already has verified results; nothing needs to be solved."
         elif any(r["lifecycle"] in ("queued", "running") for r in cur):
-            why = f"A job for r{rev} is already queued or running."
+            why = f"A job for {rev_name(rev)} is already queued or running."
         elif any(r["evidence"] in (run_identity.INVALID, run_identity.UNAVAILABLE) for r in cur):
-            why = (f"r{rev} has a recorded run whose stored results failed verification. It is "
+            why = (f"{rev_name(rev)} has a recorded run whose stored results failed "
+                   "verification. It is "
                    "neither repaired nor re-solved; save a new revision to solve again.")
         same = self.root.resolve() == default_studies_root(env=False).resolve()
         return {
@@ -764,7 +785,7 @@ class WritableStudyService(NativeModelRoutes, NativeOperations):
         """
         rec = ost.study.record
         out = []
-        for run in rec.data["runs"].values():
+        for run in run_identity.ordered_runs(rec.data):
             cls = run_identity.classify_run(rec.data, run, record=rec)
             if withdrawn and cls["solution_available"] and run["run_id"] in withdrawn:
                 cls = {**cls, "evidence": run_identity.INVALID, "solves_current": False,
@@ -844,7 +865,8 @@ class WritableStudyService(NativeModelRoutes, NativeOperations):
             pending, step = "define", ("Add geometry, start from an example or ask the "
                                        "assistant.")
         elif ost.native.dirty:
-            pending, step = "define", f"The draft differs from saved r{rev}. Review it to save."
+            pending = "define"
+            step = f"The draft differs from saved {rev_name(rev)}. Review it to save."
         else:
             pending = "none"
             step = ("Saved and solved (verified results)." if solved_current else
@@ -852,7 +874,7 @@ class WritableStudyService(NativeModelRoutes, NativeOperations):
                     "stored results failed verification ("
                     + "; ".join(failed_current[0]["evidence_problems"]) + "). It is not used "
                     "as a solution and nothing was repaired." if failed_current else
-                    f"Saved r{rev}, unsolved. Prepare a run in Solve, or edit to "
+                    f"Saved {rev_name(rev)}, unsolved. Prepare a run in Solve, or edit to "
                     "prepare a new revision.")
         saved_snapshot = None
         if ost.reopen_check and ost.reopen_check.get("revision") == rev:
@@ -886,7 +908,7 @@ class WritableStudyService(NativeModelRoutes, NativeOperations):
             "preview": copy.deepcopy(ost.preview), "native": self.native_summary(ost),
             "external_solve": facts["external_solve"], "jobs": facts["jobs"],
             "inspection": self.mesh_state(ost), "run_plan": self.public_plan(ost),
-            "timeline": self._timeline(rec),
+            "timeline": self._timeline(rec), "plan": self.plan_view(ost, runs),
             "pending_action": pending, "next_step": step,
             "notices": copy.deepcopy(ost.notices[-5:]),
         }
@@ -1042,7 +1064,7 @@ class WritableStudyService(NativeModelRoutes, NativeOperations):
                 ost.draft["source"] = "saved"  # nothing unsaved is left
                 return 200, {"ok": False, "issues": [
                     {"field": None, "code": "no_change", "severity": "info",
-                     "message": f"The draft matches saved revision r{rev}; nothing to save."}],
+                     "message": f"The draft matches saved {rev_name(rev)}; nothing to save."}],
                     **self._view(ost)}
         with self._build_lock, self._gmsh():
             built = api.build(cand)
@@ -1069,7 +1091,8 @@ class WritableStudyService(NativeModelRoutes, NativeOperations):
         prop = session.propose(
             tool=PROPOSAL_TOOL,
             args={"definition": norm["entered"], "origin": origin_info},
-            title=("Create plate study model" if rev == 0 else f"Revise plate model (r{rev})"),
+            title=("Create plate study model" if rev == 0 else
+                   f"Revise plate model ({rev_name(rev)})"),
             mutate=mutate, cls="consequential",
             reason=("the owner reviews and approves every saved revision in the browser editor"),
             targets=[{"part": pdef.PART_NAME}], assumptions=assumptions)
@@ -1201,7 +1224,7 @@ class WritableStudyService(NativeModelRoutes, NativeOperations):
                                       **{k: outcome[k] for k in ("changed",) if k in outcome})
             replayed = bool(outcome.get("replayed_from_ledger"))
             if not replayed:
-                self._expire_scope(ost, f"saved revision r{outcome['revision']}")
+                self._expire_scope(ost, f"saved {rev_name(outcome['revision'])}")
                 if ost.assistant:
                     self._link(ost, {"decision": "applied", "actor": "owner",
                                      "native_proposal_id": pid,
@@ -1210,7 +1233,7 @@ class WritableStudyService(NativeModelRoutes, NativeOperations):
                                      "journal_seq": outcome.get("journal_seq")})
                 self._forget_draft(ost)
                 self._reset_draft(ost)
-                self._clear_native(ost, f"r{outcome['revision']} was saved")
+                self._clear_native(ost, f"{rev_name(outcome['revision'])} was saved")
                 ost.reopen_check = self._reopen_check(ost)
             return 200, {"applied": True, "replayed": replayed,
                          "revision": outcome["revision"], "proposal_id": pid,
@@ -1232,7 +1255,8 @@ class WritableStudyService(NativeModelRoutes, NativeOperations):
         if args["expected_revision"] != rev or prop["base_revision"] != rev:
             raise AuthorityError(
                 "stale_revision",
-                f"the review was made at r{prop['base_revision']}; the study is now r{rev}",
+                f"the review was made at {rev_name(prop['base_revision'])}; the study is now "
+                f"{rev_name(rev)}",
                 changed=["revision"])
         if session.current_digest() != prop["base_physical"]:
             raise AuthorityError("stale_basis", "the saved model changed after the review",
@@ -1317,7 +1341,7 @@ class WritableStudyService(NativeModelRoutes, NativeOperations):
         record = ost.study.record
         committed = any(j.get("proposal_id") == pid for j in record.data["journal"])
         if committed:
-            self._expire_scope(ost, f"saved revision r{ost.study.session.revision()}")
+            self._expire_scope(ost, f"saved {rev_name(ost.study.session.revision())}")
             self._reset_draft(ost)
             self._clear_native(ost, "a revision was saved")
             ost.reopen_check = self._reopen_check(ost)
@@ -1333,7 +1357,7 @@ class WritableStudyService(NativeModelRoutes, NativeOperations):
         raise StudyRouteError(
             500, "save_failed",
             "The study could not be saved. Nothing was committed: the study is still at the "
-            f"saved revision r{view['study']['saved_revision']} and its journal is unchanged. "
+            f"saved {rev_name(view['study']['saved_revision'])} and its journal is unchanged. "
             "Review the proposal again, then retry.",
             persisted_revision=view["study"]["saved_revision"],
             journal_count=view["study"]["journal_count"],
@@ -1411,6 +1435,7 @@ class WritableStudyService(NativeModelRoutes, NativeOperations):
 
     def _decision(self, cid: str, apid: str, ost: OpenStudy, **decision: Any) -> None:
         """Record an application or owner decision on a proposal (never blocks the action)."""
+        self._log(ost, "decision", conversation_id=cid, proposal_id=apid, **decision)
         if self._decide is None:
             return
         try:
@@ -1441,7 +1466,7 @@ class WritableStudyService(NativeModelRoutes, NativeOperations):
 
         3A.2 §4: ``auto`` marks the application's automatic preview. Its sequence was
         reserved when the owner sent the request, so any later owner action outranks it, and
-        :meth:`_auto_problem` rechecks here that the study is still a clean blank r0. For an
+        :meth:`_auto_problem` rechecks here that the study is still a clean blank Rev0. For an
         owner's explicit choice, ``expected_review`` names the review the browser showed; a
         different one is never replaced.
         """
@@ -1472,8 +1497,9 @@ class WritableStudyService(NativeModelRoutes, NativeOperations):
             scope = ost.assistant_scope
             reason = None
             if rec.get("study_revision") != rev:
-                reason = (f"it was made for saved r{rec.get('study_revision')}; the study is "
-                          f"now at r{rev}")
+                reason = (f"it was made for saved {rev_name(rec.get('study_revision'))}; the "
+                          "study is "
+                          f"now at {rev_name(rev)}")
             elif scope is None or rec.get("scope_id") != scope["scope_id"]:
                 reason = ("it was made in an earlier assistant context (the study was saved, "
                           "taken over or reopened since)")
@@ -1490,7 +1516,7 @@ class WritableStudyService(NativeModelRoutes, NativeOperations):
                     409, "proposal_stale",
                     f"This proposal can no longer be reviewed: {reason}. It stays in the "
                     f"Agent Inspector as evidence. Ask the assistant again for a proposal on "
-                    f"saved r{rev}.", proposal_revision=rec.get("study_revision"),
+                    f"saved {rev_name(rev)}.", proposal_revision=rec.get("study_revision"),
                     saved_revision=rev)
             why = self._auto_problem(ost, rec, rev) if auto else None
             if why is not None:
@@ -1527,7 +1553,7 @@ class WritableStudyService(NativeModelRoutes, NativeOperations):
                                  "actor": "application" if auto else "owner"})
                 return status, view
             self._link(ost, {"decision": "auto_previewed", "actor": "application",
-                             "reason": "one valid proposal, requested in a blank r0 study with "
+                             "reason": "one valid proposal, requested in a blank Rev0 study with "
                                        "no owner edits since the request"} if auto else
                        {"decision": "adopted_for_review", "actor": "owner"})
             return self._preview_locked(ost, copy.deepcopy(rec["definition"]),
@@ -1535,7 +1561,11 @@ class WritableStudyService(NativeModelRoutes, NativeOperations):
                                         built_by="application" if auto else "owner")
 
     def _link(self, ost: OpenStudy, decision: dict[str, Any]) -> None:
-        if not ost.assistant or self._decide is None:
+        if not ost.assistant:
+            return
+        self._log(ost, "decision", conversation_id=ost.assistant["conversation_id"],
+                  proposal_id=ost.assistant["proposal_id"], **decision)
+        if self._decide is None:
             return
         try:
             self._decide(ost.assistant["conversation_id"], ost.assistant["proposal_id"],
@@ -1568,8 +1598,12 @@ class WritableStudyService(NativeModelRoutes, NativeOperations):
             grants = self.scope_grants(ost, body)
             scope = {"scope_id": f"scope-{secrets.token_hex(8)}", "revision": rev,
                      "lease": ost.lease, "created": now(), "grants": grants}
+            if ost.assistant_scope is not None:
+                self._expire_scope(ost, "a new choice of access replaced it")
             ost.assistant_scope = scope
             ost.scope_expired = None
+            ost.plan_notes = self._plan_notes(ost, self._runs(ost))
+            self._log(ost, "permission", event="given", grants=grants, granted_for=rev)
             ident = {"study_key": ost.study_id, "saved_revision": rev,
                      "scope_id": scope["scope_id"], **({"grants": grants} if grants else {})}
         handle = self._source_factory(ident)
@@ -1625,7 +1659,7 @@ class WritableStudyService(NativeModelRoutes, NativeOperations):
             return call
 
         out = {f"/api/study/{name}": wrap(name, fn)
-               for name, fn in self.native_routes().items()}
+               for name, fn in (self.native_routes() | self.plan_routes()).items()}
         out.update({f"/api/study/{name}": wrap(name, fn) for name, fn in (
             ("list", self.list_studies), ("create", self.create), ("reopen", self.reopen),
             ("close", self.close), ("state", self.state), ("check", self.check),

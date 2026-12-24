@@ -12,9 +12,11 @@ import json
 import re
 from typing import Any
 
+from .revision_label import rev_name
+
 Call = tuple[str, dict[str, Any]]
 _NUM = r"(\d+(?:\.\d+)?)"
-_RUNS = re.compile(r"(run-[0-9a-z-]+) \(r(\d+)\)")
+_RUNS = re.compile(r"(run-[0-9a-z-]+) \((?:r|Rev)(\d+)\)")
 ANSWER = "\n[[thermalfea-intent: answer]]"
 CLARIFY = "\n[[thermalfea-intent: clarification]]"
 
@@ -148,6 +150,118 @@ def scripted_operations(question: str) -> Call | None:
     return "propose_changes", {"purpose": "Scripted change", "operations": operations}
 
 
+# ------------------------------------------------------------- the drilled-joint investigation (3F)
+def _error(r: dict[str, Any]) -> bool:
+    return bool(r.get("error"))
+
+
+def _rim(at: dict[str, float], part: str, size_min: float, size_max: float) -> dict[str, Any]:
+    x, y, r = at["xc"], at["yc"], at["radius"]
+    return {"op": "set_refinement", "target": {
+        "name": "Rim", "part": part, "status": "exterior", "x": [x - r, x + r],
+        "y": [y - r, y + r], "unit": "mm"}, "size_min": _q(size_min, "mm"),
+        "size_max": _q(size_max, "mm"), "dist_min": _q(1, "mm"), "dist_max": _q(10, "mm")}
+
+
+def _change(row: dict[str, Any]) -> str:
+    if row.get("delta") is None:
+        return f"{row['name']}: no change is stated because {row.get('reason')}"
+    pct = "" if row.get("percent") is None else f" ({row['percent']:+.3g} %)"
+    return (f"{row['name']}: {row['baseline']:.6g} W to {row['comparison']:.6g} W, change "
+            f"{row['delta']:+.4g} W{pct}")
+
+
+def investigate(q: str, names: set[Any], runs: list[tuple[str, str]],
+                results: list[dict[str, Any]]) -> Call | list[Call] | str:
+    """Scripted steps for "Investigate how the hole affects heat transfer ...".
+
+    The first refinement request deliberately carries a field ThermalFEA does not know
+    (``reason_note``), so that a refusal and its correction can be followed. The sizes are the
+    script's own choice. This shows that the program parts work together; it is no evidence
+    that a model would reason this way.
+    """
+    if not {"read_model", "generate_mesh"} <= names or len(runs) != 2:
+        return _access_reply(results[-1]) if results else ("request_access", {
+            "need": ["plan", "model", "mesh", "results"], "reason": "I need to read the model, "
+            "its mesh and the stored results with and without the hole. For the effect of the "
+            "hole, share both runs, the one without the hole first."})
+    if not results:
+        return [("read_model", {}), ("generate_mesh", {}), ("compare_results", {})]
+    bad = next((r for r in results[:3] if _error(r)), None)
+    if bad:
+        return _failed(bad)
+    model, mesh, pair = results[:3]
+    parts = [o["label"] for o in model["objects"] if str(o["address"]).startswith("part:")]
+    if len(results) == 3:
+        hole = next((o["address"] for o in model["objects"]
+                     if str(o["address"]).startswith("geometry:")
+                     and str(o.get("summary")).startswith("circle")), None)
+        return ("read_object", {"address": hole}) if hole else (
+            "I found no hole in the model. Which feature do you mean?" + CLARIFY)
+    at = {f["name"]: 1e3 * float(f["si"]) for f in results[3].get("fields") or []
+          if f["name"] in ("xc", "yc", "radius")}
+    rows = pair["result"]["loads"]
+    propose = {"purpose": "Refine the mesh at the rim of the hole", "assumptions": [
+        "Geometry, loads and the size of the rest of the mesh stay as they are."],
+        "operations": [_rim(at, parts[0], 1, 5)]}
+    if len(results) == 4:
+        return [("suggest_plan", {
+            "question": "How does the hole affect the heat transfer through the assembly, and is "
+                        "the mesh fine enough to say so?",
+            "quantity": "Total heat rate through the assembly [W], read at the hot side.",
+            "assumptions": "Steady conduction in the plane. The rim of the hole is insulated.",
+            "next_step": "Refine the mesh at the rim, solve, and compare the heat rate with the "
+                         "coarse result.",
+            "decision": "Which change of the heat rate between two meshes is small enough for "
+                        "you?", "keep_loads": [rows[0]["name"]]}),
+            ("propose_changes", {**propose, "operations": [
+                {**propose["operations"][0], "reason_note": "coarse polygon at the rim"}]})]
+    if len(results) == 6 and _error(results[5]):
+        return "propose_changes", propose
+    if results[-1].get("outcome") != "proposed_for_review":
+        return _proposal_reply(results[-1])
+    a, b = (rev_name(pair[k]["revision"]) for k in ("baseline", "comparison"))
+    cells = (mesh.get("mesh") or {}).get("cells")
+    return (
+        f"Scripted offline example. Stored heat rates, {a} to {b}:\n\n"
+        + "\n".join(f"- {_change(r)}" for r in rows)
+        + f"\n\nThis difference holds two effects: the hole itself and the new mesh around it. "
+          f"The saved mesh has {cells} elements and the rim follows the general size, so the "
+          "circle is a coarse polygon. The strip between the hole and the joint is narrow, and "
+          "the contact lies just behind it. One mesh does not show whether the heat rate is "
+          "settled.\n\nMy first refinement request was refused because it had an unknown field. "
+          "The corrected one is ready for your review: 1 mm at the rim, growing to 5 mm. Nothing "
+          "is saved or solved. If you save and run it, compare the heat rate with the coarse "
+          "result. How large a change is still acceptable is your decision." + ANSWER)
+
+
+def after_refinement(names: set[Any], runs: list[tuple[str, str]],
+                     results: list[dict[str, Any]]) -> Call | list[Call] | str:
+    """Scripted reply to "What did the refinement change ...", from the two permitted runs."""
+    if len(runs) != 2 or "compare_results" not in names:
+        return _access_reply(results[-1]) if results else ("request_access", {
+            "need": ["plan", "results"], "reason": "I need the coarse and the refined result. "
+            "Earlier access ended when the revision was saved."})
+    if not results:
+        return "compare_results", {}
+    if _error(results[0]):
+        return _failed(results[0])
+    rows = results[0]["result"]["loads"]
+    if len(results) == 1:
+        return "suggest_plan", {
+            "next_step": "Halve the rim size once more and compare again. Stop when the change "
+                         "is below the criterion.",
+            "decision": "Is the measured change small enough, or do you want one more "
+                        "refinement?", "keep_loads": [rows[0]["name"]]}
+    a, b = (rev_name(results[0][k]["revision"]) for k in ("baseline", "comparison"))
+    return (f"Scripted offline example. Stored heat rates, {a} to {b}:\n\n"
+            + "\n".join(f"- {_change(r)}" for r in rows)
+            + "\n\nOnly the mesh changed between these two runs. The change measures how much this "
+              "heat rate depends on that one refinement. It does not prove that a finer mesh "
+              "would give the same value, and it says nothing about local temperatures at the "
+              "rim. I suggested the next step for the plan." + ANSWER)
+
+
 def _result_call(q: str, rid: str, two: bool) -> Call | None:
     def read(reading: str, **options: Any) -> Call:
         return "read_results", {"run_id": rid, "reading": reading,
@@ -169,7 +283,7 @@ def _result_call(q: str, rid: str, two: bool) -> Call | None:
 
 
 def next_step(question: str, header: str, names: set[Any], results: list[dict[str, Any]]
-              ) -> Call | str | None:
+              ) -> Call | list[Call] | str | None:
     """The next tool call or the final reply; ``None`` leaves the turn to the plate script."""
     q = question.lower()
     scripted = scripted_operations(question)
@@ -177,6 +291,10 @@ def next_step(question: str, header: str, names: set[Any], results: list[dict[st
     rid = runs[-1][0] if runs else ""
     if scripted is not None:
         return _proposal_reply(results[-1]) if results else scripted
+    if re.search(r"investigate how the hole", q):
+        return investigate(q, names, runs, results)
+    if re.search(r"what did the refinement change", q):
+        return after_refinement(names, runs, results)
     if re.search(r"\btwo\b.*\b(rectangles|parts|blocks)\b", q):
         return _proposal_reply(results[-1]) if results else two_parts(q)
     wants_hole = "hole" in q and any(w in q for w in ("cut", "add", "drill"))
@@ -222,7 +340,7 @@ def next_step(question: str, header: str, names: set[Any], results: list[dict[st
         ("results", ("compare", "heat rate", "interface", "temperature at"), "read_results"))
         if tool not in names and any(w in q for w in words)]
     if needs and re.search(r"\b(generate|read|prepare|compare|what|how)\b", q) and (
-            "saved revision r0" not in header) and "target" not in q:
+            "No approved model" not in header) and "target" not in q:
         return _access_reply(results[-1]) if results else ("request_access", {
             "need": needs, "reason": "I need this access to do what you asked."})
     return None
@@ -291,8 +409,8 @@ def _reading_reply(call: Call, r: dict[str, Any]) -> str:
         return _failed(r)
     if call[0] == "compare_results":
         res = r["result"]
-        lines = [f"Stored results, r{r['baseline']['revision']} (baseline) and "
-                 f"r{r['comparison']['revision']}:", ""]
+        lines = [f"Stored results, {rev_name(r['baseline']['revision'])} (baseline) and "
+                 f"{rev_name(r['comparison']['revision'])}:", ""]
         rows = [("Lowest", res["min"]), ("Highest", res["max"]),
                 *((f"At {p['name']}", p) for p in res["probes"]),
                 *((f"Heat of {p['name']}", p) for p in res["loads"])]
@@ -312,10 +430,11 @@ def _reading_reply(call: Call, r: dict[str, Any]) -> str:
             sides = ", ".join(f"{s['part_name']} side {s['mean']['value']:.3f} "
                               f"{s['mean']['unit']}" for s in c["sides"])
             lines.append(f"- {c['name']}: {sides}")
-        return f"Stored interface temperatures of r{rev}:\n\n" + "\n".join(lines) + ANSWER
+        return f"Stored interface temperatures of {rev_name(rev)}:\n\n" + "\n".join(lines) + ANSWER
     if reading == "heat_flows":
         lines = [f"- {f['name']}: {f['value_W']:+.4f} W" for f in res["flows"]]
-        return (f"Stored heat rates of r{rev}, positive into the solid:\n\n" + "\n".join(lines)
-                + ANSWER)
-    return (f"ThermalFEA read the {reading.replace('_', ' ')} of r{rev}. The values are in the "
+        return (f"Stored heat rates of {rev_name(rev)}, positive into the solid:\n\n"
+                + "\n".join(lines) + ANSWER)
+    return (f"ThermalFEA read the {reading.replace('_', ' ')} of {rev_name(rev)}. The values are "
+            "in the "
             "Inspector and on the page." + ANSWER)

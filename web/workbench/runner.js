@@ -11,6 +11,7 @@ import { renderTraceExecution } from "./inspector.js";
 import { createPollManager } from "./live_poll.js";
 import { renderSafeMarkdown } from "./markdown.js";
 import { esc } from "./viewport.js";
+import { revName } from "./rev.js";
 
 const SUITE_SCHEMA = "thermalfea-prompt-suite/1";
 const STAGES = ["Configure", "Review", "Run", "Results"];
@@ -59,7 +60,7 @@ export function sourceText(src, localLabel = null) {
   if (!src) return "—";
   if (src.kind === "loaded") {
     const kind = src.source_kind === "tfstudy" ? "Loaded study" : "Loaded model";
-    const rev = src.revision != null ? ` · r${src.revision}` : "";
+    const rev = src.revision != null ? ` · ${revName(src.revision)}` : "";
     return `${kind}${localLabel ? ` · ${localLabel}` : ""}${rev} · snapshot ${src.snapshot_id}`;
   }
   return WALLS[src.sample_key]?.label || src.sample_key || "—";
@@ -574,7 +575,7 @@ export function initRunner({ button, dialog, body, pop, getState, api }) {
         ${s && !forLoaded(s) && S.sampleKey !== s.source.sample_key ? `<p class="inv-warn">This question set was written for the ${esc(WALLS[s.source.sample_key]?.label)}. Your choice is recorded in the plan.</p>` : ""}
         ${importWarning()}
       </section>
-      <section><div class="inv-line"><h2>Question set</h2>${s ? tag(s.builtin ? "Built-in" : `Saved copy · r${s.revision}`) : ""}</div>
+      <section><div class="inv-line"><h2>Question set</h2>${s ? tag(s.builtin ? "Built-in" : `Saved copy · version ${s.revision}`) : ""}</div>
         ${suiteBody}
         ${other > 0 ? `<p class="inv-block"><small data-testid="runner-other-sets">${plural(other, "other question set")} ${other === 1 ? "is" : "are"} written for ${forImport ? "the built-in walls" : "a loaded model or study"}. Choose that engineering model above to use ${other === 1 ? "it" : "them"}.</small></p>` : ""}
         ${refCount && unresolved === null ? `<p class="inv-warn">${plural(refCount, "attached reference")} cannot be checked until the ${esc(WALLS[S.sampleKey]?.label || S.sampleKey)} is loaded in the Workbench. Review refuses references that do not resolve.</p>` : ""}
@@ -612,7 +613,7 @@ export function initRunner({ button, dialog, body, pop, getState, api }) {
       .join("");
     const l = pageLoaded();
     const loadedCard = l
-      ? `<label class="inv-choice" data-testid="runner-loaded-choice"><input type="radio" name="inv-wall" value="loaded" data-act="wall" ${S.sampleKey === "loaded" ? "checked" : ""}><div><b>${loadedTitle(l)}</b><small class="inv-mono">${esc(l.label)}</small><small>${l.revision != null ? `Study revision r${l.revision}` : "No study revision"} · read-only inspection tools</small><small>The model or study open in the Workbench</small></div></label>`
+      ? `<label class="inv-choice" data-testid="runner-loaded-choice"><input type="radio" name="inv-wall" value="loaded" data-act="wall" ${S.sampleKey === "loaded" ? "checked" : ""}><div><b>${loadedTitle(l)}</b><small class="inv-mono">${esc(l.label)}</small><small>${l.revision != null ? `Study ${revName(l.revision)}` : "No study revision"} · read-only inspection tools</small><small>The model or study open in the Workbench</small></div></label>`
       : `<label class="inv-choice disabled" data-testid="runner-loaded-choice"><input type="radio" name="inv-wall" value="loaded" data-act="wall" disabled><div><b>Loaded model or study</b><small>None is open in the Workbench.</small></div></label>`;
     const help = S.sampleKey === "loaded"
       ? l
@@ -654,7 +655,7 @@ export function initRunner({ button, dialog, body, pop, getState, api }) {
     const l = pageLoaded();
     const modelKv =
       S.sampleKey === "loaded" && l
-        ? kv(loadedTitle(l), `${l.label}${l.revision != null ? ` · r${l.revision}` : ""}`)
+        ? kv(loadedTitle(l), `${l.label}${l.revision != null ? ` · ${revName(l.revision)}` : ""}`)
         : kv("Model (built-in sample)", WALLS[S.sampleKey]?.label || "—");
     const tech = {
       suite_id: s?.suite_id,
@@ -726,7 +727,7 @@ export function initRunner({ button, dialog, body, pop, getState, api }) {
       </section>${sharing}<section><h2>What to expect</h2><p class="inv-block">You can open the Agent Inspector for the current question or stop early. Closing this window does not stop the investigation. Completed answers stay available after a stop, and every result can be downloaded as a ZIP.</p></section></div>
       <aside class="inv-aside"><div class="inv-label">Investigation summary</div><h2 class="inv-block">${esc(p.suite.name)}</h2>
         <div class="inv-metrics"><div><b>${p.counts.questions}</b><small>Total questions</small></div><div><b>${p.counts.conversations}</b><small>${p.counts.conversations === 1 ? "Conversation" : "Conversations"}</small></div></div>
-        ${loaded ? kv(p.source.source_kind === "tfstudy" ? "Loaded study" : "Loaded model", `${localLabel || "—"}${p.source.revision != null ? ` · r${p.source.revision}` : ""}`) : kv("Model (built-in sample)", WALLS[p.source.sample_key]?.label || p.source.sample_key)}${kv("Questions per set", p.prompts.length)}${kv("AI agents", p.profiles.length)}${kv("Repeats", p.repetitions)}${kv("History", p.mode === "independent" ? "Fresh start" : "Shared")}
+        ${loaded ? kv(p.source.source_kind === "tfstudy" ? "Loaded study" : "Loaded model", `${localLabel || "—"}${p.source.revision != null ? ` · ${revName(p.source.revision)}` : ""}`) : kv("Model (built-in sample)", WALLS[p.source.sample_key]?.label || p.source.sample_key)}${kv("Questions per set", p.prompts.length)}${kv("AI agents", p.profiles.length)}${kv("Repeats", p.repetitions)}${kv("History", p.mode === "independent" ? "Fresh start" : "Shared")}
         ${fold("rv-limits", "Execution limits", `${kv("Model requests", `${p.counts.provider_call_ceiling.toLocaleString()} maximum`)}${kv("Tool calls", `${p.counts.tool_call_ceiling.toLocaleString()} maximum`)}<small>Upper bounds, not estimates.</small>`)}
         ${loaded && !S.approveSharing ? '<p class="inv-block"><small>Approve sharing (left) to enable Start.</small></p>' : ""}
         ${btn(sim ? "Start simulation →" : "Start investigation →", "start", "inv-primary inv-full inv-block", S.busy || (loaded && !S.approveSharing) ? "disabled" : "")}

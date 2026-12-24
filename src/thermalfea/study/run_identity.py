@@ -46,6 +46,7 @@ from typing import Any
 
 from .jobs import results_path
 from .record import StudyRecord, physical_digest
+from .revision_label import rev_name
 
 #: binding values
 CURRENT, HISTORICAL, UNBOUND, CONFLICT, VARIANT = (
@@ -357,6 +358,16 @@ def baseline_revisions(data: dict[str, Any]) -> dict[int, dict[str, Any]]:
             if r.get("variant") is None and isinstance(r.get("revision"), int)}
 
 
+def ordered_runs(data: dict[str, Any]) -> list[dict[str, Any]]:
+    """The runs by revision number, then by time of submission.
+
+    The record is a mapping by run identifier, and its order says nothing: an imported study
+    may hold Rev4 before Rev3.
+    """
+    return sorted((data.get("runs") or {}).values(),
+                  key=lambda r: (r.get("revision") or 0, r.get("submitted") or 0.0))
+
+
 def current_revision(data: dict[str, Any]) -> int:
     return max(baseline_revisions(data), default=0)
 
@@ -405,21 +416,22 @@ def classify_run(data: dict[str, Any], run: dict[str, Any], *,
         reasons.append("insufficient identity: the run record names no saved revision")
     elif not run.get("case_hash") or not run.get("basis_physical"):
         binding = UNBOUND
-        reasons.append(f"insufficient identity: the run names r{rev} but records no case "
+        reasons.append(f"insufficient identity: the run names {rev_name(rev)} but records no case "
                        "hash or physical basis")
     elif rev not in revs:
         binding = CONFLICT
-        reasons.append(f"the run names r{rev}, which is not a saved revision of this study")
+        reasons.append(f"the run names {rev_name(rev)}, which is not a saved revision of this "
+                       "study")
     else:
         entry = revs[rev]
         phys = revision_physical(data, rev)
         if run.get("case_hash") != entry.get("model_hash"):
             binding = CONFLICT
-            reasons.append(f"the solved case is not the saved model of r{rev} (case hash "
+            reasons.append(f"the solved case is not the saved model of {rev_name(rev)} (case hash "
                            "differs from the revision's model hash)")
         if phys is not None and run.get("basis_physical") != phys:
             binding = CONFLICT
-            reasons.append(f"the run's physical basis differs from saved r{rev}")
+            reasons.append(f"the run's physical basis differs from saved {rev_name(rev)}")
         if binding != CONFLICT:
             base = data.get("baseline") or {}
             if (rev == current and entry.get("model_hash") == base.get("model_hash")
@@ -427,7 +439,8 @@ def classify_run(data: dict[str, Any], run: dict[str, Any], *,
                 binding = CURRENT
             else:
                 binding = HISTORICAL
-                reasons.append(f"solved r{rev}; the current saved revision is r{current}")
+                reasons.append(f"solved {rev_name(rev)}; the current saved revision is "
+                               f"{rev_name(current)}")
     complete = lifecycle == "complete"
     recorded = bool(run.get("results")) and bool(run.get("results_run_id"))
     problems: list[str] = []

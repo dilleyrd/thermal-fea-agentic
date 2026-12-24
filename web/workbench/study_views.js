@@ -10,6 +10,7 @@ import {
   shownRuns, studyAccess, unconfirmedCurrent,
 } from "./study_model.js";
 import { chartSvg } from "./wb_chart.js";
+import { revName } from "./rev.js";
 
 export const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 export const icon = (id) => `<svg class="sx-ico" viewBox="0 0 24 24" aria-hidden="true"><use href="#tfea-${id}"/></svg>`;
@@ -38,7 +39,7 @@ export function studiesHtml({ studies, sources, folder, currentKey, unsaved }) {
     const a = studyAccess(s);
     return `<tr data-testid="sx-study-${esc(s.study_key)}" class="${s.study_key === currentKey ? "sel" : ""}">
       <td><b class="sx-elide" title="${esc(s.title)}">${esc(s.title)}</b>${dup[s.title] > 1 ? `<small>${mono(s.study_key)}</small>` : ""}</td>
-      <td>${s.saved_revision ? `r${esc(s.saved_revision)}` : "r0 · blank"}</td><td>${esc(listSolutionText(s))}</td>
+      <td>${s.saved_revision ? revName(s.saved_revision) : "Rev0 · Blank study"}</td><td>${esc(listSolutionText(s))}</td>
       <td>${esc(whenText(s.time))}<small>${esc(s.time_basis)}</small>${s.last_opened ? `<small data-testid="sx-last-opened">Last opened ${esc(whenText(s.last_opened))}</small>` : ""}</td>
       <td>${esc(a.text)}${s.access === "other_process" ? "<small>Close it there, or let the solve finish, then refresh.</small>" : ""}${s.access === "current_tab" && unsaved ? "<small>has unsaved work</small>" : ""}</td>
       <td>${btn(a.act === "refresh" ? "studies" : "open-study", esc(a.action), { cls: a.act === "transfer" || a.act === "refresh" ? "" : "p", id: `sx-open-${esc(s.study_key)}`, attrs: `data-key="${esc(s.study_key)}" data-how="${a.act}"` })}
@@ -82,23 +83,23 @@ export function reviewHtml({ view, updating, blockers, issues, lastApply }) {
   const list = (xs) => `<ul class="sx-issues" data-testid="sx-review-issues">${xs.map((i) => `<li class="${esc(i.severity)}">${esc(i.message)}</li>`).join("")}</ul>`;
   if (!pv) {
     const saved = lastApply && lastApply.revision === view.study.saved_revision;
-    return `<div class="sx-card" data-testid="sx-review-empty">${saved ? `<h3 data-testid="sx-saved">Saved r${esc(lastApply.revision)}</h3><p>You accepted this plate. No analysis was started.</p>
+    return `<div class="sx-card" data-testid="sx-review-empty">${saved ? `<h3 data-testid="sx-saved">Saved ${revName(lastApply.revision)}</h3><p>You accepted this plate. No analysis was started.</p>
       <details><summary>View execution details</summary>${kv("Review", `<span class="sx-mono" data-testid="sx-saved-review">${esc(lastApply.proposal_id)}</span>`)}${kv("Owner approval", `<span class="sx-mono" data-testid="sx-saved-approval">${esc(lastApply.approval_id)}</span>`)}${kv("Journal entry", `<span data-testid="sx-saved-journal">${esc(lastApply.journal_seq)}</span>`)}${lastApply.replayed ? kv("Outcome", "recorded save returned; not saved twice") : ""}</details>`
-      : `<h3>Nothing to review</h3><p>${updating ? "The plate is being checked." : issues.length ? "The draft is not complete yet:" : view.study.saved_revision ? `The draft matches saved r${esc(view.study.saved_revision)}. Change a value in Define to prepare a new revision.` : "Enter the plate in Define, directly or with the assistant."}</p>`}
+      : `<h3>Nothing to review</h3><p>${updating ? "The plate is being checked." : issues.length ? "The draft is not complete yet:" : view.study.saved_revision ? `The draft matches saved ${revName(view.study.saved_revision)}. Change a value in Define to prepare a new revision.` : "Enter the plate in Define, directly or with the assistant."}</p>`}
       ${issues.length ? list(issues) : ""}</div>`;
   }
   const rev = pv.base_revision;
   const bad = (pv.issues || []).length;
-  const head = updating ? "Updating the review" : pv.unchanged ? `Matches saved r${rev}` : pv.blocking ? "Plate needs attention" : "Plate ready for review";
+  const head = updating ? "Updating the review" : pv.unchanged ? `Matches saved ${revName(rev)}` : pv.blocking ? "Plate needs attention" : "Plate ready for review";
   const ch = (pv.definition_changes || []).map((c) => `<tr><td>${esc(c.label)}</td><td>${esc(fieldValue(c.field, c.old))}</td><td>→</td><td><b>${esc(fieldValue(c.field, c.new))}</b></td></tr>`).join("");
-  const hist = (pv.invalidates || []).map((r) => `r${r.revision}`);
+  const hist = (pv.invalidates || []).map((r) => `${revName(r.revision)}`);
   const details = `<details data-testid="sx-exec-details"><summary>View execution details</summary>
       ${kv("Native review", `<span class="sx-mono" data-testid="sx-proposal-id">${esc(pv.proposal_id)}</span>`)}${kv("Candidate", mono(pv.candidate_hash))}${pv.origin?.proposal_id ? kv("Assistant proposal", mono(pv.origin.proposal_id)) : ""}
       <div class="sx-caps">Native model changes</div><ul class="sx-changes" data-testid="sx-native-changes">${(pv.changes || []).map((c) => `<li>${esc(c)}</li>`).join("")}</ul>
       <div class="sx-caps">Assumptions</div><ul class="sx-changes">${(pv.assumptions || []).map((a) => `<li>${esc(a.subject)}: ${esc(typeof a.value === "number" ? +a.value.toPrecision(6) : a.value)}${a.unit ? ` ${esc(a.unit)}` : ""}</li>`).join("")}</ul></details>`;
   return `<div class="sx-card review${updating ? " outdated" : ""}" data-testid="sx-review-card">
-    <h3 data-testid="sx-review-status">${esc(head)}</h3><p class="sub">Unsaved · Based on r${esc(rev)}</p>
-    ${ch ? `<div class="sx-caps">Change from r${esc(rev)}</div><table class="sx-table sx-diff" data-testid="sx-changes"><tbody>${ch}</tbody></table>` : ""}
+    <h3 data-testid="sx-review-status">${esc(head)}</h3><p class="sub">Unsaved · Based on ${revName(rev)}</p>
+    ${ch ? `<div class="sx-caps">Change from ${revName(rev)}</div><table class="sx-table sx-diff" data-testid="sx-changes"><tbody>${ch}</tbody></table>` : ""}
     ${ch ? '<div class="sx-caps">Whole plate</div>' : ""}<ul class="sx-plain sx-summary" data-testid="sx-summary">${plateSummary(pv.definition).map((l) => `<li>${esc(l)}</li>`).join("")}</ul>
     <p class="sub" data-testid="sx-source">${esc(sourceText(pv))}.</p>
     ${bad ? list(pv.issues) : '<p class="sub" data-testid="sx-validated">Checked by ThermalFEA: complete values, and each edge resolved once on the built geometry.</p>'}
@@ -119,7 +120,7 @@ export function runsTable(view) {
   const rows = shownRuns(view).map((x) => {
     const l = runStatusLabel(x);
     const stored = x.state === "cancelled" ? ` ${btn("stored-steps", "Stored steps", { cls: "link", id: `sx-stored-${x.run_id}`, attrs: `data-run="${esc(x.run_id)}"` })}` : "";
-    return `<tr data-testid="sx-run-${esc(x.run_id)}"><td>${x.revision != null ? `r${esc(x.revision)}` : "—"}</td><td>${mono(x.run_id)}${stored}</td><td><span class="sx-tag ${l.tone}">${esc(l.text)}</span>${evidenceHtml(l.problems)}</td></tr>`;
+    return `<tr data-testid="sx-run-${esc(x.run_id)}"><td>${x.revision != null ? revName(x.revision) : "—"}</td><td>${mono(x.run_id)}${stored}</td><td><span class="sx-tag ${l.tone}">${esc(l.text)}</span>${evidenceHtml(l.problems)}</td></tr>`;
   }).join("");
   return rows ? `<table class="sx-table" data-testid="sx-runs"><thead><tr><th>Revision</th><th>Job</th><th>Status</th></tr></thead><tbody>${rows}</tbody></table>` : '<p class="sub">No recorded jobs.</p>';
 }
@@ -151,9 +152,9 @@ function continuationHtml(view, plan, from) {
   // a finished run continues from its end; a cancelled one from its last stored step
   const runs = (view.runs || []).filter((r) => r.solution_available || r.state === "cancelled");
   if (!c && !(runs.length && /transient/.test(plan.settings?.analysis || ""))) return "";
-  const pick = `<label class="sx-continue">Start from <select data-sx-continue data-testid="sx-continue"><option value="">the initial state of the model</option>${runs.map((r) => `<option value="${esc(r.run_id)}"${r.run_id === from ? " selected" : ""}>the ${r.state === "cancelled" ? "last stored step of cancelled" : "end of"} r${esc(r.revision)} · ${esc(shortRun(r.run_id))}</option>`).join("")}</select></label>`;
+  const pick = `<label class="sx-continue">Start from <select data-sx-continue data-testid="sx-continue"><option value="">the initial state of the model</option>${runs.map((r) => `<option value="${esc(r.run_id)}"${r.run_id === from ? " selected" : ""}>the ${r.state === "cancelled" ? "last stored step of cancelled" : "end of"} ${revName(r.revision)} · ${esc(shortRun(r.run_id))}</option>`).join("")}</select></label>`;
   if (!c) return pick;
-  return `${pick}<div data-testid="sx-continuation">${kv("Continues", `r${esc(c.revision)} · ${mono(c.run_id)}`)}${kv("From time", `${num(c.from_time_s)} s to ${num(c.end_time_s)} s`)}${c.stored_steps != null ? kv("Stored steps of the source", esc(c.stored_steps)) : ""}
+  return `${pick}<div data-testid="sx-continuation">${kv("Continues", `${revName(c.revision)} · ${mono(c.run_id)}`)}${kv("From time", `${num(c.from_time_s)} s to ${num(c.end_time_s)} s`)}${c.stored_steps != null ? kv("Stored steps of the source", esc(c.stored_steps)) : ""}
     ${(c.changes || []).length ? `<div class="sx-caps">Changes since that run</div><ul class="sx-plain">${groupedChanges(c.changes.map((x) => (typeof x === "string" ? x : x.text || x.label))).map((x) => `<li>${esc(x)}</li>`).join("")}</ul>` : '<p class="sub">No physical change since that run.</p>'}
     <p class="sub">The source run and its result file are not modified.</p></div>`;
 }
@@ -214,14 +215,14 @@ export function groupedChanges(changes) {
 
 /** The model changes since the shown runs were solved (nothing for a current one). */
 export function outdatedHtml(list) {
-  return (list || []).filter((c) => c && !c.current && c.changes?.length).map((c) => `<div class="sx-card" data-testid="sx-outdated"><h3>The model has changed since this run${c.revision != null ? ` of r${esc(c.revision)}` : ""} was solved</h3>
+  return (list || []).filter((c) => c && !c.current && c.changes?.length).map((c) => `<div class="sx-card" data-testid="sx-outdated"><h3>The model has changed since this run${c.revision != null ? ` of ${revName(c.revision)}` : ""} was solved</h3>
     <ul class="sx-plain">${groupedChanges(c.changes).map((x) => `<li>${esc(x)}</li>`).join("")}</ul>${c.more ? `<p class="sub">And ${esc(c.more)} more.</p>` : ""}<p class="sub">The numbers below belong to the earlier model.</p></div>`).join("");
 }
 
 /** One recorded job in words; ``link`` says whether this page still hears from the server. */
 export function jobCard(job, link) {
   const t = jobText(job);
-  return `<div class="sx-card sx-job ${t.tone}" data-testid="sx-job" data-phase="${esc(job.phase)}"><h3>r${esc(job.revision)} · ${esc(t.text)}</h3>
+  return `<div class="sx-card sx-job ${t.tone}" data-testid="sx-job" data-phase="${esc(job.phase)}"><h3>${revName(job.revision)} · ${esc(t.text)}</h3>
     ${kv("Job", mono(job.run_id))}${kv(job.final ? "Time used" : "Time so far", `${seconds(job.elapsed_s)}${job.wall_time_s ? ` of ${seconds(job.wall_time_s)} allowed` : ""}`)}${job.channel ? kv("Authorized by you", job.channel === "workbench" ? "in this Workbench" : "on the command line") : ""}
     ${job.final ? "" : [job.stage && kv("Stage", esc(job.stage)), progressHtml(job.progress)].filter(Boolean).join("")}
     ${job.final && job.steps != null && job.time_s ? kv("Stored steps", `${esc(job.steps)}, up to ${num(job.time_s)} s`) : ""}
@@ -237,23 +238,23 @@ export function solveHtml({ view, handoff, unsaved, copied, refreshed, run = {},
   const x = view ? view.external_solve : handoff?.external_solve;
   if (!x) return '<div class="sx-card"><h3>No study open</h3><p>Open a study to see its saved revision and jobs.</p></div>';
   if (unconfirmedCurrent(view)) return `<div class="sx-card" data-testid="sx-solve-card"><h3>Solution status not confirmed</h3>
-      <p>r${esc(x.revision)} has a recorded job, but its stored results could not be read just now. Read again in Evaluate before deciding whether a solve is needed.</p></div>
+      <p>${revName(x.revision)} has a recorded job, but its stored results could not be read just now. Read again in Evaluate before deciding whether a solve is needed.</p></div>
     <div class="sx-card"><div class="sx-caps">Known jobs</div>${runsTable(view)}</div>`;
   const command = commandHtml({ view, handoff, x, copied, refreshed });
   if (!view) return command;
   const job = view.jobs?.job, live = activeJob(view), plan = view.run_plan, rev = view.study.saved_revision;
   let main;
-  if (live || (job && job.phase === "verified" && view.study.model_state === "solved")) main = `${unsaved && !live ? `<p class="sx-note" data-testid="sx-solve-blocked">Your unsaved work is not part of saved r${esc(rev)}. Save it first: only a saved revision can be solved.</p>` : ""}${jobCard(job, run.link)}`;
-  else if (!x.eligible && x.reason) main = `<div class="sx-card" data-testid="sx-solve-card"><h3>${view.study.model_state === "solved" ? `r${esc(rev)} is solved` : "No solve available"}</h3><p data-testid="sx-solve-reason">${esc(x.reason)}</p></div>`;
+  if (live || (job && job.phase === "verified" && view.study.model_state === "solved")) main = `${unsaved && !live ? `<p class="sx-note" data-testid="sx-solve-blocked">Your unsaved work is not part of saved ${revName(rev)}. Save it first: only a saved revision can be solved.</p>` : ""}${jobCard(job, run.link)}`;
+  else if (!x.eligible && x.reason) main = `<div class="sx-card" data-testid="sx-solve-card"><h3>${view.study.model_state === "solved" ? `${revName(rev)} is solved` : "No solve available"}</h3><p data-testid="sx-solve-reason">${esc(x.reason)}</p></div>`;
   else {
     const before = job ? `<p class="sub" data-testid="sx-attempts">Earlier attempt ${esc(shortRun(job.run_id))}: ${esc(jobText(job).text.toLowerCase())}${job.reason ? ` (${esc(job.reason)})` : ""}. Running again starts a new job.</p>` : "";
-    main = `<div class="sx-card" data-testid="sx-solve-card"><h3>Run saved r${esc(rev)}</h3><p><b class="sx-elide" title="${esc(view.study.title)}">${esc(view.study.title)}</b></p>
+    main = `<div class="sx-card" data-testid="sx-solve-card"><h3>Run saved ${revName(rev)}</h3><p><b class="sx-elide" title="${esc(view.study.title)}">${esc(view.study.title)}</b></p>
       ${unsaved ? '<p class="sx-note" data-testid="sx-solve-blocked">You have unsaved work. Save or discard it first: only a saved revision can be solved.</p>'
     : run.error ? `<p class="sx-note" role="alert" data-testid="sx-run-error">${esc(run.error)}</p>`
     : !plan ? '<p role="status">Checking the saved model…</p>'
     : `${continuationHtml(view, plan, run.from)}<div data-testid="sx-plan">${inputs(plan.settings)}</div>
       ${(plan.warnings || []).length ? `<ul class="sx-issues" data-testid="sx-plan-warnings">${plan.warnings.map((q) => `<li class="warning">${esc(q.message)}</li>`).join("")}</ul>` : ""}
-      ${plan.problems.length ? `<ul class="sx-issues" data-testid="sx-plan-problems">${plan.problems.map((q) => `<li class="error">${esc(q.message)} ${q.address ? btn("goto", "Go to it", { cls: "link", attrs: `data-address="${esc(q.address)}"` }) : q.stage === "define" ? btn("stage-define", "Go to Define", { cls: "link" }) : q.code === "budget_exhausted" && !run.limits?.edit ? btn("limits-edit", "Change limits", { cls: "link", id: "sx-limits-open" }) : ""}</li>`).join("")}</ul>` : `<p data-testid="sx-plan-ready"><b>Ready.</b> Nothing has started. Run r${esc(rev)} authorizes one job on this computer, limited to ${longTime(plan.wall_time_s)}. ${esc(plan.attempts_left)} attempt${plan.attempts_left === 1 ? " remains" : "s remain"} in this study.</p>`}
+      ${plan.problems.length ? `<ul class="sx-issues" data-testid="sx-plan-problems">${plan.problems.map((q) => `<li class="error">${esc(q.message)} ${q.address ? btn("goto", "Go to it", { cls: "link", attrs: `data-address="${esc(q.address)}"` }) : q.stage === "define" ? btn("stage-define", "Go to Define", { cls: "link" }) : q.code === "budget_exhausted" && !run.limits?.edit ? btn("limits-edit", "Change limits", { cls: "link", id: "sx-limits-open" }) : ""}</li>`).join("")}</ul>` : `<p data-testid="sx-plan-ready"><b>Ready.</b> Nothing has started. Run ${revName(rev)} authorizes one job on this computer, limited to ${longTime(plan.wall_time_s)}. ${esc(plan.attempts_left)} attempt${plan.attempts_left === 1 ? " remains" : "s remain"} in this study.</p>`}
       <p class="sub">The job meshes the saved model itself. An inspection mesh is not used.</p>
       ${plan.prepared_by?.kind === "assistant" ? '<p class="sub" data-testid="sx-plan-by">Prepared at the assistant’s request. Only you can start it.</p>' : ""}`}${before}
       ${plan && !unsaved ? `<details><summary>Identity</summary>${kv("Saved model", mono(plan.model_hash))}${kv("Physical basis", mono(plan.basis_physical))}${kv("Plan", mono(plan.plan_id))}${kv("Operation", mono(plan.operation_id))}</details>` : ""}</div>`;
@@ -275,7 +276,7 @@ function commandHtml({ view, handoff, x, copied, refreshed }) {
       <div class="row">${btn("copy-command", "Copy command", { id: "sx-copy" })}<span role="status" class="sub" data-testid="sx-copied">${esc(copied || "")}</span></div>` : "";
   const steps = x.command ? `<ol class="sx-steps"><li>${view ? "Close the study here, so the command may write its result." : "<b>Study closed.</b> The command may now write its result."}</li>
       <li>Open PowerShell in the ThermalFEA folder and run the command. ${mono("--authorize")} is your authorization for this one job.</li><li>Reopen the study here.</li></ol>` : "";
-  return `<div class="${view ? "" : "sx-card"}" ${view ? "" : 'data-testid="sx-solve-card"'}>${view ? "" : `<h3>Solve from the command line</h3><p><b class="sx-elide" title="${esc(title)}">${esc(title)}</b> · saved r${esc(x.revision)}</p>${x.reason ? `<p data-testid="sx-solve-reason">${esc(x.reason)}</p>` : ""}`}
+  return `<div class="${view ? "" : "sx-card"}" ${view ? "" : 'data-testid="sx-solve-card"'}>${view ? "" : `<h3>Solve from the command line</h3><p><b class="sx-elide" title="${esc(title)}">${esc(title)}</b> · saved ${revName(x.revision)}</p>${x.reason ? `<p data-testid="sx-solve-reason">${esc(x.reason)}</p>` : ""}`}
       ${steps}${cmd}${refreshed ? `<p role="status" data-testid="sx-refreshed">${esc(refreshed)}</p>` : ""}</div>`;
 }
 
@@ -318,12 +319,12 @@ const limitChange = ({ limit, from, to }) => {
 const EVENT = { limits_changed: "Solve limits changed", review_built: "Plate previewed", model_reviewed: "Changes reviewed", approved: "Accepted and saved", run_authorized: "Solve authorized", job_complete: "Job recorded complete", job_failed: "Job failed", job_queued: "Job queued", job_running: "Job running", job_cancelled: "Job cancelled", job_timeout: "Job stopped at the time limit", job_interrupted: "Job interrupted" };
 
 export function timelineHtml(rows) {
-  const li = (rows || []).map((t) => `<li><b>${esc(EVENT[t.event] || t.event)}</b>${t.revision != null ? ` · r${esc(t.revision)}` : ""} · ${esc(t.actor)}${t.prepared_by === "assistant" ? " (prepared at the assistant's request)" : ""} <small>${esc(t.source)}${[t.assistant_proposal, t.review, t.approval, t.operation, t.run].filter(Boolean).map((i) => ` · ${mono(i)}`).join("")}${t.owner_corrections?.length ? ` · owner changed ${esc(t.owner_corrections.join(", "))}` : ""}${(t.limits || []).map((l) => limitChange(l)).join("")}${t.limits?.length ? " · use so far kept" : ""}${t.time ? ` · ${esc(whenText(t.time))}` : ""}</small></li>`).join("");
+  const li = (rows || []).map((t) => `<li><b>${esc(EVENT[t.event] || t.event)}</b>${t.revision != null ? ` · ${revName(t.revision)}` : ""} · ${esc(t.actor)}${t.prepared_by === "assistant" ? " (prepared at the assistant's request)" : ""} <small>${esc(t.source)}${[t.assistant_proposal, t.review, t.approval, t.operation, t.run].filter(Boolean).map((i) => ` · ${mono(i)}`).join("")}${t.owner_corrections?.length ? ` · owner changed ${esc(t.owner_corrections.join(", "))}` : ""}${(t.limits || []).map((l) => limitChange(l)).join("")}${t.limits?.length ? " · use so far kept" : ""}${t.time ? ` · ${esc(whenText(t.time))}` : ""}</small></li>`).join("");
   return li ? `<ol class="sx-plain sx-timeline" data-testid="sx-timeline">${li}</ol>` : '<p class="sub">No saved decisions yet.</p>';
 }
 
 // ------------------------------------------------------------------ assistant permission (3B)
-const named = (id, runs) => { const r = (runs || []).find((x) => x.run_id === id); return `r${esc(r?.revision ?? "?")} · ${mono(id)}`; };
+const named = (id, runs) => { const r = (runs || []).find((x) => x.run_id === id); return `${revName(r?.revision)} · ${mono(id)}`; };
 const pairText = (picks, runs) => { const [a, b] = [picks?.baseline, picks?.comparison]; return a && b ? `${named(a, runs)} (baseline) and ${named(b, runs)} (comparison)` : a || b ? `only ${named(a || b, runs)}` : "no run"; };
 
 /** B1: which shared run is the baseline, and whether that is what the Compare table shows. */
@@ -344,21 +345,23 @@ export function expiredHtml(chat, runs) {
 }
 
 /** What the owner may allow for this session. Nothing is preselected; sending is separate. */
-export function grantHtml({ view, want, picks, chat, clean, busy }) {
+export function grantHtml({ view, want, picks, chat, clean, busy, open = false }) {
   const g = chat?.grants, runs = eligibleRuns(view), saved = view.study.saved_revision;
-  const names = g ? [g.model && "read the model", g.mesh && "generate the inspection mesh", g.prepare && "prepare a run and read job status", g.results?.length && `read the results of ${g.results.map((id) => { const r = (view.runs || []).find((x) => x.run_id === id); return r ? `r${r.revision}` : "a run"; }).join(" and ")}`].filter(Boolean) : [];
-  if (g && chat.conv && !chat.expired) return `<div class="sx-card" data-testid="sx-scope"><b>Allowed for saved r${esc(chat.revision)}</b>
+  const names = g ? [g.plan && "read the study plan", g.model && "read the model", g.mesh && "generate the inspection mesh", g.prepare && "prepare a run and read job status", g.results?.length && `read the results of ${g.results.map((id) => { const r = (view.runs || []).find((x) => x.run_id === id); return r ? revName(r.revision) : "a run"; }).join(" and ")}`].filter(Boolean) : [];
+  if (g && chat.conv && !chat.expired) return `<div class="sx-card" data-testid="sx-scope"><b>Allowed for ${chat.revision ? "saved " : ""}${revName(chat.revision)}</b>
     <p>The assistant may ${esc(names.join("; "))}, or propose changes. It cannot start or cancel a job, save, approve or repair.</p>
     ${g.results?.length ? sharedHtml({ ...sharedSelection(g.results, picks, view.runs), order: g.results }, picks, view.runs) : ""}
     <div class="row">${btn("change-grants", "Change permission", { id: "sx-change-grants", attrs: busy ? "disabled" : "" })}${btn("revoke", "Revoke", { id: "sx-revoke" })}</div></div>`;
-  if (!saved || (chat?.expired && chat.conv)) return "";
+  const planned = !!view.plan && !view.plan.empty;
+  if ((!saved && !planned) || (chat?.expired && chat.conv)) return "";
   const box = (k, label, on, off, why = "") => `<label class="sx-check"><input type="checkbox" data-sx-grant="${esc(k)}" data-testid="sx-grant-${esc(k)}" ${on ? "checked" : ""} ${off ? "disabled" : ""}> <span>${label}${off && why ? ` <small class="sub">${esc(why)}</small>` : ""}</span></label>`;
-  const any = want.model || want.mesh || want.prepare || want.runs.length;
-  return `<details class="sx-card" data-testid="sx-grants"${any ? " open" : ""}><summary>Share study data (saved r${esc(saved)})</summary>
-    ${box("model", "Read the saved model: geometry, materials, loads and mesh settings", want.model, !clean, "Save or discard your changes first.")}
+  const any = want.plan || want.model || want.mesh || want.prepare || want.runs.length;
+  return `<details class="sx-card" data-testid="sx-grants"${any || open ? " open" : ""}><summary>Share study data (${saved ? "saved " : ""}${revName(saved)})</summary>
+    ${planned ? box("plan", "Send the study plan: objective, next step and the kept readings of shared runs", want.plan, false) : ""}
+    ${saved ? `    ${box("model", "Read the saved model: geometry, materials, loads and mesh settings", want.model, !clean, "Save or discard your changes first.")}
     ${box("mesh", "Generate the inspection mesh and read its counts and element shape", want.mesh, !clean, "Save or discard your changes first.")}
     ${box("prepare", "Prepare a run for your decision and read job status", want.prepare, !clean, "Save or discard your changes first.")}
-    ${runs.length ? `<p class="sub">Read stored temperatures and heat rates of up to two runs:</p>${runs.map((r) => box(`run:${r.run_id}`, `r${esc(r.revision)} · <span class="sx-mono">${esc(shortRun(r.run_id))}</span>`, want.runs.includes(r.run_id), !want.runs.includes(r.run_id) && want.runs.length >= 2)).join("")}${want.runs.length ? sharedHtml(sharedSelection(want.runs, picks, view.runs), picks, view.runs) : ""}` : '<p class="sub">Results can be shared once a run is verified.</p>'}
+    ${runs.length ? `<p class="sub">Read stored temperatures and heat rates of up to two runs:</p>${runs.map((r) => box(`run:${r.run_id}`, `${revName(r.revision)} · <span class="sx-mono">${esc(shortRun(r.run_id))}</span>`, want.runs.includes(r.run_id), !want.runs.includes(r.run_id) && want.runs.length >= 2)).join("")}${want.runs.length ? sharedHtml(sharedSelection(want.runs, picks, view.runs), picks, view.runs) : ""}` : '<p class="sub">Results can be shared once a run is verified.</p>'}` : ""}
     ${any ? '<p class="sx-note" data-testid="sx-scope-pending"><b>Selected, not shared yet.</b> It becomes active when you choose Allow.</p>' : ""}
     <p class="sub">Only what you select is used. The permission ends when you save, transfer or close the study, end it, change the runs or their order in Compare, or change the model profile. Starting a job always stays with you.</p>
     <div class="row">${btn("allow", chat?.conv ? "Allow and start a new session" : "Allow and start session", { cls: "p", id: "sx-allow", attrs: any && !busy ? "" : "disabled" })}</div></details>`;
@@ -368,12 +371,13 @@ export function grantHtml({ view, want, picks, chat, clean, busy }) {
 export function operationCard(op, { late = false } = {}) {
   const r = op.result || {}, card = (html) => `<div class="sx-prop-card" data-testid="sx-op-card" data-tool="${esc(op.tool)}" data-outcome="${esc(op.outcome)}">${html}</div>`;
   if (op.outcome === "refused") return card(`<b>ThermalFEA refused this request.</b> ${esc(op.error)}`);
-  const rev = `r${esc(op.study_revision)}`;
+  const rev = revName(op.study_revision);
+  if (op.tool === "suggest_plan") return card("The assistant suggested entries for the study plan. They wait above for your decision.");
   if (op.tool === "generate_mesh") return card(`<b>Inspection mesh of ${rev} ${op.outcome === "reused" ? "reused" : "generated"} by ThermalFEA</b> · ${esc((r.mesh?.cells ?? r.mesh?.triangles ?? 0).toLocaleString("en-US"))} cells · not a solution ${btn("stage-inspect", "Open mesh", { cls: "link" })}`);
   if (op.tool === "prepare_solve") return card(`<b>${r.status === "prepared" ? `Run of ${rev} prepared` : esc(r.message)}</b>${r.status === "prepared" ? " · not started, your decision" : ""} ${btn("stage-solve", "Open Solve", { cls: "link" })}`);
   if (op.tool === "read_job_status") return card(`Job status read from the study record ${btn("stage-solve", "Open Solve", { cls: "link" })}`);
-  if (op.tool === "show_result_view") return card(`<b>r${esc(r.source?.revision)} ${esc(r.view)}</b> ${late ? "" : btn("show-view", "Show it", { cls: "link", id: "sx-op-card-show", attrs: `data-run="${esc(r.source?.run_id)}" data-view="${esc(r.view)}"` })}`);
+  if (op.tool === "show_result_view") return card(`<b>${revName(r.source?.revision)} ${esc(r.view)}</b> ${late ? "" : btn("show-view", "Show it", { cls: "link", id: "sx-op-card-show", attrs: `data-run="${esc(r.source?.run_id)}" data-view="${esc(r.view)}"` })}`);
   if (!["compare_runs", "probe_result", "read_results", "compare_results"].includes(op.tool)) return card("ThermalFEA answered a question about the study for the assistant.");
-  const from = op.tool === "compare_runs" ? (r.baseline ? `r${esc(r.baseline.revision)} (baseline) and r${esc(r.comparison?.revision)} (comparison)` : `r${esc(r.comparison?.revision)}`) : `r${esc(r.source?.revision)}`;
+  const from = op.tool.startsWith("compare_") ? (r.baseline ? `${revName(r.baseline.revision)} (baseline) and ${revName(r.comparison?.revision)} (comparison)` : revName(r.comparison?.revision)) : revName(r.source?.revision);
   return card(`Read by ThermalFEA from the stored results of ${from} ${btn("stage-evaluate", "Open Evaluate", { cls: "link" })}`);
 }

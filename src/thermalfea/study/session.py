@@ -37,6 +37,7 @@ from ..model.validate import validate_model
 from . import authority
 from .authority import AuthorityError
 from .record import StudyRecord, digest, new_id, now, physical_digest
+from .revision_label import rev_name
 
 log = logging.getLogger(__name__)
 
@@ -82,7 +83,8 @@ class HeadlessStore:
         with self._lock:
             if expected_revision != self._revision:
                 raise ConflictError(
-                    f"stale revision: expected r{expected_revision}, model is at r{self._revision}",
+                    f"stale revision: expected {rev_name(expected_revision)}, model is at "
+                    f"{rev_name(self._revision)}",
                     expected=expected_revision, actual=self._revision,
                 )
             before = self._json
@@ -438,8 +440,8 @@ class StudySession:
                                      proposal_status=prop["status"])
             if expected_revision is not None and expected_revision != prop["base_revision"]:
                 raise ConflictError(
-                    f"expected revision r{expected_revision} does not match the proposal base "
-                    f"r{prop['base_revision']}",
+                    f"expected {rev_name(expected_revision)} does not match the proposal base "
+                    f"{rev_name(prop['base_revision'])}",
                     expected=expected_revision, actual=prop["base_revision"],
                 )
             variant = prop["variant"]
@@ -448,10 +450,11 @@ class StudySession:
             if current_rev != prop["base_revision"] or (
                 self.current_digest(variant) != prop["base_physical"]
             ):
-                self._mark(prop, "stale", reason=f"model changed (now r{current_rev})")
+                self._mark(prop, "stale", reason=f"model changed (now {rev_name(current_rev)})")
                 raise ConflictError(
-                    f"proposal {proposal_id} was made at r{prop['base_revision']}; the model "
-                    f"is now at r{current_rev}. Refresh the proposal before applying it.",
+                    f"proposal {proposal_id} was made at {rev_name(prop['base_revision'])}; the "
+                    "model "
+                    f"is now at {rev_name(current_rev)}. Refresh the proposal before applying it.",
                     expected=prop["base_revision"], actual=current_rev,
                 )
             need = self.requirement(prop)

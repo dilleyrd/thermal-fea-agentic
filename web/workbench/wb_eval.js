@@ -12,6 +12,7 @@
 import { colorAt, contourBands, raised } from "./wb_canvas.js";
 import { chartSvg, copyCells, drawChart, fmt, selectCell, svgPng } from "./wb_chart.js";
 import { plainEvidence } from "./study_model.js";
+import { revChange, revName } from "./rev.js";
 
 const ESC = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
 export const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ESC[c]);
@@ -98,7 +99,7 @@ export function worstElements(mesh, measure, count = 1) {
  */
 export function resultTitle({ quantity, run, role = "", bounds_m = null, length = "mm", time = "" }) {
   const size = bounds_m ? `${fmt((bounds_m[2] - bounds_m[0]) / LENGTH[length])} × ${fmt((bounds_m[3] - bounds_m[1]) / LENGTH[length])} ${length}` : "";
-  return [quantity, run ? `r${run.revision}` : "", run ? (run.current ? "Current" : "Historical") : "", role, size, time].filter(Boolean).join(" · ");
+  return [quantity, run ? revName(run.revision) : "", run ? (run.current ? "Current" : "Historical") : "", role, size, time].filter(Boolean).join(" · ");
 }
 
 /** How the colors are drawn, for the control's note, the export note and the export record. */
@@ -121,13 +122,13 @@ const problems = (r) => [r?.evidence_problems ?? []].flat().filter(Boolean);
 const clock = (d, seconds) => `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}${seconds ? `:${String(d.getSeconds()).padStart(2, "0")}` : ""}`;
 const day = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 
-/** Short names of runs, "r1 · 14:32"; the date and then seconds are added only to tell runs apart. */
+/** Short names of runs, "Rev1 · 14:32"; the date and then seconds are added only to tell runs apart. */
 export function runLabels(runs) {
   const at = (r) => (Number.isFinite(r.finished) ? new Date(r.finished * 1000) : null);
   const dated = new Set(runs.map(at).filter(Boolean).map(day)).size > 1;
   const text = (r, seconds) => {
     const d = at(r);
-    return d ? `r${r.revision} · ${dated ? `${day(d)} ` : ""}${clock(d, seconds)}` : `r${r.revision}`;
+    return d ? `${revName(r.revision)} · ${dated ? `${day(d)} ` : ""}${clock(d, seconds)}` : revName(r.revision);
   };
   const count = (list) => list.reduce((m, t) => m.set(t, (m.get(t) || 0) + 1), new Map());
   const short = count(runs.map((r) => text(r, false)));
@@ -173,7 +174,7 @@ export function runWording(r) {
   const when = r.current ? "current: solved from the saved revision" : "historical: solved from an earlier revision";
   const evidence = runUsable(r) ? String(r.evidence ?? "") : `not usable: ${problems(r).map(plainEvidence).join(" ") || "no stored solution"}`;
   const solved = Number.isFinite(r.finished) ? `finished ${clock(new Date(r.finished * 1000), false)}` : null;
-  return [`revision r${r.revision}`, solved, when, evidence].filter(Boolean).join(" · ");
+  return [`${revName(r.revision)}`, solved, when, evidence].filter(Boolean).join(" · ");
 }
 
 /** The panel state after a change of the display length unit: typed positions keep their place. */
@@ -238,7 +239,15 @@ export function createEvaluate(host, lowerHost, ctx) {
   const runId = () => S.runIds[S.view] ?? S.runIds[0] ?? null;
   const labelOf = (id) => runLabels(runs()).get(id) || "a run that is no longer available";
   const info = () => infos.get(runId()) || null;
+  const revs = (ids) => ids.map((id) => runOf(id)?.revision);
+  /** "Rev1 → Rev2", with the run times when both runs belong to one revision. */
+  const changeOf = (ids) => (revs(ids)[0] === revs(ids)[1] ? ids.map(labelOf).join(" → ") : revChange(...revs(ids)));
+  const changeText = (ids) => (revs(ids)[0] === revs(ids)[1] ? "Change = comparison minus baseline." : `Change = ${revName(revs(ids)[1])} minus ${revName(revs(ids)[0])}.`);
   const steps = () => info()?.steps || [];
+  const lastStep = () => stepIndex() === steps().length - 1;
+  /** 3F: a reading of the final step goes into the study plan; the server reads it again. */
+  const keepRow = (loads) => (loads.length ? `<p class="wbe-note" data-testid="wbe-keep">Keep in the study plan (final step): ${loads.map((l) => `<button type="button" class="link" data-sx-act="plan-keep" data-runs="${esc(S.runIds.join(","))}" data-load="${esc(l.name)}">${esc(l.name)}</button>`).join(" ")}</p>` : "");
+  const historyLink = () => `<p class="wbe-note"><button type="button" class="link" data-sx-act="history-open" data-run="${esc(S.runIds.at(-1))}" data-testid="wbe-history">Decision history of ${esc(labelOf(S.runIds.at(-1)))}</button></p>`;
   const stepIndex = () => Math.min(Math.max(0, S.step ?? steps().length - 1), Math.max(0, steps().length - 1));
   const otherStep = (i) => {
     const other = infos.get(S.runIds[i]);
@@ -259,7 +268,7 @@ export function createEvaluate(host, lowerHost, ctx) {
     cache.meshRun = null;
     chartStore.clear();
     D = { views: D.views, ffmpeg: D.ffmpeg };
-    errors = { run: `Not usable: ${reasons.map(plainEvidence).join("; ").replace(/\.$/, "")}. The plots and values read before were removed${runOf(id) ? ` (r${runOf(id).revision})` : ""}.` };
+    errors = { run: `Not usable: ${reasons.map(plainEvidence).join("; ").replace(/\.$/, "")}. The plots and values read before were removed${runOf(id) ? ` (${revName(runOf(id).revision)})` : ""}.` };
     canvas?.setVectors(null, {});
     canvas?.setOverlays({});
     paintCanvas();
@@ -660,7 +669,7 @@ export function createEvaluate(host, lowerHost, ctx) {
     if (S.runIds.length !== 2 || !S.runIds.every((r) => infos.has(r))) return render();
     const got = await req("compare", token, "result/compare", {
       run_ids: [...S.runIds], quantity: S.contour.quantity, steps: [otherStep(0), otherStep(1)],
-      probes: S.probe.kept.map((p) => ({ name: p.name, x_m: p.x_m, y_m: p.y_m })), loads: [...S.compare.loads],
+      probes: S.probe.kept.map((p) => ({ name: p.name, x_m: p.x_m, y_m: p.y_m })), ...(S.compare.loads.length ? { loads: [...S.compare.loads] } : {}),
     });
     if (got === STALE) return;
     D.compare = got;
@@ -802,7 +811,7 @@ export function createEvaluate(host, lowerHost, ctx) {
   const outsideWords = (error) => {
     if (!/is outside the model/.test(error || "")) return error;
     const b = info()?.bounds_m, k = LENGTH[S.lenUnit];
-    return `Outside the stored geometry of r${runOf(runId())?.revision}${b ? ` (${fmt(b[0] / k)} to ${fmt(b[2] / k)} × ${fmt(b[1] / k)} to ${fmt(b[3] / k)} ${S.lenUnit})` : ""}: no value, and the point is not moved.`;
+    return `Outside the stored geometry of ${revName(runOf(runId())?.revision)}${b ? ` (${fmt(b[0] / k)} to ${fmt(b[2] / k)} × ${fmt(b[1] / k)} to ${fmt(b[3] / k)} ${S.lenUnit})` : ""}: no value, and the point is not moved.`;
   };
   const at = (x_m, y_m) => `(${fmt(x_m / LENGTH[S.lenUnit])}, ${fmt(y_m / LENGTH[S.lenUnit])}) ${S.lenUnit}`;
 
@@ -861,7 +870,7 @@ ${parts.length > 1 ? `<fieldset><legend>Parts shown</legend>${parts.map((p) => c
       return `${lengthSelect()}<div class="wbe-row">${field(`x [${S.lenUnit}]`, input("probe.x", p.x))}${field(`y [${S.lenUnit}]`, input("probe.y", p.y))}</div>
 ${field("Name (optional)", input("probe.name", p.name))}
 <div class="wbe-row">${button("probe-add", "Probe point", { cls: "p" })}${button("probe-pick", "Click points on canvas")}</div>
-<p class="wbe-note" data-testid="wbe-probe-target">${runOf(runId()) ? `A probe reads the stored results of <b>r${esc(runOf(runId()).revision)} · ${runOf(runId()).current ? "Current" : "Historical"}</b>, the run on the canvas.` : "Choose a run first."} Each click adds one. Esc stops.</p>
+<p class="wbe-note" data-testid="wbe-probe-target">${runOf(runId()) ? `A probe reads the stored results of <b>${revName(runOf(runId()).revision)} · ${runOf(runId()).current ? "Current" : "Historical"}</b>, the run on the canvas.` : "Choose a run first."} Each click adds one. Esc stops.</p>
 <div class="wbe-row">${field("Node number", input("probe.node", p.node, { type: "number", extra: 'min="0"' }))}${button("probe-node", "Probe node")}</div>
 ${p.kept.map((k) => `<div class="wbe-row wbe-item"><span>${esc(k.name)} ${esc(at(k.x_m, k.y_m))}${k.node === undefined ? "" : esc(` node ${k.node}`)}</span>${button("probe-remove", "Remove", { id: `wbe-probe-remove-${k.name}`, arg: k.name })}</div>`).join("")}
 ${note("Named probes follow the step. Outside the model nothing is extrapolated.")}`;
@@ -908,7 +917,7 @@ ${field("Worst elements highlighted", input("mesh.count", S.mesh.count, { type: 
       return `${field("Quantity", select("contour.quantity", quantityList(), S.contour.quantity, "wbe-compare-quantity"))}
 ${b ? field("Comparison step", select("stepB", [["", "match the time"], ...b.steps.map((_, k) => [k, stepLabel(b.steps, k, S.timeUnit)])], S.stepB, "wbe-compare-step")) : ""}
 <fieldset><legend>Heat flows to compare</legend>${multi("compare.loads", loads, S.compare.loads)}</fieldset>
-${note("Named probes are compared too. Every difference is comparison minus baseline.")}`;
+${note(`None checked means all. Named probes are compared too. ${changeText(S.runIds)}`)}`;
     },
     export() {
       const e = S.export, list = [...chartStore.keys()];
@@ -1033,7 +1042,7 @@ ${jumps.length ? `<h4>Interface values on both sides</h4>${table("interfaces", [
     heat() {
       const { heat_flows: q, contacts: c, films: f, energy: e } = D;
       let out = q ? `<p data-testid="wbe-heat-step">${esc(stepLabel(steps(), q.step, S.timeUnit))}</p>` : "";
-      if (q) out += `<h4>Reactions and heat flows</h4>${note(`Sign convention: ${q.convention}.`)}${table("heat-flows", ["Condition or load", "Heat"], q.flows.map((x) => [x.name, shown(x)]))}`;
+      if (q) out += `<h4>Reactions and heat flows</h4>${note(`Sign convention: ${q.convention}.`)}${table("heat-flows", ["Condition or load", "Heat"], q.flows.map((x) => [x.name, shown(x)]))}${lastStep() && S.runIds.length === 1 ? keepRow(q.flows) : ""}${historyLink()}`;
       if (c) {
         out += `<h4>Contacts</h4>${c.contacts.length ? table("contacts", ["Contact", "Transferred heat", "Sign", "Side", "Mean T", "Min T", "Max T", "Note"],
           c.contacts.flatMap((x) => (x.sides.length ? x.sides : [null]).map((s) => [x.name, shown(x.heat), x.convention, s?.part_name ?? "—", shown(s?.mean), shown(s?.min), shown(s?.max), x.reason || ""]))) : note("No contacts in this run.")}`;
@@ -1084,12 +1093,13 @@ ${chart("quality", { title: `${label} by element`, x_label: label, y_label: "Ele
     compare() {
       const c = D.compare;
       if (!c) return "";
+      const percent = (r) => (r.percent === undefined ? "" : r.percent === null ? `not given: ${r.percent_reason}` : `${fmt(r.percent)} %`);
       const row = (name, r, unit) => [name, shown({ value: r.baseline, unit }), shown({ value: r.comparison, unit }),
-        r.delta === null ? `not given: ${r.reason}` : shown({ value: r.delta, unit: unit === c.unit ? c.delta_unit : unit })];
-      return `<p data-testid="wbe-compare-facts">Baseline ${esc(labelOf(c.baseline.run_id))} step ${esc(c.baseline.step)} (t = ${esc(fmt(c.baseline.time_s / TIME[S.timeUnit]))} ${esc(S.timeUnit)}) · comparison ${esc(labelOf(c.comparison.run_id))} step ${esc(c.comparison.step)} (t = ${esc(fmt(c.comparison.time_s / TIME[S.timeUnit]))} ${esc(S.timeUnit)})</p>
+        r.delta === null ? `not given: ${r.reason}` : shown({ value: r.delta, unit: unit === c.unit ? c.delta_unit : unit }), percent(r)];
+      return `<h4 data-testid="wbe-compare-title">Compare ${esc(changeOf(S.runIds))}</h4>${historyLink()}<p data-testid="wbe-compare-convention">${esc(changeText(S.runIds))} Percent is ${esc(c.percent_of || "")}.</p><p data-testid="wbe-compare-facts">Baseline ${esc(labelOf(c.baseline.run_id))} step ${esc(c.baseline.step)} (t = ${esc(fmt(c.baseline.time_s / TIME[S.timeUnit]))} ${esc(S.timeUnit)}) · comparison ${esc(labelOf(c.comparison.run_id))} step ${esc(c.comparison.step)} (t = ${esc(fmt(c.comparison.time_s / TIME[S.timeUnit]))} ${esc(S.timeUnit)})</p>
 ${c.compatible ? "" : `<p class="wbe-error" data-testid="wbe-compare-reason">No differences: ${esc(c.reason)}</p>`}
-${table("compare", ["Item", "Baseline", "Comparison", "Comparison minus baseline"], [row("Minimum", c.min, c.unit), row("Maximum", c.max, c.unit),
-    ...c.probes.map((p) => row(`Probe ${p.name}`, p, c.unit)), ...c.loads.map((l) => row(`Heat ${l.name}`, l, l.unit))])}
+${table("compare", ["Item", "Baseline", "Comparison", "Change", "Change in %"], [row("Minimum", c.min, c.unit), row("Maximum", c.max, c.unit),
+    ...c.probes.map((p) => row(`Probe ${p.name}`, p, c.unit)), ...c.loads.map((l) => row(`Heat ${l.name}`, l, l.unit))])}${keepRow(c.loads)}
 <h4>What differs between the two models</h4>${c.input_differences.length ? `<ul class="sx-plain" data-testid="wbe-compare-inputs">${c.input_differences.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>${note("A change of geometry or mesh settings also changes the mesh, so a difference in a result contains both effects.")}` : '<p data-testid="wbe-compare-inputs">No input differs.</p>'}`;
     },
     export() {

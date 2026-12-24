@@ -29,6 +29,7 @@ import threading
 import time
 from typing import TYPE_CHECKING, Any
 
+from .assistant_log import conversions, original
 from .openrouter_adapter import OpenRouterError, chat_completion
 from .record import canonical
 from .workbench_events import QuestionRecord, check_context_capacity
@@ -59,6 +60,8 @@ if TYPE_CHECKING:
 __all__ = ["AskRun"]
 
 Result = tuple[int, dict[str, Any]]
+#: characters of one tool result kept in the study's log; a longer one is only named
+MAX_RETURNED = 60_000
 
 
 def _build_truncation_notice(
@@ -154,6 +157,7 @@ class AskRun:
         attached_json: str,
         api_key: str,
         context_block: dict[str, Any] | None = None,
+        plan_context: dict[str, Any] | None = None,
     ) -> None:
         self.ctrl = ctrl
         self.conv = conv
@@ -172,6 +176,7 @@ class AskRun:
         self.eng_header = eng_header
         self.attached_json = attached_json
         self.api_key = api_key
+        self.plan_context = plan_context
 
         settings = prof_snap["settings"]
         self.model_id = str(settings["model"])
@@ -291,7 +296,8 @@ class AskRun:
         return estimate_input_context(
             system_prompt_text=self.source.system_prompt,
             tool_schemas=self.source.catalog.wire_schemas,
-            engineering_header=self.eng_header,
+            engineering_header="\n\n".join(filter(None, (
+                self.eng_header, (self.plan_context or {}).get("text")))),
             attached_objects=self.refs_list,
             attached_json=self.attached_json,
             history_exchanges=self.history_copy,
@@ -349,6 +355,63 @@ class AskRun:
             if done is not None:
                 return done
         return self.finalize_limit()
+
+    # ------------------------------------------------------------------ 3F: the study's log
+    def _keep(self, kind: str, **entry: Any) -> None:
+        """Add one entry to the private assistant log of the study (engineering only)."""
+        if self.source.record is not None:
+            self.source.record({
+                "kind": kind, "conversation_id": self.conversation_id,
+                "question_id": self.req_id, "study_revision": self.source.revision,
+                "late": self.cancel_ev.is_set(), **entry})
+
+    def _keep_request(self) -> None:
+        """What was assembled for this question: instructions, tools, access and context."""
+        prof, cat, ident = self.prof_snap, self.source.catalog, self.source.identity
+        self._keep(
+            "request", question=original(self.q_clean, api_key=self.api_key),
+            header=self.eng_header, order=self.qrec.order, grants=ident.get("grants"),
+            instruction=self._instruction(),
+            catalog={"catalog_id": cat.catalog_id, "tools": sorted(cat.names),
+                     **{k: cat.snapshot.get(k) for k in ("schema_version", "sha256")}},
+            model=self.model_id, transport=self.ctrl.transport_kind,
+            profile={k: prof.get(k) for k in ("profile_id", "revision")},
+            history_questions=list(self.history_projection.get("included_question_ids") or []),
+            plan=self.plan_context)
+
+    def _keep_reply(self, turn: Any, inv_idx: int) -> None:
+        """The reply and the argument text of every call, before anything is parsed or judged."""
+        self._keep(
+            "reply", invocation_index=inv_idx, model=turn.model, response_id=turn.response_id,
+            finish_reason=turn.finish_reason, content_kind=turn.content_kind,
+            content=original(turn.original_text, api_key=self.api_key),
+            calls=[{"call_id": tc.call_id, "tool": redact_text(tc.name, api_key=self.api_key),
+                    "arguments": original(None if tc.arguments_form == "missing" else
+                                          tc.raw_arguments, form=tc.arguments_form,
+                                          api_key=self.api_key)} for tc in turn.tool_calls])
+
+    def _keep_tool(self, tc: Any, inv_idx: int, att: dict[str, Any], result: dict[str, Any],
+                   converted: list[dict[str, Any]], version: str | None,
+                   proposal: dict[str, Any] | None = None) -> None:
+        """What ThermalFEA made of one call: checks, conversions, refusal or proposal."""
+        same = [a for a in self.qrec.attempts if a["attempt_index"] < att["attempt_index"]
+                and a["tool"] == att["tool"]]
+        facts = {k: result[k] for k in (
+            "outcome", "error", "error_code", "issues", "operation_index", "op",
+            "unknown_fields", "missing_fields", "conversions_and_defaults", "normalized_si",
+            "next", "reason", "need") if result.get(k) is not None}
+        sent = redact_text(json.dumps(result, ensure_ascii=False, default=str),
+                           api_key=self.api_key)
+        returned = sent if len(sent) <= MAX_RETURNED else None  # what the assistant was told
+        self._keep(
+            "tool", invocation_index=inv_idx, attempt_index=att["attempt_index"],
+            call_id=tc.call_id, tool=att["tool"], tool_version=version, status=att["status"],
+            result=facts, returned=returned, parse_error=tc.parse_error, conversions=converted,
+            native_operation_id=att.get("native_operation_id"),
+            retry_of=(same[-1]["call_id"] if same and same[-1]["status"] == "rejected" else None),
+            proposal=None if proposal is None else {k: copy.deepcopy(proposal.get(k)) for k in (
+                "proposal_id", "tool", "purpose", "operations", "definition", "changes", "notes",
+                "results", "assumptions", "base") if proposal.get(k) is not None})
 
     # ------------------------------------------------------------------ step 1: provider
     def provider_turn(self) -> dict[str, Any] | Result | None:
@@ -568,13 +631,18 @@ class AskRun:
     def _instruction(self) -> dict[str, Any]:
         import hashlib
 
+        from .workbench_engineering import instruction_version
         from .workbench_export import INSTRUCTION_VERSION
         from .workbench_inspection import INSPECTION_INSTRUCTION_VERSION
 
+        version = INSTRUCTION_VERSION
+        if self.source.kind == "import":
+            version = INSPECTION_INSTRUCTION_VERSION
+        elif self.source.kind == "engineering":
+            version = instruction_version(self.source.instruction_id)
         return {
             "instruction_id": self.source.instruction_id,
-            "version": INSPECTION_INSTRUCTION_VERSION if self.source.kind == "import"
-            else INSTRUCTION_VERSION,
+            "version": version,
             "sha256": hashlib.sha256(self.source.system_prompt.encode("utf-8")).hexdigest(),
         }
 
@@ -598,8 +666,11 @@ class AskRun:
                 instruction=self._instruction())
             self.qrec.requests.append(rec)
             self._current_request = rec
+        if inv_idx == 1:
+            self._keep_request()
 
     def _record_response(self, turn: Any, inv_idx: int) -> dict[str, Any]:
+        self._keep_reply(turn, inv_idx)
         transforms = []
         if turn.original_text is not None and turn.original_text != turn.original_text.strip():
             transforms.append("leading and trailing whitespace trimmed for display")
@@ -1244,6 +1315,7 @@ class AskRun:
             }
             self.turn_messages.append(tool_wire_msg)
             self.inter_tool_msgs.append(tool_wire_msg)
+            self._keep_tool(tc, inv_idx, skipped_attempt, err_payload, [], None)
             return None
 
         self.tool_calls_used += 1
@@ -1254,6 +1326,7 @@ class AskRun:
         inspection: dict[str, Any] | None = None
         proposal: dict[str, Any] | None = None
         operation: dict[str, Any] | None = None
+        converted: list[dict[str, Any]] = []
         if tc.parse_error:
             ok = False
             tool_result: dict[str, Any] = {"error": tc.parse_error}
@@ -1281,7 +1354,8 @@ class AskRun:
                     call_id=tc.call_id,
                     payload={"tool": tc.name},
                 )
-            res = self._execute(spec, tc, inv_idx, att_idx)
+            with conversions() as converted:
+                res = self._execute(spec, tc, inv_idx, att_idx)
             ok, tool_result, summary = res.ok, res.payload, res.summary
             evidence, inspection = res.evidence, res.inspection
             proposal = res.proposal if ok else None
@@ -1378,6 +1452,8 @@ class AskRun:
                     },
                 )
 
+        self._keep_tool(tc, inv_idx, att_record, tool_result, converted,
+                        spec.version if spec is not None else None, proposal)
         self._send_tool_message(tc.call_id, tool_result)
         if self.source.kind == "import":
             self._queue_share(f"tool_result:{tc.name}")
@@ -1815,6 +1891,9 @@ class AskRun:
         """Write the single terminal event, the immutable trace and the response."""
         ctrl = self.ctrl
         qrec = self.qrec
+        self._keep("end", status=status_val, termination=termination_val, error=err_msg,
+                   invocations=self.provider_calls_used, tool_calls=self.tool_calls_used,
+                   cost_usd=self.turn_cost_usd)
         with self._lock:
             qrec.status = status_val
             qrec.termination = termination_val

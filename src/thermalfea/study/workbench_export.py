@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from .openrouter_adapter import MODEL_IDENTITY_STATUSES, classify_model_identity
+from .revision_label import rev_name
 from .workbench_analytical import build_tool_catalog_snapshot
 from .workbench_intent import INTENT_BASES, INTENT_VALUES, NEXT_ACTIONS, SIGNAL_STATUSES
 from .workbench_profiles import (
@@ -1475,7 +1476,7 @@ def render_investigation_markdown(doc: dict[str, Any]) -> str:
     lines.append(
         f"- **Source:** `{src.get('source_identity')}` "
         f"({src.get('model_name') or 'name withheld'}, "
-        f"revision `r{src.get('revision')}`)"
+        f"revision `{rev_name(src.get('revision'))}`)"
     )
     lines.append(
         f"- **Physical digest:** `{src.get('physical_digest') or 'unavailable'}` "
@@ -1551,7 +1552,7 @@ def render_investigation_markdown(doc: dict[str, Any]) -> str:
         lines.append(f"- **Question:** {_md_escape_cell(q.get('user_text'))}")
         lines.append(
             f"- **Profile:** `{q.get('profile_ref')}` · "
-            f"**Source rev:** `r{q.get('source_revision')}` · "
+            f"**Source rev:** `{rev_name(q.get('source_revision'))}` · "
             f"**References:** `{', '.join(q.get('attached_object_ids') or []) or 'none'}`"
         )
         lines.append(f"- **Outcome:** {_md_outcome_line(q)}")
@@ -1699,7 +1700,7 @@ def render_investigation_markdown(doc: dict[str, Any]) -> str:
                     f"| `{_md_escape_cell(op.get('native_operation_id'))}` "
                     f"| `{_md_escape_cell(op.get('source_question_id'))}` "
                     f"| {op.get('source_attempt_index')} | `{_md_escape_cell(op.get('tool'))}` "
-                    f"| r{op.get('study_revision')} | {_md_escape_cell(outcome)} "
+                    f"| {rev_name(op.get('study_revision'))} | {_md_escape_cell(outcome)} "
                     f"| {_md_escape_cell(op.get('computed_by'))} |")
         else:
             lines.append("_No operations requested._")
@@ -1795,10 +1796,10 @@ def render_investigation_markdown(doc: dict[str, Any]) -> str:
 def _md_decision(d: dict[str, Any]) -> str:
     """One owner decision on an assistant proposal, with its native links."""
     parts = [str(d.get("decision"))]
-    for key, label in (("native_proposal_id", "review"), ("revision", "r"),
+    for key, label in (("native_proposal_id", "review"), ("revision", ""),
                        ("approval_id", "approval"), ("journal_seq", "journal")):
         if d.get(key) is not None:
-            parts.append(f"{label} {d[key]}" if label != "r" else f"r{d[key]}")
+            parts.append(f"{label} {d[key]}" if label else rev_name(d[key]))
     if d.get("owner_corrections"):
         parts.append("owner corrected " + ", ".join(d["owner_corrections"]))
     return " ".join(parts)

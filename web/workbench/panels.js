@@ -37,6 +37,7 @@ import {
   sharingState,
 } from "./sharing.js";
 import { esc } from "./viewport.js";
+import { revName } from "./rev.js";
 
 const LIVE_EXAMPLES_REF = [
   "Explain the baseline wall in a table.",
@@ -209,7 +210,7 @@ export function renderHeader(dom, state) {
   const rev = snapshot?.study?.revision;
   if (snapshot?.study?.present && rev != null) {
     dom.revisionBadge.hidden = false;
-    dom.revisionBadge.textContent = `r${rev}`;
+    dom.revisionBadge.textContent = revName(rev);
   } else {
     dom.revisionBadge.hidden = true;
     dom.revisionBadge.textContent = "";
@@ -880,7 +881,7 @@ export function renderReadout(dom, state) {
       const pct = Number(activeLiveEv.pctHeatRate || 0);
       const sign = pct >= 0 ? "+" : "";
       const revTag =
-        activeLiveEv.sourceRevision != null ? `r${activeLiveEv.sourceRevision}` : "baseline";
+        activeLiveEv.sourceRevision != null ? revName(activeLiveEv.sourceRevision) : "baseline";
       const assumeNote = activeLiveEv.assumptions?.hasUnassignedEdge
         ? '<span class="pill pill-implicit">Assumes zero flux on unassigned top edge (implicit q = 0; not assigned insulation)</span>'
         : "";
@@ -928,7 +929,7 @@ export function renderReadout(dom, state) {
     } else if (inLive && activeLiveEv) {
       const a = activeLiveEv.primary;
       const revTag =
-        activeLiveEv.sourceRevision != null ? `r${activeLiveEv.sourceRevision}` : "baseline";
+        activeLiveEv.sourceRevision != null ? revName(activeLiveEv.sourceRevision) : "baseline";
       const assumeNote = activeLiveEv.assumptions?.hasUnassignedEdge
         ? '<span class="pill pill-implicit">Assumes zero flux on unassigned top edge (implicit q = 0; not assigned insulation)</span>'
         : "";
@@ -963,7 +964,7 @@ export function renderReadout(dom, state) {
       const assumeNote = comparison.topEdgeAssumed
         ? '<span class="pill pill-implicit">1D steady formulation assumes zero flux on unassigned top edge (implicit q = 0; not assigned insulation)</span>'
         : "";
-      const revTag = comparison.sourceRevision != null ? `r${comparison.sourceRevision}` : "baseline";
+      const revTag = comparison.sourceRevision != null ? revName(comparison.sourceRevision) : "baseline";
       bodyHtml = `
         <div class="ev-body">
           <div class="m">
@@ -1203,7 +1204,7 @@ function buildReadOnlyProposalCardHtml(openProposal, wf, index) {
 function buildDemoDecisionCardHtml(demo, snapshot) {
   if (!demo || !demo.analytical) return "";
   const a = demo.analytical;
-  const revLabel = demo.sourceRevision != null ? `r${demo.sourceRevision}` : "baseline";
+  const revLabel = demo.sourceRevision != null ? revName(demo.sourceRevision) : "baseline";
   const phase = demo.phase;
 
   if (phase === "ready" || phase === "declined") {
@@ -1562,7 +1563,7 @@ function buildStudyDisclosureSections(snapshot, state, { includeObjective, inclu
           .map(
             (p) => `<div class="prop-hist-item">
               <span>${esc(normalizeUnits(p.title || p.id))}</span>
-              <span class="pill pill-implicit">proposed · r${esc(p.base_revision ?? "?")}</span>
+              <span class="pill pill-implicit">proposed · ${revName(p.base_revision)}</span>
             </div>`,
           )
           .join("")}
@@ -1640,7 +1641,7 @@ function buildStudyDisclosureSections(snapshot, state, { includeObjective, inclu
          .map(
            (p) => `<div class="prop-hist-item">
              <span title="${esc(normalizeUnits(p.title))}">${esc(normalizeUnits(p.title))}</span>
-             <span class="pill ${p.status === "stale" ? "pill-warn" : "pill-unavail"}">${esc(p.status)} · r${esc(p.base_revision ?? "?")}</span>
+             <span class="pill ${p.status === "stale" ? "pill-warn" : "pill-unavail"}">${esc(p.status)} · ${revName(p.base_revision)}</span>
            </div>`,
          )
          .join("")}`
@@ -1653,7 +1654,7 @@ function buildStudyDisclosureSections(snapshot, state, { includeObjective, inclu
          .map(
            (r) => `<div class="prop-hist-item">
              <span>${esc(r.label || r.run_id)}</span>
-             <span class="pill pill-unavail">${esc(r.state)} · r${esc(r.revision ?? "?")}</span>
+             <span class="pill pill-unavail">${esc(r.state)} · ${revName(r.revision)}</span>
            </div>`,
          )
          .join("")}`
@@ -1666,7 +1667,7 @@ function buildStudyDisclosureSections(snapshot, state, { includeObjective, inclu
         <div class="disclosure-body">
           <p class="sub" style="margin-bottom:8px">${esc(auditSummaryText)}</p>
           <div class="kv"><span>Study</span><b>${esc(study.title || snapshot.meta?.model_name || "—")}</b></div>
-          <div class="kv"><span>Session</span><b>${esc(study.present ? `${study.status} · r${study.revision}` : "Standalone model")}</b></div>
+          <div class="kv"><span>Session</span><b>${esc(study.present ? `${study.status} · ${revName(study.revision)}` : "Standalone model")}</b></div>
           ${countsHtml}
           ${budgetHtml}
           ${historyHtml}
@@ -1880,7 +1881,7 @@ function renderLiveStudyPane(dom, state) {
   const isFixture = Boolean(cfg.is_fixture || liveSession?.isFixture);
   const imported = isImportSource(snapshot);
   const share = imported ? sharingState(liveStatus, liveSession) : null;
-  const revLabel = study.revision != null ? `r${study.revision}` : imported ? "no revision" : "baseline";
+  const revLabel = study.revision != null ? revName(study.revision) : imported ? "no revision" : "baseline";
   const objectiveText = imported ? "" : extractObjectiveText(study);
   const currentQuestion = liveSession?.currentQuestion
     ? String(liveSession.currentQuestion).trim()
@@ -2255,7 +2256,7 @@ export function renderStudyPane(dom, state) {
 
   const objectiveText = extractObjectiveText(study);
   const currentQuestion = demo.currentQuestion ? String(demo.currentQuestion).trim() : "";
-  const revLabel = study.revision != null ? `r${study.revision}` : "baseline";
+  const revLabel = study.revision != null ? revName(study.revision) : "baseline";
   dom.action.innerHTML = `
     <div class="assistant-context-bar">
       <div class="row wrap">
@@ -2604,7 +2605,7 @@ export function buildMethodModalContent(
       }
       const baseCalc = compute1DConduction(a, a.baseline_h_W_m2K);
       const rev = demo?.sourceRevision ?? snapshot?.study?.revision ?? null;
-      const revTag = rev != null ? `r${rev}` : "baseline";
+      const revTag = rev != null ? revName(rev) : "baseline";
       const hasUnassignedEdge = a.uncoveredObjs.length > 0;
       evidence = {
         id: null,
@@ -2641,7 +2642,7 @@ export function buildMethodModalContent(
   const inp = evidence.inputs;
   const shown = evidence.primary;
   const baseRef = evidence.baseline;
-  const revTag = evidence.sourceRevision != null ? `r${evidence.sourceRevision}` : "baseline";
+  const revTag = evidence.sourceRevision != null ? revName(evidence.sourceRevision) : "baseline";
   const targetLabel = evidence.targetName || inp.contactName || "Joint";
   const provenanceNote = explicitEvidence
     ? `<p class="sub"><b>Recorded evidence:</b> Opened from its original conversation message (source ${esc(revTag)}; independent of any later proposal, comparison, or selection).</p>`
@@ -2831,7 +2832,7 @@ function buildQuestionTraceGroupHtml(trace, idx, isOpen) {
   const maxTools = Number(limits.max_tool_calls || 4);
   const rejected = Number(counts.tool_rejected || 0);
   const skipped = Number(counts.tool_skipped || 0);
-  const revTag = trace.source_revision != null ? `r${trace.source_revision}` : "baseline";
+  const revTag = trace.source_revision != null ? revName(trace.source_revision) : "baseline";
   const status = String(trace.status || "unknown");
   const statusCls =
     status === "answer_ready"
@@ -3010,7 +3011,7 @@ export function buildActivityModalContent(
   { assistantMode = "demo", liveSession = null, liveStatus = null, focusRequestId = null } = {},
 ) {
   if (assistantMode === "live" && isLiveSource(snapshot)) {
-    const revLabel = snapshot?.study?.revision != null ? `r${snapshot.study.revision}` : "baseline";
+    const revLabel = snapshot?.study?.revision != null ? revName(snapshot.study.revision) : "baseline";
     const spending = liveStatus?.spending || {};
     const cfg = liveStatus?.config || {};
     const traces = Array.isArray(liveSession?.traces) ? liveSession.traces : [];
@@ -3135,7 +3136,7 @@ export function buildActivityModalContent(
   if (!demo) {
     return { title: "Study activity", html: "<p>No guided session activity recorded.</p>" };
   }
-  const revLabel = snapshot?.study?.revision != null ? `r${snapshot.study.revision}` : "baseline";
+  const revLabel = snapshot?.study?.revision != null ? revName(snapshot.study.revision) : "baseline";
   const rows = (demo.activity || [])
     .map(
       (item, idx) =>
@@ -3209,7 +3210,7 @@ export function buildProposalDetailsModal(snapshot, proposal) {
   return {
     title: `Proposal · ${normalizeUnits(proposal.title || proposal.id || "")}`,
     html: `
-      <p><b>Status:</b> ${esc(proposal.status)} (built on revision r${esc(proposal.base_revision ?? "?")}; current revision r${esc(snapshot?.study?.revision ?? "?")})</p>
+      <p><b>Status:</b> ${esc(proposal.status)} (built on ${revName(proposal.base_revision)}; current ${revName(snapshot?.study?.revision)})</p>
       <table>
         <tr><th>Field</th><th>Value</th></tr>
         <tr><td>Proposal ID</td><td class="mono">${esc(proposal.id || "—")}</td></tr>

@@ -37,6 +37,7 @@ from pathlib import Path
 from typing import Any
 
 from .record import _atomic_write_text, digest, new_id
+from .revision_label import rev_name
 from .workbench_agents import (
     AgentListStore,
     CatalogFetcher,
@@ -139,7 +140,7 @@ def source_label(source: dict[str, Any]) -> str:
     if source.get("kind") == "loaded":
         rev = source.get("revision")
         return (f"loaded {source.get('source_kind')} snapshot {source.get('snapshot_id')}"
-                + (f" r{rev}" if rev is not None else ""))
+                + (f" {rev_name(rev)}" if rev is not None else ""))
     return f"sample {source.get('sample_key')}"
 
 
@@ -1839,7 +1840,7 @@ def render_execution_summary(
         "",
         f"**{head}** · "
         f"Plan `{plan['plan_id']}` · suite `{plan['suite']['suite_id']}` "
-        f"r{plan['suite']['revision']} · {source_label(plan['source'])} · "
+        f"version {plan['suite']['revision']} · {source_label(plan['source'])} · "
         f"mode `{plan['mode']}` · repetitions {plan['repetitions']}",
         "",
         "This is an operational record of what was sent and what came back. It contains no "

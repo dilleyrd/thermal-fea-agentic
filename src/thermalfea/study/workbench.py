@@ -60,6 +60,7 @@ from .openrouter_adapter import (
 )
 from .record import SCHEMA as STUDY_SCHEMA
 from .record import now, physical_digest
+from .revision_label import rev_name
 from .samples import SAMPLES, build_sample
 from .workbench_agents import fetch_openrouter_catalog
 from .workbench_inspection import build_inspection_facts
@@ -339,7 +340,7 @@ def _study_state(
         stale_reason = p.get("stale_reason")
         if effective_status == "stale" and not stale_reason and p_status == "proposed":
             stale_reason = (
-                f"Built on revision r{base_rev}; current model is at r{target_rev}."
+                f"Built on {rev_name(base_rev)}; current model is at {rev_name(target_rev)}."
             )
         targets = []
         for t in p.get("targets") or []:
@@ -1941,6 +1942,7 @@ def create_workbench_server(
     runner_routes.update(study_service.routes())
     live_controller.set_engineering_guard(study_service.scope_problem)
     live_controller.set_engineering_operations(study_service.assistant_operation)
+    live_controller.set_study_records(study_service.assistant_record, study_service.shared_plan)
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
@@ -2373,7 +2375,10 @@ def main(argv: list[str] | None = None) -> int:
             if is_sample_mode
             else []
         )
-        live_cfg = make_offline_fixture_config() if args.live_fixture else None
+        # the study page's offline assistant has the limits of a profile made in the page
+        live_cfg = make_offline_fixture_config(
+            max_provider_calls_per_ask=20, max_tool_calls_per_ask=50) if (
+                args.live_fixture) else None
         live_tr = make_offline_fixture_transport() if args.live_fixture else None
         guard = None
         if args.live:

@@ -2,6 +2,7 @@
 // The server decides what is eligible and enforces the grant; this only presents it.
 import { isDemoEligible } from "./assistant_demo.js";
 import { esc } from "./viewport.js";
+import { revName } from "./rev.js";
 
 /** True for an imported .tfea/.tfstudy snapshot that carries an inspection index. */
 export function isImportSource(snapshot) {
@@ -72,7 +73,7 @@ export function buildShareReviewHtml(p) {
       <div class="kv"><span>Loaded here</span><b>${esc(src.local_label || "Imported source")}</b></div>
       <p class="sub">${esc(src.local_label_note || "")}</p>
       <div class="kv"><span>Kind</span><b>${esc(src.kind || "")}</b></div>
-      <div class="kv"><span>Revision</span><b>${src.revision != null ? `r${Number(src.revision)}` : esc(src.revision_note || "none")}</b></div>
+      <div class="kv"><span>Revision</span><b>${src.revision != null ? revName(Number(src.revision)) : esc(src.revision_note || "none")}</b></div>
       <div class="kv"><span>Snapshot</span><b class="mono">${esc(src.snapshot_id || "")}</b></div>
     </div>
     <div class="share-block"><h4>Destination</h4>
@@ -112,7 +113,7 @@ export function buildImportStartCardHtml({ label, revision, model, state, error 
   return `<div class="decision-card">
     <div class="kicker">${esc(state.label)} · read-only inspection</div>
     <h3>Ask about this model</h3>
-    <p class="card-copy">Loaded: <b>${esc(label || "imported source")}</b> (${revision != null ? `r${Number(revision)}` : "no study revision"})<br>
+    <p class="card-copy">Loaded: <b>${esc(label || "imported source")}</b> (${revision != null ? revName(Number(revision)) : "no study revision"})<br>
     Model: <span class="mono">${esc(model || "Not selected — choose in Agent Inspector")}</span></p>
     <p class="card-copy">Browsing, Connections and Locate work locally without sending anything. To ask questions, review exactly what may be shared with OpenRouter for this source and approve it. Nothing is sent before you approve.</p>
     ${error ? `<div class="form-error" role="alert">${esc(error)}</div>` : ""}

@@ -13,6 +13,7 @@ from collections.abc import Callable
 from typing import Any
 
 from .record import digest
+from .revision_label import rev_name
 from .workbench_tools import ToolCatalog, ToolResult, ToolSpec
 
 MIN_CONDUCTANCE_W_M2K = 1e-3
@@ -475,7 +476,7 @@ def build_evidence_record(
 ) -> dict[str, Any]:
     """Build an immutable WB-09/WB-10 compatible SI calculation evidence dict."""
     rev = wall.get("source_revision")
-    rev_tag = f"r{rev}" if rev is not None else "baseline"
+    rev_tag = rev_name(rev) if rev is not None else "baseline"
     kind = "comparison" if baseline is not None else "baseline"
     geom_desc = _geometry_case_summary(wall)
     if kind == "comparison" and baseline is not None:
