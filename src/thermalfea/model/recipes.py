@@ -360,7 +360,7 @@ def _recipe_owner_refs(recipe: dict[str, Any]) -> set[str]:
     if not isinstance(recipe, dict):
         return refs
     for key, val in recipe.items():
-        if key in ("owner", "adjacent_owner") and isinstance(val, str):
+        if key in ("owner", "owners", "adjacent_owner") and isinstance(val, str):
             refs.add(val)
         elif key == "owners" and isinstance(val, list):
             refs.update(v for v in val if isinstance(v, str))
@@ -591,9 +591,11 @@ def _eval_recipe_node(
 
     owner_filter: set[str] | None = None
     if "owner" in node or "owners" in node:
-        raw_owners = node.get("owners", [node["owner"]])
+        raw_owners = node["owners"] if "owners" in node else [node["owner"]]
         if isinstance(raw_owners, str):
             raw_owners = [raw_owners]
+        if not isinstance(raw_owners, (list, tuple)) or not raw_owners:
+            raise ModelError("recipe 'owners' needs a part or a non-empty list of parts")
         owner_filter = set()
         for oref in raw_owners:
             uid = _resolve_part_uid(model, str(oref))

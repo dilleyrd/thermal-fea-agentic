@@ -39,7 +39,7 @@ _ALIAS = {"rect": "Rectangle", "rectangle": "Rectangle", "circle": "Circle", "ci
           "poly": "Polygon", "polygon": "Polygon", "hole": "Hole", "cut": "Cut"}  # fmt: skip
 #: Recipe entries this module can put into words.
 _KNOWN = {
-    "ref", "union", "intersection", "difference", "dim", "tolerance", "extent_mode", "frame",
+    "dim", "tolerance", "extent_mode", "frame",
     "x", "y", "radius", "owner", "owners", "adjacent_owner", "op", "contributor", "status",
     "adjacent", "type", "geometry_type", "attribute", "normal", "angle_tol", "include",
     "exclude",
@@ -229,23 +229,54 @@ def branch_value(branch: NetBranch) -> str:
 # ------------------------------------------------------------------------ selection rules
 
 
-def _part_text(model: Model, ref: Any) -> str:
-    for part in model.parts:
-        if part.uid == ref or part.name == ref:
-            return part.name
-    return f"a part that is not in this model ({ref})"
+def _refs(raw: Any) -> list[str]:
+    return [str(r) for r in ([raw] if isinstance(raw, str) else raw or [])]
 
 
-def _feature_text(refs: Any) -> str:
-    names = [refs] if isinstance(refs, str) else list(refs)
-    return ", ".join(alias(str(n)) or str(n) for n in names)
+def _part_text(model: Model, ref: str, noun: str = "part ") -> tuple[str, bool]:
+    """``part Left``, and whether that names exactly one part (never an identifier)."""
+    found = [p for p in model.parts if p.uid == ref] or [p for p in model.parts if p.name == ref]
+    if len(found) != 1:
+        return "a part that is not in this model" if not found else "one of several parts", False
+    name = found[0].name
+    if not name:
+        return "an unnamed part", False
+    twins = sum(p.name == name for p in model.parts)
+    return (f"{noun}{name}", True) if twins == 1 else (f"one of {twins} parts named {name}", False)
 
 
-def _selection_ref(model: Model, ref: Any) -> str:
-    for name, selection in model.selections.items():
-        if ref in (name, selection.uid):
-            return f"“{name}”"
-    return f"a selection that is not in this model ({ref})"
+def _feature_text(model: Model, ref: str) -> tuple[str, bool]:
+    ids = [op.id for op in model.geometry]
+    if ref not in ids:
+        return "a feature that is not in this model", False
+    text = alias(ref) or ref
+    alone = [alias(i) or i for i in ids].count(text) == 1
+    return f"feature {text if alone else ref}", True
+
+
+def _either(items: list[tuple[str, bool]]) -> tuple[str, bool]:
+    """Alternatives in words; an empty list matches nothing."""
+    return " or ".join(t for t, _ in items) or "nothing", all(ok for _, ok in items)
+
+
+def _scope(model: Model, node: dict[str, Any], noun: str = "part ") -> tuple[list[str], bool]:
+    """The parts and features a predicate is limited to; every entry limits it further."""
+    out = []
+    owners = node.get("owners", node.get("owner"))
+    if owners is not None and "adjacent_owner" not in node:
+        out.append(_either([_part_text(model, r, noun) for r in _refs(owners)]))
+    wanted = node.get("op", node.get("contributor"))
+    if wanted is not None:
+        out.append(_either([_feature_text(model, r) for r in _refs(wanted)]))
+    return [t for t, _ in out], all(ok for _, ok in out)
+
+
+def _selection_ref(model: Model, ref: Any) -> tuple[str, bool]:
+    names = [ref] if ref in model.selections else [
+        n for n, s in model.selections.items() if s.uid and s.uid == ref]  # fmt: skip
+    if len(names) == 1:
+        return f"“{names[0]}”", True
+    return "a selection that is not in this model", False
 
 
 def _is_number(value: Any) -> bool:
@@ -274,9 +305,38 @@ def _range_text(axis: str, raw: Any, center: bool, units: UnitSettings) -> str |
     return f"{subject} from {low} to {number(hi, 'length', units)}"
 
 
+_JOINTS = {"ref": "", "union": " or ", "intersection": " and also ", "difference": " without "}
+
+
+def _joint(node: Any) -> str | None:
+    """The key that combines other rules, in the order the resolver looks for it."""
+    return next((k for k in _JOINTS if k in node), None) if isinstance(node, dict) else None
+
+
+def _parts_of(node: dict[str, Any], key: str) -> list[Any]:
+    return [node["ref"]] if key == "ref" else node[key] if isinstance(node[key], list) else []
+
+
+def _leaves(node: Any) -> list[Any]:
+    """The predicates and selection names a rule is made of."""
+    key = _joint(node)
+    return [node] if key is None else [x for n in _parts_of(node, key) for x in _leaves(n)]
+
+
+def _tolerances(rule: Any) -> list[Any]:
+    """Distinct tolerances of the predicates that compare coordinates (``None``: default)."""
+    out: list[Any] = []
+    for leaf in _leaves(rule):
+        if isinstance(leaf, dict) and {"x", "y", "radius"} & set(leaf):
+            if leaf.get("tolerance") not in out:
+                out.append(leaf.get("tolerance"))
+    return out
+
+
 def rule_words(
-    model: Model, node: Any, dim: int, units: UnitSettings
-) -> tuple[str, bool]:
+    model: Model, node: Any, dim: int, units: UnitSettings, *, scoped: bool = True,
+    tolerance: bool | None = None,
+) -> tuple[str, bool]:  # fmt: skip
     """A selection rule in one sentence, and whether that sentence says all of it.
 
     Parameters
@@ -287,21 +347,33 @@ def rule_words(
     dim : int
         Dimension of the selected entities.
     units : UnitSettings
+    scoped : bool
+        Name the parts and features a single predicate is limited to. ``False`` only where
+        the caller shows them beside the sentence. Nested predicates always name them.
+    tolerance : bool, optional
+        State the tolerance of each predicate; by default when the predicates differ.
     """
+    if tolerance is None:
+        tolerance = len(_tolerances(node)) > 1
     if isinstance(node, str):
-        return f"The members of {_selection_ref(model, node)}", True
+        name, ok = _selection_ref(model, node)
+        return f"The members of {name}", ok
     if not isinstance(node, dict):
         return "A rule that cannot be put into words", False
-    if "ref" in node:
-        return rule_words(model, node["ref"], dim, units)
-    for key, joint in (("union", " or "), ("intersection", " and also ")):
-        if isinstance(node.get(key), list):
-            items = [rule_words(model, n, dim, units) for n in node[key]]
-            return joint.join(f"[{t}]" for t, _ in items), all(ok for _, ok in items)
-    if isinstance(node.get("difference"), list):
-        items = [rule_words(model, n, dim, units) for n in node["difference"]]
-        rest = " and ".join(f"[{t}]" for t, _ in items[1:])
-        return f"[{items[0][0]}] without {rest}", all(ok for _, ok in items)
+    key = _joint(node)
+    if key is not None:
+        items = [rule_words(model, n, dim, units, tolerance=tolerance)
+                 for n in _parts_of(node, key)]  # fmt: skip
+        # what else is written beside the combination is not evaluated; the full rule shows it
+        complete = set(node) <= {key, "dim"} and all(ok for _, ok in items)
+        if len(items) < (2 if key == "difference" else 1):
+            return "A combination of too few rules", False
+        if key == "ref":
+            return items[0][0], complete
+        if key == "difference":
+            rest = " and ".join(f"[{t}]" for t, _ in items[1:])
+            return f"[{items[0][0]}] without {rest}", complete
+        return _JOINTS[key].join(f"[{t}]" for t, _ in items), complete
 
     complete = not set(node) - _KNOWN
     head = {0: "Points", 1: "Boundary", 2: "Surface"}[dim]
@@ -313,19 +385,33 @@ def rule_words(
     if kind is not None:
         head += f" of shape {kind}"
     bits: list[str] = []
-    owners = node.get("owners", node.get("owner"))
-    if owners is not None and "adjacent_owner" in node:
-        first = owners if isinstance(owners, str) else owners[0]
-        bits.append(f"between part {_part_text(model, first)} and part "
-                    f"{_part_text(model, node['adjacent_owner'])}")
-    elif "adjacent_owner" in node:
-        bits.append(f"next to part {_part_text(model, node['adjacent_owner'])}")
+    if scoped:
+        scope, ok = _scope(model, node)
+        complete = complete and ok
+        if scope:
+            bits.append("of " + " and of ".join(scope))
+    if "adjacent_owner" in node:
+        other, ok = _part_text(model, str(node["adjacent_owner"]))
+        owners = node.get("owners", node.get("owner"))
+        if owners is None:
+            bits.append(f"next to {other}")
+        else:
+            first, known = _either([_part_text(model, r) for r in _refs(owners)])
+            ok = ok and known
+            bits.append(f"between {first} and {other}")
+        complete = complete and ok
     if "adjacent" in node:
-        bits.append(f"next to {_selection_ref(model, node['adjacent'])}")
+        name, ok = _selection_ref(model, node["adjacent"])
+        complete = complete and ok
+        bits.append(f"next to {name}")
     center = node.get("extent_mode", "full") == "center"
+    local = node.get("frame", "global") != "global"
     names = ("R", "Z") if model.axisymmetric else ("X", "Y")
+    # the resolver's radius: the distance from the axis, or in a planar model from the origin
+    radius = names[0] if model.axisymmetric else (
+        f"distance from the {'local ' if local else ''}origin")
     places = []
-    for key, axis in (("x", names[0]), ("y", names[1]), ("radius", "distance from the origin")):
+    for key, axis in (("x", names[0]), ("y", names[1]), ("radius", radius)):
         if key in node:
             text = _range_text(axis, node[key], center, units)
             if text is None:
@@ -335,9 +421,15 @@ def rule_words(
                 places.append(text)
     if places:
         bits.append(" and ".join(places))
-    if node.get("frame", "global") != "global":
+    if local:
         complete = False
         bits.append("in a moved or turned coordinate system")
+    if tolerance and {"x", "y", "radius"} & set(node):
+        given = node.get("tolerance")
+        complete = complete and (given is None or _is_number(given))
+        bits.append("(matching tolerance: " + (
+            number(given, "length", units) if _is_number(given)
+            else "by default" if given is None else "a parameter") + ")")
     if "normal" in node:
         n = node["normal"]
         side = {(1, 0): f"+{names[0]}", (-1, 0): f"−{names[0]}", (0, 1): f"+{names[1]}",
@@ -346,7 +438,7 @@ def rule_words(
             text = side.get((float(n[0]), float(n[1])))
         except (TypeError, ValueError, IndexError):
             text = None
-        complete = complete and text is not None
+        complete = complete and text is not None and "angle_tol" not in node
         bits.append(f"facing {text or 'a given direction'}")
     if "attribute" in node:
         pairs = node["attribute"].items() if isinstance(node["attribute"], dict) else []
@@ -358,23 +450,20 @@ def rule_words(
     return " ".join([head, *bits]), complete
 
 
-def _defined_by(model: Model, selection: Any) -> str:
+def _defined_by(model: Model, selection: Any) -> tuple[str, bool]:
+    """Where a selection comes from, and whether the parts and features are all named."""
     rule = selection.recipe
     if selection.name == ALL_SELECTION:
-        return "Every surface of the model"
+        return "Every surface of the model", True
     if not rule:
-        return "Members picked in the drawing"
-    if isinstance(rule, dict):
-        if {"union", "intersection", "difference", "ref"} & set(rule):
-            return "Combination of other selections"
-        owners = rule.get("owners", rule.get("owner"))
-        if owners is not None and "adjacent_owner" not in rule:
-            refs = [owners] if isinstance(owners, str) else owners
-            return "Geometric rule on " + ", ".join(_part_text(model, r) for r in refs)
-        wanted = rule.get("op", rule.get("contributor"))
-        if wanted:
-            return f"Geometric rule on feature {_feature_text(wanted)}"
-    return "Geometric rule"
+        return "Members picked in the drawing", True
+    if _joint(rule) is not None:
+        kinds = {isinstance(leaf, str) for leaf in _leaves(rule)}
+        return ("Combination of other selections" if kinds == {True}
+                else "Combination of geometric rules" if True not in kinds
+                else "Combination of geometric rules and other selections"), True  # fmt: skip
+    scope, ok = _scope(model, rule, "") if isinstance(rule, dict) else ([], True)
+    return "Geometric rule" + (" on " + " and on ".join(scope) if scope else ""), ok
 
 
 def _expectation_words(expected: dict[str, Any]) -> list[str]:
@@ -442,18 +531,24 @@ def selection_words(model: Model, name: str, units: UnitSettings) -> dict[str, A
     """
     selection = model.selections[name]
     rule = selection.recipe or None
+    defined_by, named = _defined_by(model, selection)
     text, complete, tolerance = "", True, None
     if name == ALL_SELECTION:
         text = "Rebuilt from all surfaces at every change"
     elif rule:
-        text, complete = rule_words(model, rule, selection.dim, units)
-        stored = rule.get("tolerance") if isinstance(rule, dict) else None
-        if _is_number(stored):
-            tolerance = {"text": number(stored, "length", units), "si": float(stored)}
+        # "Defined by" names the parts and features of a single rule, the sentence does not
+        text, complete = rule_words(model, rule, selection.dim, units, scoped=False)
+        complete = complete and named
+        used = _tolerances(rule) if _joint(rule) else [rule.get("tolerance")] if (
+            isinstance(rule, dict)) else []
+        if len(used) == 1 and _is_number(used[0]):
+            tolerance = {"text": number(used[0], "length", units), "si": float(used[0])}
+        elif len(used) == 1 and used[0] is not None:
+            complete = False
     return {
         "type": _SHAPE[selection.dim], "noun": list(_NOUN[selection.dim]),
         "mode": "all" if name == ALL_SELECTION else "rule" if rule else "picked",
-        "defined_by": _defined_by(model, selection), "rule": text, "complete": complete,
+        "defined_by": defined_by, "rule": text, "complete": complete,
         "tolerance": tolerance, "expects": _expectation_words(selection.expectations or {}),
     }  # fmt: skip
 

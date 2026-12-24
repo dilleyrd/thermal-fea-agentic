@@ -33,6 +33,14 @@ function referencesHtml(refs) {
   return `<div data-testid="sx-review-references">${bad.length ? `<ul class="sx-issues">${bad.map(referenceRow).join("")}</ul>` : ""}${moved.length ? `<details${bad.length ? "" : " open"}><summary>${moved.length} target${moved.length === 1 ? "" : "s"} resized with the geometry, still found</summary><ul class="sx-issues">${moved.map(referenceRow).join("")}</ul></details>` : ""}</div>`;
 }
 
+const definedText = (s) => [s.defined_by, s.rule, s.tolerance ? `matching tolerance ${s.tolerance.text}` : ""].filter(Boolean).join(" · ");
+
+/** New and changed selections in the words of the Selection pane, old rule beside the new one. */
+function selectionsHtml(rows) {
+  const item = (r) => `<li><b>${esc(r.selection)}</b>: ${!r.before ? "" : definedText(r.before) === definedText(r.after) ? '<small class="sub">The rule reads the same; its members follow the model.</small>' : `<small class="sub">was ${esc(definedText(r.before))}</small>`}<span data-testid="sx-rule-after">${esc(definedText(r.after))}</span>${r.matches ? `<small class="sub">Matches ${esc(r.matches)}</small>` : ""}${r.after.complete === false ? '<small class="sub">This sentence is partial. Check shows the complete rule.</small>' : ""} ${goto(r.address, "Check")}</li>`;
+  return `<details data-testid="sx-review-selections"${rows.length > 4 ? "" : " open"}><summary>What ${rows.length === 1 ? "1 new or changed selection selects" : `${rows.length} new or changed selections select`}</summary><ul class="sx-issues">${rows.map(item).join("")}</ul></details>`;
+}
+
 /** The review of a native draft against the saved revision. */
 export function modelReviewHtml({ view, updating, blockers }) {
   const pv = view.preview;
@@ -50,6 +58,7 @@ export function modelReviewHtml({ view, updating, blockers }) {
     <p data-testid="sx-solve-ready">${pv.solve_ready ? "<b>Ready to solve</b> after saving." : `<b>${esc(pv.open_items ?? open.length)} open item(s).</b> ${pv.blocking ? "" : "You may save an incomplete revision; it cannot be solved until these are settled."}`}</p>
     <div class="sx-caps">Changes${rev ? ` from r${esc(rev)}` : ""}</div>
     ${changes.length ? `<ul class="sx-changes" data-testid="sx-changes">${changes.map((c) => `<li>${esc(c)}</li>`).join("")}</ul>` : '<p class="sub" data-testid="sx-changes">No change of the physical model.</p>'}
+    ${(pv.selections || []).length ? selectionsHtml(pv.selections) : ""}
     ${open.length ? `<div class="sx-caps">Still to enter</div><ul class="sx-issues" data-testid="sx-review-open">${open.map((u) => `<li class="error">${esc(u.label)}: ${esc(u.message)} ${u.address ? goto(u.address) : ""}</li>`).join("")}</ul>` : ""}
     ${refs.length ? `<div class="sx-caps">Targets that changed</div>${referencesHtml(refs)}` : ""}
     <div class="sx-caps">Checks</div>${(pv.issues || []).length ? `<ul class="sx-issues" data-testid="sx-review-issues">${issueItems(pv.issues)}</ul>` : '<p class="sub" data-testid="sx-validated">No errors or warnings.</p>'}

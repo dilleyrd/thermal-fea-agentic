@@ -638,6 +638,8 @@ class NativeModelRoutes:
             "blocking_reason": payload["build"]["error"] if blocked else None,
             "unchanged": not prop["changed"], "unresolved": payload["unresolved"],
             "touched": touched, "before": self._before(base_model, touched),
+            "selections": nview.rule_changes(base_model, ost.native.model(), touched,
+                                             (payload["drawing"] or {}).get("selections")),
             "references": saved_fp, "steps": [{k: s[k] for k in ("label", "actor", "time")}
                                               for s in steps],
             "assumptions": [], "origin": origin, "coverage": payload["coverage"],

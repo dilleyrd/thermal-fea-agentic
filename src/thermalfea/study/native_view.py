@@ -1159,6 +1159,27 @@ def touched(before: Model, after: Model) -> list[str]:
     return [where for where, record in new.items() if old.get(where) != record]
 
 
+def rule_changes(before: Model, after: Model, where: Sequence[str],
+                 drawn: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
+    """The new and redefined selections among ``where`` in words, for the review of a draft.
+
+    The words are those of the Selection pane (:func:`native_words.selection_words`), in the
+    display units of ``after``. ``drawn`` is the resolver's word on the current members.
+    """
+    rows = []
+    for address_ in where:
+        kind, _, name = address_.partition(":")
+        if kind == "selection" and name in after.selections:
+            rows.append({
+                "selection": name, "address": address_,
+                "before": words.selection_words(before, name, after.display_units)
+                if name in before.selections else None,
+                "after": words.selection_words(after, name, after.display_units),
+                "matches": ((drawn or {}).get(name) or {}).get("text"),
+            })  # fmt: skip
+    return rows
+
+
 # ------------------------------------------------------------------------------- drawing
 
 

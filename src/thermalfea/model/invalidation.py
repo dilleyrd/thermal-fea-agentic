@@ -195,7 +195,7 @@ def _walk_recipe_refs(
             for item in (val if isinstance(val, list) else [val]):
                 if isinstance(item, str) and item:
                     sel_refs.add(item)
-        elif key in ("owner", "adjacent_owner"):
+        elif key in ("owner", "owners", "adjacent_owner"):
             part_flag[0] = True
             sel_refs.update(_resolve_part_selections(data, val))
         elif key == "attribute":

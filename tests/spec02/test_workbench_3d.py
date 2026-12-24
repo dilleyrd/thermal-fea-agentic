@@ -104,7 +104,10 @@ def test_a_target_that_no_longer_resolves_keeps_its_value_and_is_not_applied():
 
 def test_the_plain_rule_states_the_stored_rule():
     m = plate()
+    m.parts = []  # the one part comes from the assignment; two of one name are ambiguous
+    m.regions[0].name = "Plate body"
     m.selections["Bottom edge"].recipe["owner"] = "Plate body"
+    assert api.build(m).selection_resolution["Bottom edge"]["state"] == "resolved"
     said = view.properties(m, "selection:Bottom edge")["selection"]
     assert said["type"] == "Boundary (curve)" and said["mode"] == "rule" and said["complete"]
     assert said["defined_by"] == "Geometric rule on Plate body"
