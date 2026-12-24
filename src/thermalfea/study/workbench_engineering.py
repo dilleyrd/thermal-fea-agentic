@@ -185,6 +185,11 @@ ENGINEERING_INSTRUCTION_ID = "inst-" + hashlib.sha256(
 _CATALOG = engineering_tool_catalog()
 
 
+def _blank(rev: int) -> str:
+    """r0 is a study before its first save; the number alone does not say so (3E)."""
+    return "" if rev else " (nothing has been saved in it yet)"
+
+
 def make_engineering_source(identity: dict[str, Any], operations: Any = None) -> Any:
     """Frozen source context for one writable study: proposal-only, or scoped (3B, 3C)."""
     from .workbench_source import SourceContext
@@ -193,7 +198,8 @@ def make_engineering_source(identity: dict[str, Any], operations: Any = None) ->
         return _scoped_source(identity, operations)
     key = str(identity["study_key"])
     rev = int(identity["saved_revision"])
-    header = (f"Writable local study {key}, saved revision r{rev}. Proposal-only mode: "
+    header = (f"Writable local study {key}, saved revision r{rev}{_blank(rev)}. "
+              "Proposal-only mode: "
               "propose_plate and propose_changes record a proposal for the engineer's review. "
               "No model values are shared with you.")
     snapshot = {"schema": "workbench-engineering-source/1",
@@ -387,7 +393,8 @@ def _scoped_source(identity: dict[str, Any], operations: Any) -> Any:
     key, rev = str(identity["study_key"]), int(identity["saved_revision"])
     grants = copy.deepcopy(identity["grants"])
     runs = "; ".join(f"{r['run_id']} (r{r['revision']})" for r in grants.get("results") or [])
-    header = (f"Writable local study {key}, saved revision r{rev}. The engineer allowed you to "
+    header = (f"Writable local study {key}, saved revision r{rev}{_blank(rev)}. "
+              "The engineer allowed you to "
               + "; ".join(scoped_powers(grants)) + "."
               + (f" Selected runs, baseline first: {runs}." if runs else ""))
     return SourceContext(

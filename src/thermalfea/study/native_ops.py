@@ -153,6 +153,8 @@ _TARGET = {
     "{\"dim\": 0|1|2, \"entities\": [tags]}; {\"geometry\": [operation ids]} (surfaces); "
     "{\"part\": name, \"status\": \"exterior\"|\"shared\", \"x\": [min, max], \"y\": [min, max], "
     "\"radius\": [min, max], \"unit\"}; {\"between\": [part, part]}; or coordinates alone. "
+    "x, y and radius bound where the entity lies; radius is its distance from the coordinate "
+    "origin, not its own radius. "
     "A target can carry \"name\" for the selection it creates.",
     "type": ["string", "object"]}
 

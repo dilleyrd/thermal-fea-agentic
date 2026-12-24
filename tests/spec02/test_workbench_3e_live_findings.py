@@ -10,8 +10,9 @@ from test_workbench_3b_assistant import session, solve
 from test_workbench_3c_assistant import _isolate_env, lab, save, seq  # noqa: F401
 from test_workbench_3e_connection import R1, R2, R3, R4
 
+from thermalfea.study.native_ops import catalog
 from thermalfea.study.workbench_compare import compare
-from thermalfea.study.workbench_engineering import scoped_disclosure
+from thermalfea.study.workbench_engineering import make_engineering_source, scoped_disclosure
 
 
 def _runs(c: Any, auth: dict[str, str], *steps: list[dict[str, Any]]) -> list[str]:
@@ -63,3 +64,14 @@ def test_the_consent_names_the_model_differences_of_two_runs() -> None:
     assert any("differences between the two solved models" in x for x in two["sent"])
     assert "the model's names and dimensions" in one["not_sent"]
     assert "the rest of the model" in two["not_sent"]
+
+
+def test_the_header_says_when_nothing_is_saved_and_the_tool_what_radius_means() -> None:
+    """The live run asked to read an unsaved study, and took ``radius`` for the hole's radius."""
+    for grants in (None, {"model": True}):
+        first, later = (make_engineering_source(
+            {"study_key": "study-1", "saved_revision": rev, "grants": grants}).header()
+            for rev in (0, 1))
+        assert "saved revision r0 (nothing has been saved in it yet)." in first
+        assert "saved revision r1. " in later and "nothing" not in later
+    assert "not its own radius" in str(catalog())
