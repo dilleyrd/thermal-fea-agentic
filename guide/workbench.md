@@ -166,7 +166,11 @@ A condition whose edge no longer exists reads **Missing target** and is not appl
 kept. Select it and choose the new edge yourself; the program does not pick one for you.
 
 A **selection** is a set of edges, points or surfaces. It is defined by picking or by a rule.
-Properties says which, states the rule in words and gives the current matches.
+Properties says which, states the rule in words and gives the current matches. The words name
+the parts and features a rule is limited to. In an axisymmetric model a radius reads as R, the
+distance from the axis. If the words cannot say everything, Properties says that the description
+is partial and offers the complete stored rule. Review lists the new and changed selections in
+the same words.
 **Technical details** shows the stored form.
 
 Drag the bars between panes to resize them; a double-click restores the default width.

@@ -98,11 +98,11 @@ Read the "Verdict" and "Clause review" columns of `docs/3c/coverage.csv`.
 | Heat rates recomputed from the saved arrays (`readback.py`) | equal to the stored values within 1e-12 W for walkthrough r1 to r4 and both plate runs |
 | Full suite in one process, on `eb3c6ca` | 4,116 passed; log in the evidence archive |
 
-## 3D: visual design and engineering clarity (local, acceptance open)
+## 3D: visual design and engineering clarity (pushed at `cd2bdb0`, acceptance open)
 
 3D is the name of the increment; the application stays two-dimensional. Starting commit: `99f45fa`.
 Requirements, tests and affected 3C clauses: [3d/acceptance.md](3d/acceptance.md). Decisions: AD-55 to
-AD-60. Evidence: `Documents/ThermalFEA-Evidence/ThermalFEA-3D-Evidence.zip`, outside Git.
+AD-62. Evidence: `Documents/ThermalFEA-Evidence/ThermalFEA-3D-Evidence.zip`, outside Git.
 
 | Part | Where |
 |---|---|
@@ -115,3 +115,19 @@ AD-60. Evidence: `Documents/ThermalFEA-Evidence/ThermalFEA-3D-Evidence.zip`, out
 | Faults that 3C already had | order of runs (`workbench_compare.py`), first import of the element types (`core/registry.py`) |
 | Unchanged | equations, assembly, authority, journal, typed operations |
 | Verified on `bfed44e` | 4,168 Python tests in one process; 26 Node files; 46 3C browser runs, 2,102 checks; 10 runs of the 3D driver, 206 checks; 0 failed. Two of the 46 runs were repeated after a port conflict and a dropped local connection |
+
+### 3D correction (local commits after `cd2bdb0`)
+
+A review of `cd2bdb0` asked for three selection repairs and stronger picture checks. What was
+reproduced, changed and proved: [3d/acceptance.md](3d/acceptance.md), "Correction after the review".
+Evidence: `Documents/ThermalFEA-Evidence/ThermalFEA-3D-Correction-Evidence.zip`, outside Git.
+
+Seen at `cd2bdb0` and not changed, because they are outside this correction:
+
+- After the first save of an imported model, the change list of the next review says "redefined" for
+  every rule selection, because the saved copy had no stored members yet. The list in words under it
+  names only the selections that changed.
+- The mesh dependency check follows a selection named with `ref`, not one named with `adjacent` or
+  as plain text in a combination.
+- In a planar model, a radius rule on whole extents measures the corners of the bounding box, so it
+  does not find a circle around the origin.

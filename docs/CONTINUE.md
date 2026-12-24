@@ -5,7 +5,7 @@ Start with [PROJECT_DIRECTION.md](../PROJECT_DIRECTION.md), [2C architectural de
 
 **3C is accepted.** The owner accepted the corrected 3C, the full 2D Workbench, at `99f45fa` on December 23, 2026. It is pushed: `origin/workbench-web` was at `99f45fa` when 3D started. Its decisions are AD-42 to AD-54, its contracts are in [3c/architecture.md](3c/architecture.md), and [3c/coverage.csv](3c/coverage.csv) is the capability trace.
 
-**Awaiting the owner's decision: 3D, the visual design of the Workbench** (AD-55 to AD-60). The application stays two-dimensional; 3D is the name of the increment. The work is in local commits after `99f45fa`. List them with `git log --oneline 99f45fa..HEAD` and compare with `git ls-remote origin workbench-web` before you say what is pushed. [3d/acceptance.md](3d/acceptance.md) maps the requirements and the affected 3C clauses to tests. Browser drivers: [wb3d](../tests/browser/wb3d/README.md) and [wb3c](../tests/browser/wb3c/README.md).
+**Awaiting the owner's decision: 3D, the visual design of the Workbench** (AD-55 to AD-62). The application stays two-dimensional; 3D is the name of the increment. 3D was pushed at `cd2bdb0`. A review then asked for a focused correction (rule wording, plural owners, picture checks), which is in the commits after `cd2bdb0`. List them with `git log --oneline cd2bdb0..HEAD` and compare with `git ls-remote origin workbench-web` before you say what is pushed. [3d/acceptance.md](3d/acceptance.md) maps the requirements and the affected 3C clauses to tests. Browser drivers: [wb3d](../tests/browser/wb3d/README.md) and [wb3c](../tests/browser/wb3c/README.md).
 
 Acceptance and push are separate facts. The owner accepts an increment; a push only copies commits. Record each with its commit.
 

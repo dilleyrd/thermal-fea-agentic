@@ -13,7 +13,7 @@ one: it shows orchestration and permissions, not the quality of a live model.
 |---|---|
 | A1 | `wb3d/visual.mjs` photographs the same states of the old and the new checkout. `wb3d/accept.mjs`, section `layout`: icons, rows, right-aligned values, long names, keyboard focus, resize, reset, no overflow |
 | A2 | `accept.mjs`, sections `drawings` (drilled contact, crowded 120 x 1 mm strip, signs, units, zoom, coincident conditions, selection both ways) and `lost` (missing target, repair by the owner) |
-| A3 | `accept.mjs`, section `definitions`: rule in words against the stored rule, technical details, explicit and empty selections, unfinished text kept. `tests/spec02/test_workbench_3d.py`: rules, partial descriptions, states |
+| A3 | `wb3d/rules.mjs` (radius, scope, owner sets, Review). `accept.mjs`, section `definitions`: rule in words against the stored rule, technical details, explicit and empty selections, unfinished text kept. `tests/spec02/test_workbench_3d.py`: rules, partial descriptions, states |
 | A4 | `accept.mjs`, sections `results` (100 mm run beside a 75 mm model, probe outside, measurements before and after a display change) and `fields` (nodal and per element, extrema, uniform field, image files). `numbers.json` of `visual.mjs` equal in both checkouts |
 | A5 | `accept.mjs`, sections `evidence` and `groups`; `wb3c/ledger_correction.mjs`: shortened and extra histories, recovery, used-up limits, timeout charge, preserved stop, old plan refused, incomplete group refused, portable copy. A preserved stop, an old plan and the portable copy are proved by `tests/spec02/test_workbench_3c_correction.py` |
 | A6 | `wb3c/walkthrough.mjs` (owner scenario), `ledger_plate.mjs` (plate benchmark, comparison order and access), `runner_zip.mjs`, `ledger_files.mjs` (imports leave the source unchanged), the full Python and Node suites |
@@ -35,12 +35,33 @@ The meaning of each check is unchanged. The last column names the selector or te
 | Limits (R2) | C32.2 | `ledger_correction` | `evidence` | Durations read "30 min 1,800 s" |
 | Load groups (R3) | C26 | `ledger_correction` | `groups` | None |
 
-**Picture check of C38.3.** The new drawing has lighter fills and wider margins, so less of the
-picture is inked. The threshold for "not blank" is 0.1 instead of 0.2 (0.2 instead of 0.25 for a
-contour). Hidden labels are found by counting dark marks of letter size, because long boundary lines
-are drawn thicker than before.
+**Picture check of C38.3.** The area check is a smoke check only: at least 0.1 of the pixels differ
+from the first pixel (0.2 for a contour). The older floors were 0.2 and 0.25. The area depends on
+fit, margins and legend; lighter fills alone do not lower it. The feature checks are in
+`wb3c/help_pictures.mjs`. At places taken from the model they look for both part interiors, all five
+boundaries, the hot and the cold edge, the condition labels and the part texts. In the contour they
+check both ends of the color scale and T = 400 K − 1 K/mm · x read back through that scale. Two
+controls paint out the hot edge or the field in the saved picture and keep the margins and legend.
+The feature checks fail on them, while the area check still passes. `pictures.json` holds the
+measured fractions and sizes.
 
 The ledger keeps 218 PASS and 9 EXCLUDED, and 8 of the PASS rows state a difference from the desktop.
+
+## Correction after the review of `cd2bdb0`
+
+| Item | Reproduced at `cd2bdb0` | Correction | Proof |
+|---|---|---|---|
+| D1 radius | In the page: an inner wall at R = 10 mm read "at distance from the origin = 10 mm", marked complete | `native_words.rule_words` uses R in an axisymmetric model | `wb3d/rules.mjs`, section `radius`; `test_workbench_3d_correction.py` |
+| D2 scope | In the page: two nested rules, one per part, had the same sentence, marked complete | Nested parts, features and differing tolerances are named; a partial sentence says so. Review shows the same words | `rules.mjs`, section `scope`; the same test file; `test_workbench_3d_correction.mjs` |
+| D3 owners | In the page: a file whose rule has `owners` alone opened as a study without a model; each model request was refused with an internal error (`KeyError: 'owner'`) | `recipes.py` reads the singular form only when the plural one is absent; an empty set is refused with a reason | `rules.mjs`, section `owners`; the same test file |
+
+Import does not normalize the plural form, so D3 can be reached with a file. The Workbench itself
+writes only single owners. Two places that follow the owners of a rule had the same gap: the order of
+resolution for one owner given as text, and the check whether a change of a part needs a new mesh
+(`invalidation.py`). Both are repaired.
+
+One older 3D test used a part name that two parts shared. The resolver refuses such a rule, so its
+sentence is now marked partial. The test has one part of that name and checks that the rule resolves.
 
 ## Faults found and repaired at the shared source
 
