@@ -1057,13 +1057,19 @@ _RULE_DIM = {"part_sizes": 2, "curve_sizes": 1, "point_sizes": 0, "curve_divisio
 
 
 @_op("set_mesh", "Mesh settings", "mesh",
-     "Global element size, order (1 linear, 2 quadratic), element_shape (tri|quad-dominant), "
-     "algorithm (delaunay|frontal|frontal_quad), smoothing_passes.",
+     "Settings of the whole mesh. fields: global_size (target element size), order (1 linear, "
+     "2 quadratic), element_shape (tri|quad-dominant), algorithm (delaunay|frontal|frontal_quad), "
+     "smoothing_passes.",
      {"fields": _VALUES}, ("fields",))
 def _set_mesh(ctx: OpContext, a: dict[str, Any]) -> dict[str, Any]:
-    scalar = {"global_size", "order", "element_shape", "algorithm", "smoothing_passes"}
-    if set(a["fields"]) - scalar:
-        raise ModelError("use set_mesh_rule for part, boundary and point rules")
+    scalar = ("global_size", "order", "element_shape", "algorithm", "smoothing_passes")
+    unknown = sorted(set(a["fields"]) - set(scalar))
+    if unknown:
+        local = [k for k in unknown if k in _RULE_DIM or k == "structured_surfaces"]
+        raise ModelError(f"set_mesh has no field {', '.join(unknown)}; it has "
+                         f"{', '.join(scalar)}"
+                         + (". Use set_mesh_rule for part, boundary and point rules"
+                            if local else ""))
     set_fields(ctx, ctx.model.mesh_settings, form_for(MeshSettings), a["fields"],
                "mesh:settings")
     return {"address": "mesh:settings", "label": "Mesh"}

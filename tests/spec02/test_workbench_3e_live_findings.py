@@ -4,13 +4,16 @@ from __future__ import annotations
 
 from typing import Any
 
+import pytest
 from test_workbench_3a1_assistant_scope import new_study
 from test_workbench_3a_assistant import ask
 from test_workbench_3b_assistant import session, solve
 from test_workbench_3c_assistant import _isolate_env, lab, save, seq  # noqa: F401
 from test_workbench_3e_connection import R1, R2, R3, R4
 
-from thermalfea.study.native_ops import catalog
+from thermalfea.core.errors import ModelError
+from thermalfea.model.model import Model
+from thermalfea.study.native_ops import OpContext, apply_operations, catalog
 from thermalfea.study.workbench_compare import compare
 from thermalfea.study.workbench_engineering import make_engineering_source, scoped_disclosure
 
@@ -75,3 +78,20 @@ def test_the_header_says_when_nothing_is_saved_and_the_tool_what_radius_means() 
         assert "saved revision r0 (nothing has been saved in it yet)." in first
         assert "saved revision r1. " in later and "nothing" not in later
     assert "not its own radius" in str(catalog())
+
+
+def test_a_wrong_mesh_field_is_named_with_the_right_ones() -> None:
+    """The live run was sent to set_mesh_rule for a global size, and stopped."""
+    text = next(str(x) for x in catalog() if x["op"] == "set_mesh")
+    assert "global_size" in text
+    size = {"value": 5, "unit": "mm"}
+
+    def refusal(field: str) -> str:
+        with pytest.raises(ModelError) as err:
+            apply_operations(OpContext(Model(), build=lambda _m: None),
+                             [{"op": "set_mesh", "fields": {field: size}}])
+        return str(err.value)
+
+    assert "no field element_size; it has global_size, order" in refusal("element_size")
+    assert "set_mesh_rule" not in refusal("element_size")
+    assert "set_mesh_rule" in refusal("part_sizes")
