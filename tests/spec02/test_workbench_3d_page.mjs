@@ -169,7 +169,7 @@ test("R3: ungrouping and deleting are told apart, with names; an empty group is 
 });
 
 test("redefined selections are one line; every other change stays", () => {
-  assert.deepEqual(groupedChanges(["Width 100 mm → 75 mm", "Selection A redefined", "Selection B redefined"]), ["Width 100 mm → 75 mm", "2 selections with other members or another rule: A, B"]);
+  assert.deepEqual(groupedChanges(["Width 100 mm → 75 mm", "Selection A redefined", "Selection B redefined", "Selection C: rule unchanged, members changed"]), ["Width 100 mm → 75 mm", "2 selections with another definition: A, B", "Selection with the same rule and other members: C"]);
   assert.deepEqual(groupedChanges(null), []);
 });
 

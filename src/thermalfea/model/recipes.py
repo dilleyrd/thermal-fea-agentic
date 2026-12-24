@@ -435,6 +435,79 @@ def _in_interval(
     return True
 
 
+def _curve_radii(entity: EntityFacts, built: BuiltGeometry, ox: float, oy: float
+                 ) -> tuple[float, float]:
+    """Least and greatest distance [m] of a planar curve from ``(ox, oy)``.
+
+    Exact for lines, circles and arcs (OpenCASCADE circles arrive as kind "Ellipse"; the sampled
+    points tell). For any other curve these are the bounds of its box: they
+    may be wider than the curve, never narrower, so a full-extent rule cannot match too much.
+    """
+    line = built.curve_polylines.get(entity.tag)
+    pts = None if line is None else np.asarray(line, dtype=float)[:, :2] - (ox, oy)
+    if pts is not None and len(pts) >= 2:
+        ends = [math.hypot(*pts[0]), math.hypot(*pts[-1])]
+        kind = entity.kind.lower()
+        if kind == "line":
+            d = pts[-1] - pts[0]
+            t = float(np.clip(-(pts[0] @ d) / (d @ d), 0.0, 1.0)) if d @ d else 0.0
+            return math.hypot(*(pts[0] + t * d)), max(ends)
+        circle = _circle_through(pts) if kind in ("circle", "ellipse") else None
+        if circle is not None:
+            center, r = circle
+            away = math.hypot(*center)
+            if away <= 1e-12 * r:  # one distance all around
+                return min(ends), max(ends)
+            turn = np.unwrap(np.arctan2(pts[:, 1] - center[1], pts[:, 0] - center[0]))
+            lo, hi = sorted((float(turn[0]), float(turn[-1])))
+            out = math.atan2(center[1], center[0])
+
+            def on_arc(angle: float) -> bool:
+                k = math.ceil((lo - 1e-12 - angle) / (2.0 * math.pi))
+                return angle + 2.0 * math.pi * k <= hi + 1e-12
+
+            return (abs(away - r) if on_arc(out + math.pi) else min(ends),
+                    away + r if on_arc(out) else max(ends))
+    return _box_radii(entity, ox, oy)
+
+
+def _circle_through(pts: np.ndarray) -> tuple[np.ndarray, float] | None:
+    """Center and radius of the circle all sampled points lie on, else ``None``."""
+    p, q, r = pts[0], pts[len(pts) // 3], pts[2 * len(pts) // 3]
+    system = 2.0 * np.array([q - p, r - p])
+    if abs(np.linalg.det(system)) <= 1e-14 * float(np.abs(system).max()) ** 2:
+        return None
+    center = p + np.linalg.solve(system, [(q - p) @ (q - p), (r - p) @ (r - p)])
+    radii = np.hypot(*(pts - center).T)
+    radius = float(radii.mean())
+    return (center, radius) if float(np.ptp(radii)) <= 1e-9 * radius else None
+
+
+def _box_radii(entity: EntityFacts, ox: float, oy: float) -> tuple[float, float]:
+    """Bounds of the distance of anything inside the entity's box from ``(ox, oy)`` [m]."""
+    b = entity.bounds
+    x0, x1, y0, y1 = b[0] - ox, b[3] - ox, b[1] - oy, b[4] - oy
+    return (math.hypot(max(x0, 0.0, -x1), max(y0, 0.0, -y1)),
+            math.hypot(max(abs(x0), abs(x1)), max(abs(y0), abs(y1))))
+
+
+def _radii(entity: EntityFacts, dim: int, built: BuiltGeometry, frame: Any
+           ) -> tuple[float, float]:
+    """Distances [m] of a planar entity from the frame origin (its turn does not matter)."""
+    ox, oy = 0.0, 0.0
+    if isinstance(frame, dict):
+        ox, oy = (float(v) for v in frame.get("origin", (0.0, 0.0))[:2])
+    if dim == CURVE_DIM:
+        return _curve_radii(entity, built, ox, oy)
+    near, far = _box_radii(entity, ox, oy)
+    if dim == SURFACE_DIM:  # the farthest point of a surface is on its boundary
+        curves = _entity_map(built.topology, CURVE_DIM)
+        outer = [_curve_radii(curves[t], built, ox, oy)[1] for t in entity.children
+                 if t in curves]
+        far = min(far, max(outer)) if outer else far
+    return near, far
+
+
 def _resolve_interval_pair(raw: Any, where: str) -> list[float | None]:
     if isinstance(raw, (int, float)) and not isinstance(raw, bool):
         v = float(raw)
@@ -721,13 +794,8 @@ def _eval_recipe_node(
                 if model.axisymmetric:
                     rmin, rmax, rc = xmin, xmax, cx
                 else:
-                    corners = [
-                        math.hypot(xmin, ymin),
-                        math.hypot(xmax, ymin),
-                        math.hypot(xmax, ymax),
-                        math.hypot(xmin, ymax),
-                    ]
-                    rmin, rmax, rc = min(corners), max(corners), math.hypot(cx, cy)
+                    rmin, rmax = _radii(entity, dim, built, frame)
+                    rc = math.hypot(cx, cy)
                 if not _in_interval(r_range, rmin, rmax, rc, tol, extent_mode):
                     continue
             tag_reasons.append("coords")

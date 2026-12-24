@@ -170,6 +170,11 @@ def _resolve_part_selections(data: dict[str, Any], ref: Any) -> set[str]:
     return out
 
 
+#: Recipe keys whose bare strings name other selections (see ``recipes._recipe_dependencies``).
+_SELECTION_KEYS = ("ref", "selection", "adjacent", "union", "intersection", "difference",
+                   "include", "exclude")
+
+
 def _walk_recipe_refs(
     node: Any,
     data: dict[str, Any],
@@ -191,18 +196,23 @@ def _walk_recipe_refs(
         return
 
     for key, val in node.items():
-        if key == "ref":
+        if key in _SELECTION_KEYS:
+            # a bare string names a selection here; "$name" stays a parameter
             for item in (val if isinstance(val, list) else [val]):
-                if isinstance(item, str) and item:
+                if isinstance(item, str) and item and not item.startswith("$"):
                     sel_refs.add(item)
+                else:
+                    _walk_recipe_refs(item, data, sel_refs, param_refs, attr_refs, part_flag)
         elif key in ("owner", "owners", "adjacent_owner"):
             part_flag[0] = True
             sel_refs.update(_resolve_part_selections(data, val))
         elif key == "attribute":
             if isinstance(val, str) and val:
                 attr_refs.add(val)
-            elif isinstance(val, dict) and isinstance(val.get("name"), str):
-                attr_refs.add(val["name"])
+            elif isinstance(val, dict):  # {attribute name: wanted value}
+                attr_refs.update(k for k in val if isinstance(k, str))
+                if isinstance(val.get("name"), str):
+                    attr_refs.add(val["name"])
             _walk_recipe_refs(val, data, sel_refs, param_refs, attr_refs, part_flag)
         else:
             _walk_recipe_refs(val, data, sel_refs, param_refs, attr_refs, part_flag)
@@ -484,7 +494,7 @@ def stage_signatures(model: Model | dict[str, Any]) -> dict[str, str]:
     """
     data = _as_json(model)
     comp = _comparable(data)
-    mesh_sels = _used_mesh_selections(data)
+    mesh_sels = _transitive_mesh_dependencies(data)[0]
     sels = comp.get("selections", {})
 
     geom_payload = {

@@ -134,6 +134,31 @@ def normalised(data: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def normalised_pair(
+    old: dict[str, Any], new: dict[str, Any]
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Both models normalised, without cached members that only one of them has.
+
+    A selection with a rule keeps its members (``fingerprints``) as a cache, and a model that
+    was not built since it was read has none. The same rule with and without that cache is no
+    difference: what changes its members is compared itself (geometry, parts, other rules).
+    """
+    a, b = normalised(old), normalised(new)
+    for name, x in a["selections"].items():
+        y = b["selections"].get(name)
+        if y is not None and _definition(x) == _definition(y) and x.get("recipe") and (
+                not x.get("fingerprints") or not y.get("fingerprints")):
+            a["selections"][name] = b["selections"][name] = _definition(x)
+    return a, b
+
+
+def _definition(selection: dict[str, Any]) -> dict[str, Any]:
+    """What the user chose: the rule, or the picked members of a selection without one."""
+    if not selection.get("recipe"):
+        return selection
+    return {k: v for k, v in selection.items() if k != "fingerprints"}
+
+
 def _as_json(model: Model | dict[str, Any]) -> dict[str, Any]:
     return to_json(model) if isinstance(model, Model) else model
 
@@ -158,7 +183,7 @@ def model_changes(
         Empty exactly when the normalised models are equal.
     """
     raw = _as_json(current)
-    a, b = normalised(_as_json(solved)), normalised(raw)
+    a, b = normalised_pair(_as_json(solved), raw)
     if a == b:
         return []
     if units is None:
@@ -352,11 +377,13 @@ def _selections(old: dict, new: dict, units: UnitSettings) -> list[str]:
             added.remove(twin)
     lines += [f"Removed selection {n}" for n in removed]
     lines += [f"Added selection {n}" for n in added]
-    lines += [
-        f"Selection {n} redefined"
-        for n in before
-        if n in after and not _same(before[n], after[n])
-    ]
+    for n in before:
+        if n not in after or _same(before[n], after[n]):
+            continue
+        if _same(_definition(before[n]), _definition(after[n])):
+            lines.append(f"Selection {n}: rule unchanged, members changed")
+        else:
+            lines.append(f"Selection {n} redefined")
     return lines
 
 

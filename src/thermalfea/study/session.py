@@ -326,8 +326,13 @@ class StudySession:
         decisions: list[dict[str, Any]] | None = None,
         variant: str | None = None,
         scope: str = "model",
+        resolved_base: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Preview ``mutate`` on a snapshot and record a proposal (nothing is committed)."""
+        """Preview ``mutate`` on a snapshot and record a proposal (nothing is committed).
+
+        ``resolved_base`` is the same snapshot after a build, with the members of its selection
+        rules. With it the recorded changes can name rules whose members changed.
+        """
         if cls not in authority.CLASSES:
             raise ModelError(f"unknown authority class {cls!r}")
         model, rev = self.snapshot(variant)
@@ -339,7 +344,10 @@ class StudySession:
         if self.record.data["status"] != "draft" and cls == "draft" and variant is None:
             cls, reason = "consequential", reason + "; the model is no longer a draft"
         impact = classify_impact(before, after)
-        changes = model_changes(before, after, working.display_units)
+        known = before
+        if resolved_base is not None and physical_digest(resolved_base) == physical_digest(before):
+            known = resolved_base
+        changes = model_changes(known, after, working.display_units)
         issues = [
             {"severity": i.severity, "code": i.code, "kind": i.kind, "name": i.name,
              "message": i.message}

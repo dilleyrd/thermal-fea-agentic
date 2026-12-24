@@ -27,7 +27,7 @@ from ..materials.material import Material
 from ..model import geometry_ops as ops
 from ..model.audit import coverage_audit
 from ..model.bcs import NetBranch
-from ..model.compare import normalised
+from ..model.compare import normalised_pair
 from ..model.geometry_edit import REF_RULES, TRANSFORM_PARAMS, candidate_ids, dependents
 from ..model.identity import ensure_ids
 from ..model.model import Model, part_name
@@ -1139,9 +1139,10 @@ def touched(before: Model, after: Model) -> list[str]:
     names, cached members and other presentation data do not count.
     """
 
-    def rows(model: Model) -> dict[str, Any]:
+    for model in (before, after):
         ensure_ids(model)
-        data = normalised(to_json(model))
+
+    def rows(model: Model, data: dict[str, Any]) -> dict[str, Any]:
         out: dict[str, Any] = {}
         lists = (("geometry", "geometry", model.geometry), ("load", "bcs", model.bcs),
                  ("contact", "contacts", model.contacts), ("stream", "streams", model.streams),
@@ -1155,7 +1156,8 @@ def touched(before: Model, after: Model) -> list[str]:
         out["mesh:settings"] = data.get("mesh_settings")
         return out
 
-    old, new = rows(before), rows(after)
+    was, now = normalised_pair(to_json(before), to_json(after))
+    old, new = rows(before, was), rows(after, now)
     return [where for where, record in new.items() if old.get(where) != record]
 
 

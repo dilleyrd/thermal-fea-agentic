@@ -590,7 +590,6 @@ class NativeModelRoutes:
         session = ost.study.session
         self._clear_native(ost, "a review was opened")
         base_model, rev = session.snapshot()
-        base_json = to_json(base_model)
         payload = self._payload(ost, "draft")
         data = copy.deepcopy(ost.native.model_json)
         open_ = ost.native.unresolved
@@ -614,15 +613,18 @@ class NativeModelRoutes:
         def mutate(m: Model) -> None:
             m.__dict__.update(vars(from_json(copy.deepcopy(data))))
 
+        # Building the saved model also finds the members of its rules, which a saved or imported
+        # file need not hold: only then can a change of members be told from a missing list.
+        saved_fp = self._reference_changes(base_model, ost.native.model())
+        base_json = to_json(base_model)
         prop = session.propose(
             tool=MODEL_TOOL, args={"steps": steps, "unresolved": open_, "origin": origin},
             title="Create the model" if rev == 0 else f"Revise the model (r{rev})",
             mutate=mutate, cls="consequential",
             reason="the owner reviews and approves every saved revision in the browser editor",
-            targets=[], assumptions=[])
+            targets=[], assumptions=[], resolved_base=base_json)
         problems = [i for i in payload["issues"] if i["severity"] == "error"]
         blocked = not payload["build"]["ok"]
-        saved_fp = self._reference_changes(base_model, ost.native.model())
         touched = nview.touched(base_model, ost.native.model())
         same_text = not prop["changed"] and open_ != revision_unresolved(
             ost.study.record.data, rev)

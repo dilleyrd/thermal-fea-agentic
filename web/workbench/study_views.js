@@ -200,13 +200,15 @@ export function storedHtml(stored) {
 
 /** One line for the selections of a change list; every other line stays as it is. */
 export function groupedChanges(changes) {
-  const names = [], out = [];
+  const redefined = [], moved = [], out = [];
   for (const text of changes || []) {
-    const hit = /^Selection (.+) redefined$/.exec(text);
-    if (hit) names.push(hit[1]);
+    const hit = /^Selection (.+?)( redefined|: rule unchanged, members changed)$/.exec(text);
+    if (hit) (hit[2] === " redefined" ? redefined : moved).push(hit[1]);
     else out.push(text);
   }
-  if (names.length) out.push(`${names.length === 1 ? "Selection" : `${names.length} selections`} with other members or another rule: ${names.join(", ")}`);
+  const line = (names, what) => names.length && out.push(`${names.length === 1 ? "Selection" : `${names.length} selections`} ${what}: ${names.join(", ")}`);
+  line(redefined, "with another definition");
+  line(moved, "with the same rule and other members");
   return out;
 }
 

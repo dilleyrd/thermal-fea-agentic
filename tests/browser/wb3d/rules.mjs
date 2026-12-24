@@ -124,6 +124,9 @@ async function scope() {
   record["adjoining / review of the redefined rule"] = { text: again };
   check("D2 a redefined rule shows the old scope beside the new one", /was .*of part Left part/.test(again) && /Geometric rule on Right part · Exterior boundary at Y = 0 mm/.test(again), again);
   await p.shot("adjoining-review-redefined");
+  const listed = await p.ev(`[...document.querySelectorAll('[data-testid="sx-changes"] li')].map((x)=>x.innerText)`);
+  record["adjoining / changes of the redefined rule"] = listed;
+  check("3E the second review lists the redefinition and the one rule whose members changed, nothing else", J(listed) === J(["Selection Bottom of A redefined", "Selection Union of both: rule unchanged, members changed"]), listed);
   const open = JSON.parse(await authority());
   check("D2 opening the review saved no revision and started no run", open.revision === saved.revision && J(open.runs) === J(saved.runs) && !!model, [saved.revision, open.revision]);
 }
