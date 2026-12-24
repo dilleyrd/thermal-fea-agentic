@@ -367,7 +367,7 @@ test("a call distinguishes current, supplied and locally excluded evidence", () 
   assert.match(html, /data-testid="ev-current"[\s\S]*inspection-3/);
   assert.match(html, /data-testid="ev-supplied"[\s\S]*none/);
   assert.match(html, /policy sends calculation summaries only[\s\S]*inspection-1/);
-  assert.match(html, /snapshot snap-a r3/); // older evidence keeps its original snapshot label
+  assert.match(html, /snapshot snap-a Rev3/); // older evidence keeps its original snapshot label
   assert.match(html, /reason not recorded[\s\S]*inspection-2/);
   assert.match(evidenceVisibilityHtml({ source: { kind: "import" } }), /unknown/); // older record
   assert.equal(evidenceVisibilityHtml({ source: { kind: "sample" } }), "");

@@ -113,7 +113,7 @@ async function scope() {
   check("D2 the review marks the partial description", /This sentence is partial/.test(seen));
   await p.shot("adjoining-review");
   await p.click("sx-apply");
-  if (!(await p.wait(`/Saved r1/.test(document.querySelector('[data-testid="sx-rev"]').innerText)`, 30000))) throw new Error("not saved");
+  if (!(await p.wait(`/Saved Rev1/.test(document.querySelector('[data-testid="sx-rev"]').innerText)`, 30000))) throw new Error("not saved");
   await p.click("sx-stage-define");
   const model = await p.model(), low = { status: "exterior", y: [0, 0], unit: "mm" };
   const saved = JSON.parse(await authority());

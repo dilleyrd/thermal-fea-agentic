@@ -388,7 +388,7 @@ def _damaged_and_partial(path: Path, tmp_path: Path, run: dict[int, str]) -> Non
     assert (bad["binding"], bad["recorded_complete"], bad["eligible"]) == (
         "historical", True, False)
     assert "could not be decoded" in " ".join(bad["reasons"]) and "probe" not in bad
-    assert not any(x.startswith("solved r") for x in bad["reasons"])
+    assert not any(x.startswith("solved Rev") for x in bad["reasons"])
     assert out["baseline"]["eligible"] is True
     assert all(r["comparison"] is None and r["delta"] is None for r in out["rows"])
     auto = wc.results(p)  # the default selection skips it; an explicit one never does
@@ -400,6 +400,8 @@ def _damaged_and_partial(path: Path, tmp_path: Path, run: dict[int, str]) -> Non
     a, b = wc.measure(rec, run[1]), wc.measure(rec, run[2])
     single = copy.deepcopy(b)
     single["reactions"] = single["reactions"][:1]
+    for part in ("heat_W", "targets"):
+        del single["heat"][part]["Right condition"]
     rows = {r["id"]: r for r in wc.compare(a, single)["rows"]}
     assert rows["Q:Right condition"]["comparison"] is None
     assert "only one of the two" in rows["Q:Right condition"]["withheld"]

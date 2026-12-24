@@ -43,17 +43,17 @@ async function openGrants() {
 async function apply(rev) {
   await h.waitId("sx-apply", 20000);
   await h.click("sx-apply");
-  if (!(await waitText("sx-rev", `/Saved r${rev}/`))) throw new Error(`r${rev} not saved: ${await h.txt("sx-banner")}`);
-  note("owner", `approved and saved r${rev}`);
+  if (!(await waitText("sx-rev", `/Saved Rev${rev}/`))) throw new Error(`Rev${rev} not saved: ${await h.txt("sx-banner")}`);
+  note("owner", `approved and saved Rev${rev}`);
 }
 async function run(rev) {
   await h.click("sx-stage-solve");
   await h.waitId("sx-run", 20000);
   await h.click("sx-run");
-  if (!(await waitText("sx-state", `/r${rev} solved/`, 90000))) throw new Error(`r${rev} not solved: ${await h.txt("#sx-right")}`);
+  if (!(await waitText("sx-state", `/Rev${rev} solved/`, 90000))) throw new Error(`Rev${rev} not solved: ${await h.txt("#sx-right")}`);
   const id = (await reply("/api/study/run/submit")).data.run_id;
-  note("owner", `authorized the run of r${rev}`);
-  note("worker", `solved r${rev} as ${id}`);
+  note("owner", `authorized the run of Rev${rev}`);
+  note("worker", `solved Rev${rev} as ${id}`);
   return id;
 }
 /** Stored numbers of a run, through the page's own authenticated reads. */
@@ -74,7 +74,7 @@ try {
   await h.type("sx-new-title", "Drilled joint", { leave: false });
   await h.click("sx-create");
   await h.waitId("sx-start-assistant");
-  check("W1 a blank study has no saved model and no solution", /Saved r0/.test(await h.txt("sx-rev")) && /No solution/.test(await h.txt("sx-state")));
+  check("W1 a blank study has no saved model and no solution", /Rev0/.test(await h.txt("sx-rev")) && /No solution/.test(await h.txt("sx-state")));
 
   // ---- 1: the assistant proposes two parts; nothing is shared and nothing is saved
   await h.click("sx-start-assistant");
@@ -88,7 +88,7 @@ try {
   await sleep(300);
   await h.shot("w02-review-proposed");
   check("W2 the review names the proposed 4 mm mesh", /4 mm/.test(await h.txt("sx-changes")), await h.txt("sx-changes"));
-  check("W2 still saved r0", /Saved r0/.test(await h.txt("sx-rev")));
+  check("W2 still saved Rev0", /Rev0/.test(await h.txt("sx-rev")));
 
   // ---- 2: the owner corrects 4 mm to 5 mm, then approves
   await h.click("sx-edit");
@@ -105,12 +105,12 @@ try {
   check("W2 the change now reads 5 mm", /5 mm/.test(await h.txt("sx-changes")) && !/4 mm/.test(await h.txt("sx-changes")), await h.txt("sx-changes"));
   await h.shot("w03-review-corrected");
   await apply(1);
-  check("UX-02 saving did not start a solve", /r1 unsolved/.test(await h.txt("sx-state")), await h.txt("sx-state"));
+  check("UX-02 saving did not start a solve", /Rev1 unsolved/.test(await h.txt("sx-state")), await h.txt("sx-state"));
 
   // ---- 3: the owner allows inspection and preparation only
   await h.click("sx-stage-inspect");
   await h.click("sx-tab-assistant");
-  check("UX-02 saving ended the earlier session", /ended because r1 was saved/.test(await h.txt("#sx-assistant")));
+  check("UX-02 saving ended the earlier session", /ended because Rev1 was saved/.test(await h.txt("#sx-assistant")));
   await freshSession();
   await openGrants();
   await h.click("sx-grant-mesh");
@@ -119,15 +119,15 @@ try {
   check("UX-02 ticking a box grants nothing", /cannot see this study's data/.test(await h.txt("sx-access-now")) || !(await h.vis("sx-scope")), await h.txt("sx-access-now"));
   await h.click("sx-allow");
   await h.waitId("sx-revoke", 15000);
-  note("owner", "allowed inspection mesh and run preparation for r1");
-  check("UX-02 active access is stated in plain words", /generate the inspection mesh, prepare a run and read job status of saved r1/.test(await h.txt("sx-access-now")), await h.txt("sx-access-now"));
+  note("owner", "allowed inspection mesh and run preparation for Rev1");
+  check("UX-02 active access is stated in plain words", /generate the inspection mesh, prepare a run and read job status of saved Rev1/.test(await h.txt("sx-access-now")), await h.txt("sx-access-now"));
   await h.shot("w04-access");
   const meshed = await ask("Generate the mesh and tell me about its elements.");
   const op = meshed.operations[0];
   note("server", `allowed ${op.tool}: ${op.outcome}`);
   check("W2 the assistant got a real inspection mesh", op.tool === "generate_mesh" && op.outcome === "completed" && op.result.mesh.cells > 100 && op.result.mesh.families.T3 === op.result.mesh.cells, op.result?.mesh);
   const prep = await ask("Prepare the run.");
-  check("W2 preparing started nothing", prep.operations[0].result.started === false && /r1 unsolved/.test(await h.txt("sx-state")) && (await count("/api/study/run/submit")) === 0);
+  check("W2 preparing started nothing", prep.operations[0].result.started === false && /Rev1 unsolved/.test(await h.txt("sx-state")) && (await count("/api/study/run/submit")) === 0);
   const no = await ask("What is the temperature at the interface?");
   check("UX-02 results are not readable without permission", !(no.operations || []).some((o) => o.outcome === "completed"), no.operations);
   note("server", "results were not available to the assistant");
@@ -157,7 +157,7 @@ try {
   await h.waitId("sx-allow-once");
   const card = await h.ev(`[...document.querySelectorAll('[data-testid="sx-request"]')].at(-1).innerText`);
   check("UX-02 only the newest request can be answered", (await h.ev(`document.querySelectorAll('[data-testid="sx-allow-once"]').length`)) === 1);
-  check("UX-02 the card states scope, destination, end and cost", /Read saved r1/.test(card) && /Nowhere: the offline scripted assistant/.test(card) && /Ends/i.test(card) && /Cost/i.test(card) && /nothing granted/.test(card), card);
+  check("UX-02 the card states scope, destination, end and cost", /Read saved Rev1/.test(card) && /Nowhere: the offline scripted assistant/.test(card) && /Ends/i.test(card) && /Cost/i.test(card) && /nothing granted/.test(card), card);
   await h.shot("w07-request");
   await h.click("sx-allow-once");
   await waitText("sx-access-now", "/for one question only/");
@@ -196,8 +196,8 @@ try {
   const fineAsk = await ask(FINE);
   if (fineAsk.operations.some((o) => o.tool === "request_access")) {
     await h.click("sx-allow-request");
-    await waitText("sx-access-now", "/read the model of saved r2/");
-    note("owner", "allowed reading the model within r2");
+    await waitText("sx-access-now", "/read the model of saved Rev2/");
+    note("owner", "allowed reading the model within Rev2");
   }
   const fine = fineAsk.proposals.length ? fineAsk : await ask(`Refine: ${FINE}`);
   writeFileSync(`${OUT}/fine.json`, JSON.stringify(fine, null, 1));
@@ -242,7 +242,7 @@ try {
   }
   const table5 = { runs: ids, heat_W: q, T_80_20_K: t80.map(Number), difference_of_contact_side_means_K: apart,
     r2_minus_r1_W: q[1] - q[0], r3_minus_r2_W: q[2] - q[1], r4_minus_r3_W: q[3] - q[2],
-    notes: ["the side means are area weighted; the local difference varies along the joint", "r2 minus r1 holds the hole and the coarse polygon that stands for it", "r3 minus r2 holds a finer hole outline and a smaller left part target", "r4 minus r3 is the last rim refinement only: a sensitivity, not an error bound"] };
+    notes: ["the side means are area weighted; the local difference varies along the joint", "Rev2 minus Rev1 holds the hole and the coarse polygon that stands for it", "Rev3 minus Rev2 holds a finer hole outline and a smaller left part target", "Rev4 minus Rev3 is the last rim refinement only: a sensitivity, not an error bound"] };
   writeFileSync(`${OUT}/engineering.json`, JSON.stringify(table5, null, 1));
   console.log(JSON.stringify(table5));
   check("W5 the hole lowers the heat rate", q[1] < q[0] - 0.05, q);
@@ -262,9 +262,9 @@ try {
   for (const id of [r1, r2]) await h.click(`sx-grant-run:${id}`);
   await h.click("sx-allow");
   await h.waitId("sx-revoke", 15000);
-  note("owner", "allowed reading r1 (baseline) and r2 (comparison)");
+  note("owner", "allowed reading Rev1 (baseline) and Rev2 (comparison)");
   const drill = (await ask("Compare the two runs at (80, 20) mm.")).operations[0].result;
-  check("W5 the assistant compared r1 with r2 and its difference equals the direct reading", drill.baseline.run_id === r1 && drill.comparison.run_id === r2 && near(drill.result.loads.find((x) => x.name === "Hot side").delta, q[1] - q[0], 1e-9), drill.result?.loads);
+  check("W5 the assistant compared Rev1 with Rev2 and its difference equals the direct reading", drill.baseline.run_id === r1 && drill.comparison.run_id === r2 && near(drill.result.loads.find((x) => x.name === "Hot side").delta, q[1] - q[0], 1e-9), drill.result?.loads);
   check("W5 the assistant is told that the hole is what differs", drill.input_differences.some((x) => /^Added geometry step/.test(x)), drill.input_differences);
   await h.shot("w11b-compared-hole");
   await h.click("sx-tab-results");
@@ -274,7 +274,7 @@ try {
   const shownInputs = await h.txt("wbe-compare-inputs");
   check("W5 the page lists the same differences", drill.input_differences.every((x) => shownInputs.includes(x)), shownInputs);
   const named = await h.txt("wbe-compare-facts");
-  check("W5 the comparison names both runs", /Baseline r1 .*comparison r2 /.test(named), named);
+  check("W5 the comparison names both runs", /Baseline Rev1 .*comparison Rev2 /.test(named), named);
   await h.shot("w11c-compared-inputs");
   await h.click("wbe-section-contour");
   await sleep(300);
@@ -286,8 +286,8 @@ try {
   await h.shot("w12-compare-consent");
   await h.click("sx-allow");
   await h.waitId("sx-revoke", 15000);
-  note("owner", "allowed reading r3 (baseline) and r4 (comparison)");
-  check("UX-02 the order is stated", new RegExp("r3 .*baseline.*r4 .*comparison").test(await h.txt("sx-access-now")), await h.txt("sx-access-now"));
+  note("owner", "allowed reading Rev3 (baseline) and Rev4 (comparison)");
+  check("UX-02 the order is stated", new RegExp("Rev3 .*baseline.*Rev4 .*comparison").test(await h.txt("sx-access-now")), await h.txt("sx-access-now"));
   const cmp = await ask("Compare the two runs at (80, 20) mm.");
   const got = cmp.operations[0].result;
   check("W5 the assistant compared exactly those stored runs", got.baseline.run_id === r3 && got.comparison.run_id === r4, [got.baseline, got.comparison]);
@@ -310,6 +310,8 @@ try {
 
   // ---- trace a change to its request and a number to its source
   await h.click("sx-inspector-btn");
+  await sleep(500);
+  await h.click("[data-testid=\"sx-insp-more\"] > summary");
   await sleep(700);
   const insp = await h.txt("sx-inspector");
   check("W5 the study's decisions list approvals and runs", (insp.match(/Accepted and saved/gi) || []).length === 4 && (insp.match(/Solve authorized/gi) || []).length === 4 && /owner changed Edit Global element size/i.test(insp), insp.slice(0, 700));
@@ -321,7 +323,7 @@ try {
   await h.waitId("wbe-table-heat-flows", 20000);
   await h.click("wbe-run-ids");
   const facts = `${await h.txt("wbe-run-facts-0")}\n${await h.txt("wbe-heat-step")}\n${await h.txt("sx-lower")}\n${await h.ev(`document.querySelector(".wbe-ids")?.innerText||""`)}`;
-  check("W5 a shown number names its revision, run, step and sign", /r4/.test(facts) && facts.includes(r4) && /step/i.test(facts) && /Hot side/.test(facts) && /Sign convention/.test(facts), facts);
+  check("W5 a shown number names its revision, run, step and sign", /Rev4/.test(facts) && facts.includes(r4) && /step/i.test(facts) && /Hot side/.test(facts) && /Sign convention/.test(facts), facts);
 
   // ---- the conversations as the Inspector exports them (kept as evidence)
   // the page keeps the export of each session at the moment it ends; the last one is asked for here
@@ -341,10 +343,10 @@ try {
   await c.send("Page.navigate", { url: `${BASE}/study.html` });
   await h.wait(`!!document.querySelector('[data-testid^="sx-open-"]')`, 20000);
   await h.click(await h.ev(`document.querySelector('[data-testid^="sx-open-"]').dataset.testid`));
-  await waitText("sx-rev", "/Saved r4/");
+  await waitText("sx-rev", "/Saved Rev4/");
   await waitText("sx-state", "/solved/");
   const after = await read("state", {});
-  check("W5 reopening after a restart shows four solved runs and no new job", before === 4 && after.runs.length === 4 && /r4 solved/.test(await h.txt("sx-state")), [before, after.runs.length, await h.txt("sx-state")]);
+  check("W5 reopening after a restart shows four solved runs and no new job", before === 4 && after.runs.length === 4 && /Rev4 solved/.test(await h.txt("sx-state")), [before, after.runs.length, await h.txt("sx-state")]);
   check("W5 the stored heat rate is unchanged", (await heat(r3))["Hot side"] === q[2]);
   await h.shot("w16-reopened");
   check("the page does not scroll", await h.fits());

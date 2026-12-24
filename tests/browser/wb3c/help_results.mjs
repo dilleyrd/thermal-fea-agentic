@@ -114,11 +114,11 @@ export async function solveStudy(h, name, title) {
   await h.click("sx-preview");
   await h.waitId("sx-apply", 30000);
   await h.click("sx-apply");
-  if (!(await h.wait(`/Saved r1/.test(document.querySelector('[data-testid="sx-rev"]')?.innerText||'')`, 20000))) throw new Error("not saved");
+  if (!(await h.wait(`/Saved Rev1/.test(document.querySelector('[data-testid="sx-rev"]')?.innerText||'')`, 20000))) throw new Error("not saved");
   await h.click("sx-stage-solve");
   await h.waitId("sx-run", 30000);
   await h.click("sx-run");
-  if (!(await h.wait(`/r1 solved/.test(document.querySelector('[data-testid="sx-state"]')?.innerText||'')`, 90000))) throw new Error("not solved");
+  if (!(await h.wait(`/Rev1 solved/.test(document.querySelector('[data-testid="sx-state"]')?.innerText||'')`, 90000))) throw new Error("not solved");
   await evaluate(h);
 }
 

@@ -228,7 +228,7 @@ def test_undo_redo_restore_units_and_refused_batch(tab: Tab) -> None:
     tab.edit({"op": "edit_load", "load": "Hot side", "fields": {"T": kelvin(500)}})
     assert tab.save() == 2
     out = tab.call("model/restore", {"revision": 1})
-    assert out["model"]["undo"] == ["Restore r1"]
+    assert out["model"]["undo"] == ["Restore Rev1"]
     assert tab.save() == 3
     revs = tab.call("state")["revisions"]
     assert revs[0]["model_hash"] == revs[2]["model_hash"]

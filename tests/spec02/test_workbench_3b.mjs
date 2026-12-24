@@ -18,7 +18,7 @@ test("the permission panel preselects nothing and blocks a mesh of unsaved work"
   assert.match(two, /sx-grant-run:run-cccc3333"\s+disabled/, "at most two runs");
   assert.equal(grantHtml({ view: view({ study: { saved_revision: 0 } }), want, chat: {}, clean: true }), "");
   const on = grantHtml({ view: view(), want, chat: { conv: "c", revision: 2, grants: { mesh: true, results: ["run-aaaa1111"] } }, clean: true });
-  assert.match(on, /generate the inspection mesh; read the results of r1/);
+  assert.match(on, /generate the inspection mesh; read the results of Rev1/);
   assert.match(on, /cannot start or cancel a job/);
   assert.match(on, /sx-revoke/);
 });
@@ -54,7 +54,7 @@ test("B1: the permission panel names baseline and comparison with revision and f
   const want = { mesh: false, prepare: false, runs: ["run-aaaa1111", "run-bbbb2222"] };
   const html = grantHtml({ view: view(), want, picks: { baseline: "run-bbbb2222", comparison: "run-aaaa1111" }, chat: {}, clean: true });
   assert.match(html, /data-order="run-bbbb2222 run-aaaa1111" data-relation="compare"/);
-  assert.match(html, /Baseline.*r2 · .*run-bbbb2222.*Comparison.*r1 · .*run-aaaa1111/s);
+  assert.match(html, /Baseline.*Rev2 · .*run-bbbb2222.*Comparison.*Rev1 · .*run-aaaa1111/s);
   const one = grantHtml({ view: view(), want: { ...want, runs: ["run-aaaa1111"] }, picks: { baseline: "run-aaaa1111", comparison: "run-bbbb2222" }, chat: {}, clean: true });
   assert.match(one, /Separate selection/);
   assert.match(one, /Only the run listed here is shared/);
@@ -66,5 +66,5 @@ test("B1: an unconfirmed end is not presented as confirmed", () => {
   const failed = expiredHtml(chat("failed"), view().runs);
   assert.match(failed, /has not confirmed/);
   assert.doesNotMatch(failed, /The server confirmed|Start a new session/);
-  assert.match(expiredHtml(chat("ended"), view().runs), /covered r1 · .*\(baseline\) and r2 · .*\(comparison\).*The server confirmed it/s);
+  assert.match(expiredHtml(chat("ended"), view().runs), /covered Rev1 · .*\(baseline\) and Rev2 · .*\(comparison\).*The server confirmed it/s);
 });

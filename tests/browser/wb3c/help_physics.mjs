@@ -110,18 +110,18 @@ export function physics(h) {
       await h.waitId("sx-review-card", 30000);
       if (!(await h.waitId("sx-apply", 30000))) throw new Error(`review cannot be approved: ${await h.txt("sx-review")}`);
       await h.click("sx-apply");
-      if (!(await h.wait(`/Saved r${rev}/.test(document.querySelector('[data-testid="sx-rev"]')?.innerText||'')`, 30000))) throw new Error(`not saved: ${await h.txt("sx-banner")}`);
+      if (!(await h.wait(`/Saved Rev${rev}/.test(document.querySelector('[data-testid="sx-rev"]')?.innerText||'')`, 30000))) throw new Error(`not saved: ${await h.txt("sx-banner")}`);
       await h.click("sx-stage-solve");
       if (!(await h.waitId("sx-run", 30000))) throw new Error(`cannot run: ${await h.txt("sx-solve")}`);
       await h.click("sx-run");
-      if (!(await h.wait(`/r${rev} solved/.test(document.querySelector('[data-testid="sx-state"]')?.innerText||'')`, 90000))) throw new Error(`not solved: ${await h.txt("sx-solve")}`);
+      if (!(await h.wait(`/Rev${rev} solved/.test(document.querySelector('[data-testid="sx-state"]')?.innerText||'')`, 90000))) throw new Error(`not solved: ${await h.txt("sx-solve")}`);
       await h.click("sx-stage-evaluate");
       await h.wait(`window.__got.some(g=>g[0].includes('/api/study/result/'))`, 30000);
       await sleep(900);
       if (rev > 1) {
         // Evaluate keeps the run chosen before: choose the run of this revision
         const list = await c.eval(`[...document.querySelector('[data-testid="wbe-run-baseline"]').options].map(o=>o.text)`);
-        await h.choose("wbe-run-baseline", list.find((o) => o.startsWith(`r${rev} `)));
+        await h.choose("wbe-run-baseline", list.find((o) => o.startsWith(`Rev${rev} `)));
         await sleep(1200);
       }
     },

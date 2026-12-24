@@ -11,7 +11,7 @@ node tests/browser/wb3e/connection.mjs <repo> <output folder> <width> <height> <
 | `connection.mjs` | Assistant connection: profile, first send, decline, cost, end of a permission, tool limit, lost reply, budget refusal, return to offline, restart |
 | `serve_live_mock.py` | The real server and budget over a scripted provider, which can also ask for too many tools. The page names it "Simulated test provider" |
 
-The control study of 3E is [walkthrough.mjs](../wb3c/walkthrough.mjs): r1 to r4 with real jobs and the
+The control study of 3E is [walkthrough.mjs](../wb3c/walkthrough.mjs): Rev1 to Rev4 with real jobs and the
 offline scripted assistant.
 
 ## A live evaluation

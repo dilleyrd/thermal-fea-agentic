@@ -32,7 +32,7 @@ test("a cleared saved mesh is not shown and can be generated again", () => {
 test("variants are listed with their differences, escaped", () => {
   const html = variantsHtml({ study: { saved_revision: 2 } }, { list: [{ name: "a<b>", source_revision: 2, changes: ["k <i> 50 → 25"] }], name: "x\"y" });
   assert.doesNotMatch(html, /<b>"|<i>|a<b>/);
-  assert.match(html, /from r2/);
+  assert.match(html, /from Rev2/);
   assert.match(html, /value="x&quot;y"/);
 });
 

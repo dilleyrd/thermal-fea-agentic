@@ -125,7 +125,9 @@ def test_owner_walkthrough_with_the_scripted_assistant(lab: Client) -> None:
     assert hot["baseline"] == pytest.approx(100 / 7.5, rel=1e-9) and hot["delta"] < 0
     direct = c.ok("/api/study/result/compare", {**auth, "run_ids": [r1, r2], "loads": [
         "Hot side"]})["result"]["loads"][0]
-    assert hot == direct
+    assert hot.pop("place") == {"owner_names": ["Left part"], "extent_m": {
+        "x": [0.0, 0.0], "y": [0.0, 0.04]}, "length_m": 0.04, "area_m2": pytest.approx(4e-4)}
+    assert all(direct[k] == v for k, v in hot.items())
     res = ask(c, handle, conv, "q8", "What is the temperature at the interface?")
     sides = res["operations"][0]["result"]["result"]["contacts"][0]["sides"]
     assert {s["part_name"] for s in sides} == {"Left part", "Right part"}

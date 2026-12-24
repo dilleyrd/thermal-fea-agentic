@@ -71,7 +71,8 @@ def answer(text: str = "Done.") -> tuple[dict[str, Any], str]:
 
 #: 3C: assistant tools that return no study data (always offered)
 STUDY_TOOLS = {"propose_plate", "propose_changes", "describe_operations", "look_up",
-               "convert_units", "calculate_film", "request_access", "show_in_workbench",
+               "convert_units", "calculate_film", "request_access", "suggest_plan",
+               "show_in_workbench",
                "prepare_export"}
 
 

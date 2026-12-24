@@ -364,7 +364,7 @@ def test_c4_stale_or_repeat_cli_submission_never_starts_a_job(tmp_path: Path) ->
     svc, view, path = _three_saved_revisions(tmp_path)
     with pytest.raises(wv.ModelError, match="no longer the saved baseline"):
         wv.solve(path, 2, authorize=True)  # r2 is historical and unsolved
-    with pytest.raises(wv.ModelError, match="no saved revision r7"):
+    with pytest.raises(wv.ModelError, match="no saved Rev7"):
         wv.solve(path, 7, authorize=True)
     rec = StudyRecord.open(path)
     rev3 = run_identity.baseline_revisions(rec.data)[3]

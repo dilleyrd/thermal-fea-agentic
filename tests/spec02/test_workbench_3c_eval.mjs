@@ -111,7 +111,7 @@ test("show loads the last step; text is escaped and every control has a test id"
   assert.deepEqual(p.of("result/field").at(-1), { run_id: "r1", step: 2, quantity: "temperature", averaging: "nodal" });
   assert.equal(p.drawn.setField[0].step, 2);
   assert.doesNotMatch(p.html(), /<r1>|<a>/);
-  assert.match(p.html(), /revision r1 · current/);
+  assert.match(p.html(), /Rev1 · current/);
   assert.match(p.html(), /step 1 · t = 10 s · not final · unconverged/);
   for (const control of p.html().match(/<(button|select|input|textarea)\b[^>]*>/g)) assert.match(control, /data-testid="wbe-/);
 });
@@ -186,7 +186,7 @@ test("two runs: common scale, comparison request and the reason for no differenc
   await p.ev.show(["r1", "r2"], {});
   assert.deepEqual([p.drawn.setField[1].min, p.drawn.setField[1].max], [22, 82]);
   await p.click("section", "compare");
-  assert.deepEqual(p.of("result/compare")[0], { run_ids: ["r1", "r2"], quantity: "temperature", steps: [2, 2], probes: [], loads: [] });
+  assert.deepEqual(p.of("result/compare")[0], { run_ids: ["r1", "r2"], quantity: "temperature", steps: [2, 2], probes: [] });
   assert.match(p.out(), /not given: different times/);
   assert.match(p.out(), /<td>1 K<\/td>/, "a temperature difference uses the difference unit");
   await p.click("swap");
@@ -216,9 +216,9 @@ test("an export sends SI limits and shows the trace; state restores", async () =
 test("runs are named by revision and time, and told apart only as far as needed", () => {
   const at = (s) => new Date(2026, 0, 2, 14, 32, s).getTime() / 1000;
   const names = (runs) => [...runLabels(runs).values()];
-  assert.deepEqual(names([{ run_id: "a", revision: 1, finished: at(0) }]), ["r1 · 14:32"]);
-  assert.deepEqual(names([{ run_id: "a", revision: 1, finished: at(1) }, { run_id: "b", revision: 1, finished: at(9) }]), ["r1 · 14:32:01", "r1 · 14:32:09"]);
-  assert.deepEqual(names([{ run_id: "a", revision: 2 }, { run_id: "b", revision: 2 }]), ["r2 (1)", "r2 (2)"]);
+  assert.deepEqual(names([{ run_id: "a", revision: 1, finished: at(0) }]), ["Rev1 · 14:32"]);
+  assert.deepEqual(names([{ run_id: "a", revision: 1, finished: at(1) }, { run_id: "b", revision: 1, finished: at(9) }]), ["Rev1 · 14:32:01", "Rev1 · 14:32:09"]);
+  assert.deepEqual(names([{ run_id: "a", revision: 2 }, { run_id: "b", revision: 2 }]), ["Rev2 (1)", "Rev2 (2)"]);
   const dated = names([{ run_id: "a", revision: 1, finished: at(0) }, { run_id: "b", revision: 1, finished: at(0) + 86400 }]);
   assert.ok(dated[0] !== dated[1] && dated.every((t) => /\d{4}-\d\d-\d\d|\d\d-\d\d/.test(t)), dated.join(" | "));
 });

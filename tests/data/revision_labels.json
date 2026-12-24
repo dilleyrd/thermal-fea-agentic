@@ -1,0 +1,12 @@
+{
+  "labels": [
+    [0, "Rev0"], [1, "Rev1"], [2, "Rev2"], [10, "Rev10"], [125, "Rev125"],
+    [null, "an unrecorded revision"], [-1, "an unrecorded revision"], [1.5, "an unrecorded revision"],
+    [true, "an unrecorded revision"], ["2", "an unrecorded revision"], ["r2", "an unrecorded revision"]
+  ],
+  "changes": [[1, 2, "Rev1 → Rev2"], [10, 9, "Rev10 → Rev9"], [null, 3, "an unrecorded revision → Rev3"]],
+  "selectors": [
+    [2, 2], ["2", 2], ["r2", 2], ["Rev2", 2], ["rev10", 10], ["R0", 0],
+    ["r0 = 5 mm", null], ["r_0", null], ["revision 2", null], ["r2x", null], ["", null], [null, null], [-1, null], [true, null]
+  ]
+}

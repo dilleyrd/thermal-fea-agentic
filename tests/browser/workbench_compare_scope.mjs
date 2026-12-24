@@ -48,7 +48,7 @@ async function solvedStudy(base) {
     await post("/api/study/apply", { ...auth, operation_id: `op-browser-r${i + 1}`, proposal_id: p.proposal_id, candidate_hash: p.candidate_hash, expected_revision: i, definition, draft_seq: 2 * i + 2 });
     const plan = (await post("/api/study/run/prepare", auth)).run_plan;
     await post("/api/study/run/submit", { ...auth, plan_id: plan.plan_id, plan_digest: plan.plan_digest });
-    await until(async () => (await post("/api/study/run/status", auth)).jobs.job?.phase === "verified", `r${i + 1} solved`);
+    await until(async () => (await post("/api/study/run/status", auth)).jobs.job?.phase === "verified", `Rev${i + 1} solved`);
   }
   const runs = (await post("/api/study/results", { study_handle: auth.study_handle })).runs.sort((a, b) => a.revision - b.revision).map((r) => r.run_id);
   await post("/api/study/close", auth);

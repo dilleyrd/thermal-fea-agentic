@@ -111,7 +111,7 @@ const review = async () => {
   await p.click("sx-preview");
   await p.waitId("sx-apply", 30000);
   await p.click("sx-apply");
-  await p.wait(`/Saved r1/.test(document.querySelector('[data-testid="sx-rev"]').innerText)`, 30000);
+  await p.wait(`/Saved Rev1/.test(document.querySelector('[data-testid="sx-rev"]').innerText)`, 30000);
   await p.click("sx-stage-define");
   const part = await p.addressOf("part", "Left"), mat = "material:Solid", load = await p.addressOf("load", "Hot");
   await p.node(part);
@@ -129,7 +129,7 @@ const review = async () => {
   await p.click("sx-preview");
   await p.waitId("sx-apply", 30000);
   const card = await p.txt("sx-review");
-  check("C01 one review holds the part, material and load edits", /12/.test(card) && /61/.test(card) && /411/.test(card) && /Approve and save r2/.test(await p.txt("sx-apply")), card.slice(0, 700));
+  check("C01 one review holds the part, material and load edits", /12/.test(card) && /61/.test(card) && /411/.test(card) && /Approve and save Rev2/.test(await p.txt("sx-apply")), card.slice(0, 700));
   await p.shot("C01-review");
 };
 

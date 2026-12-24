@@ -84,7 +84,7 @@ export function tools(h) {
     await h.click("sx-preview");
     await h.waitId("sx-apply", 20000);
     await h.click("sx-apply");
-    const ok = await t.waitText("sx-rev", "/Saved r\\d/");
+    const ok = await t.waitText("sx-rev", "/Saved Rev\\d/");
     await h.wait(`/No unsaved/.test(document.querySelector('[data-testid="sx-draft"]').textContent)`);
     if (!ok) check(`${tag} saved`, false, await h.txt("sx-banner"));
     return ok;

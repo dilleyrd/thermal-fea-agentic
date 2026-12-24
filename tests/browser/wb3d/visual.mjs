@@ -33,9 +33,9 @@ async function stored(name) {
 }
 const pickRuns = async (a, b) => {
   const list = await p.ev(`[...document.querySelector('[data-testid="wbe-run-baseline"]').options].map(o=>o.text)`);
-  await p.choose("wbe-run-baseline", list.find((o) => o.startsWith(`r${a} `)));
+  await p.choose("wbe-run-baseline", list.find((o) => o.startsWith(`Rev${a} `)));
   await sleep(1200);
-  if (b) { await p.choose("wbe-run-comparison", list.find((o) => o.startsWith(`r${b} `))); await sleep(1500); }
+  if (b) { await p.choose("wbe-run-comparison", list.find((o) => o.startsWith(`Rev${b} `))); await sleep(1500); }
 };
 
 async function plate() {
@@ -54,22 +54,22 @@ async function plate() {
   await p.waitId("sx-apply", 30000);
   await shot("plate-4-review", "Plate, Review of the first draft");
   await p.click("sx-apply");
-  await p.wait(`/Saved r1/.test(document.querySelector('[data-testid="sx-rev"]').innerText)`);
+  await p.wait(`/Saved Rev1/.test(document.querySelector('[data-testid="sx-rev"]').innerText)`);
   await p.click("sx-stage-inspect");
   await p.click("sx-tab-mesh");
   await p.click("sx-generate-mesh");
   await p.waitId("sx-mesh-stats", 30000);
-  await shot("plate-5-inspect", "Plate, Inspect, inspection mesh of saved r1");
+  await shot("plate-5-inspect", "Plate, Inspect, inspection mesh of saved Rev1");
   await p.click("sx-stage-solve");
   await p.waitId("sx-run", 30000);
-  await shot("plate-6-solve", "Plate, Solve, saved r1 ready to run");
+  await shot("plate-6-solve", "Plate, Solve, saved Rev1 ready to run");
   await p.click("sx-run");
-  await p.wait(`/r1 solved/.test(document.querySelector('[data-testid="sx-state"]').innerText)`, 90000);
+  await p.wait(`/Rev1 solved/.test(document.querySelector('[data-testid="sx-state"]').innerText)`, 90000);
   await p.click("sx-stage-evaluate");
   await p.waitId("wbe-section-contour", 30000);
   await sleep(1200);
-  await stored("plate r1");
-  await shot("plate-7-evaluate", "Plate, Evaluate, temperature of r1, banded");
+  await stored("plate Rev1");
+  await shot("plate-7-evaluate", "Plate, Evaluate, temperature of Rev1, banded");
   // a narrower plate: the right edge keeps its old position rule and loses its boundary
   const plateFeature = (await p.model()).tree.groups[0].children[0].address;
   await p.click("sx-stage-define");
@@ -86,17 +86,17 @@ async function plate() {
   await p.click("sx-stage-review"); // the review of the repaired draft opens by itself
   await p.waitId("sx-apply", 30000);
   await p.click("sx-apply");
-  await p.wait(`/Saved r2/.test(document.querySelector('[data-testid="sx-rev"]').innerText)`);
+  await p.wait(`/Saved Rev2/.test(document.querySelector('[data-testid="sx-rev"]').innerText)`);
   await p.click("sx-stage-solve");
   await p.waitId("sx-run", 30000);
   await p.click("sx-run");
-  await p.wait(`/r2 solved/.test(document.querySelector('[data-testid="sx-state"]').innerText)`, 90000);
+  await p.wait(`/Rev2 solved/.test(document.querySelector('[data-testid="sx-state"]').innerText)`, 90000);
   await p.click("sx-stage-evaluate");
   await p.waitId("wbe-run-baseline", 30000);
   await sleep(1200);
-  await stored("plate r2");
+  await stored("plate Rev2");
   await pickRuns(1, 2);
-  await shot("plate-10-historical", "Plate, Evaluate, historical r1 (100 mm) as baseline while the model is r2 (75 mm)");
+  await shot("plate-10-historical", "Plate, Evaluate, historical Rev1 (100 mm) as baseline while the model is Rev2 (75 mm)");
 }
 
 async function drilled() {
@@ -106,14 +106,14 @@ async function drilled() {
   await p.node(await p.addressOf("contact", "Joint contact"));
   await shot("drilled-2-contact", "Two plates, Define, the contact open in Properties");
   await p.solve(1);
-  await stored("drilled r1");
+  await stored("drilled Rev1");
   await p.wait(`document.querySelectorAll('.wb-raster').length>0`);
-  await shot("drilled-3-evaluate", "Two plates, Evaluate, temperature of r1");
+  await shot("drilled-3-evaluate", "Two plates, Evaluate, temperature of Rev1");
   await p.click("sx-stage-inspect");
   await p.click("sx-tab-mesh");
   await p.click("sx-generate-mesh");
   await p.waitId("sx-mesh-stats", 30000);
-  await shot("drilled-4-inspect", "Two plates, Inspect, inspection mesh of saved r1");
+  await shot("drilled-4-inspect", "Two plates, Inspect, inspection mesh of saved Rev1");
 }
 
 async function crowded() {
@@ -123,8 +123,8 @@ async function crowded() {
   for (let i = 0; i < 4; i += 1) await p.click("sx-zoom-in");
   await shot("crowded-2-zoom", "Thin strip, Define, four zoom steps in");
   await p.solve(1);
-  await stored("crowded r1");
-  await shot("crowded-3-evaluate", "Thin strip, Evaluate, temperature of r1");
+  await stored("crowded Rev1");
+  await shot("crowded-3-evaluate", "Thin strip, Evaluate, temperature of Rev1");
 }
 
 const write = () => {

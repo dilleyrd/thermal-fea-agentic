@@ -68,7 +68,7 @@ def test_the_allowed_order_decides_the_signs_and_a_new_order_needs_a_new_permiss
         table = c.ok("/api/study/results", {"study_handle": auth["study_handle"],
                                             "baseline": r2, "comparison": r1})
         assert deltas({"result": table}) == deltas(swapped)
-        assert any(f"r2 ({r2}) as baseline and r1 ({r1}) as comparison" in p
+        assert any(f"Rev2 ({r2}) as baseline and Rev1 ({r1}) as comparison" in p
                    for p in export(c, conv)["authority"]["powers"])
 
         handle, conv = session(c, auth, results=[r1])  # one run stays possible, without a role

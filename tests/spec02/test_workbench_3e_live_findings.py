@@ -50,7 +50,9 @@ def test_a_comparison_names_the_hole_and_the_mesh_change(lab):  # noqa: F811
 
 
 def test_unknown_differences_are_never_reported_as_none() -> None:
-    run = {"eligible": True, "case": {}, "edges": [], "mesh": {}, "reactions": []}
+    run = {"eligible": True, "case": {}, "edges": [], "mesh": {}, "reactions": [],
+           "heat": {"heat_W": {}, "targets": {}, "basis": {
+               "kind": "steady", "time_s": 0.0, "axisymmetric": False}}}
     a, b = {**run, "run_id": "a"}, {**run, "run_id": "b"}
     assert "not determined" in compare(a, b)["attribution"]
     assert "No input differs" in compare(a, b, [])["attribution"]
@@ -76,8 +78,9 @@ def test_the_header_says_when_nothing_is_saved_and_the_tool_what_radius_means() 
         first, later = (make_engineering_source(
             {"study_key": "study-1", "saved_revision": rev, "grants": grants}).header()
             for rev in (0, 1))
-        assert "saved revision r0 (nothing has been saved in it yet)." in first
-        assert "saved revision r1. " in later and "nothing" not in later
+        assert "Study revision Rev0. No approved model exists yet." in first
+        assert "Study revision Rev1 is the current approved model." in later
+        assert "No approved" not in later
     assert "not its own radius" in str(catalog())
 
 

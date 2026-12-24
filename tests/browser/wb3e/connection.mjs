@@ -78,10 +78,10 @@ try {
   await h.click("sx-adopt");
   await h.waitId("sx-apply", 20000);
   await h.click("sx-apply");
-  check("K5 r1 is saved by the owner", await waitText("sx-rev", "/Saved r1/"));
+  check("K5 Rev1 is saved by the owner", await waitText("sx-rev", "/Saved Rev1/"));
   await h.click("sx-stage-define");
   if (!(await h.vis("sx-assistant"))) await h.click("sx-tab-assistant");
-  check("K5 the save ended the permission", await waitText("#sx-assistant", "/ended because r1 was saved/"), (await h.txt("#sx-assistant")).slice(-400));
+  check("K5 the save ended the permission", await waitText("#sx-assistant", "/ended because Rev1 was saved/"), (await h.txt("#sx-assistant")).slice(-400));
   text = await dialog();
   check("K5 the page says that a new session does not remember", /will not remember them/.test(await h.txt("sx-chat-expired")));
   check("K5 the dialog says consent has ended", /ended/.test(text), text);
@@ -115,7 +115,7 @@ try {
   await close();
   check("K7 the page says why it ended and offers nothing to send with", /returned to offline/.test(await h.txt("#sx-assistant")) && (await h.vis("sx-live-off")), (await h.txt("#sx-assistant")).slice(-400));
   await h.shot("k11-off");
-  check("K7 the study is untouched", /Saved r1/.test(await h.txt("sx-rev")));
+  check("K7 the study is untouched", /Saved Rev1/.test(await h.txt("sx-rev")));
 
   // ---- a restart continues the same budget
   const before = ledger().length;

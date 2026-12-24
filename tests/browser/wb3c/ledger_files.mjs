@@ -186,7 +186,7 @@ const sections = {
     await h.type("wbp-field-T", 450);
     await h.wait(`/Unsaved/.test(document.querySelector('[data-testid="sx-draft"]').textContent)`);
     await f.save(h);
-    check("C08.3 Save keeps the edit as revision r1", /Saved r1/.test(await h.txt("sx-rev")) && !(await unsaved()), await h.txt("sx-rev"));
+    check("C08.3 Save keeps the edit as revision Rev1", /Saved Rev1/.test(await h.txt("sx-rev")) && !(await unsaved()), await h.txt("sx-rev"));
     const first = await currentKey();
     const out = await exportFile("model", "saved-as.tfea");
     const model = JSON.parse(out.bytes);
@@ -209,7 +209,7 @@ const sections = {
     const copy = JSON.parse((await exportFile("model", "copy.tfea")).bytes);
     check("C08.3 the copy holds the saved values", sameModel(copy, model));
     await openListed(first);
-    check("C08.3 the original stays at its saved revision", /Saved r1/.test(await h.txt("sx-rev")) && !(await unsaved()), await h.txt("sx-rev"));
+    check("C08.3 the original stays at its saved revision", /Saved Rev1/.test(await h.txt("sx-rev")) && !(await unsaved()), await h.txt("sx-rev"));
   },
 
   async unsaved() {
@@ -307,19 +307,19 @@ const sections = {
     await h.click("sx-close");
     await h.waitId("sx-files-new");
     await openListed(key);
-    check("C08.7 a reopened solved study shows its results as current", /r1 solved/.test(await h.txt("sx-state")), await h.txt("sx-state"));
+    check("C08.7 a reopened solved study shows its results as current", /Rev1 solved/.test(await h.txt("sx-state")), await h.txt("sx-state"));
     await f.evaluate(h);
-    check("C08.7 and evaluates the same run without a new job", (await runsOf(key)) === 1 && /r1/.test(await h.txt("wbe-run-facts-0")), await runsOf(key));
+    check("C08.7 and evaluates the same run without a new job", (await runsOf(key)) === 1 && /Rev1/.test(await h.txt("wbe-run-facts-0")), await runsOf(key));
     await node("load:" + (await h.ev(`document.querySelector('[data-testid^="wbp-node-load:"]').dataset.testid.split('load:')[1]`)));
     await h.type("wbp-field-T", 500);
     await h.wait(`/Unsaved/.test(document.querySelector('[data-testid="sx-draft"]').textContent)`);
     await f.save(h);
     const state = await h.txt("sx-state");
-    check("C08.7 after an edit and save, the old results are not shown as r2's", !/r2 solved/.test(state), state);
+    check("C08.7 after an edit and save, the old results are not shown as Rev2's", !/Rev2 solved/.test(state), state);
     await h.click("sx-stage-evaluate");
     await sleep(2500);
     const page = await h.ev(`document.getElementById('sx-right').innerText`);
-    check("C08.7 Evaluate names the earlier revision of the old results", /r1/.test(page) && /earlier|previous|not .*current|out of date|older/i.test(page), page.slice(0, 600));
+    check("C08.7 Evaluate names the earlier revision of the old results", /Rev1/.test(page) && /earlier|previous|not .*current|out of date|older/i.test(page), page.slice(0, 600));
     await h.shot("C08.7-stale");
   },
 
@@ -449,7 +449,7 @@ doc.saveas(sys.argv[1])
     await give(zip.path);
     await openCopy();
     const other = await currentKey();
-    check("C08.3 the imported archive is its own study, still solved", other !== key && /r1 solved/.test(await h.txt("sx-state")), await h.txt("sx-state"));
+    check("C08.3 the imported archive is its own study, still solved", other !== key && /Rev1 solved/.test(await h.txt("sx-state")), await h.txt("sx-state"));
     const again = await f.evaluate(h);
     const t1 = (await f.probe(h, again, 0.03, 0.005))[0].value;
     check("C08.3 its results give the same 370 K without a new job", near(t1, 370) && t1 === t0 && (await runsOf(other)) === (await runsOf(key)), [t0, t1, await runsOf(other)]);
@@ -481,8 +481,8 @@ doc.saveas(sys.argv[1])
     if ((await h.txt("sx-title")) !== title || !/Editing here/.test(await h.txt("sx-access"))) await openListed(key);
     else if (await h.ev(`document.getElementById('sx-dialog').open`)) await h.click("#sx-dialog-close");
     await openListed(key);
-    check("C08.5 the study reopens from the list after a restart", (await h.txt("sx-title")) === title && /Saved r1/.test(await h.txt("sx-rev")), [await h.txt("sx-title"), await h.txt("sx-rev")]);
-    check("C08.7 after the restart r1 is still solved, with no new job", /r1 solved/.test(await h.txt("sx-state")) && (await runsOf(key)) === runs, [await h.txt("sx-state"), runs]);
+    check("C08.5 the study reopens from the list after a restart", (await h.txt("sx-title")) === title && /Saved Rev1/.test(await h.txt("sx-rev")), [await h.txt("sx-title"), await h.txt("sx-rev")]);
+    check("C08.7 after the restart Rev1 is still solved, with no new job", /Rev1 solved/.test(await h.txt("sx-state")) && (await runsOf(key)) === runs, [await h.txt("sx-state"), runs]);
     const after = await f.evaluate(h);
     check("C08.7 and its stored temperature is read again", after === run && (await f.probe(h, after, 0.03, 0.005))[0].value === t0, [run, after]);
     for (const [id, file, k, a] of sections.saved || []) {
@@ -568,20 +568,20 @@ doc.saveas(sys.argv[1])
       await h.shot("C08.4-save-choice");
       await h.click("sx-choice-save");
       check(`C08.4 Save… from ${from} opens Review of this draft`, (await reviewing()) && (await currentKey()) === key, await h.txt("sx-banner"));
-      check(`C08.4 Save… from ${from} approves nothing`, /Saved r0/.test(await h.txt("sx-rev")) && (await unsaved()), await h.txt("sx-rev"));
+      check(`C08.4 Save… from ${from} approves nothing`, /Rev0/.test(await h.txt("sx-rev")) && (await unsaved()), await h.txt("sx-rev"));
     }
     await h.click("sx-apply");
-    await f.waitText(h, "sx-rev", "/Saved r1/");
+    await f.waitText(h, "sx-rev", "/Saved Rev1/");
 
     await h.ev(`window.__keys=[]; window.addEventListener('keydown',e=>{ if(e.ctrlKey) window.__keys.push([e.key,e.defaultPrevented]) })`);
     const ctrl = async (k, code) => { await h.key(k, code, 2); await sleep(700); };
     await h.click("sx-stage-define");
     await ctrl("s", 83);
-    check("C08.3 Ctrl+S with nothing changed says there is nothing to save", /Nothing to save/.test(await h.txt("sx-banner")) && /Saved r1/.test(await h.txt("sx-rev")), await h.txt("sx-banner"));
+    check("C08.3 Ctrl+S with nothing changed says there is nothing to save", /Nothing to save/.test(await h.txt("sx-banner")) && /Saved Rev1/.test(await h.txt("sx-rev")), await h.txt("sx-banner"));
     await node("geometry:" + (await h.ev(`document.querySelector('[data-testid^="wbp-node-geometry:"]').dataset.testid.split('geometry:')[1]`)));
     await h.type("wbp-field-width", 60, { leave: false });
     await ctrl("s", 83);
-    check("C08.3 Ctrl+S with a value still in its field sends it and opens Review", (await h.waitId("sx-review-card", 20000)) && /Saved r1/.test(await h.txt("sx-rev")) && /60/.test(await h.txt("sx-review-card")), await h.txt("sx-review-card"));
+    check("C08.3 Ctrl+S with a value still in its field sends it and opens Review", (await h.waitId("sx-review-card", 20000)) && /Saved Rev1/.test(await h.txt("sx-rev")) && /60/.test(await h.txt("sx-review-card")), await h.txt("sx-review-card"));
     await h.shot("C08.3-ctrl-s");
     await ctrl("o", 79);
     check("C08.2 Ctrl+O opens the Studies dialog", await h.ev(`document.getElementById('sx-dialog').open && !!document.querySelector('[data-testid="sx-study-list"]')`));
@@ -680,7 +680,7 @@ doc.saveas(sys.argv[1])
     const d = (await f.read(h, "model")).model.drawing;
     check("C12.1 choosing the file again restores the same geometry", d.surfaces.length === 1 && near(d.surfaces[0].area_m2, area, 1e-12) && !(await h.vis("sx-missing-file")), [d.surfaces[0]?.area_m2, area, await h.txt("sx-recovery")]);
     await f.save(h);
-    check("C12.1 the relinked model saves", /Saved r1/.test(await h.txt("sx-rev")), await h.txt("sx-rev"));
+    check("C12.1 the relinked model saves", /Saved Rev1/.test(await h.txt("sx-rev")), await h.txt("sx-rev"));
     await h.shot("C12.1-relinked");
   },
 

@@ -26,7 +26,7 @@ test("the model review names actors, open items and lost targets, escaped", () =
   assert.match(html, /save an incomplete revision/);
   assert.match(html, /edge&lt;1&gt;<\/b> no longer found/);
   assert.match(html, /40 mm/);
-  assert.match(html, /Saving makes r1 historical/);
+  assert.match(html, /Saving makes Rev1 historical/);
 });
 
 test("a request card is pending until the owner decides and never shows tool names", () => {
@@ -34,12 +34,12 @@ test("a request card is pending until the owner decides and never shows tool nam
   const html = requestCardHtml({ request, view: view(), path: { key: "offline_fixture" }, state: "pending" });
   assert.match(html, /nothing granted/);
   assert.match(html, /Allow once/);
-  assert.match(html, /Allow within r1/);
+  assert.match(html, /Allow within Rev1/);
   assert.match(html, /Decline/);
   assert.doesNotMatch(html, /generate_mesh|request_access|<b>\./);
   assert.match(requestCardHtml({ request, view: view(), state: "declined" }), /Nothing was shared/);
   assert.match(statusSentence({ chat: {}, view: view() }), /cannot see this study's data/);
-  assert.match(statusSentence({ chat: { conv: "c", revision: 1, grants: { model: true, results: [] } }, view: view() }), /may read the model of saved r1/);
+  assert.match(statusSentence({ chat: { conv: "c", revision: 1, grants: { model: true, results: [] } }, view: view() }), /may read the model of saved Rev1/);
 });
 
 test("a proposal of changes has one main action until it is used", () => {
@@ -59,5 +59,5 @@ test("meshes are labeled by source; unsaved work is never meshed as saved", () =
   assert.match(dirty, /sx-draft-mesh/);
   assert.match(dirty, /A run never uses it/);
   assert.doesNotMatch(dirty, /sx-generate-mesh/);
-  assert.match(recoveryHtml({ saved_at: 1.7e9, base_revision: 2, steps: ["a", "b"], readable: true }), /2 step\(s\) on r2.*Continue this work.*Discard it/s);
+  assert.match(recoveryHtml({ saved_at: 1.7e9, base_revision: 2, steps: ["a", "b"], readable: true }), /2 step\(s\) on Rev2.*Continue this work.*Discard it/s);
 });

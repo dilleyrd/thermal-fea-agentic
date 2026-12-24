@@ -121,7 +121,7 @@ def test_c5_save_expires_scope_stale_ask_and_adoption_are_refused(tmp_path: Path
         status, out = c.post("/api/study/adopt", {**auth, "conversation_id": conv,
                                                   "proposal_id": prop["proposal_id"]})
         assert status == 409 and out["error_code"] == "proposal_stale"
-        assert "r0" in out["error"] and "r1" in out["error"]
+        assert "Rev0" in out["error"] and "Rev1" in out["error"]
         state = c.ok("/api/study/state", auth)
         assert state["preview"] is None and state["assistant_scope"]["active"] is False
         # evidence before replacing the conversation: original arguments and the refusal
@@ -144,7 +144,8 @@ def test_c5_save_expires_scope_stale_ask_and_adoption_are_refused(tmp_path: Path
         ask(c, src2["snapshot_handle"], conv2, "q3", "Is the plate saved?")
         last = t.bodies[-1]["messages"]
         assert [m["role"] for m in last] == ["system", "user"]
-        assert REQUEST not in json.dumps(last) and "saved revision r1" in last[-1]["content"]
+        assert REQUEST not in json.dumps(last)
+        assert "Study revision Rev1 is the current" in last[-1]["content"]
     finally:
         stop(server)
 

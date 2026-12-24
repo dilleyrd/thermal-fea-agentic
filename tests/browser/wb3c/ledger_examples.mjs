@@ -165,9 +165,9 @@ async function again(rev, at, time) {
   await save(h, rev);
   await solve(h, 90000, rev);
   await h.click("sx-view-results"); // the earlier run stays selected otherwise
-  await waitText(h, "wbe-run-facts-0", `/revision r${rev} /`, 30000);
+  await waitText(h, "wbe-run-facts-0", `/Rev${rev} /`, 30000);
   const facts = await text(h, '[data-testid="wbe-run-facts-0"]');
-  if (!facts.includes(`revision r${rev} `)) throw new Error(`Evaluate does not show r${rev}: ${facts}`);
+  if (!facts.includes(`Rev${rev} `)) throw new Error(`Evaluate does not show Rev${rev}: ${facts}`);
   const run = (await h.replies("/api/study/results")).at(-1).data.runs.find((r) => r.revision === rev && r.eligible).run_id;
   const step = time === undefined ? undefined : (await read(h, "result/info", { run_id: run })).steps.find((s) => Math.abs(s.time_s - time) < 1e-6 * time).index;
   return (await probe(h, run, ...at, step))[0].value;
@@ -216,7 +216,7 @@ try {
       await solve(h);
       const run = await evaluate(h);
       const facts = await text(h, '[data-testid="wbe-run-facts-0"]');
-      check(`C08.6 ${id} saved r1, solved and shown in Evaluate`, /r1/.test(facts) && !!run, facts);
+      check(`C08.6 ${id} saved Rev1, solved and shown in Evaluate`, /Rev1/.test(facts) && !!run, facts);
       await compare(id, CASES[id], run);
       if (id === "V-32") await meshOrder(run);
       if (id === "V-21") await timeOrder(run);

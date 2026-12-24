@@ -597,7 +597,7 @@ test("WB-09: historical message calculation links resolve original immutable evi
   const modal400AfterDecline = buildMethodModalContent(snap, st, "K", ev400AfterDecline);
   assert.ok(modal400AfterDecline.html.includes("400.00 W"));
   assert.ok(modal400AfterDecline.html.includes("20.00 K"));
-  assert.ok(modal400AfterDecline.html.includes("Compared against source baseline (r6)"));
+  assert.ok(modal400AfterDecline.html.includes("Compared against source baseline (Rev6)"));
 
   // Evidence panel Method (explicitEvidence = null) now describes current baseline (333.33 W)
   const panelAfterDecline = buildMethodModalContent(snap, st, "K", null);
@@ -666,7 +666,7 @@ test("WB-10: transition notice, current question, and asymmetric boundary assump
     (m) => m.who === "notice" && m.text.includes("Cleared active comparison"),
   );
   assert.ok(transitionNotice, "conversation records explicit transition notice");
-  assert.ok(transitionNotice.text.includes("source baseline r6"));
+  assert.ok(transitionNotice.text.includes("source baseline Rev6"));
   assert.ok(transitionNotice.text.includes("1,000"));
   assert.ok(
     st.activity.some((a) => a.text.includes("Cleared active comparison")),

@@ -19,7 +19,7 @@ try {
   const cells = [];
   const solved = async (rev, k) => {
     await save(h, rev);
-    check(`r${rev} is saved and unsolved until the owner runs it`, new RegExp(`r${rev} unsolved`).test(await h.txt("sx-state")), await h.txt("sx-state"));
+    check(`Rev${rev} is saved and unsolved until the owner runs it`, new RegExp(`Rev${rev} unsolved`).test(await h.txt("sx-state")), await h.txt("sx-state"));
     await h.click("sx-stage-inspect");
     await h.click("sx-tab-mesh");
     await h.click("sx-generate-mesh");
@@ -83,14 +83,14 @@ try {
   await setRun(0, r1); await setRun(1, r2);
   await allow([r1, r2]);
   const pair = await ask("Compare the two runs at (50, 20) mm.");
-  check("UX-02 with both runs allowed the assistant compares r1 with r2", used(pair).some((o) => o.result.baseline?.run_id === r1 && o.result.comparison?.run_id === r2), pair.operations);
+  check("UX-02 with both runs allowed the assistant compares Rev1 with Rev2", used(pair).some((o) => o.result.baseline?.run_id === r1 && o.result.comparison?.run_id === r2), pair.operations);
   await setRun(1, "");
   await h.click("sx-tab-assistant");
   await waitText(h, "sx-assistant", "/changed in Compare/", 8000);
   check("UX-02 clearing the comparison ends the access", !(await h.vis("sx-revoke")) && /changed in Compare/.test(await h.txt("#sx-assistant")), (await h.txt("#sx-assistant")).slice(-300));
   await h.shot("access-cleared");
   await allow([r2]);
-  check("UX-02 access to a subset names that run only", /r2/.test(await h.txt("sx-access-now")) && !/r1/.test(await h.txt("sx-access-now")), await h.txt("sx-access-now"));
+  check("UX-02 access to a subset names that run only", /Rev2/.test(await h.txt("sx-access-now")) && !/Rev1/.test(await h.txt("sx-access-now")), await h.txt("sx-access-now"));
   const part = await ask("Compare the two runs at (50, 20) mm.");
   check("UX-02 a subset does not open the other run", !used(part).some((o) => J(o.result).includes(r1)), part.operations);
   await h.shot("access-subset");
@@ -102,12 +102,12 @@ try {
   await h.click("sx-node-rev-1");
   await h.click("sx-restore");
   await waitText(h, "sx-draft", "/Unsaved/");
-  check("restoring makes a draft and saves nothing", /Saved r2/.test(await h.txt("sx-rev")), await h.txt("sx-rev"));
+  check("restoring makes a draft and saves nothing", /Saved Rev2/.test(await h.txt("sx-rev")), await h.txt("sx-rev"));
   await save(h, 3);
-  check("r3 is unsolved: it did not adopt the result of r1", /r3 unsolved/.test(await h.txt("sx-state")), await h.txt("sx-state"));
+  check("Rev3 is unsolved: it did not adopt the result of Rev1", /Rev3 unsolved/.test(await h.txt("sx-state")), await h.txt("sx-state"));
   const now = await read(h, "model", { which: "draft" });
   const original = await read(h, "model/object", { address: now.model.tree.groups.flatMap((g) => g.children).find((n) => /^material:/.test(n.address)).address });
-  check("r3 has the original conductivity", /50/.test(JSON.stringify(original)) && !/\b25\b/.test(JSON.stringify(original.fields ?? original)), original);
+  check("Rev3 has the original conductivity", /50/.test(JSON.stringify(original)) && !/\b25\b/.test(JSON.stringify(original.fields ?? original)), original);
   const runs = (await read(h, "results")).runs;
   check("there are only two jobs", runs.length === 2 && r1 !== r2 && (await replyCount(h, "/api/study/run/submit")) === 2, runs.map((r) => r.run_id));
   check("the page does not scroll", await h.fits());

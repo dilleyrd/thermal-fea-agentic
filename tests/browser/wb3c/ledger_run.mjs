@@ -199,10 +199,10 @@ sections.continue = async () => {
   await A("end_time", 200);
   await t.save("C31");
   await stageSolve();
-  await h.choose("sx-continue", "the end of r1");
+  await h.choose("sx-continue", "the end of Rev1");
   await h.wait(`!!document.querySelector('[data-testid="sx-continuation"]')`, 20000);
   const plan = await h.txt("sx-continuation");
-  check("C31.1 the plan names the source run, the time span and the changed end time", /r1/.test(plan) && /100 s to 200 s/.test(plan) && /end/i.test(plan) && /not modified/.test(plan), plan);
+  check("C31.1 the plan names the source run, the time span and the changed end time", /Rev1/.test(plan) && /100 s to 200 s/.test(plan) && /end/i.test(plan) && /not modified/.test(plan), plan);
   await h.shot("C31.1-plan");
   job = await t.run();
   const joined = await field(job), joinedSteps = (await info(job)).steps;
@@ -216,7 +216,7 @@ sections.continue = async () => {
   await A("end_time", 300);
   await t.save("C31 mesh");
   await stageSolve();
-  await h.choose("sx-continue", "the end of r2");
+  await h.choose("sx-continue", "the end of Rev2");
   await h.wait(`/cannot be continued/.test(document.getElementById('sx-solve').innerText)`, 20000);
   const said = await h.txt("sx-solve");
   const disabled = await h.ev(`document.querySelector('[data-testid="sx-run"]').disabled`);
@@ -242,7 +242,7 @@ sections.nonlinear = async () => {
   job = await solve("C32.1");
   const said = await h.txt("sx-solve");
   check("C32.1 with one iteration the run is not accepted and the reason says it did not converge", job.phase !== "verified" && /converg/i.test(`${job.reason} ${said}`), { phase: job.phase, reason: job.reason, said: said.slice(0, 500) });
-  check("C32.1 the page never calls that revision solved", !/r2 solved/.test(await h.txt("sx-state")), await h.txt("sx-state"));
+  check("C32.1 the page never calls that revision solved", !/Rev2 solved/.test(await h.txt("sx-state")), await h.txt("sx-state"));
   await h.shot("C32.1-unusable");
   await A("max_iterations", 30);
   await A("line_search", true);
@@ -301,7 +301,7 @@ sections.long = async () => {
   await sleep(1500);
   const job = await h.ev(`window.__got.filter(g=>g[3]&&g[3].jobs&&g[3].jobs.job).at(-1)[3].jobs.job`);
   const said = await h.txt("sx-solve");
-  check("C32.4 cancel ends the job as cancelled, never as complete", job.phase === "cancelled" && job.final && !/r1 solved/.test(await h.txt("sx-state")), { phase: job.phase, state: await h.txt("sx-state") });
+  check("C32.4 cancel ends the job as cancelled, never as complete", job.phase === "cancelled" && job.final && !/Rev1 solved/.test(await h.txt("sx-state")), { phase: job.phase, state: await h.txt("sx-state") });
   await h.shot("C32.4-cancelled");
   const after = await h.txt("sx-job");
   check("C32.3 step, residual and chart stay on the job card after the run ended", /Step\s+\d+/.test(after) && /Residual/.test(after) && (await h.vis("sx-residual")), after.slice(0, 500));
@@ -311,13 +311,13 @@ sections.long = async () => {
   const n = i.result?.steps.length, lastT = i.result?.steps.at(-1).time_s;
   const panel = await h.txt("sx-stored");
   check("C32.4 the steps stored before the cancel can be read: count, last time, temperatures and heat flows", i.partial === true && n > 1 && lastT < 1000 && panel.includes(`t = ${+lastT.toPrecision(6)} s`) && /Lowest temperature\s+300/.test(panel) && /Highest temperature\s+400/.test(panel) && (await h.vis("sx-stored-heat")), { n, lastT, panel: panel.slice(0, 600) });
-  check("C32.4 the stored steps are marked as cancelled, not a finished solution", new RegExp(`Cancelled at t = [\\d.]+ s\\. These stored steps are not a finished solution of r1`).test(panel) && !/r1 solved/.test(await h.txt("sx-state")), panel.slice(0, 300));
+  check("C32.4 the stored steps are marked as cancelled, not a finished solution", new RegExp(`Cancelled at t = [\\d.]+ s\\. These stored steps are not a finished solution of Rev1`).test(panel) && !/Rev1 solved/.test(await h.txt("sx-state")), panel.slice(0, 300));
   await h.choose("sx-stored-step", "step 1 ·");
   await h.wait(`/Shown time\s+1 s/.test(document.querySelector('[data-testid="sx-stored"]').innerText)`, 15000);
   check("C32.4 an earlier stored step (step 1, t = 1 s) can be chosen and read", /Shown time\s+1 s/.test(await h.txt("sx-stored")), (await h.txt("sx-stored")).slice(0, 600));
   await h.shot("C32.4-stored");
   await stageSolve();
-  await h.choose("sx-continue", "the last stored step of cancelled r1");
+  await h.choose("sx-continue", "the last stored step of cancelled Rev1");
   await h.wait(`!!document.querySelector('[data-testid="sx-continuation"]')`, 30000);
   const offer = await h.txt("sx-continuation");
   const stored = +(offer.match(/Stored steps of the source\s+(\d+)/)?.[1] || 0);
@@ -340,7 +340,7 @@ sections.cli = async () => {
   check("N02 the command shown by the page solves the saved revision headless", /--authorize/.test(command) && ran.status === 0, { command, status: ran.status, out: `${ran.stdout}${ran.stderr}`.slice(-600) });
   await h.click("sx-open-after");
   await h.waitId("sx-stage-evaluate", 20000);
-  check("N02 the reopened study shows the command-line result as verified", await t.waitText("sx-state", "/r1 solved/", 30000), await h.txt("sx-state"));
+  check("N02 the reopened study shows the command-line result as verified", await t.waitText("sx-state", "/Rev1 solved/", 30000), await h.txt("sx-state"));
 
   // the headless solve and restart of the exported model
   const made = await read("export/model", {});
@@ -376,7 +376,7 @@ sections.history = async () => {
   await h.click("sx-restore");
   await h.wait(`/Unsaved/.test(document.querySelector('[data-testid="sx-draft"]').textContent)`);
   await t.node("material:Solid");
-  check("C23 history: restoring r1 puts its conductivity 50 into the draft; r2 stays the saved revision", (await k()) === "50" && /Saved r2/.test(await h.txt("sx-rev")), [await k(), await h.txt("sx-rev")]);
+  check("C23 history: restoring Rev1 puts its conductivity 50 into the draft; Rev2 stays the saved revision", (await k()) === "50" && /Saved Rev2/.test(await h.txt("sx-rev")), [await k(), await h.txt("sx-rev")]);
   await h.click("sx-group-variants");
   await h.type("sx-variant-name", "copper side", { leave: false });
   await h.click("sx-variant-draft");
@@ -389,7 +389,7 @@ sections.history = async () => {
   await h.click("sx-variant-saved");
   await h.waitId("sx-variant-open-1");
   const list = await h.txt("sx-variants");
-  check("C23 variants: one kept from the draft and one from the saved revision are listed with their differences", /copper side/.test(list) && /as saved/.test(list) && /from r2/.test(list) && /(25|50)/.test(list) && /same as the saved revision/.test(list), list);
+  check("C23 variants: one kept from the draft and one from the saved revision are listed with their differences", /copper side/.test(list) && /as saved/.test(list) && /from Rev2/.test(list) && /(25|50)/.test(list) && /same as the saved revision/.test(list), list);
   await h.type("sx-variant-name", "as saved", { leave: false });
   await h.click("sx-variant-saved");
   await sleep(700);
@@ -397,7 +397,7 @@ sections.history = async () => {
   await h.click("sx-variant-open-0");
   await h.wait(`/Unsaved/.test(document.querySelector('[data-testid="sx-draft"]').textContent)`);
   await t.node("material:Solid");
-  check("C23 variants: opening a variant brings it into the draft only; nothing is solved", (await k()) === "50" && /Saved r2/.test(await h.txt("sx-rev")) && (await h.replies("/api/study/run/submit")).length === jobs, [await k(), await h.txt("sx-rev")]);
+  check("C23 variants: opening a variant brings it into the draft only; nothing is solved", (await k()) === "50" && /Saved Rev2/.test(await h.txt("sx-rev")) && (await h.replies("/api/study/run/submit")).length === jobs, [await k(), await h.txt("sx-rev")]);
   await h.ev(`document.querySelector('[data-testid="sx-variants"]').scrollIntoView()`);
   await h.shot("C23-variants");
   await h.click("wbp-undo");

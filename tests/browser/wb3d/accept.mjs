@@ -19,7 +19,7 @@ const rows = (expr) => p.ev(`[...document.querySelectorAll('.wbp-tree .wbp-ti')]
 const missing = (text) => p.ev(`(()=>{const t=document.querySelector('[data-testid="${text}"]'); return !t||!t.getClientRects().length})()`);
 const stage = async (s) => { await p.click(`sx-stage-${s}`); await sleep(500); };
 const selected = () => p.ev(`document.querySelector('.wbp-ti.wbp-sel')?.dataset.id||null`);
-const savedAs = (n) => p.wait(`/Saved r${n}/.test(document.querySelector('[data-testid="sx-rev"]').innerText)`, 30000);
+const savedAs = (n) => p.wait(`/Saved Rev${n}/.test(document.querySelector('[data-testid="sx-rev"]').innerText)`, 30000);
 
 async function newPlate() {
   await p.click("sx-files-new");
@@ -33,7 +33,7 @@ async function runSaved(n) {
   await stage("solve");
   await p.waitId("sx-run", 30000);
   await p.click("sx-run");
-  await p.wait(`/r${n} solved/.test(document.querySelector('[data-testid="sx-state"]').innerText)`, 90000);
+  await p.wait(`/Rev${n} solved/.test(document.querySelector('[data-testid="sx-state"]').innerText)`, 90000);
 }
 
 /* ---------------------------------------------------------------- A1, A3, A4 on the plate */
@@ -203,13 +203,13 @@ async function results() {
   await sleep(1200);
   const ids = (await state()).runs.sort((a, b) => a.revision - b.revision).map((r) => r.run_id), before = await measured(ids);
   const list = await p.ev(`[...document.querySelector('[data-testid="wbe-run-baseline"]').options].map(o=>o.text)`);
-  await p.choose("wbe-run-baseline", list.find((o) => o.startsWith("r1 ")));
+  await p.choose("wbe-run-baseline", list.find((o) => o.startsWith("Rev1 ")));
   await sleep(1200);
-  await p.choose("wbe-run-comparison", list.find((o) => o.startsWith("r2 ")));
+  await p.choose("wbe-run-comparison", list.find((o) => o.startsWith("Rev2 ")));
   await sleep(1500);
   const label = await p.txt("sx-view-label"), left = await p.html("#sx-left");
-  check("A4 the drawing names run, history, role and its own size", /Temperature · r1 · Historical · Baseline · 100 × 40 mm/.test(label), label);
-  check("A4 the Explorer says it shows the current model", /Current model · r2/.test(left) && /75 × 40 mm/.test(left), left.slice(0, 120));
+  check("A4 the drawing names run, history, role and its own size", /Temperature · Rev1 · Historical · Baseline · 100 × 40 mm/.test(label), label);
+  check("A4 the Explorer says it shows the current model", /Current model · Rev2/.test(left) && /75 × 40 mm/.test(left), left.slice(0, 120));
   const sent = async () => (await p.ev(`window.__got.filter(g=>/run\\/submit|model\\/edit|approve|apply/.test(g[0])).length`)), n = await sent();
   const reads = async () => (await p.ev(`window.__got.filter(g=>/result\\//.test(g[0])).length`)), r0 = await reads();
   const banded = await pixels(), key = await legend();
@@ -234,17 +234,17 @@ async function results() {
   await p.click("wbe-section-probes");
   await p.type("wbe-probe-x", "80");
   await p.type("wbe-probe-y", "20");
-  check("A4 the probe says which run it reads", /r1.*Historical/.test(await p.txt("wbe-probe-target")), await p.txt("wbe-probe-target"));
+  check("A4 the probe says which run it reads", /Rev1.*Historical/.test(await p.txt("wbe-probe-target")), await p.txt("wbe-probe-target"));
   await p.click("wbe-probe-add");
   await sleep(900);
-  check("A4 the table repeats run and time", /r1.*Historical.*t = 0 s/.test(await p.txt("wbe-probe-source")), await p.txt("wbe-probe-source"));
+  check("A4 the table repeats run and time", /Rev1.*Historical.*t = 0 s/.test(await p.txt("wbe-probe-source")), await p.txt("wbe-probe-source"));
   const at80 = await p.txt("sx-lower");
   check("A4 x = 80 mm reads 320 K in the 100 mm run", /320 K/.test(at80), at80.slice(0, 400));
   await p.choose("wbe-view-run", "comparison");
   await sleep(1300);
   const out = `${await p.txt("sx-lower")} ${await p.html("#sx-evaluate")} ${await p.html("#sx-eval")}`;
-  check("A4 in the 75 mm run the same point is outside: no value, nothing clamped or carried over", /Outside the stored geometry of r2/i.test(out) && !/320 K/.test(await p.txt("sx-lower")), out.slice(0, 900));
-  check("A4 the drawing now names r2 and 75 mm", /r2 · Current · Comparison · 75 × 40 mm/.test(await p.txt("sx-view-label")), await p.txt("sx-view-label"));
+  check("A4 in the 75 mm run the same point is outside: no value, nothing clamped or carried over", /Outside the stored geometry of Rev2/i.test(out) && !/320 K/.test(await p.txt("sx-lower")), out.slice(0, 900));
+  check("A4 the drawing now names Rev2 and 75 mm", /Rev2 · Current · Comparison · 75 × 40 mm/.test(await p.txt("sx-view-label")), await p.txt("sx-view-label"));
   await p.shot("A4-outside");
   check("A4 the numbers are still the same after all display changes", (await measured(ids)) === before);
   check("A1 nothing overflows in evaluate", await p.fits());
@@ -384,14 +384,14 @@ async function evidence() {
     const said = await p.ev(`document.querySelector('[data-testid="sx-excluded"]')?.textContent||''`);
     check(`A5 ${name}: the message is plain, the dataset stays in the details`, plain.test(said) && /steps\/energy holds [57] step\(s\), 6 expected/.test(said), said);
     check(`A5 ${name}: no plot, chart or value of it stays on the screen`, !(await plotted()) && !/\d K\b/.test(await p.txt("sx-lower")), await p.txt("sx-lower"));
-    check(`A5 ${name}: the run keeps its revision and lifecycle, and is not solved`, /r1/.test(said) && /complete/.test(said) && !/r1 solved/.test(await p.txt("sx-state")), [said, await p.txt("sx-state")]);
+    check(`A5 ${name}: the run keeps its revision and lifecycle, and is not solved`, /Rev1/.test(said) && /complete/.test(said) && !/Rev1 solved/.test(await p.txt("sx-state")), [said, await p.txt("sx-state")]);
     await p.shot(`A5-${name}`);
     writeFileSync(file, good);
     await stage("define");
     await stage("evaluate");
     await p.waitId("wbe-section-heat", 20000);
     await sleep(900);
-    check(`A5 ${name}: the original bytes verify again and are drawn`, (await plotted()) && /r1 solved/.test(await p.txt("sx-state")), await p.txt("sx-state"));
+    check(`A5 ${name}: the original bytes verify again and are drawn`, (await plotted()) && /Rev1 solved/.test(await p.txt("sx-state")), await p.txt("sx-state"));
   }
   check("A5 reading, damage and recovery started no job", (await state()).runs.length === 1);
 
@@ -407,6 +407,8 @@ async function evidence() {
   check("A5 changing a limit started nothing and gave nothing back", (await state()).runs.length === 1 && (await state()).jobs.allowance.solve_attempts.used === 1);
   await p.shot("A5-limits");
   await p.click("sx-inspector-btn");
+  await sleep(300);
+  await p.click("[data-testid=\"sx-insp-more\"] > summary");
   await sleep(500);
   const log = await p.txt("sx-timeline");
   check("A5 the log shows old and new value, kept use and the owner's channel", /study solve time 30 min \(1,800 s\) → 5 min \(300 s\).*· use so far kept/.test(log) && /owner/.test(log), log.slice(-900));
@@ -443,7 +445,7 @@ async function groups() {
   await stage("define");
   await p.click("wbp-undo");
   await sleep(700);
-  check("A5 Undo leaves the approved solution as it was", /r1 solved/.test(await p.txt("sx-state")) && /No unsaved/.test(await p.txt("sx-draft")), [await p.txt("sx-state"), await p.txt("sx-draft")]);
+  check("A5 Undo leaves the approved solution as it was", /Rev1 solved/.test(await p.txt("sx-state")) && /No unsaved/.test(await p.txt("sx-draft")), [await p.txt("sx-state"), await p.txt("sx-draft")]);
   // the group is no geometric selection, and a plain model file says that it is left out
   const m = await p.model();
   check("A5 a load group is not a geometric selection", !J(m.tree.groups.find((g) => g.key === "selections")).includes("End temperatures"));

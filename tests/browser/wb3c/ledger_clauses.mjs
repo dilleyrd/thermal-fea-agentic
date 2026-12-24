@@ -25,7 +25,7 @@ const act = async (id) => { const n = await p.edits(); await p.click(id); return
 const run = async (rev) => {
   if (!(await p.vis("sx-apply"))) { await p.click("sx-stage-define"); await p.click("sx-preview"); await p.waitId("sx-apply", 30000); }
   await p.click("sx-apply");
-  await p.wait(`/Saved r${rev}/.test(document.querySelector('[data-testid="sx-rev"]').innerText)`);
+  await p.wait(`/Saved Rev${rev}/.test(document.querySelector('[data-testid="sx-rev"]').innerText)`);
   await p.click("sx-stage-solve");
 };
 
@@ -121,7 +121,7 @@ async function steps() {
   const said = async (rev, want) => {
     await run(rev);
     await p.waitId("sx-continue", 20000);
-    await p.choose("sx-continue", "the end of r2");
+    await p.choose("sx-continue", "the end of Rev2");
     await p.wait(`${want}.test(document.getElementById('sx-solve').innerText)`, 20000);
     return { text: await p.txt("sx-solve"), off: await p.ev(`(()=>{const b=document.querySelector('[data-testid="sx-run"]'); return !b||b.disabled})()`) };
   };

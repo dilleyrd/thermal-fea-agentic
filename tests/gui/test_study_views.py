@@ -186,7 +186,7 @@ def _select_proposal(dock: StudyDock, pid: str) -> None:
 def test_set_state_renders_header_and_views(dock):
     assert "Heat sink check" in dock.title_label.text()
     assert dock.model_label.text() == "Draft model"
-    assert "Revision r3" in dock.revision_label.text()
+    assert "Rev3" in dock.revision_label.text()
     assert "Solves left 11 of 12" in dock.budget_label.text()
     assert "turns left 38" in dock.budget_label.text()
     assert "claude-opus-5-5" in dock.provider_label.text()

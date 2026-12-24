@@ -396,7 +396,7 @@ sections.stale = async () => {
   await t.importStudy(plate);
   await t.run();
   const first = await t.mesh({ draft: false });
-  check("C23 setup: r1 solved and meshed", /r1 solved/.test(await state()), await state());
+  check("C23 setup: Rev1 solved and meshed", /Rev1 solved/.test(await state()), await state());
   // display units only
   await h.click("sx-stage-define");
   await h.click("wbp-node-model:settings");
@@ -405,7 +405,7 @@ sections.stale = async () => {
   await sleep(700);
   await h.click("sx-stage-inspect");
   await sleep(300);
-  check("C23 display units only: no draft, r1 stays solved and the inspection mesh stays", /No unsaved/.test(await h.txt("sx-draft")) && /r1 solved/.test(await state()) && (await h.vis("sx-mesh-stats")) && /\bin\b/.test(await h.txt("sx-mesh-plan")), [await h.txt("sx-draft"), await state(), (await h.txt("sx-mesh-plan")).slice(0, 120)]);
+  check("C23 display units only: no draft, Rev1 stays solved and the inspection mesh stays", /No unsaved/.test(await h.txt("sx-draft")) && /Rev1 solved/.test(await state()) && (await h.vis("sx-mesh-stats")) && /\bin\b/.test(await h.txt("sx-mesh-plan")), [await h.txt("sx-draft"), await state(), (await h.txt("sx-mesh-plan")).slice(0, 120)]);
   await h.click("sx-stage-define");
   await h.click("wbp-node-model:settings");
   await h.choose("wbp-unit-length", "mm");
@@ -418,16 +418,16 @@ sections.stale = async () => {
   const shownAfterSave = await state();
   await h.click("sx-stage-inspect");
   const after = await t.mesh({ draft: false });
-  check("C23 new conductivity: r2 is unsolved and the same geometry meshes to the identical mesh", /r2 (saved )?unsolved|unsolved/i.test(shownAfterSave) && after.mesh_id === first.mesh_id, { state: shownAfterSave, before: first.mesh_id, after: after.mesh_id });
+  check("C23 new conductivity: Rev2 is unsolved and the same geometry meshes to the identical mesh", /Rev2 (saved )?unsolved|unsolved/i.test(shownAfterSave) && after.mesh_id === first.mesh_id, { state: shownAfterSave, before: first.mesh_id, after: after.mesh_id });
   await h.click("sx-stage-evaluate");
   await h.waitId("wbe-section-mesh", 30000);
   await sleep(1200);
   const old = `${await h.txt("sx-view-label")}\n${await h.txt("sx-evaluate")}\n${await h.txt("sx-lower")}`;
-  check("C23.1 the earlier result is still shown and marked as r1 with current r2 unsolved", /· r1 · Historical/.test(old) && /Current model: r2, unsolved/.test(old), old.slice(0, 500));
+  check("C23.1 the earlier result is still shown and marked as Rev1 with current Rev2 unsolved", /· Rev1 · Historical/.test(old) && /Current model: r2, unsolved/.test(old), old.slice(0, 500));
   await h.shot("C23.1-out-of-date");
   await h.waitId("sx-outdated", 15000);
   const box = await h.txt("sx-outdated");
-  check("C23.1 the change made since that solve (conductivity 50 to 25) is listed beside the result", /changed since this run of r1/.test(box) && /50/.test(box) && /25/.test(box) && /Solid|onductivity|\bk\b/.test(box), box);
+  check("C23.1 the change made since that solve (conductivity 50 to 25) is listed beside the result", /changed since this run of Rev1/.test(box) && /50/.test(box) && /25/.test(box) && /Solid|onductivity|\bk\b/.test(box), box);
   await h.shot("C23.1-changes");
   // a display setting never makes a result out of date
   await h.click("sx-stage-define");
@@ -447,7 +447,7 @@ sections.stale = async () => {
   await addRule("Boundary element size", { pick: await curves(onX(0)), fields: { size: 2 } });
   await t.save("C23");
   const local = await t.mesh({ draft: false });
-  check("C23 a local size changes the mesh and leaves r3 unsolved", local.mesh_id !== first.mesh_id && !/solved r3|r3 solved/.test(await state()), { before: first.mesh_id, after: local.mesh_id, state: await state() });
+  check("C23 a local size changes the mesh and leaves Rev3 unsolved", local.mesh_id !== first.mesh_id && !/solved Rev3|Rev3 solved/.test(await state()), { before: first.mesh_id, after: local.mesh_id, state: await state() });
 };
 
 try {

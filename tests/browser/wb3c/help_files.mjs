@@ -61,7 +61,7 @@ export async function save(h, rev = "[1-9]") {
   await h.click("sx-preview");
   await h.waitId("sx-apply", 30000);
   await h.click("sx-apply");
-  if (!(await waitText(h, "sx-rev", `/Saved r${rev}/`, 30000))) throw new Error(`not saved: ${await h.txt("sx-banner")}`);
+  if (!(await waitText(h, "sx-rev", `/Saved Rev${rev}/`, 30000))) throw new Error(`not saved: ${await h.txt("sx-banner")}`);
   await h.wait(`/No unsaved|^$/.test(document.querySelector('[data-testid="sx-draft"]').textContent) || !document.querySelector('[data-testid="sx-apply"]')`, 10000);
 }
 
@@ -69,7 +69,7 @@ export async function solve(h, ms = 90000, rev = "") {
   await h.click("sx-stage-solve");
   await h.waitId("sx-run", 30000);
   await h.click("sx-run");
-  if (!(await waitText(h, "sx-state", `/${rev ? `r${rev}` : ""} solved/`, ms))) throw new Error(`not solved: ${await h.txt("sx-solve")}`);
+  if (!(await waitText(h, "sx-state", `/${rev ? `Rev${rev}` : ""} solved/`, ms))) throw new Error(`not solved: ${await h.txt("sx-solve")}`);
 }
 
 /** Open Evaluate and wait for a verified reading; returns the run id the page shows. */

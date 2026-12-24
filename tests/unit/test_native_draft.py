@@ -105,7 +105,7 @@ def test_a_draft_of_an_older_revision_keeps_content_as_one_step(tmp_path: Path) 
     newer = NativeDraft(to_json(Model(name="Saved later")), 2)
     newer.recover(tmp_path)
     assert newer.model().name == "three"
-    assert newer.labels() == (["Continue the draft of r0"], [])
+    assert newer.labels() == (["Continue the draft of Rev0"], [])
     newer.undo()
     assert newer.model().name == "Saved later" and not newer.dirty
 

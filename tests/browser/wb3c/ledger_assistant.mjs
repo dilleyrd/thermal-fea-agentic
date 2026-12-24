@@ -55,7 +55,7 @@ const stored = (key) => {
 };
 const facts = (key) => { const { file, ...rest } = stored(key); return rest; };
 const same = (x, y) => J(x) === J(y);
-const saved = (h, n) => waitText(h, "sx-rev", `/Saved r${n}/`);
+const saved = (h, n) => waitText(h, "sx-rev", `/Saved Rev${n}/`);
 async function adopt(h) {
   if (!(await h.vis("sx-adopt"))) await h.click("sx-tab-assistant");
   await h.ev(`document.querySelectorAll('[data-newest]').forEach(e=>e.removeAttribute('data-newest')); [...document.querySelectorAll('[data-testid="sx-adopt"]')].at(-1)?.setAttribute('data-newest','')`);
@@ -80,7 +80,7 @@ try {
   await adopt(a);
   check("the adopted proposal is one undo step", (await reply(a, "/api/study/adopt")).data.native.undo.length === 1);
   await a.click("sx-apply");
-  check("r1 saved by the owner", await saved(a, 1), await a.txt("sx-banner"));
+  check("Rev1 saved by the owner", await saved(a, 1), await a.txt("sx-banner"));
 
   // ---- decline: nothing is granted and the page says so
   await fresh(a);
@@ -96,7 +96,7 @@ try {
   await fresh(a);
   await ask(a, HOLE);
   await a.click("sx-allow-request");
-  check("UX-02 access within the revision is stated", await waitText(a, "sx-access-now", "/read the model of saved r1/"), await a.txt("sx-access-now"));
+  check("UX-02 access within the revision is stated", await waitText(a, "sx-access-now", "/read the model of saved Rev1/"), await a.txt("sx-access-now"));
   const look = await ask(a, "What is in this model?");
   const again = await ask(a, "What is in this model?");
   check("UX-02 this access lasts for more than one question", [look, again].every((r) => r.data.operations?.[0]?.outcome === "completed"), again.data.operations);
@@ -196,7 +196,7 @@ try {
   check("lost reply: Check save status survives the banner", await a.vis("sx-save-status"));
   await a.shot("a4-unknown-save");
   await a.click("sx-save-status");
-  check("lost reply: one save, confirmed as r2", (await saved(a, 2)) && same(facts(key), { rev: 2, approvals: 2, journal: 2, jobs: 0 }), facts(key));
+  check("lost reply: one save, confirmed as Rev2", (await saved(a, 2)) && same(facts(key), { rev: 2, approvals: 2, journal: 2, jobs: 0 }), facts(key));
 
   // ---- the disk refuses the write
   await change(70);
@@ -206,7 +206,7 @@ try {
   await waitText(a, "sx-banner", "/could not be saved/");
   const failed = await a.txt("sx-banner");
   await a.shot("a5-failed-write");
-  check("failed write: nothing is reported as saved", /Saved r2/.test(await a.txt("sx-rev")) && facts(key).rev === 2 && failed.length > 10, [failed, facts(key)]);
+  check("failed write: nothing is reported as saved", /Saved Rev2/.test(await a.txt("sx-rev")) && facts(key).rev === 2 && failed.length > 10, [failed, facts(key)]);
   spawnSync("attrib", ["-R", file]);
   check("failed write: the page asks to reconcile first", await a.vis("sx-reconcile"));
   await a.click("sx-reconcile");

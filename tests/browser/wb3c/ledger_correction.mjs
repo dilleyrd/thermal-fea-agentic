@@ -33,7 +33,7 @@ async function histories() {
   await p.solve(1);
   const rid = (await state()).runs[0].run_id, file = fileOf(rid), good = readFileSync(file);
   let e = await p.section("heat", "history");
-  check("R1 intact: the energy chart holds six steps for six times", /r1 solved/.test(await p.txt("sx-state")) && (await evidence(rid)).evidence === "verified" && e.data.times.length === 6 && e.data.series.every((x) => x.values.length === 6), e.text.slice(0, 300));
+  check("R1 intact: the energy chart holds six steps for six times", /Rev1 solved/.test(await p.txt("sx-state")) && (await evidence(rid)).evidence === "verified" && e.data.times.length === 6 && e.data.series.every((x) => x.values.length === 6), e.text.slice(0, 300));
   await p.shot("R1-1-intact");
   const cases = [["steps/energy", "d=f['steps/energy']; d.resize((5,d.shape[1]))", /steps\/energy holds 5 step\(s\), 6 expected/],
     ["steps/time", "d=f['steps/time']; v=d[-1]; d.resize((5,)); d[-1]=v", /steps\/time holds 5 step\(s\), 6 expected/],
@@ -58,7 +58,7 @@ async function histories() {
   await p.click("sx-stage-evaluate");
   await p.waitId("wbe-section-heat", 20000);
   e = await p.section("heat", "history");
-  check("R1 with the original bytes back the run is verified again", (await evidence(rid)).evidence === "verified" && /r1 solved/.test(await p.txt("sx-state")), await p.txt("sx-state"));
+  check("R1 with the original bytes back the run is verified again", (await evidence(rid)).evidence === "verified" && /Rev1 solved/.test(await p.txt("sx-state")), await p.txt("sx-state"));
   await p.shot("R1-3-restored");
 }
 
@@ -78,7 +78,7 @@ async function limits() {
   await p.seed([...BASE_MODEL, ...EDGES, ...PARTS, HOT, COLD, { op: "set_mesh", fields: { global_size: Q(2, "mm") } }, ...transient(500, 0.5)]);
   await p.click("sx-preview");
   await p.click("sx-apply");
-  await p.wait(`/Saved r1/.test(document.querySelector('[data-testid="sx-rev"]').innerText)`);
+  await p.wait(`/Saved Rev1/.test(document.querySelector('[data-testid="sx-rev"]').innerText)`);
   await p.click("sx-stage-solve");
   await p.waitId("sx-run", 30000);
   check("R2 Solve shows limit, used and left for attempts, study time and one job", J(await cell("solve_attempts")) === J(["12", "0", "12"]) && /^30 min\s+1,800 s/.test((await cell("wall_time_s"))[2]) && /^10 min\s+600 s/.test((await cell("job_wall_time_s"))[0]), await card());
@@ -109,8 +109,8 @@ async function limits() {
   check("R2 after the owner set higher limits the page offers a run; the used time is kept", /limited to 2 min \(120 s\)\. 3 attempts remain/.test(await p.txt("sx-plan-ready")) && (await state()).runs.length === 1 && budget().budget.used.solve_attempts === 1, await p.txt("sx-solve"));
   await p.ev(`(()=>{const b=document.querySelector('[data-testid="sx-run"]'); b.click(); b.click(); return 1})()`); // two quick presses
   await ended(2);
-  await p.wait(`/r1 solved/.test(document.querySelector('[data-testid="sx-state"]').innerText)`, 30000);
-  check("R2 the newly authorized job started once and is verified", (await state()).runs.length === 2 && /r1 solved/.test(await p.txt("sx-state")), (await state()).runs.map((r) => r.lifecycle));
+  await p.wait(`/Rev1 solved/.test(document.querySelector('[data-testid="sx-state"]').innerText)`, 30000);
+  check("R2 the newly authorized job started once and is verified", (await state()).runs.length === 2 && /Rev1 solved/.test(await p.txt("sx-state")), (await state()).runs.map((r) => r.lifecycle));
   await p.shot("R2-4-solved");
   const events = budget().history.filter((h) => h.kind === "budget_limits");
   check("R2 old and new values are recorded with their channel", events.length === 2 && events[1].previous.solve_attempts === 1 && events[1].limits.solve_attempts === 4 && events.every((e) => e.channel === "workbench"), events);
@@ -151,7 +151,7 @@ async function groups() {
   await p.click("wbp-group-save");
   await p.waitId("wbp-loadgroup-0");
   check("C26 two loads are grouped under a name with their state", /Side heating\s+2 loads, all active/.test(await p.txt("wbp-loadgroup-0")) && /Top flux/.test(await p.txt("wbp-loadgroup-0")), await p.txt("wbp-loadgroup-0"));
-  check("C26 naming a group changes no physics: r1 stays solved, no draft", /r1 solved/.test(await p.txt("sx-state")) && /No unsaved/.test(await p.txt("sx-draft")), [await p.txt("sx-state"), await p.txt("sx-draft")]);
+  check("C26 naming a group changes no physics: Rev1 stays solved, no draft", /Rev1 solved/.test(await p.txt("sx-state")) && /No unsaved/.test(await p.txt("sx-draft")), [await p.txt("sx-state"), await p.txt("sx-draft")]);
   await p.shot("C26-group");
   let n = await p.edits();
   await p.click("wbp-group-off-0");
@@ -172,7 +172,7 @@ async function groups() {
   await p.click("sx-preview");
   await p.waitId("sx-apply", 20000);
   await p.click("sx-apply");
-  await p.wait(`/Saved r3/.test(document.querySelector('[data-testid="sx-rev"]').innerText)`);
+  await p.wait(`/Saved Rev3/.test(document.querySelector('[data-testid="sx-rev"]').innerText)`);
   await p.click("sx-stage-define");
   await p.click("sx-tab-assistant");
   const ask = async (text) => {
@@ -198,10 +198,10 @@ async function groups() {
   const assisted = (await p.replies("/api/study/adopt")).at(-1).data.preview;
   check("C26 direct and assistant changes give the same model and the same review", assisted.candidate_physical === direct.candidate_physical && J(assisted.changes) === J(direct.changes), { assisted: assisted.changes, direct: direct.changes });
   await p.click("sx-apply");
-  await p.wait(`/Saved r4/.test(document.querySelector('[data-testid="sx-rev"]').innerText)`);
+  await p.wait(`/Saved Rev4/.test(document.querySelector('[data-testid="sx-rev"]').innerText)`);
   await p.click("sx-stage-solve");
   await p.click("sx-run");
-  await p.wait(`/r4 solved/.test(document.querySelector('[data-testid="sx-state"]').innerText)`, 60000);
+  await p.wait(`/Rev4 solved/.test(document.querySelector('[data-testid="sx-state"]').innerText)`, 60000);
   const helped = await heats(await last());
   check("C26 and the same solved heat", rel(helped["Hot side"], off["Hot side"], 1e-9) && !helped["Top flux"], helped);
   await openLoads();

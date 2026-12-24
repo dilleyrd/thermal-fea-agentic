@@ -85,7 +85,7 @@ async function correlation() {
   await viewToggle("messages");
   await g.click("sx-preview");
   await g.click("sx-apply");
-  await g.wait(`/Saved r[1-9]/.test(document.querySelector('[data-testid="sx-rev"]')?.textContent||"")`, 30000);
+  await g.wait(`/Saved Rev[1-9]/.test(document.querySelector('[data-testid="sx-rev"]')?.textContent||"")`, 30000);
   await g.click("sx-stage-solve");
   await g.click("sx-run");
   await g.wait(`/ solved/.test(document.querySelector('[data-testid="sx-state"]')?.textContent||"")`, 60000);
@@ -138,7 +138,7 @@ json.dump(to_json(m), open(sys.argv[1], "w"))
     // an incomplete model may be saved; solving it is refused
     await g.click("sx-preview");
     await g.click("sx-apply");
-    await g.wait(`/Saved r[1-9]/.test(document.querySelector('[data-testid="sx-rev"]')?.textContent||"")`, 30000);
+    await g.wait(`/Saved Rev[1-9]/.test(document.querySelector('[data-testid="sx-rev"]')?.textContent||"")`, 30000);
     await g.click("sx-stage-solve").catch(() => null);
     await sleep(1500);
     const open = await g.ev(`(()=>{const b=document.querySelector('[data-testid="sx-run"]'); return !!b&&!b.disabled&&b.getClientRects().length>0})()`);
@@ -296,7 +296,7 @@ async function undo() {
   await g.study("Undo", [rect("plate", 0, 0, 100, 60)]);
   await g.click("sx-preview");
   await g.click("sx-apply");
-  await g.wait(`/Saved r[1-9]/.test(document.querySelector('[data-testid="sx-rev"]')?.textContent||"")`, 20000);
+  await g.wait(`/Saved Rev[1-9]/.test(document.querySelector('[data-testid="sx-rev"]')?.textContent||"")`, 20000);
   const rev = await g.txt("sx-rev");
   await g.click("sx-stage-define");
   await sleep(300);
@@ -363,7 +363,7 @@ async function undo() {
   const r3 = await state();
   check("C04.1 Ctrl+Y redoes all three and names the next one", /^Redo: \S/.test(redo || "") && r3.area === s3.area && r3.names === s3.names && r3.steps === s3.steps, [redo, r3]);
   const kept = await g.txt("sx-rev");
-  check("C04 the saved revision is unchanged by edits, undo and redo", /Saved r[1-9]/.test(rev) && kept === rev, [rev, kept]);
+  check("C04 the saved revision is unchanged by edits, undo and redo", /Saved Rev[1-9]/.test(rev) && kept === rev, [rev, kept]);
   await g.shot("C04-undo");
   await stepped("undo", () => g.click("wbp-undo"));
   check("C04 the Undo button does the same as Ctrl+Z", (await state()).area === 9000, await state());

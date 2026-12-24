@@ -113,7 +113,7 @@ async function namedPlots() {
   check("C33.1 two contours are saved as named plots bound to the run", list.length === 2 && list[0].settings.contour.quantity === "temperature" && list[1].settings.contour.quantity === "flux_x"
     && list.every((v) => v.settings.run_ids.length === 1 && v.settings.step === null), list.map((v) => [v.name, v.settings.contour.quantity, v.settings.step, v.settings.run_ids]));
   const rows = await viewNames();
-  check("C33.1 a saved plot names its run by revision and time, not by an identifier", rows.every((r) => /r1 · \d\d:\d\d/.test(r) && !/run-|[0-9a-f]{8}/.test(r)), rows);
+  check("C33.1 a saved plot names its run by revision and time, not by an identifier", rows.every((r) => /Rev1 · \d\d:\d\d/.test(r) && !/run-|[0-9a-f]{8}/.test(r)), rows);
   await h.click("wbe-view-open-temperature map");
   await settle();
   check("C33.6 Show brings the saved plot back", /^Temperature/.test(await facts()) && (await h.ev(`document.querySelector('[data-testid="wbe-quantity"]').value`)) === "temperature", await facts());
@@ -286,7 +286,7 @@ async function paths() {
 
 async function steadyHistories() {
   check("C36.6 a steady run has no playback, time or step controls", !(await h.vis("wbe-play")) && !(await h.vis("wbe-step-slider")) && !(await h.vis("wbe-time")) && !(await h.vis("wbe-rate")));
-  check("C36.6 the run is named by revision and time, the identifier is in Run details", /r1 · \d\d:\d\d/.test(await h.ev(`document.querySelector('[data-testid="wbe-run-baseline"]').selectedOptions[0].text`)) && !/run-|[0-9a-f]{12}/.test(await panel(h)));
+  check("C36.6 the run is named by revision and time, the identifier is in Run details", /Rev1 · \d\d:\d\d/.test(await h.ev(`document.querySelector('[data-testid="wbe-run-baseline"]').selectedOptions[0].text`)) && !/run-|[0-9a-f]{12}/.test(await panel(h)));
   await section(h, "heat");
   await lowerHas(h, /Energy balance/);
   const contacts = await table(h, "contacts");

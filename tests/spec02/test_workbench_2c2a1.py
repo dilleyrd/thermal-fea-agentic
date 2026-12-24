@@ -265,7 +265,7 @@ def test_check1_tfstudy_run_records_revision_and_leaks_nothing(tmp_path: Path) -
     assert isinstance(plan["source"]["revision"], int)
     run = env.run(plan)
     assert run["counts"]["completed"] == 7 and all(wall_free(b) for b in t.bodies)
-    assert f"study revision r{plan['source']['revision']}" in t.bodies[0]["messages"][-1][
+    assert f"study Rev{plan['source']['revision']}" in t.bodies[0]["messages"][-1][
         "content"]
     zf = env.zip(run["run_id"])
     every = b"".join(zf.read(n) for n in zf.namelist()).decode("utf-8")

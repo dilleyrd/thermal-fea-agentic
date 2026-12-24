@@ -34,6 +34,6 @@ test("2C.2A.1: source labels name kind, revision and snapshot, never a path", ()
   assert.equal(sourceText(tfea), "Loaded model · snapshot snap-1");
   assert.equal(sourceText(tfea, "closure.tfea"), "Loaded model · closure.tfea · snapshot snap-1");
   const st = { kind: "loaded", source_kind: "tfstudy", revision: 4, snapshot_id: "snap-2" };
-  assert.equal(sourceText(st), "Loaded study · r4 · snapshot snap-2");
+  assert.equal(sourceText(st), "Loaded study · Rev4 · snapshot snap-2");
   assert.equal(sourceText({ kind: "sample", sample_key: "wall" }), "Reference wall");
 });

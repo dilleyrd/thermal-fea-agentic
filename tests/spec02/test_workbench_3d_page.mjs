@@ -94,8 +94,8 @@ test("Evaluate hides the inputs by default; each stage has its own emphasis", ()
 
 test("the line above a result names the run, its role and the stored size", () => {
   const run = { revision: 3, current: false };
-  assert.equal(resultTitle({ quantity: "Temperature", run, role: "Baseline", bounds_m: [0, 0, 0.1, 0.04] }), "Temperature · r3 · Historical · Baseline · 100 × 40 mm");
-  assert.equal(resultTitle({ quantity: "Temperature", run: { revision: 4, current: true }, bounds_m: [0, 0, 0.075, 0.04], length: "m", time: "t = 5 s" }), "Temperature · r4 · Current · 0.075 × 0.04 m · t = 5 s");
+  assert.equal(resultTitle({ quantity: "Temperature", run, role: "Baseline", bounds_m: [0, 0, 0.1, 0.04] }), "Temperature · Rev3 · Historical · Baseline · 100 × 40 mm");
+  assert.equal(resultTitle({ quantity: "Temperature", run: { revision: 4, current: true }, bounds_m: [0, 0, 0.075, 0.04], length: "m", time: "t = 5 s" }), "Temperature · Rev4 · Current · 0.075 × 0.04 m · t = 5 s");
 });
 
 test("what an exported image does differently is listed, and nothing when nothing differs", () => {

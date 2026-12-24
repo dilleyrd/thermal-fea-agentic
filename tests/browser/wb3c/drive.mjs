@@ -121,9 +121,9 @@ try {
   await h.waitId("sx-apply");
   await h.shot("06-review");
   check("review lists the changes and is ready", /Ready to solve/.test(await h.txt("sx-solve-ready")), await h.txt("sx-review-card"));
-  check("the save button names the revision", /Approve and save r1/.test(await h.txt("sx-apply")), await h.txt("sx-apply"));
+  check("the save button names the revision", /Approve and save Rev1/.test(await h.txt("sx-apply")), await h.txt("sx-apply"));
   await h.click("sx-apply");
-  check("saved r1", await waitText("sx-rev", "/Saved r1/"), await h.txt("sx-banner"));
+  check("saved Rev1", await waitText("sx-rev", "/Saved Rev1/"), await h.txt("sx-banner"));
 
   await h.click("sx-stage-inspect");
   await h.click("sx-generate-mesh");
@@ -139,7 +139,7 @@ try {
   await h.waitId("sx-run", 20000);
   await h.shot("08-plan");
   await h.click("sx-run");
-  check("solved", await waitText("sx-state", "/r1 solved/", 60000), await h.txt("sx-solve"));
+  check("solved", await waitText("sx-state", "/Rev1 solved/", 60000), await h.txt("sx-solve"));
   await h.shot("09-solved");
 
   await h.click("sx-stage-evaluate");

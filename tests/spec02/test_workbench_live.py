@@ -1937,7 +1937,7 @@ def test_2b2_section_c_doubled_hotslab_fixture_recovery_and_totals() -> None:
     wall = extract_wall_model(snap)
     assert wall is not None
     real_joint_id = wall["contact"]["id"]
-    rev_tag = f"r{snap['study']['revision']}"
+    rev_tag = f"Rev{snap['study']['revision']}"
 
     ctrl = LiveWorkbenchController(
         make_offline_fixture_config(),

@@ -31,7 +31,7 @@ test("cost keeps reported, held and free amounts apart, and says when nothing is
 
 test("the dialog states model, limits, consent, sharing and end; names are escaped", () => {
   const html = connectionHtml({ status: live({ spending: { budget } }), chat: { conv: "c", revision: 3 }, powers: "your messages" });
-  for (const words of ["openai/gpt-6-luna", "8192 output tokens", "no fallback model or provider", "given for saved r3", "your messages", "when you save", "&lt;Luna&gt;", "sx-conn-stop", "sx-conn-offline"]) assert.ok(html.includes(words), words);
+  for (const words of ["openai/gpt-6-luna", "8192 output tokens", "no fallback model or provider", "given for saved Rev3", "your messages", "when you save", "&lt;Luna&gt;", "sx-conn-stop", "sx-conn-offline"]) assert.ok(html.includes(words), words);
   assert.ok(!html.includes("<Luna>"));
   const none = connectionHtml({ status: live(), chat: { conv: null }, powers: "x" });
   assert.match(none, /not given; you are asked before the first message is sent/);
