@@ -188,3 +188,8 @@ Evidence: `Documents/ThermalFEA-Evidence/ThermalFEA-3F-Correction-Evidence.zip`,
 | C1: a reading that only one run has broke the plan | repaired | `study/investigation.py`, `study/workbench_plan.py` |
 | C2: a kept reading was sent after its results stopped being valid | repaired | `study/workbench_study.py`, `study/workbench_plan.py`, `web/workbench/wb_chat.js` |
 | C3: different boundary segments were compared as the same place | repaired | `study/comparison.py`, `web/workbench/wb_eval.js` |
+
+Verified on `8c6deaf`: 4,341 Python tests in one process, 3 skipped; 30 Node files; 2 runs of
+`correction.mjs`, 42 checks (11 of 19 fail on `7d78412`); 4 runs of the 3F drivers, 146 checks; 14 runs for 3D and 3E,
+360 checks; 46 3C browser runs, 2,128 checks. One 3C run was repeated after one failed check:
+`ledger_geometry_2` reads the status dots without waiting. The repetitions passed.
