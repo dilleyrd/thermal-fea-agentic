@@ -19,7 +19,7 @@ export const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ESC[c]);
 
 export const LENGTH = { m: 1, mm: 0.001, in: 0.0254 };
 export const TIME = { s: 1, min: 60, h: 3600 };
-export const SECTIONS = [["contour", "Contour"], ["probes", "Probes"], ["paths", "Paths"], ["histories", "Histories"],
+export const SECTIONS = [["contour", "Contour"], ["cases", "Cases"], ["probes", "Probes"], ["paths", "Paths"], ["histories", "Histories"],
   ["heat", "Heat and energy"], ["flow", "Flow"], ["checks", "Checks"], ["convergence", "Convergence"], ["mesh", "Mesh"], ["compare", "Compare"], ["export", "Export"]];
 /** Public quantity id to the native field key that the export functions take. */
 export const NATIVE = { temperature: "T", flux_magnitude: "qmag", flux_x: "qx", flux_y: "qy", gradient_magnitude: "gradmag", gradient_x: "gradx", gradient_y: "grady" };
@@ -157,6 +157,45 @@ export function mp4Size(e) {
   return `MP4 frames are ${w} × ${h} in (${Math.round(w * dpi)} × ${Math.round(h * dpi)} pixels) ${typed ? "as set under Images › Options" : "whatever the model's shape; set Width and Height under Images › Options to change it. GIF follows the model's shape"}.`;
 }
 
+/** Temperatures and margins of a case: two decimals, enough to see a small margin. */
+export const fmt2 = (v) => (Number.isFinite(v) ? v.toFixed(2).replace("-", "\u2212") : "\u2014");
+const signed = (v) => (v > 0 ? `+${fmt2(v)}` : fmt2(v));
+const MARK = { passed: "\u2713", failed: "\u2715" };
+
+const SHORT = { passed: "within", failed: "over" };
+/** One part of one case: peak, signed margin and the native verdict, in words and with a mark. */
+export function caseCell(row, part_id) {
+  const peak = row.peaks?.find((p) => p.part_id === part_id), v = row.verdict?.parts.find((p) => p.part_id === part_id);
+  const value = peak?.max ? `${fmt2(peak.max.value)} ${raised(peak.max.unit)}` : "";
+  if (!v) return value ? { value, note: "", state: "" } : { value: "not available", note: peak?.reason || "this run has no such part", state: "open" };
+  if (v.margin_K === null) return { value: value || "not available", note: `${v.state}: ${v.reason || ""}`, state: "open" };
+  // the exact comparison decides; a margin that rounds to zero is written out
+  const margin = v.margin_K !== 0 && Math.abs(v.margin_K) < 0.005 ? `${v.margin_K > 0 ? "+" : "\u2212"}${Math.abs(v.margin_K).toExponential(1)}` : signed(v.margin_K);
+  return { value, note: `${MARK[v.status] || "?"} ${margin} K, ${SHORT[v.status] || v.state}`, state: v.status === "passed" ? "ok" : v.status === "failed" ? "bad" : "open" };
+}
+
+/** A changed input as a column: what all cells share ("h = \u2026 W/(m\u00b2\u00b7K)") moves to the heading. */
+export function inputColumn(name, texts) {
+  const parts = texts.map((t) => /^(\S+) = (\S+) (.+)$/.exec(t || ""));
+  if (!parts.length || parts.some((p) => !p || p[1] !== parts[0][1] || p[3] !== parts[0][3])) return { head: [name, ""], cells: texts.map((t) => t || "\u2014") };
+  return { head: [name, `${parts[0][1]} [${parts[0][3]}]`], cells: parts.map((p) => p[2]) };
+}
+
+/** The table of the design cases; its first column shows a case on the drawing. Mesh checks stay out. */
+export function casesTable(d, parts, shownRun) {
+  const rows = d.cases.filter((r) => !r.mesh_check), usable = rows.filter((r) => !r.reason);
+  const inputs = d.varying.map((n) => inputColumn(n, usable.map((r) => raised(r.inputs?.find((i) => i.name === n)?.text ?? ""))));
+  const head = [["Case", "against"], ...inputs.map((c) => c.head), ...parts.map((p) => [p.name, "peak, margin to limit"]), ["Limiting", "part"]];
+  const line = (r) => {
+    const on = r.run_id === shownRun, ref = r.reference;
+    const first = `<th scope="row"><button type="button" class="link" data-act="case-show" data-arg="${esc(r.id)}" data-testid="wbe-case-${esc(r.name)}" aria-pressed="${on}" title="Show run ${esc(r.run_id)}${r.current ? "" : ", historical: solved from an earlier revision"}">${on ? "\u25b8 " : ""}${esc(r.name)}</button><small>${esc(revName(r.revision))}${ref ? ` against ${esc(ref.name)}` : ""}</small></th>`;
+    if (r.reason) return `<tr${on ? ' class="on"' : ""}>${first}<td colspan="${head.length - 1}" class="open">Not usable: ${esc(r.reason)}</td></tr>`;
+    const low = r.limiting, k = usable.indexOf(r);
+    return `<tr${on ? ' class="on"' : ""}>${first}${inputs.map((c) => `<td>${esc(c.cells[k])}</td>`).join("")}${parts.map((p) => { const c = caseCell(r, p.part_id); return `<td class="${c.state}"><b>${esc(c.value)}</b><small>${esc(c.note)}</small></td>`; }).join("")}<td>${low.part ? esc(low.part) : `<small>${esc(low.reason)}</small>`}</td></tr>`;
+  };
+  return `<div class="wbe-block"><div class="wbe-scroll"><table class="wbe-table wbe-cases" data-testid="wbe-table-cases"><thead><tr>${head.map(([x, more]) => `<th scope="col">${esc(x)}${more ? `<small>${esc(more)}</small>` : ""}</th>`).join("")}</tr></thead><tbody>${rows.map(line).join("")}</tbody></table></div></div>`;
+}
+
 /** The request that renames, duplicates or deletes a named plot; null when there is nothing to do. */
 export function viewRequest(views, action, name, newName = "") {
   const view = (views || []).find((v) => v.name === name), next = String(newName).trim();
@@ -201,6 +240,7 @@ export function defaultState(units = {}) {
     flow: { stream: "" },
     mesh: { measure: "min_angle_deg", count: 1 },
     compare: { loads: [] },
+    cases: { unit: "", basis: "", name: "", reference: "" },
     export: { steps: "current", list: "", vtuName: "", image: "png", dpi: 200, width: "", height: "", vectorScale: "", fps: 5, animation: "gif", animSteps: "all", animList: "", animDpi: 100, fields: null, chart: "" },
     viewName: "", openView: "", hiddenView: false, renaming: "",
   };
@@ -359,6 +399,11 @@ export function createEvaluate(host, lowerHost, ctx) {
         if (f) both.push(f);
       }
       if (both.length === 2) D.range = { ...outer(both), why: "common to both runs at the compared steps" };
+    } else if (got && c.range === "cases" && c.quantity === "temperature") {
+      if (!D.cases) await readCases();
+      if (!seq.fresh("contour", token)) return;
+      const r = D.cases?.range;
+      if (r && r.unit === got.unit) D.range = { min: r.min, max: r.max, why: `common to ${r.cases} design cases` };
     } else if (got && c.range === "all") {
       const range = await allStepsRange(id);
       if (!seq.fresh("contour", token)) return;
@@ -676,6 +721,42 @@ export function createEvaluate(host, lowerHost, ctx) {
     render();
   }
 
+  /* 3G: the limits and named cases of the study. The server reads every case and judges it. */
+  async function readCases() {
+    const token = start("cases");
+    const got = await req("cases", token, "cases", {});
+    if (got === STALE) return false;
+    D.cases = got;
+    return true;
+  }
+  async function loadCases() {
+    if (!(await readCases())) return;
+    const token = start("part peaks");
+    D.peaks = null;
+    if (info()) {
+      const got = await req("part peaks", token, "result/part_temperatures", { run_id: runId(), step: stepIndex() });
+      if (got === STALE) return;
+      D.peaks = got;
+    }
+    paintCanvas();
+    render();
+  }
+  /** The engineer changes the limits or a case. This saves no revision and gives no permission. */
+  async function changeCases(body) {
+    const token = start("cases");
+    const got = await req("cases", token, "plan", body);
+    if (got === STALE) return false;
+    if (!got) { render(); return false; }
+    ctx.onPlan?.(got.plan);
+    const before = D.cases?.range;
+    await loadCases();
+    if (S.contour.range === "cases" && JSON.stringify(before) !== JSON.stringify(D.cases?.range)) await loadField();
+    return true;
+  }
+  const caseOf = (id) => D.cases?.cases.find((k) => k.id === id);
+  /** Parts that the table shows: those with a limit, else every part of the saved model. */
+  const caseParts = () => (D.cases?.limits.items.length ? D.cases.limits.items.map((i) => ({ part_id: i.part_id, name: i.part })) : D.cases?.parts || []);
+
   async function loadViews(body = { action: "list" }) {
     const token = start("views");
     const got = await req("views", token, "result/views", body);
@@ -695,6 +776,7 @@ export function createEvaluate(host, lowerHost, ctx) {
     if (s === "flow") return loadFlow();
     if (s === "mesh") return loadMesh();
     if (s === "compare") return loadCompare();
+    if (s === "cases") return loadCases();
     if (s === "export" && !D.ffmpeg) {
       const token = start("export");
       return req("export", token, "export/ffmpeg", {}).then((got) => { if (got !== STALE) { D.ffmpeg = got; render(); } });
@@ -714,7 +796,7 @@ export function createEvaluate(host, lowerHost, ctx) {
     S.runIds = [...new Set(ids.filter(Boolean))].slice(0, 2);
     if (S.view >= S.runIds.length) S.view = 0;
     ctx.onRuns?.([...S.runIds]);
-    D = { views: D.views, ffmpeg: D.ffmpeg };
+    D = { views: D.views, ffmpeg: D.ffmpeg, cases: D.cases };
     errors = {};
     cache.meshRun = null;
     chartStore.clear();
@@ -729,7 +811,7 @@ export function createEvaluate(host, lowerHost, ctx) {
     const n = steps().length;
     if (!n) return;
     S.step = Math.min(n - 1, Math.max(0, i));
-    for (const k of ["contour", "probes", "heat", "flow", "compare", "paths", "checks"]) seq.next(k);
+    for (const k of ["contour", "probes", "heat", "flow", "compare", "paths", "checks", "part peaks"]) seq.next(k);
     await reload();
   }
 
@@ -780,7 +862,7 @@ export function createEvaluate(host, lowerHost, ctx) {
     canvas.setVisibility?.({ symbols: !!c.symbols && !conditionsReason(), hiddenParts: [...c.hidden] });
     canvas.setField(c.vectors && c.fill === false && S.section !== "mesh" ? null : f, {
       min: manual ? bound(c.min) : D.range?.min, max: manual ? bound(c.max) : D.range?.max,
-      levels: Math.round(+c.levels) || 12, banded: c.banded, smooth: c.smooth, colormap: c.colormap, showMesh: c.mesh, extrema: c.extrema,
+      levels: Math.round(+c.levels) || 12, banded: c.banded, smooth: c.smooth, colormap: c.colormap, showMesh: c.mesh, extrema: c.extrema && S.section !== "cases",
     });
     const v = c.vectors && S.section !== "mesh" && !S.hiddenView ? D.vectors : null;
     canvas.setVectors(v ? { points: v.points, vectors: v.q, unit: v.unit, label: "Heat flux" } : null, { scale: +c.scale || 1 });
@@ -797,11 +879,19 @@ export function createEvaluate(host, lowerHost, ctx) {
         return { x: p.x_m, y: p.y_m, label: p.name, ...(value?.value === null || value?.value === undefined ? {} : { value: value.value, unit: value.unit }) };
       }),
       markers: [
+        ...(S.section === "cases" && f && c.quantity === "temperature" ? peakMarkers() : []),
         ...(line ? [{ at: line.points[line.points.length - 1], label: "B" }] : []),
         ...nodes.map((n) => ({ x: m.nodes[n][0], y: m.nodes[n][1], label: `node ${n}` })),
       ],
     });
   }
+
+  /** The peak of each part of the table, at the place that the stored results name. */
+  const peakMarkers = () => {
+    const wanted = new Set(caseParts().map((p) => p.part_id));
+    return (D.peaks?.parts || []).filter((p) => p.max && wanted.has(p.part_id)).map((p) => ({
+      x: p.max.x_m, y: p.max.y_m, label: `${p.name}: ${fmt2(p.max.value)} ${raised(p.max.unit)}` }));
+  };
 
   /* ---------------- markup by section */
 
@@ -855,7 +945,7 @@ ${c.quantity === "temperature" ? "" : field("Values", select("contour.averaging"
 ${c.quantity !== "temperature" && c.averaging === "element" ? note("Each element shows its own values, so colors can jump at element edges.") : ""}
 ${c.smooth ? "" : note("Smooth interpolation is off: each triangle has the one color of its mean value, and no level lines are drawn.")}
 ${S.runIds.length === 2 ? check("contour.common", "Common color scale for both runs", c.common) : ""}
-${common ? "" : field("Color range", select("contour.range", [["step", "auto, this step"], ["all", "auto, all steps"], ["manual", "manual"]], c.range, "wbe-range"))}
+${common ? "" : field("Color range", select("contour.range", [["step", "auto, this step"], ["all", "auto, all steps"], ["cases", "common to the design cases"], ["manual", "manual"]], c.range, "wbe-range"))}
 ${!common && c.range === "manual" ? `<div class="wbe-row">${field(`Minimum [${D.field?.unit || ""}]`, input("contour.min", c.min))}${field(`Maximum [${D.field?.unit || ""}]`, input("contour.max", c.max))}</div>` : ""}
 <div class="wbe-row">${field("Levels (1 to 256)", input("contour.levels", c.levels, { type: "number", extra: 'min="1" max="256"' }))}${field("Colormap", select("contour.colormap", ["viridis", "cividis", "inferno", "heat", "gray"].map((m) => [m, m]), c.colormap, "wbe-colormap"))}</div>
 <div class="wbe-checks">${check("contour.smooth", "Smooth interpolation", c.smooth)}${check("contour.extrema", "Min and max markers", c.extrema)}${check("contour.mesh", "Mesh overlay", c.mesh)}${check("contour.vectors", "Heat-flux vectors", c.vectors)}
@@ -864,6 +954,23 @@ ${why ? `<p class="wbe-note" id="wbe-symbols-why" data-testid="wbe-symbols-why">
 ${c.vectors ? `${check("contour.fill", "Color field under the arrows", c.fill !== false)}<div class="wbe-row">${field("Arrow scale", input("contour.scale", c.scale, { type: "number", extra: 'min="0.1" max="10" step="0.1"' }))}${field("Arrows across (about)", input("contour.density", c.density, { type: "number", extra: 'min="1" max="200"' }))}</div>` : ""}
 ${c.vectors && D.vectors?.simplified ? note(D.vectors.reason) : ""}
 ${parts.length > 1 ? `<fieldset><legend>Parts shown</legend>${parts.map((p) => check("contour.hidden", p.name, !c.hidden.includes(p.address), { list: p.address, id: `wbe-part-${p.address}` })).join("")}</fieldset>` : ""}`;
+    },
+    cases() {
+      const d = D.cases, k = S.cases, run = runOf(runId());
+      if (!d) return note("Reading the design cases.");
+      const unit = k.unit || d.limits.items[0]?.unit || (units().temperature === "K" ? "K" : "degC"), basis = k.basis || d.limits.items[0]?.basis || "";
+      const typed = (p) => k[`L${p.part_id}`] ?? d.limits.items.find((i) => i.part_id === p.part_id)?.limit ?? "";
+      const mine = d.cases.find((r) => r.run_id === runId());
+      const items = d.cases.map((r) => `<div class="wbe-row wbe-item"><span>${esc(r.name)} <small>${esc(revName(r.revision))}</small></span>${r.reference ? button("case-compare", "Compare", { id: `wbe-case-compare-${r.name}`, arg: r.id }) : ""}${button("case-remove", "Remove", { id: `wbe-case-remove-${r.name}`, arg: r.id })}</div>`).join("");
+      return `${note("Name verified runs as design cases and compare their parts with your limits. This changes the study plan only: no revision is saved, nothing is solved and the assistant gets no access.")}
+<details class="wbe-options"${d.limits.items.length && !S.limitsOpen ? "" : " open"}><summary data-act="options-toggle" data-arg="limits" data-testid="wbe-options-limits">Highest temperature allowed${d.limits.version ? `, version ${esc(d.limits.version)}` : ""}</summary>
+<div class="wbe-row">${field("Unit of the limits", select("cases.unit", [["degC", "°C"], ["K", "K"], ["degF", "°F"]], unit, "wbe-limit-unit"))}</div>
+${d.parts.map((p) => field(`${p.name} [${unit === "K" ? "K" : unit === "degF" ? "°F" : "°C"}]`, `<input type="text" inputmode="decimal" data-k="cases.L${esc(p.part_id)}" data-testid="wbe-limit-${esc(p.name)}" value="${esc(typed(p))}" placeholder="no limit">`)).join("")}
+${field("Source of the limit", input("cases.basis", basis, { id: "wbe-limit-basis", extra: 'maxlength="300"' }))}
+<div class="wbe-row">${button("limits-keep", "Keep limits", { cls: "p" })}</div></details>
+<fieldset><legend>Name the shown run</legend>${mine ? note(`${labelOf(runId())} is the case “${mine.name}”.`) : run ? `${note(`Shown: ${labelOf(runId())}.`)}${field("Name", input("cases.name", k.name, { id: "wbe-case-name", extra: 'maxlength="60"' }))}${field("Compare with", select("cases.reference", [["", "nothing (a starting design)"], ...d.cases.map((r) => [r.id, r.name])], k.reference, "wbe-case-reference"))}<div class="wbe-row">${button("case-add", "Name this case", { cls: "p" })}</div>` : note("Choose a run first.")}</fieldset>
+${items ? `<fieldset><legend>Design cases</legend>${items}</fieldset>` : ""}
+<fieldset><legend>Files</legend><div class="wbe-row">${button("cases-export", "Summary", { id: "wbe-cases-summary", arg: "markdown", off: !d.cases.length })}${button("cases-export", "Case file", { id: "wbe-cases-file", arg: "json", off: !d.cases.length })}</div>${d.cases.length || d.limits.items.length ? "" : `<label class="wbe-field"><span>Load a case file into this copy</span><input type="file" accept=".json" data-k="casesFile" data-testid="wbe-cases-load"></label>`}${note("A portable study leaves limits and cases here. The case file carries them to a copy; the values are read again there.")}</fieldset>`;
     },
     probes() {
       const p = S.probe;
@@ -1039,6 +1146,19 @@ ${jumps.length ? `<h4>Interface values on both sides</h4>${table("interfaces", [
       if (h.times.length < 2) return table("history", ["Item", "Value"], h.series.map((s) => [s.name, shown({ value: s.values[0], unit: s.unit })]));
       return historyCharts(h, "history", `${(HISTORY_TYPES.find((t) => t[0] === h.type) || [h.type, h.type])[1]} history`);
     },
+    cases() {
+      const d = D.cases, parts = caseParts();
+      if (!d) return "";
+      const r = d.range, mine = d.cases.find((k) => k.run_id === runId());
+      const shownScale = D.range?.why?.startsWith("common to") && r ? `Colors: one scale for ${r.cases} cases, ${fmt2(r.min)} to ${fmt2(r.max)} ${raised(r.unit)}.` : "Colors: the scale of this run only.";
+      const meshes = d.cases.filter((k) => k.mesh_check), older = d.earlier_verdicts;
+      const peaks = (D.peaks?.parts || []).map((p) => [p.name, p.max ? `${fmt2(p.max.value)} ${raised(p.max.unit)}` : "not available", p.max ? `${at(p.max.x_m, p.max.y_m)}${p.max.equal_nodes > 1 ? `, one of ${p.max.equal_nodes} equal places` : ""}` : p.reason || "", p.min ? `${fmt2(p.min.value)} ${raised(p.min.unit)}` : ""]);
+      return `<h4>Design cases${d.limits.version ? `, limits version ${esc(d.limits.version)}` : ""}</h4>${d.cases.length ? `${casesTable(d, parts, runId())}<p class="wbe-note" data-testid="wbe-cases-note">${d.limits.items.length ? `Limits: ${esc(d.limits.items.map((i) => `${i.part} ≤ ${i.limit} ${i.unit === "K" ? "K" : i.unit === "degF" ? "°F" : "°C"}`).join("; "))}. Margin = limit minus peak, within or over the limit. It compares numbers of the model; it does not confirm the design.` : "No limit is set, so no case is judged."} ${esc(shownScale)}</p>${d.same.length ? note(`The same in all cases: ${d.same.map((i) => `${i.name} ${raised(i.text)}`).join("; ")}.`) : ""}` : note("No design case yet. Name the shown run in the panel at the right.")}
+${mine && !mine.reason ? `${mine.reference ? `<p data-testid="wbe-case-changes"><b>${esc(mine.name)} against ${esc(mine.reference.name)}:</b> ${esc(mine.input_differences.map(raised).join("; ") || "no input differs")}.${mine.changes.filter((c) => parts.some((p) => p.part_id === c.part_id)).map((c) => ` ${esc(c.name)} ${c.delta === null ? `no change given (${esc(c.reason)})` : `${esc(signed(c.si_K.difference))} K`}.`).join("")}</p>` : ""}` : ""}
+${meshes.length ? `<h4>Mesh sensitivity</h4><ul class="sx-plain" data-testid="wbe-cases-mesh">${meshes.map((m) => `<li><button type="button" class="link" data-act="case-show" data-arg="${esc(m.id)}" data-testid="wbe-case-${esc(m.name)}">${esc(m.name)}</button> (${esc(revName(m.revision))}) against ${esc(m.reference.name)}: ${esc(m.refinement || "not available")}.</li>`).join("")}</ul>${note("A change under refinement shows sensitivity. It is not an error bound.")}` : ""}
+${peaks.length ? `<h4>Parts of ${esc(labelOf(runId()))}</h4>${table("parts", ["Part", "Highest", "Place", "Lowest"], peaks)}${historyLink()}` : ""}
+${older.length ? `<details data-testid="wbe-cases-older"><summary>${older.length} verdict${older.length === 1 ? "" : "s"} under earlier limits</summary>${table("older", ["Case", "Limits", "Verdicts"], older.map((o) => [`${o.case.name} (${revName(o.case.revision)})`, `version ${o.limits_version}`, o.parts.map((p) => `${p.part} ≤ ${p.limit} ${p.unit === "K" ? "K" : p.unit === "degF" ? "°F" : "°C"}: ${p.state}${p.margin_K === null ? "" : `, ${signed(p.margin_K)} K`}`).join("; ")]))}</details>` : ""}`;
+    },
     heat() {
       const { heat_flows: q, contacts: c, films: f, energy: e } = D;
       let out = q ? `<p data-testid="wbe-heat-step">${esc(stepLabel(steps(), q.step, S.timeUnit))}</p>` : "";
@@ -1099,6 +1219,7 @@ ${chart("quality", { title: `${label} by element`, x_label: label, y_label: "Ele
       return `<h4 data-testid="wbe-compare-title">Compare ${esc(changeOf(S.runIds))}</h4>${historyLink()}<p data-testid="wbe-compare-convention">${esc(changeText(S.runIds))} Percent is ${esc(c.percent_of || "")}.</p><p data-testid="wbe-compare-facts">Baseline ${esc(labelOf(c.baseline.run_id))} step ${esc(c.baseline.step)} (t = ${esc(fmt(c.baseline.time_s / TIME[S.timeUnit]))} ${esc(S.timeUnit)}) · comparison ${esc(labelOf(c.comparison.run_id))} step ${esc(c.comparison.step)} (t = ${esc(fmt(c.comparison.time_s / TIME[S.timeUnit]))} ${esc(S.timeUnit)})</p>
 ${c.compatible ? "" : `<p class="wbe-error" data-testid="wbe-compare-reason">No differences: ${esc(c.reason)}</p>`}
 ${table("compare", ["Item", "Baseline", "Comparison", "Change", "Change in %"], [row("Minimum", c.min, c.unit), row("Maximum", c.max, c.unit),
+    ...(c.parts || []).map((p) => [`Peak of ${p.name}`, shown({ value: p.baseline, unit: p.unit }), shown({ value: p.comparison, unit: p.unit }), p.delta === null ? `not given: ${p.reason}` : shown({ value: p.delta, unit: p.delta_unit }), ""]),
     ...c.probes.map((p) => row(`Probe ${p.name}`, p, c.unit)), ...c.loads.map((l) => row(`Heat ${l.name}`, l, l.unit))])}${keepRow(c.loads)}
 <h4>What differs between the two models</h4>${c.input_differences.length ? `<ul class="sx-plain" data-testid="wbe-compare-inputs">${c.input_differences.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>${note("A change of geometry or mesh settings also changes the mesh, so a difference in a result contains both effects.")}` : '<p data-testid="wbe-compare-inputs">No input differs.</p>'}`;
     },
@@ -1390,6 +1511,45 @@ ${table("compare", ["Item", "Baseline", "Comparison", "Change", "Change in %"], 
       render();
       return S.history.drawn && S.history.nodes ? loadHistory() : null;
     },
+    async "limits-keep"() {
+      const k = S.cases, d = D.cases, unit = k.unit || d.limits.items[0]?.unit || (units().temperature === "K" ? "K" : "degC"), basis = k.basis || d.limits.items[0]?.basis || "";
+      const rows = [];
+      for (const p of d.parts) {
+        const v = String(k[`L${p.part_id}`] ?? d.limits.items.find((i) => i.part_id === p.part_id)?.limit ?? "").trim().replace(",", ".");
+        if (v === "") continue;
+        if (!Number.isFinite(+v)) { errors.cases = `${p.name}: "${v}" is not a number.`; return render(); }
+        rows.push({ part_id: p.part_id, limit: +v, unit, basis });
+      }
+      if (await changeCases({ action: "limits", limits: rows })) { S.cases = { ...defaultState().cases, name: k.name, reference: k.reference }; S.limitsOpen = false; render(); }
+      return undefined;
+    },
+    async "case-add"() {
+      const k = S.cases;
+      if (await changeCases({ action: "case", run_id: runId(), name: k.name, reference: k.reference || null })) { Object.assign(S.cases, { name: "", reference: "" }); render(); }
+    },
+    "case-remove": (id) => changeCases({ action: "case_remove", case_id: id }),
+    /** Show one case: its own run, the common scale and the peaks of its parts. */
+    "case-show"(id) {
+      const k = caseOf(id);
+      if (!k) return null;
+      if (S.contour.range === "step") S.contour.range = "cases";
+      S.step = null;
+      S.view = 0;
+      return setRuns([k.run_id]);
+    },
+    "case-compare"(id) {
+      const k = caseOf(id);
+      if (!k?.reference) return null;
+      Object.assign(S, { step: null, stepB: "", view: 0, section: "compare" });
+      return setRuns([k.reference.run_id, k.run_id]);
+    },
+    async "cases-export"(format) {
+      const token = start("cases");
+      const got = await req("cases", token, "cases/export", { format });
+      if (got === STALE) return;
+      if (got) ctx.download?.({ name: got.filename, media_type: format === "json" ? "application/json" : "text/markdown", data_base64: btoa(String.fromCharCode(...new TextEncoder().encode(got.text))) });
+      render();
+    },
     "history-csv": () => historyCsv(),
     "view-image": () => viewImage(),
     async summary() {
@@ -1537,6 +1697,11 @@ ${table("compare", ["Item", "Baseline", "Comparison", "Change", "Change in %"], 
       paintCanvas();
       return reload();
     }
+    if (k === "casesFile") {
+      const file = el.files?.[0];
+      if (!file) return null;
+      return file.text().then((text) => JSON.parse(text)).then((document) => changeCases({ action: "cases_import", document }), () => { errors.cases = "This file cannot be read as a case file."; render(); });
+    }
     if (k === "contour.look") {
       S.contour.banded = value === "banded"; // display only: nothing is read or solved again
       paintCanvas();
@@ -1605,6 +1770,7 @@ ${table("compare", ["Item", "Baseline", "Comparison", "Change", "Change in %"], 
   for (const [type, fn] of listeners) host.addEventListener(type, fn);
   // tables below the drawing: click a cell, shift-click another, then "Copy cells"
   const onTable = async (event) => {
+    if (event.target.closest?.("[data-act]")) return onClick(event);
     const el = event.target, cell = el.closest?.("td");
     if (cell && cell.closest(".wbe-block")) return selectCell(cell, event.shiftKey);
     if (el.dataset?.copy === undefined) return undefined;

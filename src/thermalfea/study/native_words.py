@@ -1,8 +1,9 @@
 """Plain words for the objects of a native model: type, short value, selection rule.
 
 Presentation only: every function reads the stored model (SI, kelvin) and returns text in the
-display units, next to the exact stored representation. Nothing here resolves a selection or
-decides what is applied; the resolver's own report (``built.selection_resolution``) does.
+display units, next to the exact stored representation. Nothing here decides what is applied: the
+resolver's own report (``built.selection_resolution``) does, and the solver's check of members
+that were picked by hand.
 """
 
 from __future__ import annotations
@@ -19,7 +20,7 @@ from ..materials.material import Material
 from ..model import geometry_ops as ops
 from ..model.bcs import NetBranch
 from ..model.model import Model
-from ..model.selections import ALL_SELECTION
+from ..model.selections import ALL_SELECTION, StaleSelectionError, resolve
 from . import native_tools as tools
 
 if TYPE_CHECKING:
@@ -518,9 +519,22 @@ def resolution(report: dict[str, Any] | None, dim: int) -> dict[str, Any]:
 
 
 def resolutions(model: Model, built: BuiltGeometry) -> dict[str, dict[str, Any]]:
-    """:func:`resolution` of every selection of a built model, by name."""
-    return {name: resolution(built.selection_resolution.get(name), s.dim)
-            for name, s in model.selections.items()}  # fmt: skip
+    """:func:`resolution` of every selection of a built model, by name.
+
+    The resolver only runs for a model with a rule. Without its report the members picked by hand
+    are checked against the build in the way the solver checks them.
+    """
+    out = {}
+    for name, s in model.selections.items():
+        report = built.selection_resolution.get(name)
+        if report is None and not s.recipe:
+            try:
+                report = {"state": "resolved" if s.tags else "empty",
+                          "tags": resolve(s, built)}
+            except StaleSelectionError as exc:
+                report = {"state": "missing", "tags": [], "issues": [{"message": str(exc)}]}
+        out[name] = resolution(report, s.dim)
+    return out
 
 
 def selection_words(model: Model, name: str, units: UnitSettings) -> dict[str, Any]:

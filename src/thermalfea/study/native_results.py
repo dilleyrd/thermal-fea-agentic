@@ -1175,6 +1175,83 @@ def contacts(
     return {**_head(res, step, units), "contacts": out}
 
 
+def part_temperatures(
+    res: Results, step: int | None = None, units: UnitSettings | None = None
+) -> dict[str, Any]:
+    """Highest and lowest temperature of every part, over the nodes of its own elements.
+
+    A node on a bonded interface belongs to both parts; an opened contact has its own node on
+    each side. The values and places are those of :func:`thermalfea.post.measurements.measure`.
+
+    Returns
+    -------
+    dict
+        ``run_id, step, time_s, time, parts[{part_id, name, address, addresses, max, min,
+        reason}], convention``. ``max`` and ``min`` are ``{value, unit, value_K, node, x_m, y_m,
+        equal_nodes}`` or ``None`` with a ``reason``.
+    """
+    units = _units(res, units)
+    step = _step(res, step)
+    parts: dict[str, dict[str, Any]] = {}
+    for region in _regions(res).values():
+        entry = parts.setdefault(region["part_id"] or region["uid"], {
+            "part_id": region["part_id"], "name": region["name"], "address": region["address"],
+            "addresses": [], "max": None, "min": None})  # fmt: skip
+        entry["addresses"].append(region["address"])
+    for entry in parts.values():
+        if entry["part_id"] is None:
+            entry["reason"] = "the stored model does not name the part of these surfaces"
+            continue
+        for label in ("max", "min"):
+            try:
+                got = measure(res, {"quantity": f"{label}_temperature",
+                                    "side": entry["part_id"], "step": step})
+            except ModelError as exc:
+                entry["reason"] = str(exc)
+                continue
+            place = got["location"]
+            entry[label] = {
+                **_shown(got["value_si"], "temperature", units), "value_K": got["value_si"],
+                "node": place["node"], "x_m": place["coordinates_si"][0],
+                "y_m": place["coordinates_si"][1], "equal_nodes": got["equal_nodes"]}  # fmt: skip
+    return {**_head(res, step, units), "parts": list(parts.values()),
+            "convention": "extreme nodal temperature over the elements of each part; one of "
+                          "several equal places is shown as representative"}  # fmt: skip
+
+
+def part_changes(
+    a: dict[str, Any], b: dict[str, Any], reason: str | None, units: UnitSettings
+) -> list[dict[str, Any]]:
+    """Peak of each part in two :func:`part_temperatures` readings, and ``b`` minus ``a``.
+
+    Parts are matched by their identity, never by name or order. ``reason`` says why the two
+    steps may not be subtracted at all. A change is in kelvin or its display counterpart and has
+    no percentage: a percentage of a temperature in degrees Celsius has no meaning.
+    """
+    sides = [{p["part_id"] or p["address"]: p for p in x["parts"]} for x in (a, b)]
+    rows = []
+    for key in dict.fromkeys([*sides[0], *sides[1]]):
+        old, new = (s.get(key) for s in sides)
+        ka, kb = (p["max"]["value_K"] if p and p["max"] else None for p in (old, new))
+        why = reason
+        if why is None and (old is None or new is None):
+            why = f"the {'baseline' if old is None else 'comparison'} has no such part"
+        if why is None and (ka is None or kb is None):
+            why = (old if ka is None else new).get("reason") or "a value is missing"
+        rows.append({
+            "part_id": (new or old)["part_id"], "name": (new or old)["name"],
+            "address": (new or old)["address"], "unit": unit_label("temperature", units),
+            "baseline": _shown(ka, "temperature", units)["value"],
+            "comparison": _shown(kb, "temperature", units)["value"],
+            "delta": None if why else _shown(kb - ka, "temperature_difference", units)["value"],
+            "delta_unit": unit_label("temperature_difference", units),
+            "si_K": {"baseline": ka, "comparison": kb,
+                     "difference": None if why else kb - ka},
+            "baseline_place": old and old["max"], "comparison_place": new and new["max"],
+            **({"reason": why} if why else {})})  # fmt: skip
+    return rows
+
+
 def energy(
     res: Results, step: int | None = None, units: UnitSettings | None = None
 ) -> dict[str, Any]:
@@ -1438,7 +1515,7 @@ def compare(
     -------
     dict
         ``quantity, unit, baseline{run_id, step, time_s}, comparison{...}, compatible,
-        reason, min, max, probes[..], loads[..]``; each row has ``baseline, comparison,
+        reason, min, max, parts[..], probes[..], loads[..]``; each row has ``baseline, comparison,
         delta`` (comparison minus baseline) and ``reason`` when ``delta`` is ``None``. A load
         also has ``percent`` of the baseline or ``percent_reason``, its places in both runs and
         the SI values.
@@ -1545,6 +1622,8 @@ def compare(
         "reason_code": why_not[0] if why_not else None,
         "percent_of": comparison.PERCENT_LABEL,
         **extrema,
+        "parts": part_changes(*(part_temperatures(r, i, units) for r, i in zip(
+            runs, index, strict=True)), reason, units),
         "probes": probe_rows,
         "loads": load_rows,
     }
@@ -1552,6 +1631,7 @@ def compare(
 
 __all__ = [
     "QUANTITY_FIELDS", "compare", "contacts", "energy", "field", "films", "heat_flows",
-    "history", "info", "mesh_arrays", "network", "nodal_probe", "path", "probe",
+    "history", "info", "mesh_arrays", "network", "nodal_probe", "part_changes",
+    "part_temperatures", "path", "probe",
     "stream_curves", "streams", "vectors",
 ]

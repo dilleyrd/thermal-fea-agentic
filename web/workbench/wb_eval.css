@@ -63,3 +63,17 @@
 .wbe-choice input:checked + span::before { content: ""; display: inline-block; width: 9px; height: 5px; margin: 0 6px 3px 0; border: solid currentColor; border-width: 0 0 2px 2px; transform: rotate(-45deg); }
 .wbe-choice input:focus-visible + span { outline: 2px solid var(--accent, #0d7f7a); outline-offset: -2px; }
 .wbe-check:has(input:disabled) { color: #6a7f90; }
+
+/* 3G: design cases. Two lines per cell; the words carry the state, the color repeats it. */
+.wbe-cases { width: 100%; }
+.wbe-cases :is(td, th) { padding: 2px 5px; line-height: 1.25; }
+.wbe-cases :is(th[scope="row"], td) { white-space: nowrap; }
+.wbe-cases td.open { white-space: normal; }
+.wbe-cases th button.link { text-align: left; padding: 0; min-height: 0; }
+.wbe-cases :is(td, th) small { display: block; font-weight: 400; color: var(--muted); }
+.wbe-cases thead th { white-space: normal; vertical-align: bottom; }
+.wbe-cases tr.on > * { background: color-mix(in srgb, var(--accent) 10%, transparent); }
+.wbe-cases td.ok small { color: #14502f; }
+.wbe-cases td.bad :is(b, small) { color: #8a2414; }
+.wbe-cases td.open { color: var(--muted); }
+.wbe-cases td:last-child { white-space: normal; }

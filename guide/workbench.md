@@ -292,6 +292,7 @@ runs have playback controls and **Go to time**.
 | Tab | What it shows |
 |---|---|
 | **Contour** | Temperature, heat flux or gradient; color range, levels, colormap, arrows |
+| **Cases** | The peak of each part against your limit, for the runs you name as design cases |
 | **Probes** | Values at a typed point, a clicked point or a node |
 | **Paths** | Values along two points, a polyline or a boundary selection |
 | **Histories** | A quantity against time |
@@ -324,6 +325,38 @@ with **HTML report**, a self-contained report of the shown step.
 
 If you save a new revision, the earlier results stay available and the page says that the
 model has changed since the run.
+
+### Limits and design cases
+
+**Cases** answers the question "which part gets too hot, and which change helps?".
+
+1. Show a run. Open **Highest temperature allowed**, choose the unit first, type a limit for each part
+   that has one, and say where the limit comes from. Choose **Keep limits**.
+2. Under **Name the shown run** type a name, for example "Degraded contact", and choose the case it is
+   compared with. Choose **Name this case**.
+3. Change one input, save, run, and name the new run in the same way.
+
+The table has one row for each case: the inputs that differ, the peak and the margin of each part, and the
+part with the smallest margin. Margin = limit minus peak. "within" and "over" come from the exact numbers,
+not from the rounded ones. A peak exactly at the limit is within it. Choose a name to see that case on the
+drawing with the peak of each part. All cases then share one color scale (**Range: common to the design
+cases** in Contour).
+
+- A peak is the highest nodal temperature on the elements of that part. A node on a bonded interface
+  belongs to both parts. If several places are equally hot, the page says so and marks one of them.
+- If a part has no value, the case is not called passed, and the reason is given.
+- If you change a limit, every case is judged again under a new version. The earlier verdicts stay below
+  the table and in the decision history with the limit they used.
+- A case that differs from its reference only in the mesh is listed under **Mesh sensitivity**. If the
+  verdict would change with the mesh, it is called unresolved. A small change is no error bound.
+- A transient run gets no verdict, because its last step does not show the highest temperature in time.
+- Limits and names change the study plan only. They save no revision, start nothing and give the
+  assistant no access.
+
+**Summary** saves the question, the cases, the checks and the runs as a Markdown file. **Case file** saves
+the same as JSON. A portable study archive does not contain limits and cases. In a copy of the study choose
+**Load a case file into this copy**: it takes over the names and limits, checks that each run has the same
+results, and reads every value again.
 
 ## Files
 
@@ -414,6 +447,8 @@ criterion, assumptions, next step, decision needed. The card also works without 
   not sent. To check it choose **Open in Evaluate**, then **Compare**, and keep the load again.
 - If the stored results of a run no longer pass verification, its kept reading stays on your computer
   with a warning. It is not sent. If those results were shared, that permission ends.
+- Limits and design cases stand below the objective. The assistant gets a limit only with the study plan,
+  and the name of a case only if its run is shared too.
 - If the model or the question changed after an entry was written, the card asks you to check it.
   Choose **Still valid** or edit it.
 

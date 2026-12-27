@@ -42,7 +42,8 @@ RESTRICTIONS = (
     "no save, approval, submit, cancel, export, file, path, handle or permission operation",
 )
 READINGS = ("info", "probe", "nodal_probe", "path", "history", "heat_flows", "contacts",
-            "energy", "films", "streams", "stream_curves", "network", "summary")
+            "energy", "films", "streams", "stream_curves", "network", "summary",
+            "part_temperatures")
 STAGES = ("define", "inspect", "review", "solve", "evaluate")
 EXPORTS = ("nodal_csv", "vtu", "contour_image", "vector_image", "chart_image", "chart_csv",
            "report_html", "animation", "model", "model_schema1", "portable")
@@ -133,15 +134,17 @@ _TOOLS: dict[str, tuple[str | None, str, dict[str, Any], tuple[str, ...]]] = {
     "read_results": ("results", (
         "Read stored results of one permitted run. reading is info, probe {x_m, y_m}, "
         "nodal_probe, path {spec}, history {spec}, heat_flows, contacts, energy, films, streams, "
-        "stream_curves {stream}, network or summary (text). step -1 is the last. Heat is positive "
+        "stream_curves {stream}, network, summary (text) or part_temperatures (highest and "
+        "lowest temperature of each part with its place; while the study plan is shared also "
+        "the verdict against the engineer's limits). step -1 is the last. Heat is positive "
         "into the solid; contact heat has its stated direction. Ask info first for names, times "
         "and convergence."),
         {"run_id": _RUN, "reading": {"type": "string", "enum": list(READINGS)},
          "step": {"type": "integer"}, "options": {"type": "object"}}, ("run_id", "reading")),
     "compare_results": ("results", (
         "Compare the two permitted runs, in the engineer's order, as comparison minus baseline: "
-        "extremes, probes [[x_m, y_m], ...] and heat of named loads (default all), with the "
-        "percentage of the baseline. Says why a difference has "
+        "extremes, the peak of each part, probes [[x_m, y_m], ...] and heat of named "
+        "loads (default all), with the percentage of the baseline. Says why a difference has "
         "no meaning when it has none."),
         {"quantity": _STR, "probes": {"type": "array", "items": {"type": "array", "items": _NUM}},
          "loads": {"type": "array", "items": _STR}}, ()),
@@ -208,7 +211,7 @@ def model_tool_specs(grants: dict[str, Any] | None = None) -> list[ToolSpec]:
                 "required": list(required), "additionalProperties": False}}}
         specs.append(ToolSpec(
             name=name, definition=definition,
-            version=f"{name}/{2 if name == 'compare_results' else 1}",
+            version=f"{name}/{ {'compare_results': 3, 'read_results': 2}.get(name, 1)}",
             execute=_executor(name, props, required), target_desc=_target,
             units="each value carries its unit; stored values are SI",
             restrictions=RESTRICTIONS, authority_class=SCOPED_CLASS))
@@ -559,7 +562,19 @@ class AssistantModelTools:
             {**options, **body, "run_id": args["run_id"], "step": args.get("step")})
         self._usable(out)
         return {"reading": reading, "result": compact_reading(out["result"]),
-                "source": out["source"]}
+                "source": out["source"],
+                **(self._limits_for(ost, grants, args["run_id"], args.get("step"))
+                   if reading == "part_temperatures" else {})}
+
+    def _limits_for(self: Any, ost: Any, grants: dict[str, Any], run_id: str,
+                    step: Any = None) -> dict[str, Any]:
+        """The native verdict of a permitted run; the limits belong to the plan's permission."""
+        if not grants.get("plan"):
+            return {"limits": "The study plan is not shared, so no limit is given here."}
+        if step not in (None, -1, 0):
+            return {"limits": "Limits are checked at the final step."}
+        verdict = self.run_verdict(ost, run_id)
+        return {"limits": verdict or "The engineer has set no limit."}
 
     def _tool_compare_results(self: Any, ost: Any, grants: dict[str, Any],
                               args: dict[str, Any], body: dict[str, Any]) -> dict[str, Any]:
@@ -585,8 +600,11 @@ class AssistantModelTools:
             load["place"] = _place(b or a)
             if load.get("reason") and a and b:
                 load["baseline_place"] = _place(a)
-        return {k: compact_reading(out[k])
-                for k in ("result", "input_differences", "baseline", "comparison")}
+        return {**{k: compact_reading(out[k])
+                   for k in ("result", "input_differences", "baseline", "comparison")},
+                **({"limits": {side: self._limits_for(ost, grants, rid)["limits"]
+                               for side, rid in zip(("baseline", "comparison"), ids, strict=True)}}
+                   if grants.get("plan") else {})}
 
     def _usable(self: Any, out: dict[str, Any]) -> None:
         if not out["eligible"]:

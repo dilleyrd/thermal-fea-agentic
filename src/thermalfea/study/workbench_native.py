@@ -637,6 +637,7 @@ class NativeModelRoutes:
             "base_revision": prop["base_revision"], "base_physical": prop["base_physical"],
             "title": prop["title"],
             "changes": model_changes(base_json, data, payload_units(payload)),
+            "added": _added_values(payload["tree"]),
             "changed": prop["changed"], "impact": prop["impact"], "issues": payload["issues"],
             "open_items": len(problems), "solve_ready": not problems,
             "blocking": blocked or not (prop["changed"] or same_text),
@@ -1246,7 +1247,7 @@ class NativeModelRoutes:
 # --------------------------------------------------------------------- native reads
 RESULT_READS = ("info", "field", "mesh", "vectors", "probe", "nodal_probe", "path", "history",
                 "heat_flows", "contacts", "energy", "films", "streams", "stream_curves", "network",
-                "compare", "summary")
+                "part_temperatures", "compare", "summary")
 
 
 def _copy_file(source: Path, target: Path) -> None:
@@ -1257,6 +1258,17 @@ def _copy_file(source: Path, target: Path) -> None:
         os.replace(part, target)
     finally:
         part.unlink(missing_ok=True)
+
+
+def _added_values(tree: dict[str, Any]) -> dict[str, str]:
+    """Values of the objects behind the "Added load X" lines of a review.
+
+    The person who approves a new load reads its size there, not only its name.
+    """
+    nouns = {"materials": "material", "parts": "part", "loads": "load", "contacts": "contact"}
+    return {f"Added {nouns[g['key']]} {n['label']}": n["summary"]
+            for g in tree["groups"] if g["key"] in nouns
+            for n in g["children"] if n["address"] and n["summary"]}
 
 
 def payload_units(payload: dict[str, Any]) -> UnitSettings:

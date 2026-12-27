@@ -91,9 +91,12 @@ export function planHtml({ plan, ui, revision, readOnly = false, active = false 
   const kept = rows.length ? `<h3>Completed readings</h3>${ul(rows.slice(0, 2))}${rows.length > 2 ? `<details data-testid="sx-plan-older"><summary>${rows.length - 2} earlier</summary>${ul(rows.slice(2))}</details>` : ""}` : "";
   const why = [...new Set(plan.fields.filter((f) => f.note).map((f) => f.note.split("Check it again: ")[1]))];
   const changed = why.length ? `<p class="sx-recheck" data-testid="sx-plan-changed">Some entries should be checked again. ${why.map((w) => esc(w.charAt(0).toUpperCase() + w.slice(1))).join(" ")}</p>` : "";
-  const blank = plan.empty ? `<p class="sub" data-testid="sx-plan-empty">${revision ? "No objective is recorded for this study." : "Write what you want to find out."} The assistant can also suggest one. It stays with the study when you save.</p>` : "";
-  return `<section class="sx-card sx-plan" data-testid="sx-plan-card" aria-label="Study objective and next step"><div class="row"><h3 class="grow">Study objective</h3>${btn("plan-edit", plan.empty ? "Write" : "Edit", { cls: "link", id: "sx-plan-edit-btn", attrs: `${off}${plan.problem ? " disabled" : ""}` })}</div>
-    ${problem}${error}${blank}${changed}${goal}${next ? `<h3>Next step</h3>${next}` : ""}${kept}${suggestionHtml(plan.suggestion, plan.labels, ui.skip, off)}${context}</section>`;
+  const written = plan.fields.length > 0 || plan.observations.length > 0;
+  // limits and design cases are edited in Evaluate, Cases; the card only names them
+  const limits = plan.limit_texts?.length ? `<p class="sub" data-testid="sx-plan-limits">Limits, version ${esc(plan.limits.version)}: ${esc(plan.limit_texts.join("; "))}.${plan.cases.length ? ` Design cases: ${esc(plan.cases.map((c) => `${c.name} (${revName(c.revision)})`).join(", "))}.` : ""}</p>` : "";
+  const blank = !written ? `<p class="sub" data-testid="sx-plan-empty">${revision ? "No objective is recorded for this study." : "Write what you want to find out."} The assistant can also suggest one. It stays with the study when you save.</p>` : "";
+  return `<section class="sx-card sx-plan" data-testid="sx-plan-card" aria-label="Study objective and next step"><div class="row"><h3 class="grow">Study objective</h3>${btn("plan-edit", written ? "Edit" : "Write", { cls: "link", id: "sx-plan-edit-btn", attrs: `${off}${plan.problem ? " disabled" : ""}` })}</div>
+    ${problem}${error}${blank}${changed}${goal}${limits}${next ? `<h3>Next step</h3>${next}` : ""}${kept}${suggestionHtml(plan.suggestion, plan.labels, ui.skip, off)}${context}</section>`;
 }
 
 /** "Rev1 → Rev2" of a kept reading, for messages. */

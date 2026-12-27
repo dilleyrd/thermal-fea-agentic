@@ -47,7 +47,9 @@ _REPEATS = ("previewed", "applied")
 _PLAN = {"set": "Wrote", "cleared": "Cleared", "used": "Used the suggested",
          "confirmed": "Checked again", "kept": "Kept a reading",
          "rechecked": "Checked a kept reading again", "removed": "Removed a reading",
-         "dismissed": "Dismissed a suggestion", "suggested": "Suggested plan entries"}
+         "dismissed": "Dismissed a suggestion", "suggested": "Suggested plan entries",
+         "limits_set": "Set the limits", "case_set": "Named a design case",
+         "case_removed": "Removed a design case", "assessed": "Checked a case against the limits"}
 
 
 # ------------------------------------------------------------------------------ values
@@ -418,6 +420,8 @@ class _Builder:
         rechecked = {old: h for h in self.plan.get("history") or []
                      for old in h.get("replaces") or []}
         entries: dict[str, str] = {}  # reading -> the entry that kept it
+        named: dict[str, str] = {}  # design case -> the entry that named it
+        version: dict[Any, str] = {}  # version of the limits -> the entry that set it
         for i, h in enumerate(self.plan.get("history") or []):
             act, by = h.get("action"), h.get("by")
             title = _PLAN.get(act, str(act))
@@ -432,12 +436,14 @@ class _Builder:
             elif act in ("used", "dismissed"):
                 src = waiting
             ev = self.add(f"plan:{i + 1}", h.get("time"),
-                          "assistant" if by == "assistant" else "engineer", title, kind="plan",
+                          by if by in ("assistant", "application") else "engineer", title,
+                          kind="plan",
                           source=src, revision=h.get("revision"),
                           details={k: h[k] for k in ("text", "before", "fields", "keep")
                                    if h.get(k)})
             if act == "suggested":
                 waiting = ev["id"]
+            self._cases(ev, h, named, version)
             if obs:
                 uid = obs["load"].get("uid")
                 ev["runs"] = [r["run_id"] for r in obs["runs"]]
@@ -467,6 +473,63 @@ class _Builder:
                     "problems": [*problems, *(
                         f"The stored results of {rev_name(r['revision'])} no longer pass "
                         "verification. Do not rely on this reading." for r in lost)]}
+
+
+    def _cases(self, ev: dict[str, Any], h: dict[str, Any], named: dict[str, str],
+               version: dict[Any, str]) -> None:
+        """Limits, design cases and their verdicts, linked to the runs and parts (3G)."""
+        from .design_cases import limit_text
+
+        act = h["action"]
+        if act == "limits_set":
+            now_ = h["limits"]
+            ev["title"] += f", version {now_['version']}"
+            ev["from"] = [version[now_["version"] - 1]] if now_["version"] - 1 in version else []
+            ev["objects"] = [{"address": i["address"], "label": i["part"]} for i in now_["items"]]
+            ev["details"] = {"limits": [f"{limit_text(i)}. Source: {i['basis']}"
+                                        for i in now_["items"]] or ["No limit"],
+                             **({"taken_from": h["source"]} if h.get("source") else {})}
+            version[now_["version"]] = ev["id"]
+        elif act in ("case_set", "case_removed"):
+            case, old = h["case"], h.get("before")
+            ev["title"] += f": {case['name']} ({rev_name(case['revision'])})"
+            ev["runs"] = [case["run_id"]]
+            ev["from"] = [f"job:{case['run_id']}"] + [
+                named[c] for c in (case["id"], case["reference"]) if c in named]
+            ev["details"] = {"before": f"{old['name']} ({rev_name(old['revision'])})"} if (
+                old) else {}
+            if act == "case_set":
+                named[case["id"]] = ev["id"]
+        elif act == "assessed":
+            a = h["assessment"]
+            case, run = a["case"], self.runs.get(a["case"]["run_id"]) or {}
+            good = run.get("solution_available") and run.get("results_run_id") == case[
+                "results_run_id"]
+            ev["title"] = (f"Checked {case['name']} ({rev_name(case['revision'])}) against the "
+                           f"limits, version {a['limits_version']}")
+            ev["runs"] = [case["run_id"]]
+            ev["from"] = [f"job:{case['run_id']}"] + [
+                x for x in (version.get(a["limits_version"]), named.get(case["id"])) if x]
+            ev["objects"] = [{"address": p["address"], "label": p["part"]} for p in a["parts"]]
+            ev["details"] = {
+                "verdicts": [_verdict_text(p) for p in a["parts"]],
+                "label": LABELS["verified" if good else "unknown"],
+                "problems": [] if good else [
+                    f"The stored results of {rev_name(case['revision'])} no longer pass "
+                    "verification. Do not rely on this verdict."]}
+
+
+def _verdict_text(p: dict[str, Any]) -> str:
+    """One recorded verdict with its own limit, in SI and with the place of the peak."""
+    limit = f"limit {p['limit']:g} {'°C' if p['unit'] == 'degC' else p['unit']}"
+    if p["margin_K"] is None:
+        return f"{p['part']}: {p['state']}, {limit} ({p.get('reason') or 'no value'})"
+    x, y = p["location"]["coordinates_si"][:2]
+    place = f"at ({x * 1000:g}, {y * 1000:g}) mm"
+    if (p.get("equal_nodes") or 1) > 1:
+        place += f", one of {p['equal_nodes']} equal places"
+    return (f"{p['part']}: {p['state']}, peak {p['peak_K']:.6g} K {place}, {limit}, margin "
+            f"{p['margin_K']:+.6g} K").replace("-", "−")
 
 
 def _access(grants: dict[str, Any] | None) -> list[str]:

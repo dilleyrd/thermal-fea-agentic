@@ -393,6 +393,32 @@ def shared_context(plan: dict[str, Any], grants: dict[str, Any] | None,
                    "check it. It is kept here and not sent.")
         put(o["id"], "Kept reading", observation_text(o), why,
             f"- Kept reading (from ThermalFEA): {observation_text(o)}")
+    from .design_cases import cases_of, limit_text, limits_of
+
+    limits, cases = limits_of(plan), {c["id"]: c for c in cases_of(plan)}
+    for n, item in enumerate(limits["items"]):
+        words = f"{limit_text(item)} (source: {item['basis']})"
+        put(f"limit-{n}", "Limit", words,
+            None if grants.get("plan") else "The study plan is not shared.",
+            f"- Limit (engineer, version {limits['version']}): {words}")
+
+    def private(c: dict[str, Any]) -> str | None:
+        """The name of a case can already tell its result or a remedy, so it needs its run."""
+        if not grants.get("plan"):
+            return "The study plan is not shared."
+        if c["run_id"] not in runs:
+            return "The results of this design case are not shared now."
+        lost = lost_runs([c], evidence)
+        return _invalid(lost) if lost else None
+
+    for c in cases.values():
+        ref = cases.get(c["reference"] or "")
+        against = "" if ref is None else (
+            f", compared with {ref['name']}" if private(ref) is None
+            else ", compared with a case that is not shared")
+        put(c["id"], "Design case", f"{c['name']} ({rev_name(c['revision'])})", private(c),
+            f"- Design case (engineer): {c['name']} is run {c['run_id']} of "
+            f"{rev_name(c['revision'])}{against}")
     text = None
     if lines:
         text = "\n".join([SHARED_HEAD, *lines,

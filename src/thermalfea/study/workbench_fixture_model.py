@@ -262,6 +262,169 @@ def after_refinement(names: set[Any], runs: list[tuple[str, str]],
               "rim. I suggested the next step for the plan." + ANSWER)
 
 
+# --------------------------------------------------- the electronics cooling investigation (3G)
+_CARD = re.compile(
+    rf"(metal base|ceramic substrate|component a|component b)\s+x\s*{_NUM}-{_NUM},?\s*"
+    rf"y\s*{_NUM}-{_NUM}\s*mm,\s*k\s*{_NUM}(?:[^.]*?,\s*{_NUM}\s*w total)?")
+_JOINT = "Ceramic/base contact"
+
+
+def _coefficient(q: str, words: str) -> float | None:
+    hit = re.search(rf"(?:{words})\D*?([\d,]+(?:\.\d+)?)\s*w/", q)
+    return float(hit.group(1).replace(",", "")) if hit else None
+
+
+def _electronics_model(q: str) -> list[dict[str, Any]] | None:
+    """Operations of a model card in the question; ``None`` while a needed value is missing."""
+    rows = _CARD.findall(q)
+    joint, film = _coefficient(q, "contact conductance"), _coefficient(q, "coolant coefficient")
+    fluid, depth = (re.search(p, q) for p in (rf"fluid\s*{_NUM}\s*°c", rf"{_NUM}\s*mm depth"))
+    if len(rows) != 4 or joint is None or film is None or not fluid or not depth:
+        return None
+    ops: list[dict[str, Any]] = []
+    loads = []
+    for name, *box, k, watts in rows:
+        x0, x1, y0, y1 = map(float, box)
+        label = {"metal base": "Metal base", "ceramic substrate": "Ceramic substrate"}.get(
+            name, f"Component {name[-1].upper()}")
+        shape = label.lower().replace(" ", "_")
+        ops += [{"op": "add_geometry", "kind": "rectangle", "id": shape, "fields": {
+                    "x": _q(x0, "mm"), "y": _q(y0, "mm"), "width": _q(x1 - x0, "mm"),
+                    "height": _q(y1 - y0, "mm")}},
+                {"op": "add_material", "name": f"{label} material",
+                 "fields": {"k": _q(float(k), "W/(m·K)")}},
+                {"op": "add_part", "name": label, "target": {"geometry": [shape]},
+                 "material": f"{label} material", "thickness": _q(float(depth.group(1)), "mm")}]
+        if watts:
+            loads.append({"op": "add_load", "kind": "heat_power", "name": f"Power {label[-1]}",
+                          "target": {"part": label}, "fields": {"P": _q(float(watts), "W")}})
+    return [*ops, *loads,
+            {"op": "add_load", "kind": "convection", "name": "Coolant", "target": {
+                "part": "Metal base", "status": "exterior", "y": [0, 0], "unit": "mm"},
+             "fields": {"h": _q(film, "W/(m²·K)"), "T_inf": _q(float(fluid.group(1)), "degC")}},
+            {"op": "add_contact", "name": _JOINT, "target": {
+                "between": ["Metal base", "Ceramic substrate"]},
+             "conductance": _q(joint, "W/(m²·K)")},
+            {"op": "set_mesh", "fields": {"global_size": _q(1, "mm")}},
+            {"op": "set_mesh_rule", "rule": "part_sizes", "target": {
+                "geometry": ["ceramic_substrate", "component_a", "component_b"]},
+             "size": _q(0.5, "mm")}]
+
+
+def _peaks(r: dict[str, Any]) -> str:
+    verdict = r.get("limits") if isinstance(r.get("limits"), dict) else {}
+    states = {p["part"]: p for p in verdict.get("parts") or []}
+    out = []
+    for p in r["result"]["parts"]:
+        judged = states.get(p["name"])
+        if judged is None or not p.get("max"):
+            continue
+        m = judged.get("margin_K")
+        out.append(f"{p['name']} {p['max']['value']:.2f} {p['max']['unit']}, " + (
+            "no margin known" if m is None else f"margin {m:+.2f} K, {judged['state']}"))
+    return "; ".join(out) or "no limit is shared for a part"
+
+
+def _jump(r: dict[str, Any]) -> float | None:
+    c = next(iter(r["result"].get("contacts") or []), None)
+    means = [s["mean"]["value"] for s in c["sides"]] if c else []
+    return abs(means[0] - means[1]) if len(means) == 2 else None
+
+
+def electronics(q: str, names: set[Any], runs: list[tuple[str, str]],
+                results: list[dict[str, Any]]) -> Call | list[Call] | str | None:
+    """Scripted steps for two heated components on a cooled base.
+
+    Its choices (an unknown field in the first proposal, a coarse first mesh, the contact as
+    the first remedy) are written here. They show that the program parts work together and are
+    no evidence that a model would reason this way. A remedy value always comes from the
+    engineer.
+    """
+    if "two heat-generating components share" in q:
+        return (
+            "Scripted offline example. Before I can propose a model I need:\n\n"
+            "- the size and place of the base, the ceramic and both components, and the depth\n"
+            "- the conductivity of each part\n- the total heat of each component [W]\n"
+            "- the conductance of the contact when it is good and when it has deteriorated, and "
+            "whether the components are bonded\n- the coolant coefficient and temperature, and "
+            "which faces are insulated\n\nI would then solve the good contact first, change only "
+            "the contact for the second case, and compare the highest temperature of each "
+            "component with its limit. After a remedy I would change one input only, repeat the "
+            "case that decides on a finer mesh, and check that the heat balance closes. You "
+            "approve each change and start each solution." + CLARIFY)
+    if "model card:" in q:
+        ops = _electronics_model(q)
+        if ops is None:
+            return ("The model card is not complete. I need the four parts, the depth, both "
+                    "powers, the contact conductance, the coolant coefficient and the fluid "
+                    "temperature." + CLARIFY)
+        call = {"purpose": "Create the electronics model with the good contact", "assumptions": [
+            "Component footprints are bonded.", "Every other outer face is insulated.",
+            "The mesh sizes are my suggestion."], "operations": ops}
+        if not results:
+            first = {**ops[-2], "reason_note": "coarse first look"}
+            return "propose_changes", {**call, "operations": [*ops[:-2], first, ops[-1]]}
+        if len(results) == 1 and _error(results[0]):
+            return "propose_changes", call
+        return _proposal_reply(results[-1])
+    value, film = _coefficient(q, "contact to|contact at"), _coefficient(q, "coolant to")
+    if value is not None or film is not None:
+        if results:
+            return _proposal_reply(results[-1])
+        ops = []
+        if value is not None:
+            ops.append({"op": "edit_contact", "contact": _JOINT,
+                        "conductance": _q(value, "W/(m²·K)")})
+        if film is not None:
+            ops.append({"op": "edit_load", "load": "Coolant",
+                        "fields": {"h": _q(film, "W/(m²·K)")}})
+        return "propose_changes", {"purpose": "Change " + " and ".join(
+            (["the contact"] if value is not None else [])
+            + (["the coolant"] if film is not None else [])), "operations": ops,
+            "assumptions": ["Everything else stays as it is."]}
+    named = re.search(r"read run (run-[0-9a-z-]+)", q)
+    if named and "read_results" in names:
+        if results:
+            return _failed(results[0]) if _error(results[0]) else _peaks(results[0]) + ANSWER
+        return "read_results", {"run_id": named.group(1), "reading": "part_temperatures"}
+    if not re.search(r"which component exceeds|compare the two remedies", q):
+        return None
+    if len(runs) != 2 or "compare_results" not in names:
+        return _access_reply(results[-1]) if results else ("request_access", {
+            "need": ["plan", "results"], "reason": "I need the limits in the study plan and the "
+            "stored results of the two cases."})
+    if not results:
+        return [("read_results", {"run_id": rid, "reading": reading})
+                for reading in ("part_temperatures", "contacts") for rid, _rev in runs] + [
+                    ("compare_results", {})]
+    bad = next((r for r in results if _error(r)), None)
+    if bad:
+        return _failed(bad)
+    peaks, joints, pair = results[:2], results[2:4], results[4]
+    lines = [f"- {rev_name(int(rev))}: {_peaks(r)}"
+             for (_rid, rev), r in zip(runs, peaks, strict=True)]
+    differs = "; ".join(pair["input_differences"]) or "no input"
+    head = "Scripted offline example. Stored results:\n\n" + "\n".join(lines) + (
+        f"\n\nThe two cases differ in: {differs}.")
+    if "compare the two remedies" in q:
+        return (head + "\n\nBoth are read with the same limits. The margin compares numbers of "
+                "this model. It does not include the effort, the wear or the tolerance of either "
+                "remedy. A finer mesh of the case with the smaller margin shows how firm that "
+                "margin is. Which remedy to use is your decision." + ANSWER)
+    jumps = [_jump(r) for r in joints]
+    rows = {p["name"]: p for p in pair["result"]["parts"]}
+    rise = rows.get("Component A", {}).get("delta")
+    more = "" if None in (*jumps, rise) else (
+        f" The mean temperature jump over the contact changed by {jumps[1] - jumps[0]:+.2f} K and "
+        f"the peak of Component A by {rise:+.2f} K. The mean jump is an average over the whole "
+        "interface. Under the hotter component more heat crosses each area, so its peak changes "
+        "by more than the average.")
+    return (head + more + "\n\nI recommend a better contact as the first remedy, because the "
+            "contact is the input that changed. To check it, change only the contact, solve, and "
+            "compare the peak of each component with its limit. Which conductance can you reach? "
+            "I do not choose that value." + CLARIFY)
+
+
 def _result_call(q: str, rid: str, two: bool) -> Call | None:
     def read(reading: str, **options: Any) -> Call:
         return "read_results", {"run_id": rid, "reading": reading,
@@ -295,6 +458,9 @@ def next_step(question: str, header: str, names: set[Any], results: list[dict[st
         return investigate(q, names, runs, results)
     if re.search(r"what did the refinement change", q):
         return after_refinement(names, runs, results)
+    step = electronics(q, names, runs, results)
+    if step is not None:
+        return step
     if re.search(r"\btwo\b.*\b(rectangles|parts|blocks)\b", q):
         return _proposal_reply(results[-1]) if results else two_parts(q)
     wants_hole = "hole" in q and any(w in q for w in ("cut", "add", "drill"))

@@ -58,7 +58,7 @@ export function modelReviewHtml({ view, updating, blockers }) {
     ${pv.blocking_reason ? `<p class="sx-note" role="alert">${esc(pv.blocking_reason)}</p>` : ""}
     <p data-testid="sx-solve-ready">${pv.solve_ready ? "<b>Ready to solve</b> after saving." : `<b>${esc(pv.open_items ?? open.length)} open item(s).</b> ${pv.blocking ? "" : "You may save an incomplete revision; it cannot be solved until these are settled."}`}</p>
     <div class="sx-caps">Changes${rev ? ` from ${revName(rev)}` : ""}</div>
-    ${changes.length ? `<ul class="sx-changes" data-testid="sx-changes">${changes.map((c) => `<li>${esc(c)}</li>`).join("")}</ul>` : '<p class="sub" data-testid="sx-changes">No change of the physical model.</p>'}
+    ${changes.length ? `<ul class="sx-changes" data-testid="sx-changes">${changes.map((c) => `<li>${esc(c)}${pv.added?.[c] ? `: ${esc(pv.added[c])}` : ""}</li>`).join("")}</ul>` : '<p class="sub" data-testid="sx-changes">No change of the physical model.</p>'}
     ${(pv.selections || []).length ? selectionsHtml(pv.selections) : ""}
     ${open.length ? `<div class="sx-caps">Still to enter</div><ul class="sx-issues" data-testid="sx-review-open">${open.map((u) => `<li class="error">${esc(u.label)}: ${esc(u.message)} ${u.address ? goto(u.address) : ""}</li>`).join("")}</ul>` : ""}
     ${refs.length ? `<div class="sx-caps">Targets that changed</div>${referencesHtml(refs)}` : ""}

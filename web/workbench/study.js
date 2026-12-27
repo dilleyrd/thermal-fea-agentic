@@ -846,6 +846,7 @@ function ensureEvaluate() {
     canvas: workspace.canvas,
     download,
     notify: (text) => banner(esc(text)),
+    onPlan: (plan) => { if (S.view) { S.view = { ...S.view, plan }; render(); } },
     onViews: showPlots,
     onTitle: (text) => {
       if (text === resultTitle) return;

@@ -47,6 +47,8 @@ _REFERENCE_TYPES = ("analytical", "published", "measured", "calibrated", "regres
 _REGRESSION_WARNING = (
     "a regression against an earlier solve cannot establish agreement with physical measurements"
 )
+#: nodes this close to the extreme share it [K]: far below any solver tolerance, above round-off
+_TIE_K = 1e-9
 _OPTIONAL_META_KEYS = ("run_id", "case_id", "status", "associations", "run_manifest")
 _Source = TypeVar("_Source", BoundaryCondition, Contact, Stream)
 
@@ -383,6 +385,7 @@ def _temperature(
     position = np.argmin(values) if key == "min_temperature" else np.argmax(values)
     node = int(nodes[position])
     evidence["location"] = {"node": node, "coordinates_si": mesh.nodes[node].tolist(), "unit": "m"}
+    evidence["equal_nodes"] = int(np.count_nonzero(np.abs(values - values[position]) <= _TIE_K))
     if not evidence["owners"]:
         ids = (
             np.concatenate(
@@ -614,6 +617,8 @@ def measure(results: Results, request: dict, *, run_id: str | None = None) -> di
     the default. ``unit`` uses the core unit identifiers and defaults to SI. ``method`` and
     ``aggregation`` can require the reported method and spatial aggregation. Energy
     balance takes a column name as its source and defaults to the signed imbalance [W].
+    A nodal extreme names the lowest node number that has it; ``equal_nodes`` counts the nodes
+    that share it, so a location with more than one is only representative.
     Contact heat is positive leaving the requested side, or the stored source side by
     default. A stored step in an incomplete run remains queryable if it converged.
     ``run_id`` and any request ``run_id`` must match the identity in the results file.

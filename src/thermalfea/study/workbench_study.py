@@ -161,6 +161,8 @@ class OpenStudy:
     plan_cache: dict[tuple[int, int], list[str]] = field(default_factory=dict)
     log: AssistantLog | None = None
     touched_cache: dict[str, list[dict[str, str]]] = field(default_factory=dict)
+    #: 3G: readings of design cases, by stored file, limits version and units
+    case_cache: dict[tuple[Any, ...], dict[str, Any]] = field(default_factory=dict)
 
 
 def field_values(definition: dict[str, Any] | None) -> dict[str, Any]:

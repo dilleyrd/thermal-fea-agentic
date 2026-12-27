@@ -24,11 +24,13 @@ from ..model.model import Model
 from ..model.serialize import from_json
 from . import assistant_log, run_identity
 from . import decision_history as dh
+from . import design_cases as dc
 from . import investigation as inv
 from . import native_view as nview
 from .comparison import RULES, heat_reading, heat_rows
 from .record import StudyRecord
 from .revision_label import rev_name
+from .workbench_cases import CASE_ACTIONS, DesignCases
 from .workbench_trace import redact_text
 
 if TYPE_CHECKING:
@@ -66,7 +68,7 @@ def _rules_changed(before: Model, after: Model) -> list[dict[str, str]]:
     return [{"address": a, "label": row[0]} for a, row in rows(after).items() if old.get(a) != row]
 
 
-class StudyPlan:
+class StudyPlan(DesignCases):
     """Mixin for :class:`thermalfea.study.workbench_study.WritableStudyService`."""
 
     # ------------------------------------------------------------------ the private log
@@ -144,6 +146,7 @@ class StudyPlan:
         """:meth:`_evidence` of every run that an entry of the plan rests on."""
         return self._evidence(ost, [
             *(r["run_id"] for o in plan["observations"] for r in o["runs"]),
+            *(c["run_id"] for c in dc.cases_of(plan)),
             *(r["run_id"] for f in plan["fields"].values()
               for r in inv.basis_runs(f.get("basis")))])
 
@@ -211,10 +214,14 @@ class StudyPlan:
         s = plan["suggestion"]
         return {
             "fields": fields, "labels": inv.FIELDS, "problem": ost.plan_problem,
-            "empty": not fields and not plan["observations"],
+            "empty": not (fields or plan["observations"] or dc.limits_of(plan)["items"]
+                          or dc.cases_of(plan)),
             "suggestion": s and {**{k: copy.deepcopy(s[k]) for k in (
                 "suggestion_id", "fields", "keep", "revision", "time", "source")},
                 "late": s["revision"] != ost.study.session.revision()},
+            "limits": copy.deepcopy(dc.limits_of(plan)),
+            "limit_texts": [dc.limit_text(i) for i in dc.limits_of(plan)["items"]],
+            "cases": copy.deepcopy(dc.cases_of(plan)),
             "observations": [{"id": o["id"], "text": inv.observation_text(o),
                               "runs": copy.deepcopy(o["runs"]), "load": o["load"]["name"],
                               "place": copy.deepcopy(o.get("target")),
@@ -247,6 +254,8 @@ class StudyPlan:
                         ost, body.get("run_ids"), body.get("load"), body.get("pair")), rev)
                 elif act == "remove":
                     inv.remove_observation(plan, body.get("observation_id"), rev)
+                elif act in CASE_ACTIONS:
+                    self.case_change(ost, plan, body, rev)
                 else:
                     raise inv.PlanError("Unknown plan action.")
             except inv.PlanError as exc:
@@ -474,4 +483,5 @@ class StudyPlan:
 
     def plan_routes(self) -> dict[str, Callable[[dict[str, Any]], tuple[int, dict[str, Any]]]]:
         return {"plan": self.plan_change, "plan/context": self.plan_context,
+                "cases": self.cases, "cases/export": self.cases_export,
                 "history": self.history, "history/export": self.history_export}
