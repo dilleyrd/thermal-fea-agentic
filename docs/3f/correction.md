@@ -1,7 +1,8 @@
 # 3F correction: the three findings of the independent review
 
 Reviewed: the pushed tip `7d78412` (3F code `eee69d1`). The correction was pushed at `8bf6e89` on December 26,
-2026, on the owner's request. The owner has not accepted 3E, 3F or this correction. No live provider was used, and no money was spent.
+2026, on the owner's request. The owner accepted the corrected 3F, with this page's two parts, at `ae9180c` on
+December 26, 2026. No live provider was used, and no money was spent.
 
 The review ran isolated functions with synthetic input. Each finding was therefore first reproduced on
 `7d78412` with the real server, real solver jobs and a transport that records what would be sent.

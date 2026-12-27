@@ -158,7 +158,7 @@ checks; 10 runs of the 3D driver, 206 checks; 2 runs of `rules.mjs`, 96 checks; 
 `connection.mjs`, 56 checks; 0 failed.
 The two runs of `rules.mjs` on the old code were repeated, because their environment was missing.
 
-## 3F: engineering context, revision clarity, bounded assistant (pushed at `7d78412`, acceptance open)
+## 3F: engineering context, revision clarity, bounded assistant (pushed at `7d78412`, accepted with its corrections at `ae9180c`)
 
 Starting commit: `47232b2`. Proof and numbers: [3f/acceptance.md](3f/acceptance.md). Decisions: AD-71 to
 AD-77. Evidence: `Documents/ThermalFEA-Evidence/ThermalFEA-3F-Evidence.zip`, outside Git.
@@ -178,7 +178,7 @@ checks; 10 runs of the 3D driver, 206 checks; 2 runs of `rules.mjs`, 96 checks; 
 `connection.mjs`, 58 checks; 4 runs of the 3F drivers, 146 checks; 0 failed. No run was repeated.
 Skipped: two tests of the Windows build and one of an original application that is not on this computer.
 
-## 3F correction: independent review C1 to C3 (pushed at `8bf6e89`, acceptance open)
+## 3F correction: independent review C1 to C3 (pushed at `8bf6e89`, accepted at `ae9180c`)
 
 Starting commit: `7d78412`. Proof: [3f/correction.md](3f/correction.md). Decisions: AD-78 to AD-80.
 Evidence: `Documents/ThermalFEA-Evidence/ThermalFEA-3F-Correction-Evidence.zip`, outside Git.
@@ -194,8 +194,9 @@ Verified on `8c6deaf`: 4,341 Python tests in one process, 3 skipped; 30 Node fil
 360 checks; 46 3C browser runs, 2,128 checks. One 3C run was repeated after one failed check:
 `ledger_geometry_2` reads the status dots without waiting. The repetitions passed.
 
-## 3F: saved comparisons, the rest of C3 (local, acceptance open)
+## 3F: saved comparisons, the rest of C3 (pushed and accepted at `ae9180c`)
 
+The owner accepted the corrected 3F at `ae9180c` on December 26, 2026.
 Starting commit: `8bf6e89`. Proof: [3f/correction.md](3f/correction.md#saved-comparisons). Decision: AD-81.
 Evidence: `Documents/ThermalFEA-Evidence/ThermalFEA-3F-Saved-Comparison-Evidence.zip`, outside Git.
 
@@ -207,3 +208,20 @@ Verified on `03c5ddb`: 4,347 Python tests in one process, 3 skipped; 30 Node fil
 28 checks (6 of 14 fail at each size on the reviewed code); 8 runs of the 3F and 3E drivers, 246 checks; 16 3C browser
 runs, 848 checks. No run was repeated. Not run: the 3D drivers and the other 3C drivers, since no
 page file changed.
+
+## 3G: power electronics cooling investigation (local, acceptance open)
+
+Starting commit: `ae9180c`. Proof and numbers: [3g/acceptance.md](3g/acceptance.md); state before:
+[3g/capabilities.md](3g/capabilities.md). Decisions: AD-82 to AD-86. Evidence:
+`Documents/ThermalFEA-Evidence/ThermalFEA-3G-Evidence.zip`, outside Git.
+
+| Part | State | Where |
+|---|---|---|
+| Peak, place and margin of each part | done | `study/native_results.py` on `post/measurements.py` |
+| Limits, design cases, summary, case file | done | `study/design_cases.py`, `study/workbench_cases.py`, `web/workbench/wb_eval.js` |
+| Assistant reads part peaks and permitted cases | done | `study/workbench_model_tools.py`, `study/investigation.py` |
+| Verdicts in the history | done | `study/decision_history.py` |
+| Repairs on the way: false "Missing target", values of added objects in Review | done | `study/native_words.py`, `study/workbench_native.py`, `web/workbench/wb_review.js` |
+| Live evaluation | done, USD 0.02831 of 10.00, one study | [3g/acceptance.md](3g/acceptance.md#live-evaluation) |
+
+Verification: [3g/acceptance.md](3g/acceptance.md#verification).

@@ -134,8 +134,8 @@ def main() -> None:
     for case in doc["cases"]:
         value = {i["name"]: float(i["text"].split("=")[1].split()[0]) for i in case["inputs"]
                  if "=" in i["text"]}
-        own = inspect(study / "runs" / case["run_id"] / "case.tfea.h5", value["Coolant"],
-                      value["Ceramic/base contact"])
+        film, joint = (case["checks"][k][0]["name"] for k in ("films", "contacts"))
+        own = inspect(study / "runs" / case["run_id"] / "case.tfea.h5", value[film], value[joint])
         limits = {i["part"]: i["limit"] + 273.15 for i in doc["limits"]["items"]}
         shown = {p["part"]: p for p in case["verdict"]["parts"]}
         checks = case["checks"]

@@ -9,11 +9,12 @@ Start with [PROJECT_DIRECTION.md](../PROJECT_DIRECTION.md), [2C architectural de
 
 **3E is pushed; the owner has not recorded an acceptance.** 3E is live assistance for a drilled thermal joint (AD-63 to AD-70). On the owner's request it was pushed at `47232b2` on December 24, 2026. Its live evaluation with `openai/gpt-6-luna` cost USD 0.03683. State, proof and finding log: [3e/acceptance.md](3e/acceptance.md).
 
-**3F is pushed; the owner has not recorded an acceptance.** 3F is engineering context and revision clarity (AD-71 to AD-77). On the owner's request it was pushed at `7d78412` on December 24, 2026; its tested code is `eee69d1`. The owner authorized a live evaluation for 3F: it cost USD 0.02099 with `openai/gpt-6-luna`; its first attempt failed, its second was complete. State and proof: [3f/acceptance.md](3f/acceptance.md). The authorization for live use covered the 3F evaluation only; it does not carry over to later work.
+**3F is accepted.** The owner accepted the corrected 3F at `ae9180c` on December 26, 2026, and it is pushed there. 3F is engineering context and revision clarity (AD-71 to AD-77): pushed first at `7d78412`, tested code `eee69d1`, live evaluation USD 0.02099 with `openai/gpt-6-luna`. State and proof: [3f/acceptance.md](3f/acceptance.md). The acceptance covers two later parts:
 
-**The 3F correction is pushed; the owner has not recorded an acceptance.** It repairs the three findings of an independent review (AD-78 to AD-80). On the owner's request it was pushed at `8bf6e89` on December 26, 2026; its tested code is `8c6deaf`. No live provider was used. State and proof: [3f/correction.md](3f/correction.md).
+- The correction of the three findings of an independent review (AD-78 to AD-80), tested code `8c6deaf`, pushed at `8bf6e89` on December 26, 2026: [3f/correction.md](3f/correction.md).
+- Saved comparisons (AD-81), tested code `03c5ddb`, pushed at `ae9180c` on December 26, 2026: [3f/correction.md](3f/correction.md#saved-comparisons).
 
-**Awaiting the owner's decision: saved comparisons** (AD-81), the rest of finding C3. Its commits after `8bf6e89` are local: list them with `git log --oneline 8bf6e89..HEAD`, and compare with `git ls-remote origin workbench-web` before you say what is pushed. No live provider was used. State and proof: [3f/correction.md](3f/correction.md#saved-comparisons).
+**Awaiting the owner's decision: 3G, the power electronics cooling investigation** (AD-82 to AD-86). Limits for each component, named design cases against a reference, one color scale, and an engineering summary. Its commits after `ae9180c` are local: list them with `git log --oneline ae9180c..HEAD`, and compare with `git ls-remote origin workbench-web` before you say what is pushed. The owner authorized a live evaluation for 3G only (at most USD 10.00): it cost USD 0.02831. State and proof: [3g/acceptance.md](3g/acceptance.md); what existed before: [3g/capabilities.md](3g/capabilities.md).
 
 Acceptance and push are separate facts. The owner accepts an increment; a push only copies commits. Record each with its commit.
 

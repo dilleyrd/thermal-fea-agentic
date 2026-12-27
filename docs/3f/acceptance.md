@@ -1,8 +1,8 @@
 # 3F acceptance map
 
 3F makes revisions unmistakable, keeps the question of a study over a save, shows how each decision
-came about, and gives one answer to "what changed between these two runs". The owner decides on
-acceptance. Decisions: AD-71 to AD-77.
+came about, and gives one answer to "what changed between these two runs". The owner accepted it, with
+its [corrections](correction.md), at `ae9180c` on December 26, 2026. Decisions: AD-71 to AD-77.
 
 Offline runs use a scripted assistant with the real application, server and solver workers. They show
 integration, numbers and permissions. They do not show how a language model reasons.
