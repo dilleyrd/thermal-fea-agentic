@@ -158,7 +158,7 @@ checks; 10 runs of the 3D driver, 206 checks; 2 runs of `rules.mjs`, 96 checks; 
 `connection.mjs`, 56 checks; 0 failed.
 The two runs of `rules.mjs` on the old code were repeated, because their environment was missing.
 
-## 3F: engineering context, revision clarity, bounded assistant (local, acceptance open)
+## 3F: engineering context, revision clarity, bounded assistant (pushed at `7d78412`, acceptance open)
 
 Starting commit: `47232b2`. Proof and numbers: [3f/acceptance.md](3f/acceptance.md). Decisions: AD-71 to
 AD-77. Evidence: `Documents/ThermalFEA-Evidence/ThermalFEA-3F-Evidence.zip`, outside Git.
@@ -177,3 +177,14 @@ Verified on `eee69d1`: 4,319 Python tests in one process, 3 skipped; 30 Node fil
 checks; 10 runs of the 3D driver, 206 checks; 2 runs of `rules.mjs`, 96 checks; 2 runs of
 `connection.mjs`, 58 checks; 4 runs of the 3F drivers, 146 checks; 0 failed. No run was repeated.
 Skipped: two tests of the Windows build and one of an original application that is not on this computer.
+
+## 3F correction: independent review C1 to C3 (local, acceptance open)
+
+Starting commit: `7d78412`. Proof: [3f/correction.md](3f/correction.md). Decisions: AD-78 to AD-80.
+Evidence: `Documents/ThermalFEA-Evidence/ThermalFEA-3F-Correction-Evidence.zip`, outside Git.
+
+| Finding | State | Where |
+|---|---|---|
+| C1: a reading that only one run has broke the plan | repaired | `study/investigation.py`, `study/workbench_plan.py` |
+| C2: a kept reading was sent after its results stopped being valid | repaired | `study/workbench_study.py`, `study/workbench_plan.py`, `web/workbench/wb_chat.js` |
+| C3: different boundary segments were compared as the same place | repaired | `study/comparison.py`, `web/workbench/wb_eval.js` |

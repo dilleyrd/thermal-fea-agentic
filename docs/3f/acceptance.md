@@ -119,6 +119,11 @@ a remote model. The server checks this for each call, not the page.
 further prompts. It ends with a save, transfer, close, restart, another profile, or another order of the
 runs. If a call or time limit stops a question, the reply names the limit.
 
+## Independent review
+
+After the push a review reported three defects (C1 to C3). They were reproduced on `7d78412` and
+repaired locally: [correction.md](correction.md).
+
 ## Limits
 
 - `plan.json` and `assistant-log.jsonl` stay in the study folder. Portable archives and copies do not hold them,

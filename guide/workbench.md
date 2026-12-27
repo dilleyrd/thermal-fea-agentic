@@ -406,7 +406,12 @@ criterion, assumptions, next step, decision needed. The card also works without 
 - The assistant can suggest entries. They are marked as its words. Choose **Use in the plan** for
   the ones you want, or **Dismiss**.
 - **Keep in the study plan**, in Evaluate, stores a verified heat rate or comparison with its
-  revisions and runs.
+  revisions and runs. If only one run has the reading, the other side says "not available" and there
+  is no difference.
+- The heat rates of two runs get a difference only if the load covers the same boundary segments in
+  both. Otherwise you see both values and the reason.
+- If the stored results of a run no longer pass verification, its kept reading stays on your computer
+  with a warning. It is not sent. If those results were shared, that permission ends.
 - If the model or the question changed after an entry was written, the card asks you to check it.
   Choose **Still valid** or edit it.
 
