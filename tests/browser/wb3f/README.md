@@ -11,6 +11,11 @@ node tests/browser/wb3f/investigation.mjs <repo> <output folder> <width> <height
 |---|---|
 | `investigation.mjs` | One drilled joint from a blank study to a traced heat rate: plan, permission, refused and corrected request, three real jobs, restart, comparison, history |
 | `control.mjs` | Imports a stored study with Rev1 to Rev4 and reads it back without a job. `CONTROL_ZIP` names the portable archive. For a study with other last digits set `CONTROL_TOLERANCE_W` |
+| `correction_studies.py` | Makes the four solved studies for `correction.mjs` with real jobs: `python correction_studies.py <folder>` |
+| `correction.mjs` | Findings C1 to C3 on the page: a one-sided reading, results that become invalid while shared, other boundary segments, a reused name. `STUDIES` names the folder. `ONLY=c1,c2` runs some parts |
+
+To run a driver on another checkout set `PYTHONPATH=<repo>/src`. Without it the environment may load
+the code of the checkout it was installed from.
 
 The control study of 3E is in its evidence archive (repeat 3). Without it, let
 [walkthrough.mjs](../wb3c/walkthrough.mjs) make an equivalent one with real jobs.
