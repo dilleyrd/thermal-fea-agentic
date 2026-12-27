@@ -224,4 +224,5 @@ Starting commit: `ae9180c`. Proof and numbers: [3g/acceptance.md](3g/acceptance.
 | Repairs on the way: false "Missing target", values of added objects in Review | done | `study/native_words.py`, `study/workbench_native.py`, `web/workbench/wb_review.js` |
 | Live evaluation | done, USD 0.02831 of 10.00, one study | [3g/acceptance.md](3g/acceptance.md#live-evaluation) |
 
-Verification: [3g/acceptance.md](3g/acceptance.md#verification).
+Verified on `4db495c`: 4,364 Python tests in one process, 3 skipped; 31 Node files; 74 browser runs, 2,864 checks; 0
+failed. Details: [3g/acceptance.md](3g/acceptance.md#verification).

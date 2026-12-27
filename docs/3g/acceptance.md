@@ -99,7 +99,22 @@ corrected by Luna itself: a plan field that needs shared results, and the unknow
 
 ## Verification
 
-In progress on a clean clone of the tested commit.
+On a clean clone of `4db495c`. Its application code is the code of the live evaluation, `5b0d519`.
+
+| Check | Result |
+|---|---|
+| Python suite in one process | 4,364 passed, 3 skipped: two tests of the Windows build, one of an original application that is not on this computer |
+| Node | 31 files, all passed |
+| 3G drivers, both sizes | 4 runs, 122 checks |
+| Walkthrough on the exported study, both sizes | 2 runs, 38 checks |
+| 3F drivers with correction and saved comparisons | 8 runs, 216 checks |
+| 3D and 3E drivers | 14 runs, 360 checks |
+| 3C drivers, with the offline Runner archive | 46 runs, 2,128 checks |
+| Read-only inspection | Nothing written, also while another process holds the lock |
+| Ruff, whitespace | Clean |
+
+No check failed in this round and none was repeated. Earlier, one check of the direct path failed at 1366 × 768: the
+case table was 8 pixels too wide. The columns were narrowed.
 
 ## Known limits
 
