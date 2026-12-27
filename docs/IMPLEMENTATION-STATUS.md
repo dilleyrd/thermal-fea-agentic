@@ -202,3 +202,8 @@ Evidence: `Documents/ThermalFEA-Evidence/ThermalFEA-3F-Saved-Comparison-Evidence
 A kept comparison of two runs now names the matching rules that made it. Without the current rules it gives no
 change and is not sent, until the engineer keeps it again. Where: `study/comparison.py` (`RULES`),
 `study/investigation.py`, `study/workbench_plan.py`, `study/decision_history.py`.
+
+Verified on `03c5ddb`: 4,347 Python tests in one process, 3 skipped; 30 Node files; 2 runs of `saved.mjs`,
+28 checks (6 of 14 fail at each size on the reviewed code); 8 runs of the 3F and 3E drivers, 246 checks; 16 3C browser
+runs, 848 checks. No run was repeated. Not run: the 3D drivers and the other 3C drivers, since no
+page file changed.
