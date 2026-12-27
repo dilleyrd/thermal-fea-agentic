@@ -711,6 +711,9 @@ class WritableStudyService(NativeModelRoutes, NativeOperations, StudyPlan):
         current solution, revisions and Solve guidance), so the browser can update all its
         surfaces together. If a stored file changes while it is being read, the reading is
         repeated; it is refused rather than returned with two different verdicts.
+
+        The recheck notes of the plan and an ended permission belong to the same reading, so a
+        kept number never stands without its warning beside a header that says it failed.
         """
         from . import workbench_compare
 
@@ -732,9 +735,16 @@ class WritableStudyService(NativeModelRoutes, NativeOperations, StudyPlan):
                     raise StudyRouteError(404, "study_not_open",
                                           "This study is not open. Reopen it from the study list.")
                 facts = self._solution_facts(ost, self._runs(ost, withdrawn))
+                if ost.assistant_scope is not None:
+                    self._results_problem(ost, ost.assistant_scope)
+                notes, ost.plan_notes = self._plan_notes(
+                    ost, ost.plan, self._plan_evidence(ost, ost.plan))
+                scope = {"active": ost.assistant_scope is not None,
+                         "expired": copy.deepcopy(ost.scope_expired)}
             if facts["saved_revision"] == out["saved_revision"] and verdict == {
                     r["run_id"]: r["solution_available"] for r in facts["runs"]}:
-                return 200, {**out, "facts": facts}
+                return 200, {**out, "facts": facts, "plan_notes": notes,
+                             "assistant_scope": scope}
         raise StudyRouteError(409, "results_changing",
                               "The stored results changed while they were being read. "
                               "Read again.")

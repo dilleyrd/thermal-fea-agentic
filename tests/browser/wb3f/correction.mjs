@@ -135,6 +135,8 @@ await part("c2", async () => {
         await h.click("sx-tab-assistant"); await sleep(400);
         const ended = await h.txt("sx-chat-expired");
         check("C2 a refreshed page shows that the permission ended, and why", /stored results of Rev2 no longer pass verification/.test(ended), ended);
+        const note = await h.txt("sx-plan-card");
+        check("C2 after a refresh the reading has its warning too", /13\.0362 W/.test(note) && /Rev2 no longer pass verification\. Do not rely on this reading/.test(note), note);
         seen.c2_refresh = ended;
         if (!ended) seen.c2_after_refresh = await ask();
       } else {

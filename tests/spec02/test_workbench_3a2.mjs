@@ -5,7 +5,7 @@ import { test } from "node:test";
 
 import {
   autoPreviewDecision, cleanBlank, createApplyTracker, createDraftTracker, draftStatus,
-  formatMeasure, createReplyGuard, hasUnsaved, keepNewerReading, listSolutionText, plateSummary, proposalDifferences, revisionStatus, solutionStatus, stageInfo, studyAccess, withSolutionFacts,
+  formatMeasure, createReplyGuard, hasUnsaved, keepNewerReading, listSolutionText, plateSummary, proposalDifferences, revisionStatus, solutionStatus, stageInfo, studyAccess, withPlanNotes, withSolutionFacts,
 } from "../../web/workbench/study_model.js";
 import { reviewHtml, solveHtml, sourceText, studiesHtml, timelineHtml } from "../../web/workbench/study_views.js";
 
@@ -141,6 +141,17 @@ test("R1: one accepted reading updates header, stages, History and Solve togethe
   assert.equal(bad.view.draft, v0.draft);
   const back = withSolutionFacts(bad.view, facts(7, v0.runs, "solved"));
   assert.deepEqual(answers(back.view), answers(v0));
+});
+
+test("3F correction: kept readings take the warning of the same reading, and nothing else changes", () => {
+  const plan = { empty: false, fields: [{ key: "next_step", text: "Refine", note: "old" }], observations: [{ id: "o1", text: "13.0362 W", note: null }, { id: "o2", text: "13.3333 W", note: null }] };
+  const v = { ...openR2(), plan };
+  const got = withPlanNotes(v, { o1: "Do not rely on this reading." });
+  assert.deepEqual(got.plan.observations.map((o) => o.note), ["Do not rely on this reading.", null]);
+  assert.equal(got.plan.fields[0].note, null);
+  assert.equal(got.plan.observations[0].text, "13.0362 W");
+  assert.equal(plan.observations[0].note, null);
+  assert.equal(withPlanNotes(v, undefined), v);
 });
 
 test("R1: an unusable historical run leaves the current solution; another valid current run still counts", () => {

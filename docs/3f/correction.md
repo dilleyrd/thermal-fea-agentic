@@ -24,7 +24,7 @@ The review ran isolated functions with synthetic input. Each finding was therefo
   before was still used.
 - When the engineer went back to Evaluate after the damage, the page ended the permission. It gave a wrong
   reason: "the runs or their order changed in Compare".
-- Without permission for the plan, or with the runs in the other order, nothing was sent.
+- Without permission for the plan, or with the runs in the other order, the question was sent without the number.
 
 ## How it works now
 
@@ -32,7 +32,8 @@ The review ran isolated functions with synthetic input. Each finding was therefo
   plan before it stores the plan.
 - **C2.** `workbench_study.py` checks the runs of a permission before each question and each refresh. It compares
   the evidence record of each run with the one it had when it was shared. `workbench_plan.py` makes the same
-  check for the preview and for the text that is sent. No code reads the wording of a warning.
+  check for the preview and for the text that is sent. A reading in Evaluate brings the warnings of the plan and the
+  end of a permission with it, so the whole page agrees. No code reads the wording of a warning.
 - **C3.** `comparison.py` describes each segment: the ends of a straight edge, or the area moments of a curve,
   with its owner and depth. Touching pieces on one line are joined. Then each segment needs one counterpart.
   The role of the edges of a rectangular plate is as before.

@@ -243,6 +243,22 @@ def test_a_reading_is_not_sent_after_its_results_stop_being_valid(
     assert NUMBER in text and "MARK" in text and "First." not in text
 
 
+def test_the_results_reading_brings_the_warning_and_the_end_of_the_permission(
+        shared: Any) -> None:
+    """Evaluate reads the results again: header, kept reading and permission agree."""
+    c, auth = shared.c, shared.auth
+    handle, conv = session(c, auth, **shared.grants)
+    read = c.ok("/api/study/results", {"study_handle": auth["study_handle"]})
+    assert read["plan_notes"] == {} and read["assistant_scope"] == {"active": True, "expired": None}
+    shared.file.write_bytes(shared.good[:len(shared.good) // 2])
+    read = c.ok("/api/study/results", {"study_handle": auth["study_handle"]})
+    assert [r["solution_available"] for r in read["facts"]["runs"]].count(False) == 1
+    kept = state(c, auth)["plan"]["observations"][0]["id"]
+    assert "Rev2 no longer pass verification" in read["plan_notes"][kept]
+    assert not read["assistant_scope"]["active"] and read["assistant_scope"]["expired"]["results"]
+    assert _next(c, handle, conv, "q1")[0] == 403 and not shared.t.bodies
+
+
 def test_results_that_fail_during_a_question_stop_the_next_call(shared: Any) -> None:
     c, t = shared.c, shared.t
 

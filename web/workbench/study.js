@@ -9,7 +9,7 @@
 import {
   activeJob, applyBlockers, autoPreviewDecision, createApplyTracker, createDraftTracker, createReplyGuard,
   draftStatus, hasUnsaved, isLeaseConflict, keepNewerReading, pairKey, revisionLine, revisionStatus, sharedSelection, shortRun, solutionStatus,
-  sourceLabel, stageInfo, unconfirmedCurrent, withSolutionFacts,
+  sourceLabel, stageInfo, unconfirmedCurrent, withPlanNotes, withSolutionFacts,
 } from "./study_model.js";
 import { LIMITS, btn, esc, evidenceHtml, mono, outdatedHtml, solveHtml, stageNav, studiesHtml } from "./study_views.js";
 import { createAssistant, noWant } from "./wb_chat.js";
@@ -762,11 +762,7 @@ function setPair(next, { settled = true } = {}) {
   if (!settled || !chat.grants?.results?.length || chat.expired) return;
   const now = pairKey(S.evaluate.picks);
   if (chat.pair == null) chat.pair = now; // Compare had not been read when one run was shared
-  else if (chat.pair !== now) {
-    // Compare also drops a run by itself when its stored results are refused: say that instead
-    const lost = chat.grants.results.map((id) => S.view?.runs?.find((r) => r.run_id === id)).filter((r) => r && !r.solution_available);
-    assistant.endPermission(lost.length ? `the stored results of ${lost.map((r) => revName(r.revision)).join(" and ")} no longer pass verification` : "the runs or their order changed in Compare");
-  }
+  else if (chat.pair !== now) assistant.endPermission("the runs or their order changed in Compare");
 }
 
 /** Every visit verifies the recorded results again; then the chosen runs are shown. */
@@ -790,7 +786,9 @@ async function loadResults() {
   E.busy = false;
   if (put && !put.problem) {
     if (res.data.runs?.some((r) => r.run_id === refused.id && !r.eligible)) refused = { id: null, at: 0 }; // settled
-    S.view = put.view; // R1: header, stages, History and Solve take the same verdict as the reading
+    // R1: header, stages, History, Solve and the kept readings take the same verdict as the reading
+    S.view = withPlanNotes(put.view, res.data.plan_notes);
+    assistant.scopeSeen(res.data.assistant_scope); // before the pair: the server knows the real reason
     E.results = res.data;
     if (!explicit) setPair({ baseline: res.data.baseline?.run_id, comparison: res.data.comparison?.run_id });
   } else { // no verdict was obtained: that is neither "solved" nor "failed verification"

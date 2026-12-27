@@ -194,6 +194,13 @@ export function withSolutionFacts(view, facts) {
   return { view: { ...view, reading, runs, revisions, external_solve, jobs, unconfirmed: false, study: { ...view.study, model_state } }, problem: null };
 }
 
+/** The plan with the recheck notes of a newer reading. Its entries are not replaced. */
+export function withPlanNotes(view, notes) {
+  if (!notes || !view.plan) return view;
+  const put = (list, key) => (list || []).map((x) => ({ ...x, note: notes[x[key]] ?? null }));
+  return { ...view, plan: { ...view.plan, fields: put(view.plan.fields, "key"), observations: put(view.plan.observations, "id") } };
+}
+
 /** A view reply that carries an older reading of the same study and revision keeps the newer one. */
 export function keepNewerReading(prev, next) {
   if (!prev || prev.study?.handle !== next.study?.handle || prev.study?.saved_revision !== next.study?.saved_revision || !(prev.reading > next.reading)) return next;
