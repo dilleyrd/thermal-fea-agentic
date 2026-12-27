@@ -246,7 +246,7 @@ export function createEvaluate(host, lowerHost, ctx) {
   const steps = () => info()?.steps || [];
   const lastStep = () => stepIndex() === steps().length - 1;
   /** 3F: a reading of the final step goes into the study plan; the server reads it again. */
-  const keepRow = (loads) => (loads.length ? `<p class="wbe-note" data-testid="wbe-keep">Keep in the study plan (final step): ${loads.map((l) => `<button type="button" class="link" data-sx-act="plan-keep" data-runs="${esc(S.runIds.join(","))}" data-load="${esc(l.name)}">${esc(l.name)}</button>`).join(" ")}</p>` : "");
+  const keepRow = (loads) => (loads.length ? `<p class="wbe-note" data-testid="wbe-keep">Keep in the study plan (final step): ${loads.map((l) => `<button type="button" class="link" data-sx-act="plan-keep" data-runs="${esc(S.runIds.join(","))}" data-load="${esc(l.name)}" data-pair="${esc(JSON.stringify([l.baseline_name ?? null, l.comparison_name ?? null]))}">${esc(l.baseline_name && l.comparison_name && l.baseline_name !== l.comparison_name ? `${l.baseline_name} → ${l.comparison_name}` : l.name)}</button>`).join(" ")}</p>` : "");
   const historyLink = () => `<p class="wbe-note"><button type="button" class="link" data-sx-act="history-open" data-run="${esc(S.runIds.at(-1))}" data-testid="wbe-history">Decision history of ${esc(labelOf(S.runIds.at(-1)))}</button></p>`;
   const stepIndex = () => Math.min(Math.max(0, S.step ?? steps().length - 1), Math.max(0, steps().length - 1));
   const otherStep = (i) => {

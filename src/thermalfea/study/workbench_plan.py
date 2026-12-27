@@ -27,6 +27,7 @@ from . import decision_history as dh
 from . import investigation as inv
 from . import native_view as nview
 from .comparison import heat_reading, heat_rows
+from .record import StudyRecord
 from .revision_label import rev_name
 from .workbench_trace import redact_text
 
@@ -118,43 +119,85 @@ class StudyPlan:
             ost.plan_cache[key] = hit
         return hit
 
-    def _plan_notes(self, ost: OpenStudy, runs: list[dict[str, Any]]) -> dict[str, str]:
-        """Entries that should be checked again, and why. Study lock held."""
-        notes, fields = {}, ost.plan["fields"]
+    def _evidence(self, ost: OpenStudy, run_ids: Any) -> dict[str, str | None] | None:
+        """Identity of the verified results of each run now, or ``None`` for a run without any.
+
+        A fresh reading of the study's own record and files, with the shared evidence rule, so a
+        file that changed after the last look counts. Takes no study lock and writes nothing.
+        ``None`` for all when the record cannot be read at this moment.
+        """
+        wanted = list(dict.fromkeys(run_ids))
+        if not wanted:
+            return {}
+        try:
+            record = StudyRecord.open(ost.path)
+            runs = record.data.get("runs") or {}
+            return {rid: runs[rid].get("results_run_id") if rid in runs and (
+                run_identity.classify_run(record.data, runs[rid], record=record)[
+                    "solution_available"]) else None for rid in wanted}
+        except (ThermalFEAError, OSError, KeyError, ValueError, TypeError) as exc:
+            log.warning("the stored results could not be checked (%s)", type(exc).__name__)
+            return None
+
+    def _plan_evidence(self, ost: OpenStudy, plan: dict[str, Any]
+                       ) -> dict[str, str | None] | None:
+        """:meth:`_evidence` of every run that an entry of the plan rests on."""
+        return self._evidence(ost, [
+            *(r["run_id"] for o in plan["observations"] for r in o["runs"]),
+            *(r["run_id"] for f in plan["fields"].values()
+              for r in inv.basis_runs(f.get("basis")))])
+
+    def _plan_notes(self, ost: OpenStudy, plan: dict[str, Any],
+                    evidence: dict[str, str | None] | None
+                    ) -> tuple[dict[str, str], dict[str, list[str]]]:
+        """``(notes, causes)`` of entries that should be checked again. Study lock held.
+
+        The notes are for the engineer. The causes (``model``, ``objective``, ``evidence``) are
+        what the program decides with, so no decision reads a sentence.
+        """
+        notes, causes, fields = {}, {}, plan["fields"]
         goal = max((fields[k]["time"] for k in ("question", "quantity") if k in fields),
                    default=0.0)
-        for key in inv.AGING:
-            f = fields.get(key)
-            if f is None:
-                continue
-            changes = self._changes_since(ost, f["revision"])
-            why = []
-            if changes:
-                more = f" and {len(changes) - 3} more" if len(changes) > 3 else ""
-                why.append("the model changed: " + "; ".join(changes[:3]) + more)
-            if goal > f["time"]:
-                why.append("the question or quantity was changed later")
+        for key, f in fields.items():
+            why, found = [], []
+            if key in inv.AGING:
+                if changes := self._changes_since(ost, f["revision"]):
+                    more = f" and {len(changes) - 3} more" if len(changes) > 3 else ""
+                    why.append("the model changed: " + "; ".join(changes[:3]) + more)
+                    found.append("model")
+                if goal > f["time"]:
+                    why.append("the question or quantity was changed later")
+                    found.append("objective")
+            if inv.lost_runs(inv.basis_runs(f.get("basis")), evidence):
+                why.append("stored results that it may repeat are no longer the verified ones")
+                found.append("evidence")
             if why:
                 notes[key] = f"Written at {rev_name(f['revision'])}. Check it again: " \
                              + ", and ".join(why) + "."
-        usable = {r["run_id"]: r["results_run_id"] for r in runs if r["solution_available"]}
+                causes[key] = found
         rev = ost.study.session.revision()
-        for o in ost.plan["observations"]:
-            lost = [r for r in o["runs"] if usable.get(r["run_id"]) != r["results_run_id"]]
+        for o in plan["observations"]:
             newest = max(r["revision"] for r in o["runs"])
-            if lost:
+            if lost := inv.lost_runs(o["runs"], evidence):
                 notes[o["id"]] = ("The stored results of " + " and ".join(
                     rev_name(r["revision"]) for r in lost) + " no longer pass verification. Do "
                     "not rely on this reading.")
+                causes[o["id"]] = ["evidence"]
             elif self._changes_since(ost, newest):
                 notes[o["id"]] = (f"A reading of {rev_name(newest)}. The current model is "
                                   f"{rev_name(rev)}, which differs from it.")
-        return notes
+                causes[o["id"]] = ["model"]
+        return notes, causes
 
-    def plan_view(self, ost: OpenStudy, runs: list[dict[str, Any]]) -> dict[str, Any]:
-        """The plan for the page, with its recheck notes. Study lock held."""
-        ost.plan_notes = notes = self._plan_notes(ost, runs)
-        plan = ost.plan
+    def plan_view(self, ost: OpenStudy, plan: dict[str, Any] | None = None) -> dict[str, Any]:
+        """The plan for the page, with its recheck notes. Study lock held.
+
+        With ``plan`` it shows a changed plan before that is stored.
+        """
+        plan = ost.plan if plan is None else plan
+        notes, causes = self._plan_notes(ost, plan, self._plan_evidence(ost, plan))
+        if plan is ost.plan:
+            ost.plan_notes = causes
         fields = [{"key": k, "label": label, "note": notes.get(k), **{
             n: copy.deepcopy(plan["fields"][k].get(n)) for n in (
                 "text", "by", "revision", "time", "source", "edited_from")}}
@@ -195,15 +238,17 @@ class StudyPlan:
                     inv.dismiss(plan, body.get("suggestion_id"), rev)
                 elif act == "keep":
                     inv.keep_observation(plan, self._observation(
-                        ost, body.get("run_ids"), body.get("load")), rev)
+                        ost, body.get("run_ids"), body.get("load"), body.get("pair")), rev)
                 elif act == "remove":
                     inv.remove_observation(plan, body.get("observation_id"), rev)
                 else:
                     raise inv.PlanError("Unknown plan action.")
             except inv.PlanError as exc:
                 raise self._refusal(422, "invalid_plan", f"{exc} Nothing was changed.") from exc
+            # an entry that cannot be shown must not be stored: it would block the whole study
+            self.plan_view(ost, plan)
             self._store_plan(ost, plan)
-            return 200, {"plan": self.plan_view(ost, self._runs(ost))}
+            return 200, {"plan": self.plan_view(ost)}
 
     def _store_plan(self, ost: OpenStudy, plan: dict[str, Any]) -> None:
         try:
@@ -213,8 +258,14 @@ class StudyPlan:
                                 "Nothing was changed.") from exc
         ost.plan = plan
 
-    def _observation(self, ost: OpenStudy, run_ids: Any, load: Any) -> dict[str, Any]:
-        """Read one heat rate, or its change between two runs, from the stored results."""
+    def _observation(self, ost: OpenStudy, run_ids: Any, load: Any, pair: Any = None
+                     ) -> dict[str, Any]:
+        """Read one heat rate, or its change between two runs, from the stored results.
+
+        ``pair`` holds the names of the load in the baseline and in the comparison (``None``
+        where it is absent), as Evaluate shows them. A name alone can mean two loads: it may
+        have passed from one to another between the revisions. Then no reading is taken.
+        """
         from .workbench_results import RunUnusable
 
         ids = run_ids if isinstance(run_ids, list) else []
@@ -231,26 +282,38 @@ class StudyPlan:
             runs.append({"run_id": rid, "revision": self.result_source(ost, rid)["revision"],
                          "results_run_id": res.run_id})
         rows = heat_rows(reads[0], reads[-1], [str(load)])
+        if len(ids) == 2 and isinstance(pair, list) and len(pair) == 2:
+            rows = [r for r in rows if [r["baseline_name"], r["comparison_name"]] == pair]
+        if len(rows) > 1:
+            meant = "; ".join(f"{r['baseline_name'] or 'none'} → {r['comparison_name'] or 'none'}"
+                              for r in rows)
+            raise inv.PlanError(f"{str(load)!r} names different loads in the two runs: {meant}. "
+                                "Keep the row that you mean from Compare in Evaluate, or use the "
+                                "other name of the load.")
         row = rows[0] if rows else None
         if row is None or (row["baseline"] is None and row["comparison"] is None):
             raise inv.PlanError(f"These runs have no heat rate at {load!r}.")
         place = row["comparison_target"] or row["baseline_target"] or {}
         two = len(ids) == 2
         return {"runs": runs, "read_by": "ThermalFEA", "quantity": "heat rate into the solid [W]",
-                "load": {"name": row["name"], "uid": place.get("uid") or None},
+                "load": {"name": row["name"], "uid": place.get("uid") or None,
+                         **({"baseline_name": row["baseline_name"]} if two and row[
+                             "baseline_name"] not in (None, row["name"]) else {})},
                 "time_s": reads[-1]["basis"]["time_s"],
                 "target": {k: place.get(k) for k in ("owner_names", "extent_m", "area_m2")},
                 "values": {"baseline": row["baseline"] if two else None,
                            "comparison": row["comparison"],
                            "difference": row["difference"] if two else None,
                            "percent": row["percent"] if two else None,
-                           "reason": row["reason"] if two else None}}
+                           "reason": row["reason"] if two else None,
+                           "reason_code": row["reason_code"] if two else None}}
 
     # ------------------------------------------------------------------ what may be sent
     def shared_plan(self, scope_id: str, question_id: str) -> dict[str, Any] | None:
         """The plan text for one question under the scope that is in force now.
 
         Called by the live controller when it admits a question, after it checked the scope.
+        The stored results are checked at this moment, not when the page last looked.
         """
         with self._lock:
             ost = next((o for o in self._open.values() if o.assistant_scope is not None
@@ -261,7 +324,8 @@ class StudyPlan:
             grants = scope.get("grants") or {}
             if grants.get("once") and scope.get("once_question", question_id) != question_id:
                 grants = {}  # allowed for one earlier question only
-            return inv.shared_context(ost.plan, grants, ost.plan_notes)
+            plan, causes = ost.plan, ost.plan_notes
+        return inv.shared_context(plan, grants, causes, self._plan_evidence(ost, plan))
 
     def plan_context(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         """Preview: exactly what the next request would carry with the chosen capabilities.
@@ -273,8 +337,9 @@ class StudyPlan:
         with self._held(body) as ost:
             grants = self.scope_grants(ost, body)
             rev = ost.study.session.revision()
-            ost.plan_notes = self._plan_notes(ost, self._runs(ost))
-            shared = inv.shared_context(ost.plan, grants, ost.plan_notes)
+            evidence = self._plan_evidence(ost, ost.plan)
+            _notes, ost.plan_notes = self._plan_notes(ost, ost.plan, evidence)
+            shared = inv.shared_context(ost.plan, grants, ost.plan_notes, evidence)
             source = make_engineering_source(
                 {"study_key": ost.study_id, "saved_revision": rev,
                  **({"grants": grants} if grants else {})})
@@ -315,11 +380,13 @@ class StudyPlan:
                 for name in loads:
                     self._observation(ost, runs, name)
                 s = inv.suggest(plan, fields, revision=ost.study.session.revision(),
-                                grants=grants, keep={"runs": runs, "loads": loads} if loads
-                                else None, source={k: body["_initiator"].get(k) for k in (
+                                grants=grants, evidence=self._evidence(ost, runs),
+                                keep={"runs": runs, "loads": loads} if loads else None,
+                                source={k: body["_initiator"].get(k) for k in (
                                     "conversation_id", "question_id", "call_id")})
             except inv.PlanError as exc:
                 raise self._refusal(400, "invalid_plan", str(exc)) from exc
+            self.plan_view(ost, plan)
             self._store_plan(ost, plan)
         return {"outcome": "suggested", "entries": sorted(s["fields"]), "keep_loads": loads,
                 "note": "The engineer sees these entries and can use, edit or dismiss them. The "

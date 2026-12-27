@@ -1545,16 +1545,19 @@ class LiveWorkbenchController:
         with self._lock:
             active_prof = copy.deepcopy(self._active_profile)
             active_version = self._active_profile_version
+        entry = self._cache.get(snapshot_handle)
         if active_prof is None:
+            # the study editor has its own control for this; the read-only page uses the Inspector
+            study = entry is not None and getattr(entry.source, "kind", None) == "engineering"
             return 400, {
                 "error_code": "no_active_profile",
-                "error": (
-                    "No OpenRouter model profile is active. Open Agent Inspector → Profiles & "
-                    "settings, choose or create a concrete vendor/model ID, and click Apply first."
-                ),
+                "error": "No OpenRouter model profile is active. " + (
+                    "Open Connection in the Assistant panel and choose a model profile. Nothing "
+                    "was sent." if study else
+                    "Open Agent Inspector → Profiles & settings, choose or create a concrete "
+                    "vendor/model ID, and click Apply first."),
             }
 
-        entry = self._cache.get(snapshot_handle)
         if entry is None:
             return 400, {
                 "error_code": "stale_snapshot",
@@ -2406,7 +2409,8 @@ class LiveWorkbenchController:
             if blocked is not None:
                 return 403, {
                     "error_code": blocked[0],
-                    "error": blocked[1] + " No provider call was made.",
+                    "error": blocked[1].removesuffix(" No provider call was made.")
+                    + " No provider call was made.",
                     "sharing": conv.grant.view() if conv.grant is not None else None,
                 }
             policy, history_copy, history_projection, ctx_block = self._plan_context(

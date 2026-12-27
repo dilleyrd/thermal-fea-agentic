@@ -90,7 +90,7 @@ export function planHtml({ plan, ui, revision, readOnly = false, active = false 
   const rows = [...plan.observations].reverse().map((o) => reading(o, off)), ul = (xs) => `<ul class="sx-plan-readings">${xs.join("")}</ul>`;
   const kept = rows.length ? `<h3>Completed readings</h3>${ul(rows.slice(0, 2))}${rows.length > 2 ? `<details data-testid="sx-plan-older"><summary>${rows.length - 2} earlier</summary>${ul(rows.slice(2))}</details>` : ""}` : "";
   const why = [...new Set(plan.fields.filter((f) => f.note).map((f) => f.note.split("Check it again: ")[1]))];
-  const changed = why.length ? `<p class="sx-recheck" data-testid="sx-plan-changed">Some entries are older than the current model or question. ${why.map((w) => esc(w.charAt(0).toUpperCase() + w.slice(1))).join(" ")}</p>` : "";
+  const changed = why.length ? `<p class="sx-recheck" data-testid="sx-plan-changed">Some entries should be checked again. ${why.map((w) => esc(w.charAt(0).toUpperCase() + w.slice(1))).join(" ")}</p>` : "";
   const blank = plan.empty ? `<p class="sub" data-testid="sx-plan-empty">${revision ? "No objective is recorded for this study." : "Write what you want to find out."} The assistant can also suggest one. It stays with the study when you save.</p>` : "";
   return `<section class="sx-card sx-plan" data-testid="sx-plan-card" aria-label="Study objective and next step"><div class="row"><h3 class="grow">Study objective</h3>${btn("plan-edit", plan.empty ? "Write" : "Edit", { cls: "link", id: "sx-plan-edit-btn", attrs: `${off}${plan.problem ? " disabled" : ""}` })}</div>
     ${problem}${error}${blank}${changed}${goal}${next ? `<h3>Next step</h3>${next}` : ""}${kept}${suggestionHtml(plan.suggestion, plan.labels, ui.skip, off)}${context}</section>`;
@@ -168,7 +168,8 @@ export function createPlan(ctx) {
       "plan-dismiss": () => change({ action: "dismiss", suggestion_id: S.view.plan.suggestion.suggestion_id }, (u) => { u.skip = []; }),
       "plan-remove": (d) => change({ action: "remove", observation_id: d.id }),
       "plan-keep": async (d) => {
-        const ok = await change({ action: "keep", run_ids: d.runs.split(","), load: d.load });
+        const ids = d.runs.split(",");
+        const ok = await change({ action: "keep", run_ids: ids, load: d.load, ...(ids.length === 2 && d.pair ? { pair: JSON.parse(d.pair) } : {}) });
         ctx.banner(ok ? `<span data-testid="sx-plan-kept">Kept in the plan: heat rate at ${esc(d.load)}.</span>` : `The reading was not kept. ${esc(ui().error)}`, ok ? "ok" : "error");
       },
       "plan-context": () => { ui().contextOpen = !ui().contextOpen; ui().contextKey = ""; ctx.render(); },

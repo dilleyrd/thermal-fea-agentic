@@ -157,7 +157,7 @@ class OpenStudy:
     #: 3F: the study plan (replaced, never changed in place), its recheck notes, and the log
     plan: dict[str, Any] = field(default_factory=dict)
     plan_problem: str | None = None
-    plan_notes: dict[str, str] = field(default_factory=dict)
+    plan_notes: dict[str, list[str]] = field(default_factory=dict)
     plan_cache: dict[tuple[int, int], list[str]] = field(default_factory=dict)
     log: AssistantLog | None = None
     touched_cache: dict[str, list[dict[str, str]]] = field(default_factory=dict)
@@ -417,10 +417,11 @@ class WritableStudyService(NativeModelRoutes, NativeOperations, StudyPlan):
                     "tab was saved; reload or take over editing here.")
             yield ost
 
-    def _expire_scope(self, ost: OpenStudy, reason: str) -> None:
+    def _expire_scope(self, ost: OpenStudy, reason: str, *, results: bool = False) -> None:
         if ost.assistant_scope is not None:
             ost.scope_expired = {"time": now(), "reason": reason,
-                                 "revision": ost.assistant_scope["revision"]}
+                                 "revision": ost.assistant_scope["revision"],
+                                 **({"results": True} if results else {})}
             self._log(ost, "permission", event="ended", reason=reason,
                       granted_for=ost.assistant_scope["revision"])
         ost.assistant_scope = None
@@ -842,6 +843,8 @@ class WritableStudyService(NativeModelRoutes, NativeOperations, StudyPlan):
         }
 
     def _view(self, ost: OpenStudy) -> dict[str, Any]:
+        if ost.assistant_scope is not None:
+            self._results_problem(ost, ost.assistant_scope)  # a refresh shows that it ended
         rec = ost.study.record.data
         model, rev, saved = self._saved(ost)
         runs = self._runs(ost)
@@ -908,7 +911,7 @@ class WritableStudyService(NativeModelRoutes, NativeOperations, StudyPlan):
             "preview": copy.deepcopy(ost.preview), "native": self.native_summary(ost),
             "external_solve": facts["external_solve"], "jobs": facts["jobs"],
             "inspection": self.mesh_state(ost), "run_plan": self.public_plan(ost),
-            "timeline": self._timeline(rec), "plan": self.plan_view(ost, runs),
+            "timeline": self._timeline(rec), "plan": self.plan_view(ost),
             "pending_action": pending, "next_step": step,
             "notices": copy.deepcopy(ost.notices[-5:]),
         }
@@ -1596,13 +1599,21 @@ class WritableStudyService(NativeModelRoutes, NativeOperations, StudyPlan):
             self._writable(ost)
             rev = ost.study.session.revision()
             grants = self.scope_grants(ost, body)
+            # the permission covers these results, not whatever the run folder holds later
+            evidence = self._evidence(ost, [r["run_id"] for r in (grants or {}).get(
+                "results") or []])
+            if evidence is None or None in evidence.values():
+                raise StudyRouteError(409, "run_not_usable",
+                                      "A selected run has no verified results in this study.")
             scope = {"scope_id": f"scope-{secrets.token_hex(8)}", "revision": rev,
-                     "lease": ost.lease, "created": now(), "grants": grants}
+                     "lease": ost.lease, "created": now(), "grants": grants,
+                     "evidence": evidence}
             if ost.assistant_scope is not None:
                 self._expire_scope(ost, "a new choice of access replaced it")
             ost.assistant_scope = scope
             ost.scope_expired = None
-            ost.plan_notes = self._plan_notes(ost, self._runs(ost))
+            _notes, ost.plan_notes = self._plan_notes(ost, ost.plan,
+                                                      self._plan_evidence(ost, ost.plan))
             self._log(ost, "permission", event="given", grants=grants, granted_for=rev)
             ident = {"study_key": ost.study_id, "saved_revision": rev,
                      "scope_id": scope["scope_id"], **({"grants": grants} if grants else {})}
@@ -1628,12 +1639,39 @@ class WritableStudyService(NativeModelRoutes, NativeOperations, StudyPlan):
                 break
             if ost.study.session.revision() != sc["revision"]:
                 break
-            return None
+            return self._results_problem(ost, sc)
         return ("engineering_scope_expired",
                 "The assistant context for this study has expired (a revision was saved, "
-                "editing was taken over or the study was closed). Earlier messages stay "
+                "editing was taken over, the study was closed or shared results no longer pass "
+                "verification). Earlier messages stay "
                 "available for export; start a fresh conversation to ask about the current "
                 "revision. No provider call was made.")
+
+    def _results_problem(self, ost: OpenStudy, sc: dict[str, Any]) -> tuple[str, str] | None:
+        """End a scope whose shared results are no longer the verified ones it was given for.
+
+        Its conversation holds numbers read from them and would send them again as history, so
+        it does not come back when the files do: the owner gives a new permission. Takes no
+        study lock.
+        """
+        if not (want := sc.get("evidence")):
+            return None
+        found = self._evidence(ost, want)
+        if found is None:  # the record could not be read just now: refuse, but end nothing
+            return ("results_not_checked", "The shared results could not be checked just now.")
+        lost = [rid for rid, results in want.items() if found[rid] != results]
+        if not lost:
+            return None
+        names = " and ".join(rev_name(r["revision"]) for r in sc["grants"]["results"]
+                             if r["run_id"] in lost)
+        reason = f"the stored results of {names} no longer pass verification"
+        with self._lock:
+            if ost.assistant_scope is sc:
+                self._expire_scope(ost, reason, results=True)
+        return ("engineering_scope_expired",
+                f"The assistant context for this study has expired: {reason}. Earlier messages "
+                "stay available for export; check the run in Evaluate and start a fresh "
+                "conversation. What was sent before cannot be recalled.")
 
     # ------------------------------------------------------------------ routing
     def routes(self) -> dict[str, Callable[[dict[str, Any]], tuple[int, dict[str, Any]]]]:

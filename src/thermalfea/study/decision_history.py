@@ -411,7 +411,7 @@ class _Builder:
 
     # ......................................................................... the plan
     def plan_changes(self) -> None:
-        from .investigation import FIELDS, observation_text
+        from .investigation import FIELDS, lost_runs, observation_text
 
         waiting = None
         for i, h in enumerate(self.plan.get("history") or []):
@@ -440,8 +440,16 @@ class _Builder:
                 ev["from"] = [f"job:{r}" for r in ev["runs"]]
                 ev["objects"] = [{"address": f"load:{uid}", "label": obs["load"]["name"]}] if (
                     uid) else []
-                ev["details"] = {"reading": observation_text(obs), "values": obs["values"],
-                                 "target": obs.get("target"), "label": LABELS["verified"]}
+                lost = lost_runs(obs["runs"], {
+                    rid: c.get("results_run_id") if c.get("solution_available") else None
+                    for rid, c in self.runs.items()})
+                ev["details"] = {
+                    "reading": observation_text(obs), "values": obs["values"],
+                    "target": obs.get("target"),
+                    "label": LABELS["unknown"] if lost else LABELS["verified"],
+                    # what was read then stays; whether it can be relied on now is said beside it
+                    "problems": [f"The stored results of {rev_name(r['revision'])} no longer pass "
+                                 "verification. Do not rely on this reading." for r in lost]}
 
 
 def _access(grants: dict[str, Any] | None) -> list[str]:

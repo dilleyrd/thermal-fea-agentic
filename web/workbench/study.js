@@ -256,6 +256,7 @@ function applyView(data) {
   const changedStudy = S.view?.study?.study_key !== data.study?.study_key;
   if (changedStudy) { dropWorkspace(); S.evaluate = noEvaluate(); S.lastApply = null; S.lastIssues = []; S.want = noWant(); S.wantOpen = false; S.plan = noPlan(); S.hist = noHistory(); S.run = noRun(); S.quality = ""; S.stored = null; S.changes = []; S.variants = { list: [], name: "", error: null, busy: false, shut: true }; }
   S.view = keepNewerReading(S.view, data);
+  assistant.scopeSeen(data.assistant_scope);
   if (S.view.inspection?.current?.operation_id !== S.mesh.op) S.mesh = { op: null, data: null, busy: false, error: S.mesh.error };
   const reread = !changedStudy && !!S.evaluate.results && S.stage === "evaluate"; // shown numbers follow the study
   S.evaluate.results = null;
@@ -761,7 +762,11 @@ function setPair(next, { settled = true } = {}) {
   if (!settled || !chat.grants?.results?.length || chat.expired) return;
   const now = pairKey(S.evaluate.picks);
   if (chat.pair == null) chat.pair = now; // Compare had not been read when one run was shared
-  else if (chat.pair !== now) assistant.endPermission("the runs or their order changed in Compare");
+  else if (chat.pair !== now) {
+    // Compare also drops a run by itself when its stored results are refused: say that instead
+    const lost = chat.grants.results.map((id) => S.view?.runs?.find((r) => r.run_id === id)).filter((r) => r && !r.solution_available);
+    assistant.endPermission(lost.length ? `the stored results of ${lost.map((r) => revName(r.revision)).join(" and ")} no longer pass verification` : "the runs or their order changed in Compare");
+  }
 }
 
 /** Every visit verifies the recorded results again; then the chosen runs are shown. */

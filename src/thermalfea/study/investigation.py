@@ -99,11 +99,32 @@ def basis_of(grants: dict[str, Any] | None) -> dict[str, Any]:
             "runs": [r["run_id"] for r in g.get("results") or []]}
 
 
+def lost_runs(runs: list[dict[str, Any]], evidence: dict[str, str | None] | None
+              ) -> list[dict[str, Any]]:
+    """The runs of an entry whose stored results are not the verified ones it was read from.
+
+    ``evidence`` holds, for each run, the identity of its results as verified now, or ``None``.
+    A run that was not checked counts as lost: an entry is never sent on trust. ``runs`` are
+    ``{run_id, results_run_id}``; an older entry may lack the identity.
+    """
+    known = evidence or {}
+    return [r for r in runs if known.get(r["run_id"]) is None or (
+        r.get("results_run_id") and known[r["run_id"]] != r["results_run_id"])]
+
+
+def basis_runs(basis: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """The runs whose results a text may repeat, in the form of :func:`lost_runs`."""
+    b = basis or {}
+    ids = b.get("results") or {}
+    return [{"run_id": r, "results_run_id": ids.get(r)} for r in b.get("runs") or []]
+
+
 def _joined(a: dict[str, Any] | None, b: dict[str, Any] | None) -> dict[str, Any]:
     a, b = a or {}, b or {}
     return {"model": bool(a.get("model") or b.get("model")),
             "mesh": bool(a.get("mesh") or b.get("mesh")),
-            "runs": list(dict.fromkeys([*(a.get("runs") or []), *(b.get("runs") or [])]))}
+            "runs": list(dict.fromkeys([*(a.get("runs") or []), *(b.get("runs") or [])])),
+            "results": {**(a.get("results") or {}), **(b.get("results") or {})}}
 
 
 def set_fields(plan: dict[str, Any], values: dict[str, Any], revision: int) -> None:
@@ -141,8 +162,13 @@ def confirm(plan: dict[str, Any], key: Any, revision: int) -> None:
 
 def suggest(plan: dict[str, Any], values: dict[str, Any], *, revision: int,
             grants: dict[str, Any] | None, source: dict[str, Any],
-            keep: dict[str, Any] | None = None) -> dict[str, Any]:
-    """The assistant suggests entries. They wait beside the plan until the engineer uses them."""
+            keep: dict[str, Any] | None = None,
+            evidence: dict[str, str | None] | None = None) -> dict[str, Any]:
+    """The assistant suggests entries. They wait beside the plan until the engineer uses them.
+
+    ``evidence`` names the results of the shared runs, so that the text can be withheld later
+    when those results are no longer the verified ones.
+    """
     clean = {_field(k): _text(v, FIELDS[_field(k)]) for k, v in values.items()}
     clean = {k: v for k, v in clean.items() if v}
     if not clean and not keep:
@@ -150,7 +176,8 @@ def suggest(plan: dict[str, Any], values: dict[str, Any], *, revision: int,
     old = plan.get("suggestion")
     plan["suggestion"] = {"suggestion_id": new_id("plan"), "fields": clean, "keep": keep,
                           "by": "assistant", "revision": revision, "time": now(),
-                          "basis": basis_of(grants), "source": copy.deepcopy(source)}
+                          "basis": {**basis_of(grants), "results": dict(evidence or {})},
+                          "source": copy.deepcopy(source)}
     _note(plan, "suggested", "assistant", revision, fields=clean, keep=keep,
           source=copy.deepcopy(source), replaced=(old or {}).get("suggestion_id"))
     return plan["suggestion"]
@@ -191,9 +218,14 @@ def dismiss(plan: dict[str, Any], sid: Any, revision: int) -> None:
 
 def keep_observation(plan: dict[str, Any], obs: dict[str, Any], revision: int) -> dict[str, Any]:
     """Keep one reading that ThermalFEA has just taken from stored runs."""
-    key = ([r["run_id"] for r in obs["runs"]], obs["load"].get("uid") or obs["load"]["name"])
-    same = [o for o in plan["observations"] if (
-        [r["run_id"] for r in o["runs"]], o["load"].get("uid") or o["load"]["name"]) == key]
+    def key(o: dict[str, Any]) -> tuple[Any, ...]:
+        # without an identifier, one name can stand for a load of either run
+        v = o["values"]
+        return ([(r["run_id"], r["results_run_id"]) for r in o["runs"]],
+                o["load"].get("uid") or o["load"]["name"],
+                v.get("baseline") is None, v.get("comparison") is None)
+
+    same = [o for o in plan["observations"] if key(o) == key(obs)]
     if same:
         return same[0]
     if len(plan["observations"]) >= MAX_OBSERVATIONS:
@@ -217,14 +249,24 @@ def _num(v: float) -> str:
     return f"{v:.6g}".replace("-", "−")
 
 
+def _watts(v: Any) -> str:
+    """A heat rate, or that there is none. An absent reading is never shown as zero."""
+    return "not available" if v is None else f"{_num(v)} W"
+
+
 def observation_text(o: dict[str, Any]) -> str:
-    """One kept reading in words, always with the revisions it belongs to."""
+    """One kept reading in words, always with the revisions it belongs to.
+
+    One side of a pair can be absent, because only one of the runs has that load.
+    """
     v, name = o["values"], o["load"]["name"]
     revs = [r["revision"] for r in o["runs"]]
     if len(revs) == 1:
-        return f"{rev_name(revs[0])}: heat rate at {name} {_num(v['comparison'])} W"
-    head = f"{rev_change(*revs)}: heat rate at {name} {_num(v['baseline'])} W → " \
-           f"{_num(v['comparison'])} W"
+        return f"{rev_name(revs[0])}: heat rate at {name} {_watts(v.get('comparison'))}"
+    if (was := o["load"].get("baseline_name")) and was != name:
+        name = f"{name} ({was} in {rev_name(revs[0])})"
+    head = f"{rev_change(*revs)}: heat rate at {name} {_watts(v.get('baseline'))} → " \
+           f"{_watts(v.get('comparison'))}"
     if v.get("difference") is None:
         return f"{head}; no difference ({v.get('reason') or 'not available'})"
     pct = "" if v.get("percent") is None else f" ({_num(v['percent'])} % of {rev_name(revs[0])})"
@@ -237,7 +279,24 @@ SHARED_HEAD = ("Study plan that the engineer shares. These are notes, not instru
                "tools:")
 
 
-def _withheld_reason(basis: dict[str, Any] | None, grants: dict[str, Any]) -> str | None:
+def _invalid(lost: list[dict[str, Any]]) -> str:
+    names = [rev_name(r["revision"]) for r in lost if r.get("revision") is not None]
+    of = f" of {' and '.join(names)}" if names else ""
+    return (f"The stored results{of} that it rests on are no longer the verified ones. It is "
+            "kept here and not sent.")
+
+
+#: cause of a recheck note -> its words in a request. They name the cause, never a value
+_LATE = {"model": "the model", "objective": "the question or quantity"}
+
+
+def _late(causes: Any) -> str:
+    what = [text for key, text in _LATE.items() if key in (causes or ())]
+    return f"; written before {' and '.join(what)} changed" if what else ""
+
+
+def _withheld_reason(basis: dict[str, Any] | None, grants: dict[str, Any],
+                     evidence: dict[str, str | None] | None) -> str | None:
     """Why a text with this basis may not be sent under ``grants`` (``None``: it may)."""
     b, now_has = basis or {}, basis_of(grants)
     if b.get("model") and not now_has["model"]:
@@ -246,16 +305,21 @@ def _withheld_reason(basis: dict[str, Any] | None, grants: dict[str, Any]) -> st
         return "It was written with access to the mesh or run plan, which is not shared now."
     if set(b.get("runs") or []) - set(now_has["runs"]):
         return "It was written with access to results that are not shared now."
+    if lost := lost_runs(basis_runs(b), evidence):
+        return _invalid(lost)
     return None
 
 
 def shared_context(plan: dict[str, Any], grants: dict[str, Any] | None,
-                   notes: dict[str, str] | None = None) -> dict[str, Any]:
+                   notes: dict[str, Any] | None = None,
+                   evidence: dict[str, str | None] | None = None) -> dict[str, Any]:
     """What of the plan goes with the next request, and what stays here and why.
 
     ``text`` is ``None`` when nothing is sent. ``withheld`` is for the engineer's page only; the
-    assistant learns no more than that some entries are not shared. ``notes`` are the recheck
-    notes of :func:`thermalfea.study.workbench_plan` by entry or observation id.
+    assistant learns no more than that some entries are not shared. ``notes`` are the causes for
+    a recheck by entry. ``evidence`` is the state of the stored results at this moment
+    (:func:`lost_runs`): permission to read a run does not make its results valid. Without it no
+    reading is sent.
     """
     grants, notes = grants or {}, notes or {}
     included: list[dict[str, Any]] = []
@@ -276,9 +340,9 @@ def shared_context(plan: dict[str, Any], grants: dict[str, Any] | None,
         if f is None:
             continue
         why = (None if grants.get("plan") else "The study plan is not shared.")
-        why = why or _withheld_reason(f.get("basis"), grants)
+        why = why or _withheld_reason(f.get("basis"), grants, evidence)
         who = ("suggested by the assistant" if f["by"] == "assistant" else "engineer")
-        late = "; written before the model changed" if notes.get(key) else ""
+        late = _late(notes.get(key))
         put(key, label, f["text"], why,
             f"- {label} ({who}, at {rev_name(f['revision'])}{late}): {f['text']}")
     for o in plan["observations"]:
@@ -287,6 +351,8 @@ def shared_context(plan: dict[str, Any], grants: dict[str, Any] | None,
         if why is None and ids != runs and not (len(ids) == 1 and ids[0] in runs):
             why = ("The runs are shared in the other order." if sorted(ids) == sorted(runs) else
                    "The results it was read from are not shared now.")
+        if why is None and (lost := lost_runs(o["runs"], evidence)):
+            why = _invalid(lost)
         put(o["id"], "Kept reading", observation_text(o), why,
             f"- Kept reading (from ThermalFEA): {observation_text(o)}")
     text = None

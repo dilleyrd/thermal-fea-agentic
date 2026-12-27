@@ -20,10 +20,15 @@ from thermalfea.study.workbench_results import compact_compare
 
 # --------------------------------------------------------------------------- the rule itself
 def _target(**more: Any) -> dict[str, Any]:
-    return {"name": "Hot", "uid": "u1", "kind": "FixedTemperature", "role": None, "located": True,
-            "scale_m": 0.1, "dim": 1, "measure": 0.04, "center_m": [0.0, 0.02],
-            "extent_m": {"x": [0.0, 0.0], "y": [0.0, 0.04]}, "length_m": 0.04, "area_m2": 4e-4,
-            "owners": ["p1"], "owner_names": ["Left"], **more}
+    t = {"name": "Hot", "uid": "u1", "kind": "FixedTemperature", "role": None, "located": True,
+         "scale_m": 0.1, "dim": 1, "measure": 0.04, "center_m": [0.0, 0.02],
+         "extent_m": {"x": [0.0, 0.0], "y": [0.0, 0.04]}, "length_m": 0.04, "area_m2": 4e-4,
+         "owners": ["p1"], "owner_names": ["Left"], **more}
+    (x0, x1), (y0, y1) = t["extent_m"]["x"], t["extent_m"]["y"]
+    member = {"dim": 1, "center": t["center_m"], "box": [x0, y0, x1, y1], "depth_m": 0.01,
+              "measure": t["measure"], "owners": t["owners"], "moment": None,
+              "ends": [[x0, y0], [x1, y1]]}
+    return {"members": [member], **t}
 
 
 def _reading(*loads: tuple[dict[str, Any], float], **basis: Any) -> dict[str, Any]:

@@ -43,6 +43,11 @@ export function createAssistant(ctx) {
     if (S.inspector.open) renderInspector();
   }
 
+  /** The server ended the permission by itself because shared results changed; a refresh shows it. */
+  function scopeSeen(scope) {
+    if (S.chat.conv && S.chat.grants && !S.chat.expired && scope?.active === false && scope.expired?.results) S.chat.expired = { reason: scope.expired.reason };
+  }
+
   /**
    * 3A.1 R4: the server expires an assistant scope on save, takeover or close. The previous
    * conversation stays readable and exportable here until the owner starts a fresh one.
@@ -257,7 +262,12 @@ export function createAssistant(ctx) {
     if (!res.ok) {
       chat.items.push({ role: "error", text: res.data.error || "The assistant request failed." });
       if (["engineering_scope_expired", "engineering_consent_stale", "engineering_consent_required", "engineering_consent_revoked", "conversation_replaced"].includes(res.data.error_code) && !chat.expired) {
-        chat.expired = { reason: res.data.error };
+        // the study says why in few words; the refusal itself stands in the conversation
+        const now = await api("/api/study/state", ctx.auth());
+        if (S.chat !== chat) return;
+        const ended = now.ok ? now.data.assistant_scope?.expired?.reason : "";
+        if (now.ok && S.view) S.view = { ...S.view, plan: now.data.plan, assistant_scope: now.data.assistant_scope };
+        chat.expired = { reason: ended || res.data.error };
       }
       ctx.render();
     } else {
@@ -465,7 +475,7 @@ export function createAssistant(ctx) {
 
   return {
     grantsInForce: () => (S.chat.conv && !S.chat.expired ? S.chat.grants : null),
-    reset, captureEvidence, expire, freshConversation, allowSelected, answerRequest, decline, endPermission, send, keepDraft,
+    reset, captureEvidence, expire, scopeSeen, freshConversation, allowSelected, answerRequest, decline, endPermission, send, keepDraft,
     conversationOf, assistantExport, render, renderComposer, renderInspector, loadInspector, loadRecords, downloadExport, saveFile,
     captured: (fmt, k) => (fmt === "json" ? saveFile("json", S.captured[k].json) : saveFile("md", null, S.captured[k].md)),
   };
