@@ -410,6 +410,8 @@ criterion, assumptions, next step, decision needed. The card also works without 
   is no difference.
 - The heat rates of two runs get a difference only if the load covers the same boundary segments in
   both. Otherwise you see both values and the reason.
+- A comparison that an earlier version of the program stored shows both readings without a change and is
+  not sent. To check it choose **Open in Evaluate**, then **Compare**, and keep the load again.
 - If the stored results of a run no longer pass verification, its kept reading stays on your computer
   with a warning. It is not sent. If those results were shared, that permission ends.
 - If the model or the question changed after an entry was written, the card asks you to check it.

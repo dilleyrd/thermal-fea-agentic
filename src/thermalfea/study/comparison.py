@@ -33,6 +33,10 @@ PERCENT_LABEL = "100 × difference ÷ baseline"
 _REL = 1e-6
 #: a baseline this small beside the largest heat rate of its run is only numerical residue
 _ZERO = 1e-6
+#: version of the rules that decide which loads of two runs correspond and when a difference is
+#: given. Raise it when they change: a kept comparison of other rules is then checked again.
+#: 1, never recorded, is 3F as first released; 2 compares the single members of a target.
+RULES = 2
 #: margin of a stored bounding box [m]
 _PAD = 1e-7
 #: tolerance on the product moment of a member, as a fraction of its diagonal squared: wide
@@ -437,5 +441,5 @@ def heat_reading(res: Results, step: int = -1) -> dict[str, Any]:
             "heat_W": {n: float(res.heat_flow(n)[step]) for n in res.heat_flow_names}}
 
 
-__all__ = ["PERCENT_LABEL", "basis", "basis_reason", "difference", "heat_reading", "heat_rows",
-           "heat_targets", "pair_targets", "place_reason"]
+__all__ = ["PERCENT_LABEL", "RULES", "basis", "basis_reason", "difference", "heat_reading",
+           "heat_rows", "heat_targets", "pair_targets", "place_reason"]

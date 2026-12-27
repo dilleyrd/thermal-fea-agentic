@@ -26,7 +26,7 @@ from . import assistant_log, run_identity
 from . import decision_history as dh
 from . import investigation as inv
 from . import native_view as nview
-from .comparison import heat_reading, heat_rows
+from .comparison import RULES, heat_reading, heat_rows
 from .record import StudyRecord
 from .revision_label import rev_name
 from .workbench_trace import redact_text
@@ -152,8 +152,8 @@ class StudyPlan:
                     ) -> tuple[dict[str, str], dict[str, list[str]]]:
         """``(notes, causes)`` of entries that should be checked again. Study lock held.
 
-        The notes are for the engineer. The causes (``model``, ``objective``, ``evidence``) are
-        what the program decides with, so no decision reads a sentence.
+        The notes are for the engineer. The causes (``model``, ``objective``, ``evidence``,
+        ``rules``) are what the program decides with, so no decision reads a sentence.
         """
         notes, causes, fields = {}, {}, plan["fields"]
         goal = max((fields[k]["time"] for k in ("question", "quantity") if k in fields),
@@ -183,6 +183,12 @@ class StudyPlan:
                     rev_name(r["revision"]) for r in lost) + " no longer pass verification. Do "
                     "not rely on this reading.")
                 causes[o["id"]] = ["evidence"]
+            elif inv.unchecked(o):
+                notes[o["id"]] = ("This comparison was made under earlier rules. Until it is "
+                                  "checked, it gives no change and is not sent. To check it, "
+                                  "choose Open in Evaluate and keep the load again under Compare."
+                                  )
+                causes[o["id"]] = ["rules"]
             elif self._changes_since(ost, newest):
                 notes[o["id"]] = (f"A reading of {rev_name(newest)}. The current model is "
                                   f"{rev_name(rev)}, which differs from it.")
@@ -295,7 +301,8 @@ class StudyPlan:
             raise inv.PlanError(f"These runs have no heat rate at {load!r}.")
         place = row["comparison_target"] or row["baseline_target"] or {}
         two = len(ids) == 2
-        return {"runs": runs, "read_by": "ThermalFEA", "quantity": "heat rate into the solid [W]",
+        return {"runs": runs, **({"rules": RULES} if two else {}),
+                "read_by": "ThermalFEA", "quantity": "heat rate into the solid [W]",
                 "load": {"name": row["name"], "uid": place.get("uid") or None,
                          **({"baseline_name": row["baseline_name"]} if two and row[
                              "baseline_name"] not in (None, row["name"]) else {})},

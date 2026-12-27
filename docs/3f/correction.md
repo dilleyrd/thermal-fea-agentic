@@ -1,7 +1,7 @@
 # 3F correction: the three findings of the independent review
 
-Reviewed: the pushed tip `7d78412` (3F code `eee69d1`). The correction is local. The owner has not
-accepted 3E, 3F or this correction. No live provider was used, and no money was spent.
+Reviewed: the pushed tip `7d78412` (3F code `eee69d1`). The correction was pushed at `8bf6e89` on December 26,
+2026, on the owner's request. The owner has not accepted 3E, 3F or this correction. No live provider was used, and no money was spent.
 
 The review ran isolated functions with synthetic input. Each finding was therefore first reproduced on
 `7d78412` with the real server, real solver jobs and a transport that records what would be sent.
@@ -38,6 +38,28 @@ The review ran isolated functions with synthetic input. Each finding was therefo
   with its owner and depth. Touching pieces on one line are joined. Then each segment needs one counterpart.
   The role of the edges of a rectangular plate is as before.
 
+## Saved comparisons
+
+A second review of `8bf6e89` found a rest of C3: a comparison that 3F had already stored kept its unsupported
+difference. It was reproduced with a study folder that `7d78412` had made, with its `plan.json`. Only the real server,
+real solver results and a recording transport were used.
+
+| Step | On `8bf6e89` | Now |
+|---|---|---|
+| Evaluate | Heater: no difference; Sink: a difference | The same |
+| Plan, after the folder is opened | Heater still with −5.0477 W (−22.466 %) | Both readings of each pair, no change, and how to check it |
+| Preview and request, plan and runs shared | The unsupported change was sent | No unchecked comparison is sent |
+| History and exports | "verified from run" | "unknown", with the original words as "Originally recorded" |
+| Keep the row again | The old entry came back | Heater: no change, with the reason. Sink: its change again. The history links the new entry to the old one |
+
+A comparison of two runs stores the version of the matching rules (`RULES` in `comparison.py`). An entry with another
+version, or with none, was not checked. Opening a study changes no entry. Keeping the row again checks it with the
+comparison service; keeping it once more changes nothing. If a name now means two loads, the name alone is
+refused and the row is chosen in Compare. Nothing is allowed, approved, saved or solved by this.
+
+Entries that `8bf6e89` stored have no version either. They must be kept again once, although their rules were the
+same.
+
 ## Archived studies
 
 The six studies in the 3F evidence were read again without a solve, in both orders. The old and the new code
@@ -55,8 +77,11 @@ The criterion of 0.5 % in the live study was set by the test operator.
 
 ## Limits
 
-- An entry that 3F stored with an unsupported difference keeps it. Remove it and keep the reading again.
-- ThermalFEA cannot recognize a number that the engineer typed into the plan as text.
+- A comparison stored before the version was recorded waits until the engineer keeps it again. There is no
+  automatic check, and the assistant does not get it before that.
+- An unchecked entry of a renamed load shows only the name that 3F stored. Compare shows both names.
+- ThermalFEA cannot recognize a number that the engineer typed into the plan as text. The same applies to a text of
+  the assistant that the engineer took over: it can repeat an old difference.
 - When a permission ends because results changed, proposals of that conversation cannot be used any more.
 - No difference is given for a curve that is split differently in the two runs, or for a load on part of a
   surface that is not a rectangle, unless the whole region matches. Both readings stay.

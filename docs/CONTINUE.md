@@ -11,7 +11,9 @@ Start with [PROJECT_DIRECTION.md](../PROJECT_DIRECTION.md), [2C architectural de
 
 **3F is pushed; the owner has not recorded an acceptance.** 3F is engineering context and revision clarity (AD-71 to AD-77). On the owner's request it was pushed at `7d78412` on December 24, 2026; its tested code is `eee69d1`. The owner authorized a live evaluation for 3F: it cost USD 0.02099 with `openai/gpt-6-luna`; its first attempt failed, its second was complete. State and proof: [3f/acceptance.md](3f/acceptance.md). The authorization for live use covered the 3F evaluation only; it does not carry over to later work.
 
-**Awaiting the owner's decision: the 3F correction** (AD-78 to AD-80), for the three findings of an independent review. Its commits after `7d78412` are local: list them with `git log --oneline 7d78412..HEAD`, and compare with `git ls-remote origin workbench-web` before you say what is pushed. No live provider was used. State and proof: [3f/correction.md](3f/correction.md).
+**The 3F correction is pushed; the owner has not recorded an acceptance.** It repairs the three findings of an independent review (AD-78 to AD-80). On the owner's request it was pushed at `8bf6e89` on December 26, 2026; its tested code is `8c6deaf`. No live provider was used. State and proof: [3f/correction.md](3f/correction.md).
+
+**Awaiting the owner's decision: saved comparisons** (AD-81), the rest of finding C3. Its commits after `8bf6e89` are local: list them with `git log --oneline 8bf6e89..HEAD`, and compare with `git ls-remote origin workbench-web` before you say what is pushed. No live provider was used. State and proof: [3f/correction.md](3f/correction.md#saved-comparisons).
 
 Acceptance and push are separate facts. The owner accepts an increment; a push only copies commits. Record each with its commit.
 

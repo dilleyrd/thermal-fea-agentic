@@ -178,7 +178,7 @@ checks; 10 runs of the 3D driver, 206 checks; 2 runs of `rules.mjs`, 96 checks; 
 `connection.mjs`, 58 checks; 4 runs of the 3F drivers, 146 checks; 0 failed. No run was repeated.
 Skipped: two tests of the Windows build and one of an original application that is not on this computer.
 
-## 3F correction: independent review C1 to C3 (local, acceptance open)
+## 3F correction: independent review C1 to C3 (pushed at `8bf6e89`, acceptance open)
 
 Starting commit: `7d78412`. Proof: [3f/correction.md](3f/correction.md). Decisions: AD-78 to AD-80.
 Evidence: `Documents/ThermalFEA-Evidence/ThermalFEA-3F-Correction-Evidence.zip`, outside Git.
@@ -193,3 +193,12 @@ Verified on `8c6deaf`: 4,341 Python tests in one process, 3 skipped; 30 Node fil
 `correction.mjs`, 42 checks (11 of 19 fail on `7d78412`); 4 runs of the 3F drivers, 146 checks; 14 runs for 3D and 3E,
 360 checks; 46 3C browser runs, 2,128 checks. One 3C run was repeated after one failed check:
 `ledger_geometry_2` reads the status dots without waiting. The repetitions passed.
+
+## 3F: saved comparisons, the rest of C3 (local, acceptance open)
+
+Starting commit: `8bf6e89`. Proof: [3f/correction.md](3f/correction.md#saved-comparisons). Decision: AD-81.
+Evidence: `Documents/ThermalFEA-Evidence/ThermalFEA-3F-Saved-Comparison-Evidence.zip`, outside Git.
+
+A kept comparison of two runs now names the matching rules that made it. Without the current rules it gives no
+change and is not sent, until the engineer keeps it again. Where: `study/comparison.py` (`RULES`),
+`study/investigation.py`, `study/workbench_plan.py`, `study/decision_history.py`.

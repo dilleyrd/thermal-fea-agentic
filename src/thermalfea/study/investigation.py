@@ -18,9 +18,11 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import math
 from pathlib import Path
 from typing import Any
 
+from .comparison import RULES
 from .record import _atomic_write_text, new_id, now
 from .revision_label import rev_change, rev_name
 
@@ -216,8 +218,21 @@ def dismiss(plan: dict[str, Any], sid: Any, revision: int) -> None:
     _note(plan, "dismissed", "engineer", revision, suggestion=sid)
 
 
+def unchecked(o: dict[str, Any]) -> bool:
+    """Whether a kept comparison was made by other matching rules than those in use now.
+
+    Valid results of both runs do not show that subtracting them was meaningful. Only the rules
+    decide that, so without their version the comparison counts as not checked.
+    """
+    return len(o["runs"]) == 2 and o.get("rules") != RULES
+
+
 def keep_observation(plan: dict[str, Any], obs: dict[str, Any], revision: int) -> dict[str, Any]:
-    """Keep one reading that ThermalFEA has just taken from stored runs."""
+    """Keep one reading that ThermalFEA has just taken from stored runs.
+
+    Keeping the same checked reading again changes nothing. An entry of the same readings under
+    other rules is replaced; its original stays in the history of the plan.
+    """
     def key(o: dict[str, Any]) -> tuple[Any, ...]:
         # without an identifier, one name can stand for a load of either run
         v = o["values"]
@@ -225,9 +240,22 @@ def keep_observation(plan: dict[str, Any], obs: dict[str, Any], revision: int) -
                 o["load"].get("uid") or o["load"]["name"],
                 v.get("baseline") is None, v.get("comparison") is None)
 
+    def readings(o: dict[str, Any]) -> list[float]:
+        return [v for k in ("baseline", "comparison") if (v := o["values"].get(k)) is not None]
+
     same = [o for o in plan["observations"] if key(o) == key(obs)]
-    if same:
-        return same[0]
+    if checked := [o for o in same if not unchecked(o)]:
+        return checked[0]
+    # the results are the same, so other readings mean another pair of loads: that entry stays
+    old = [o for o in same if all(math.isclose(x, y, rel_tol=1e-9) for x, y in zip(
+        readings(o), readings(obs), strict=True))]
+    if old:
+        obs = {"id": new_id("obs"), "time": now(), "kept_at_revision": revision, **obs}
+        gone = {o["id"] for o in old}
+        plan["observations"] = [o for o in plan["observations"] if o["id"] not in gone] + [obs]
+        _note(plan, "rechecked", "engineer", revision, observation=copy.deepcopy(obs),
+              replaces=sorted(gone))
+        return obs
     if len(plan["observations"]) >= MAX_OBSERVATIONS:
         raise PlanError(f"The plan holds at most {MAX_OBSERVATIONS} readings. Remove one first.")
     obs = {"id": new_id("obs"), "time": now(), "kept_at_revision": revision, **obs}
@@ -254,10 +282,15 @@ def _watts(v: Any) -> str:
     return "not available" if v is None else f"{_num(v)} W"
 
 
-def observation_text(o: dict[str, Any]) -> str:
+UNCHECKED = "calculated under earlier comparison rules and not checked since"
+
+
+def observation_text(o: dict[str, Any], *, as_recorded: bool = False) -> str:
     """One kept reading in words, always with the revisions it belongs to.
 
-    One side of a pair can be absent, because only one of the runs has that load.
+    One side of a pair can be absent, because only one of the runs has that load. A difference
+    of an :func:`unchecked` comparison is not given, unless ``as_recorded`` asks for the
+    original wording.
     """
     v, name = o["values"], o["load"]["name"]
     revs = [r["revision"] for r in o["runs"]]
@@ -267,6 +300,8 @@ def observation_text(o: dict[str, Any]) -> str:
         name = f"{name} ({was} in {rev_name(revs[0])})"
     head = f"{rev_change(*revs)}: heat rate at {name} {_watts(v.get('baseline'))} → " \
            f"{_watts(v.get('comparison'))}"
+    if not as_recorded and unchecked(o) and v.get("difference") is not None:
+        return f"{head}; no difference ({UNCHECKED})"
     if v.get("difference") is None:
         return f"{head}; no difference ({v.get('reason') or 'not available'})"
     pct = "" if v.get("percent") is None else f" ({_num(v['percent'])} % of {rev_name(revs[0])})"
@@ -353,6 +388,9 @@ def shared_context(plan: dict[str, Any], grants: dict[str, Any] | None,
                    "The results it was read from are not shared now.")
         if why is None and (lost := lost_runs(o["runs"], evidence)):
             why = _invalid(lost)
+        if why is None and unchecked(o):
+            why = ("This comparison was made under earlier rules. Keep it again in Evaluate to "
+                   "check it. It is kept here and not sent.")
         put(o["id"], "Kept reading", observation_text(o), why,
             f"- Kept reading (from ThermalFEA): {observation_text(o)}")
     text = None

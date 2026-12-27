@@ -45,7 +45,8 @@ _DECISIONS = {
 #: decisions that the study's own review and save entries already tell
 _REPEATS = ("previewed", "applied")
 _PLAN = {"set": "Wrote", "cleared": "Cleared", "used": "Used the suggested",
-         "confirmed": "Checked again", "kept": "Kept a reading", "removed": "Removed a reading",
+         "confirmed": "Checked again", "kept": "Kept a reading",
+         "rechecked": "Checked a kept reading again", "removed": "Removed a reading",
          "dismissed": "Dismissed a suggestion", "suggested": "Suggested plan entries"}
 
 
@@ -411,9 +412,12 @@ class _Builder:
 
     # ......................................................................... the plan
     def plan_changes(self) -> None:
-        from .investigation import FIELDS, lost_runs, observation_text
+        from .investigation import FIELDS, lost_runs, observation_text, unchecked
 
         waiting = None
+        rechecked = {old: h for h in self.plan.get("history") or []
+                     for old in h.get("replaces") or []}
+        entries: dict[str, str] = {}  # reading -> the entry that kept it
         for i, h in enumerate(self.plan.get("history") or []):
             act, by = h.get("action"), h.get("by")
             title = _PLAN.get(act, str(act))
@@ -437,19 +441,32 @@ class _Builder:
             if obs:
                 uid = obs["load"].get("uid")
                 ev["runs"] = [r["run_id"] for r in obs["runs"]]
-                ev["from"] = [f"job:{r}" for r in ev["runs"]]
+                entries[obs.get("id") or ""] = ev["id"]
+                ev["from"] = [f"job:{r}" for r in ev["runs"]] + [
+                    entries[x] for x in h.get("replaces") or [] if x in entries]
                 ev["objects"] = [{"address": f"load:{uid}", "label": obs["load"]["name"]}] if (
                     uid) else []
                 lost = lost_runs(obs["runs"], {
                     rid: c.get("results_run_id") if c.get("solution_available") else None
                     for rid, c in self.runs.items()})
+                old = unchecked(obs)
+                words, original = observation_text(obs), observation_text(obs, as_recorded=True)
+                problems = []
+                if old:
+                    later = rechecked.get(obs.get("id"))
+                    problems.append("This comparison was made under earlier rules. " + (
+                        "It was checked again at " + rev_name(later["revision"]) + ". The later "
+                        "entry replaces it." if later else "It was not checked since. Do not rely "
+                        "on its change."))
                 ev["details"] = {
-                    "reading": observation_text(obs), "values": obs["values"],
+                    "reading": words, "originally_recorded": original if original != words else "",
+                    "recorded_values" if old else "values": obs["values"],
                     "target": obs.get("target"),
-                    "label": LABELS["unknown"] if lost else LABELS["verified"],
+                    "label": LABELS["unknown"] if lost or old else LABELS["verified"],
                     # what was read then stays; whether it can be relied on now is said beside it
-                    "problems": [f"The stored results of {rev_name(r['revision'])} no longer pass "
-                                 "verification. Do not rely on this reading." for r in lost]}
+                    "problems": [*problems, *(
+                        f"The stored results of {rev_name(r['revision'])} no longer pass "
+                        "verification. Do not rely on this reading." for r in lost)]}
 
 
 def _access(grants: dict[str, Any] | None) -> list[str]:
