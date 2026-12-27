@@ -12,7 +12,7 @@ const J = JSON.stringify;
 let server = await serve();
 const h = await tab();
 const seen = {};
-const newest = () => readdirSync(ROOT).map((d) => `${ROOT}/${d}`).filter((d) => existsSync(`${d}/study.json`)).sort((a, b) => statSync(`${b}/study.json`).ctimeMs - statSync(`${a}/study.json`).ctimeMs)[0];
+const newest = (title) => readdirSync(ROOT).map((d) => `${ROOT}/${d}`).filter((d) => existsSync(`${d}/study.json`) && doc(d).title === title).sort((a, b) => statSync(`${b}/study.json`).ctimeMs - statSync(`${a}/study.json`).ctimeMs)[0];
 const doc = (dir) => JSON.parse(readFileSync(`${dir}/study.json`, "utf8"));
 const count = (dir) => { const d = doc(dir); return [d.revisions.length, d.approvals.length, Object.keys(d.runs).length].join(); };
 const setRun = async (which, id) => { await h.ev(`(()=>{const s=document.querySelectorAll('#sx-eval select')[${which}]; s.value=${J(id)}; s.dispatchEvent(new Event('change',{bubbles:true}))})()`); await sleep(1000); };
@@ -26,9 +26,12 @@ async function open(name) {
   await waitText(h, "wbt-summary", "/./", 8000);
   await h.ev(`[...document.querySelectorAll('#sx-tool button')].find(x=>/editable copy/i.test(x.innerText)&&!x.disabled)?.setAttribute('data-import','')`);
   await h.click("[data-import]");
+  // the page may still show the study of the part before: wait for this one
+  const title = `Correction ${name}`;
+  await h.wait(`[...document.querySelectorAll('header *')].some(e=>e.children.length===0&&e.textContent.trim()===${J(title)})`, 60000).catch(() => {});
   if (!(await waitText(h, "sx-rev", "/Rev2/", 60000))) throw new Error(`not opened: ${await h.txt("#sx-tool")}`);
   await sleep(500);
-  const dir = newest(), runs = Object.values(doc(dir).runs).sort((a, b) => a.revision - b.revision).map((r) => r.run_id);
+  const dir = newest(title), runs = Object.values(doc(dir).runs).sort((a, b) => a.revision - b.revision).map((r) => r.run_id);
   return { dir, runs, key: doc(dir).study_id };
 }
 async function compare(ids) {
